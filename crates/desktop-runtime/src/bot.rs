@@ -3937,10 +3937,15 @@ impl BotService {
                 if pending_context_reset {
                     let (inner_tx, inner_rx) = tokio::sync::oneshot::channel();
                     let bot_events = self.events.clone();
-                    let bot_snapshot = bot.clone();
+                    let db_path = self.db_path.clone();
+                    let bot_id = bot.id.clone();
                     tokio::spawn(async move {
                         if let Ok(items) = inner_rx.await {
-                            let _ = bot_events.send(BotEvent::BotUpdated { bot: bot_snapshot });
+                            if let Ok(conn) = open_database(&db_path)
+                                && let Ok(Some(current)) = BotRepository::get(&conn, &bot_id)
+                            {
+                                let _ = bot_events.send(BotEvent::BotUpdated { bot: current });
+                            }
                             let _ = tx.send(items);
                         }
                     });

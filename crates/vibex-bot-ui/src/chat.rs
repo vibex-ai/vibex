@@ -5214,7 +5214,7 @@ pub fn render_direct_chat_stage(
                                         ));
                                     } else if event.kind == BotTimelineEventKind::ContextReset {
                                         stream = stream.child(render_context_reset_divider(
-                                            None, locale, theme,
+                                            false, None, locale, theme,
                                         ));
                                     } else {
                                         stream = stream.child(view().w_full().pt(px(8.0)).child(
@@ -5320,7 +5320,7 @@ pub fn render_direct_chat_stage(
                 } else {
                     None
                 };
-                stream = stream.child(render_context_reset_divider(on_undo, locale, theme));
+                stream = stream.child(render_context_reset_divider(true, on_undo, locale, theme));
             }
             let last_persisted_is_user = !show_pending_reset_divider
                 && visible_entries.last().map(DirectRenderEntry::kind)
@@ -10877,15 +10877,16 @@ fn is_direct_slash_busy(snap: &BotSpaceSnapshot, bot_id: &BotId, base_generating
 }
 
 /// Renders a hairline context-reset boundary divider inside the direct chat
-/// stream. When `on_undo` is `Some`, displays the pending lazy-reset message
-/// alongside a lightweight Undo action; when `None`, renders the static
-/// historical milestone without Undo.
+/// stream. When `is_pending` is `true`, displays the pending lazy-reset message
+/// alongside a lightweight Undo action while `on_undo` is `Some` (or without
+/// Undo while the first post-reset send is optimistically in flight); when
+/// `false`, renders the static historical milestone without Undo.
 fn render_context_reset_divider(
+    is_pending: bool,
     on_undo: Option<Rc<dyn Fn()>>,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 ) -> impl IntoElement {
-    let is_pending = on_undo.is_some();
     let label = if is_pending {
         locale.tr(
             "Context will reset on next message",
@@ -15253,6 +15254,7 @@ mod tests {
         enum StageAction {
             ComposerSlash,
             PendingReset,
+            SendFailed,
             CommittedReset,
             Running,
             NeedsInput,
@@ -15385,8 +15387,15 @@ mod tests {
                                         }
                                     });
                                 }
+                                StageAction::SendFailed => {
+                                    snapshot.update(|s| {
+                                        s.action_error =
+                                            Some("Simulated pre-dispatch failure".into());
+                                    });
+                                }
                                 StageAction::CommittedReset => {
                                     snapshot.update(|s| {
+                                        s.action_error = None;
                                         for t in s.direct_home_sessions.iter_mut() {
                                             t.pending_context_reset_at_ms = None;
                                         }
@@ -15648,6 +15657,64 @@ mod tests {
             "clicking Undo on pending divider must emit CancelDirectContextReset"
         );
 
+        // 2b. While the first post-reset message is optimistically in flight (can_undo == false
+        //     -> on_undo == None), the pending divider must keep the pending label instead of
+        //     flipping prematurely to "Context reset", and must hide Undo.
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "First message after reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        core.component_event(
+            input_id,
+            EventKind::SubmitEditing,
+            &EventPayload::Text {
+                text: "First message after reset".to_string(),
+                count: 1,
+            },
+        );
+        tree.apply(&mut core);
+        let mut saw_optimistic_send = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::SendDirectMessage { text, .. } = cmd
+                && text == "First message after reset"
+            {
+                saw_optimistic_send = true;
+            }
+        }
+        assert!(
+            saw_optimistic_send,
+            "submitting first post-reset message must emit SendDirectMessage"
+        );
+        assert!(
+            tree.has_text("Context will reset on next message"),
+            "pending divider must keep pending copy while optimistic send is in flight"
+        );
+        assert!(
+            !tree.has_text("Context reset"),
+            "pending divider must not flip to static 'Context reset' before dispatch commits"
+        );
+        assert!(
+            !tree.has_text("Undo"),
+            "Undo button must be hidden while optimistic send is in flight"
+        );
+
+        // 2c. If pre-dispatch fails, optimistic state clears while pending reset remains intact,
+        //     keeping the same pending copy and restoring Undo without flashing.
+        ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::SendFailed));
+        core.component_event(action_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("Context will reset on next message"));
+        assert!(!tree.has_text("Context reset"));
+        assert!(
+            tree.pressable_ancestor_of_text("Undo").is_some(),
+            "Undo button must reappear after pre-dispatch failure clears optimistic send"
+        );
+
         // 3. Committed static ContextReset divider renders without Undo button.
         ACTION_HOLDER.with(|c| *c.borrow_mut() = Some(StageAction::CommittedReset));
         core.component_event(action_btn, EventKind::Press, &EventPayload::None);
@@ -15745,6 +15812,113 @@ mod tests {
         assert!(
             saw_needs_input_hint,
             "typing /reset during NeedsInput must show /stop hint"
+        );
+    }
+
+    #[test]
+    fn render_context_reset_divider_pending_without_undo_keeps_pending_label() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+
+        use crate::{
+            bridge::{BotSpaceLocale, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(20.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn PendingDividerWithoutUndo() -> impl IntoElement {
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            super::render_context_reset_divider(true, None, BotSpaceLocale::En, theme)
+        }
+
+        #[component]
+        fn CommittedDividerWithoutUndo() -> impl IntoElement {
+            let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+            super::render_context_reset_divider(false, None, BotSpaceLocale::En, theme)
+        }
+
+        let collect_texts = |root: Root| -> Vec<String> {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(640.0),
+                    height: Points(120.0),
+                },
+            );
+            core.mount_root(&root);
+            let mut texts: HashMap<NodeId, String> = HashMap::new();
+            for _ in 0..4 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Delete { id } => {
+                            texts.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            texts.into_values().collect()
+        };
+
+        let pending_texts = collect_texts(Root::new::<PendingDividerWithoutUndo>(|| ()));
+        assert!(
+            pending_texts
+                .iter()
+                .any(|t| t == "Context will reset on next message"),
+            "is_pending = true with on_undo = None must keep the pending copy, got: {pending_texts:?}"
+        );
+        assert!(
+            !pending_texts.iter().any(|t| t == "Context reset"),
+            "is_pending = true with on_undo = None must not render static 'Context reset', got: {pending_texts:?}"
+        );
+        assert!(
+            !pending_texts.iter().any(|t| t == "Undo"),
+            "on_undo = None must not render the Undo button, got: {pending_texts:?}"
+        );
+
+        let committed_texts = collect_texts(Root::new::<CommittedDividerWithoutUndo>(|| ()));
+        assert!(
+            committed_texts.iter().any(|t| t == "Context reset"),
+            "is_pending = false with on_undo = None must render static 'Context reset', got: {committed_texts:?}"
+        );
+        assert!(
+            !committed_texts
+                .iter()
+                .any(|t| t == "Context will reset on next message"),
+            "is_pending = false must not render pending copy, got: {committed_texts:?}"
+        );
+        assert!(
+            !committed_texts.iter().any(|t| t == "Undo"),
+            "committed divider must not render Undo button, got: {committed_texts:?}"
         );
     }
 
