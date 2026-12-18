@@ -10,10 +10,10 @@
 //! (`<staging>/imports/<importId>/job.json`), so a paused, interrupted or
 //! crashed port resumes where it stopped. No GPUI here: the dialog drives it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -257,6 +257,51 @@ impl From<vibex_core::VibexError> for PortStop {
     }
 }
 
+/// Imports whose staging a step is using that may outlive the dialog's task:
+/// a restore (a blocking thread nothing can cancel) or a discard.
+static BUSY_IMPORTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Exclusive use of one import's staging and journal, released on drop.
+pub(crate) struct ImportClaim(String);
+
+impl ImportClaim {
+    /// `None` while another restore or discard of `import_id` is in flight.
+    pub(crate) fn try_claim(import_id: &str) -> Option<Self> {
+        let mut busy = BUSY_IMPORTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        busy.insert(import_id.to_string())
+            .then(|| Self(import_id.to_string()))
+    }
+}
+
+impl Drop for ImportClaim {
+    fn drop(&mut self) {
+        BUSY_IMPORTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Whether a restore or discard of `import_id` is still running, possibly
+/// for a dialog that was closed meanwhile.
+pub(crate) fn import_busy(import_id: &str) -> bool {
+    BUSY_IMPORTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(import_id)
+}
+
+pub(crate) const IMPORT_BUSY_CODE: &str = "project_port_import_busy";
+
+fn import_busy_stop() -> PortStop {
+    PortStop::failed(
+        IMPORT_BUSY_CODE,
+        "this import is still restoring files in the background; try again in a moment",
+    )
+}
+
 /// The result summary of a completed port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PortOutcome {
@@ -275,13 +320,16 @@ fn journal_path(staging: &ImportStaging) -> PathBuf {
 }
 
 fn save_journal(staging: &ImportStaging, journal: &mut PortJournal) -> Result<(), PortStop> {
+    write_journal(&journal_path(staging), journal)
+}
+
+fn write_journal(path: &Path, journal: &mut PortJournal) -> Result<(), PortStop> {
     journal.updated_at_ms = vibex_core::unix_timestamp_ms();
     let bytes = serde_json::to_vec_pretty(journal)
         .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))?;
-    let path = journal_path(staging);
     let temp = path.with_extension("tmp");
     std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::rename(&temp, &path))
+        .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|error| PortStop::failed("project_port_journal_failed", error.to_string()))
 }
 
@@ -503,7 +551,7 @@ pub(crate) async fn prepare(
             // A preview that never got as far as a manifest leaves nothing
             // worth resuming.
             if journal.manifest_part.is_none() {
-                discard(source, target, &journal).await;
+                let _ = discard(source, target, &journal).await;
             }
             Err(stop)
         }
@@ -816,21 +864,20 @@ pub(crate) async fn run(
     if journal.phase == PortPhase::Restoring {
         control.check()?;
         set_phase(progress, PortPhase::Restoring);
-        let snapshot_dir = staging.snapshot_dir();
-        let options = RestoreOptions {
-            import_id: Some(journal.import_id.clone()),
-            ..RestoreOptions::new(&primary)
-        };
-        let report = tokio::task::spawn_blocking(move || {
-            restore_workspace_snapshot(&snapshot_dir, &options)
-        })
-        .await
-        .map_err(|error| PortStop::failed("project_port_restore_failed", error.to_string()))??;
-        let primary_target = report
+        if journal.restored.is_none() {
+            journal = restore(&staging, &journal, &primary).await?;
+        }
+        let layout = journal.restored.as_mut().ok_or_else(|| {
+            PortStop::failed(
+                "project_port_journal_invalid",
+                "the restored layout is missing",
+            )
+        })?;
+        let primary_target = layout
             .roots
             .iter()
             .find(|root| root.kind == SnapshotRootKind::Primary)
-            .map(|root| root.target_path.to_string_lossy().into_owned())
+            .map(|root| root.target_path.clone())
             .unwrap_or_else(|| primary.to_string_lossy().into_owned());
         let workspace = target
             .backend
@@ -840,23 +887,7 @@ pub(crate) async fn run(
                 mode: Some(WorkspaceMode::CurrentCheckout),
             }))
             .await?;
-        journal.restored = Some(RestoredLayout {
-            roots: report
-                .roots
-                .iter()
-                .map(|root| RestoredRootSummary {
-                    root_id: root.root_id.clone(),
-                    kind: root.kind,
-                    source_path: root.source_path.clone(),
-                    target_path: root.target_path.to_string_lossy().into_owned(),
-                })
-                .collect(),
-            root_map: report.path_rewrite_map(),
-            verified: report.verified,
-            verify_failures: report.verify_failures.clone(),
-            skipped_symlinks: report.skipped_symlinks.clone(),
-            workspace_id: Some(workspace.workspace.id),
-        });
+        layout.workspace_id = Some(workspace.workspace.id);
         journal.phase = PortPhase::Sessions;
         save_journal(&staging, &mut journal)?;
     }
@@ -882,8 +913,54 @@ pub(crate) async fn run(
         sessions_imported: journal.sessions_imported.len(),
         sessions_failed: journal.sessions_failed.len(),
     };
-    discard(source, target, &journal).await;
+    let _ = discard(source, target, &journal).await;
     Ok(outcome)
+}
+
+/// Restores the downloaded snapshot next to `primary` and records the layout
+/// in the journal, which stays in the `restoring` phase until the workspace
+/// is registered. Both happen on one blocking thread holding the import's
+/// claim: a restore cannot be cancelled, so even when the dialog's task is
+/// dropped meanwhile it completes and leaves a journal that resumes after
+/// it, and nothing else touches the staging until then.
+async fn restore(
+    staging: &ImportStaging,
+    journal: &PortJournal,
+    primary: &Path,
+) -> Result<PortJournal, PortStop> {
+    let claim = ImportClaim::try_claim(&journal.import_id).ok_or_else(import_busy_stop)?;
+    let snapshot_dir = staging.snapshot_dir();
+    let journal_file = journal_path(staging);
+    let options = RestoreOptions {
+        import_id: Some(journal.import_id.clone()),
+        ..RestoreOptions::new(primary)
+    };
+    let mut journal = journal.clone();
+    tokio::task::spawn_blocking(move || {
+        let _claim = claim;
+        let report = restore_workspace_snapshot(&snapshot_dir, &options)?;
+        journal.restored = Some(RestoredLayout {
+            roots: report
+                .roots
+                .iter()
+                .map(|root| RestoredRootSummary {
+                    root_id: root.root_id.clone(),
+                    kind: root.kind,
+                    source_path: root.source_path.clone(),
+                    target_path: root.target_path.to_string_lossy().into_owned(),
+                })
+                .collect(),
+            root_map: report.path_rewrite_map(),
+            verified: report.verified,
+            verify_failures: report.verify_failures.clone(),
+            skipped_symlinks: report.skipped_symlinks.clone(),
+            workspace_id: None,
+        });
+        write_journal(&journal_file, &mut journal)?;
+        Ok::<_, PortStop>(journal)
+    })
+    .await
+    .map_err(|error| PortStop::failed("project_port_restore_failed", error.to_string()))?
 }
 
 fn conflict_stop(conflict: &TargetConflict) -> PortStop {
@@ -1004,8 +1081,14 @@ async fn import_sessions(
 
 /// Releases the source transfer (best effort) and deletes local staging.
 /// The transfer is the one `job.json` names now, as well as `journal`'s: a
-/// run may have replaced an expired export since `journal` was read.
-pub(crate) async fn discard(source: &BackendFacade, target: &PortTarget, journal: &PortJournal) {
+/// run may have replaced an expired export since `journal` was read. Refused
+/// while a restore of this import is still running.
+pub(crate) async fn discard(
+    source: &BackendFacade,
+    target: &PortTarget,
+    journal: &PortJournal,
+) -> Result<(), PortStop> {
+    let _claim = ImportClaim::try_claim(&journal.import_id).ok_or_else(import_busy_stop)?;
     let staging = ImportStaging::open(&target.staging_root, &journal.import_id).ok();
     let latest = staging
         .as_ref()
@@ -1027,6 +1110,17 @@ pub(crate) async fn discard(source: &BackendFacade, target: &PortTarget, journal
     if let Some(staging) = staging {
         let _ = staging.remove();
     }
+    Ok(())
+}
+
+/// Deletes local staging only, for an import whose source is not connected.
+/// Refused while a restore of this import is still running.
+pub(crate) fn discard_local(target: &PortTarget, import_id: &str) -> Result<(), PortStop> {
+    let _claim = ImportClaim::try_claim(import_id).ok_or_else(import_busy_stop)?;
+    if let Ok(staging) = ImportStaging::open(&target.staging_root, import_id) {
+        let _ = staging.remove();
+    }
+    Ok(())
 }
 
 /// Records the confirmed target so [`run`] can start (or resume).

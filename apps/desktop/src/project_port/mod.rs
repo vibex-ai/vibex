@@ -114,6 +114,8 @@ pub(super) struct ProjectPortDialog {
     progress: Arc<Mutex<PortProgress>>,
     pub(super) progress_view: PortProgress,
     pub(super) outcome: Option<PortOutcome>,
+    /// Shown above the unfinished imports, e.g. why one cannot be touched yet.
+    pub(super) notice: Option<String>,
     body_scroll: ScrollHandle,
     active_task: Option<Task<()>>,
     ticker: Option<Task<()>>,
@@ -145,8 +147,18 @@ pub(super) fn suggested_target(
     }
 }
 
+fn import_busy_message() -> String {
+    locale::text(
+        "This import is still restoring files in the background. Try again in a moment.",
+        "此导入仍在后台恢复文件，请稍后再试。",
+        "此匯入仍在背景還原檔案，請稍後再試。",
+    )
+    .to_string()
+}
+
 fn stop_message(stop: &PortStop) -> String {
     match stop {
+        PortStop::Failed { code, .. } if code == engine::IMPORT_BUSY_CODE => import_busy_message(),
         PortStop::Failed { code, message } => format!("{code}: {message}"),
         other => other.code().to_string(),
     }
@@ -193,6 +205,7 @@ impl ProjectPortDialog {
             progress: Arc::new(Mutex::new(PortProgress::default())),
             progress_view: PortProgress::default(),
             outcome: None,
+            notice: None,
             body_scroll: ScrollHandle::new(),
             active_task: None,
             ticker: None,
@@ -433,6 +446,13 @@ impl ProjectPortDialog {
         ) else {
             return;
         };
+        // A restore this import started before the dialog was last closed
+        // may still be running; it finishes on its own.
+        if engine::import_busy(&journal.import_id) {
+            self.phase = PortDialogPhase::Error(import_busy_message());
+            cx.notify();
+            return;
+        }
         let source = connection.backend.clone();
         self.control = Arc::new(PortControl::default());
         self.progress = Arc::new(Mutex::new(PortProgress::default()));
@@ -445,7 +465,7 @@ impl ProjectPortDialog {
             let result = engine::run(&source, &target, &import_id, &control, &progress).await;
             if matches!(result, Err(PortStop::Cancelled)) {
                 // Reloads `job.json`: the run may have renewed the transfer.
-                engine::discard(&source, &target, &journal).await;
+                let _ = engine::discard(&source, &target, &journal).await;
             }
             result
         });
@@ -557,13 +577,12 @@ impl ProjectPortDialog {
 
     fn discard_journal_local(&mut self, journal: &PortJournal) {
         if let Some(target) = self.port_target()
-            && let Ok(staging) = vibex_workspace_snapshot::ImportStaging::open(
-                &target.staging_root,
-                &journal.import_id,
-            )
+            && engine::discard_local(&target, &journal.import_id).is_err()
         {
-            let _ = staging.remove();
+            self.notice = Some(import_busy_message());
+            return;
         }
+        self.notice = None;
         self.journals
             .retain(|known| known.import_id != journal.import_id);
     }
@@ -581,6 +600,15 @@ impl ProjectPortDialog {
             cx.notify();
             return;
         }
+        if self
+            .journal
+            .as_ref()
+            .is_some_and(|journal| engine::import_busy(&journal.import_id))
+        {
+            self.phase = PortDialogPhase::Error(import_busy_message());
+            cx.notify();
+            return;
+        }
         if let (Some(journal), Some(connection), Some(target)) = (
             self.journal.clone(),
             self.connection.as_ref(),
@@ -588,7 +616,7 @@ impl ProjectPortDialog {
         ) {
             let source = connection.backend.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
-                engine::discard(&source, &target, &journal).await;
+                let _ = engine::discard(&source, &target, &journal).await;
             })
             .detach();
         }
@@ -658,6 +686,9 @@ impl ProjectPortDialog {
                 locale::text("Unfinished imports", "未完成的导入", "未完成的匯入"),
                 cx,
             )));
+            if let Some(notice) = self.notice.clone() {
+                column = column.child(Alert::warning("project-port-notice", notice));
+            }
             for (index, journal) in self.journals.clone().into_iter().enumerate() {
                 let title = locale::text_filled(
                     "{project} from {machine}",
@@ -682,6 +713,12 @@ impl ProjectPortDialog {
                                 .primary()
                                 .label(locale::text("Resume", "继续", "繼續"))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if engine::import_busy(&resume.import_id) {
+                                        this.notice = Some(import_busy_message());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.notice = None;
                                     let runtime_id = resume.request.source_runtime_id.clone();
                                     this.connect(
                                         runtime_id,
@@ -1243,6 +1280,15 @@ impl ProjectPortDialog {
     }
 }
 
+impl Drop for ProjectPortDialog {
+    /// The dialog's tasks are dropped with it, which stops a transfer where
+    /// it is; recording that as a pause keeps the intent explicit for any
+    /// step still holding the control (a restore runs on to completion).
+    fn drop(&mut self) {
+        self.control.pause();
+    }
+}
+
 impl gpui::Render for ProjectPortDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.render_body(cx);
@@ -1354,7 +1400,12 @@ impl VibexWorkbench {
         window.open_dialog(cx, move |dialog, _, cx| {
             let is_dark = cx.theme().is_dark();
             let content = view.clone();
+            let closing = view.downgrade();
             dialog
+                .on_close(move |_, _, cx| {
+                    // Closing mid-transfer pauses the import.
+                    let _ = closing.update(cx, |dialog, _| dialog.control.pause());
+                })
                 .title(title.clone())
                 .w(px(width))
                 .max_w(px(width))

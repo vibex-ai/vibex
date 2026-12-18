@@ -352,6 +352,8 @@ impl vibex_backend::AgentBackend for FakeSource {
 struct FakeTarget {
     opened: Mutex<Vec<OpenWorkspaceRequest>>,
     imports: Mutex<Vec<SessionCloneImportRequest>>,
+    /// Refuse the next workspace registration.
+    fail_open_once: AtomicBool,
 }
 
 fn summary(root: &str) -> WorkspaceSummary {
@@ -383,6 +385,9 @@ impl WorkspaceBackend for FakeTarget {
         &self,
         request: MutationRequest<OpenWorkspaceRequest>,
     ) -> BackendFuture<'_, WorkspaceSummary> {
+        if self.fail_open_once.swap(false, Ordering::SeqCst) {
+            return Box::pin(async { Err(BackendError::offline("test_offline", "target")) });
+        }
         let root = request.payload.root_path.clone();
         self.opened.lock().unwrap().push(request.payload);
         Box::pin(async move { Ok(summary(&root)) })
@@ -636,7 +641,7 @@ async fn a_hostile_manifest_is_refused_before_anything_is_downloaded() {
         let manifest = stored_manifest(&base.target, &journal.import_id)
             .unwrap()
             .unwrap();
-        discard(&source, &base.target, &journal).await;
+        discard(&source, &base.target, &journal).await.unwrap();
         manifest
     };
     // Write into the repository's own .git through an overlay entry.
@@ -704,7 +709,7 @@ async fn cancelling_a_renewed_import_releases_the_transfer_the_run_started() {
     assert_eq!(export_dirs(&fixture), std::slice::from_ref(&renewed));
 
     // Cancelling with the copy taken before the run still releases it.
-    discard(&source, &fixture.target, &journal).await;
+    discard(&source, &fixture.target, &journal).await.unwrap();
     assert!(
         export_dirs(&fixture).is_empty(),
         "{:?}",
@@ -720,6 +725,110 @@ async fn cancelling_a_renewed_import_releases_the_transfer_the_run_started() {
         "snapshot_transfer_expired"
     );
     assert!(list_journals(&fixture.target.staging_root).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_restoring_in_the_background_cannot_be_resumed_or_discarded() {
+    let fixture = fixture(None);
+    let source = facade(fixture.source.clone());
+    let (journal, primary) = confirmed(&fixture, &source).await;
+
+    // A restore of this import still runs for a dialog that was closed.
+    let in_flight = ImportClaim::try_claim(&journal.import_id).unwrap();
+    assert!(import_busy(&journal.import_id));
+    assert!(ImportClaim::try_claim(&journal.import_id).is_none());
+    let control = PortControl::default();
+    let progress = Mutex::new(PortProgress::default());
+    let stop = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stop.code(), IMPORT_BUSY_CODE);
+    assert!(!primary.exists(), "the second restore never started");
+    assert_eq!(
+        discard(&source, &fixture.target, &journal)
+            .await
+            .unwrap_err()
+            .code(),
+        IMPORT_BUSY_CODE
+    );
+    assert_eq!(
+        discard_local(&fixture.target, &journal.import_id)
+            .unwrap_err()
+            .code(),
+        IMPORT_BUSY_CODE
+    );
+    assert_eq!(list_journals(&fixture.target.staging_root).len(), 1);
+    assert_eq!(export_dirs(&fixture).len(), 1);
+
+    // Once it finished, the import resumes.
+    drop(in_flight);
+    assert!(!import_busy(&journal.import_id));
+    let outcome = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.layout.verified);
+    assert!(!import_busy(&journal.import_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_restore_is_journaled_before_the_workspace_is_registered() {
+    let fixture = fixture(None);
+    let source = facade(fixture.source.clone());
+    let (journal, primary) = confirmed(&fixture, &source).await;
+
+    // The restore finishes but its run stops before registering the
+    // workspace, as when the dialog's task is dropped mid-restore.
+    fixture
+        .target_backend
+        .fail_open_once
+        .store(true, Ordering::SeqCst);
+    let control = PortControl::default();
+    let progress = Mutex::new(PortProgress::default());
+    let stop = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stop.code(), "test_offline");
+    assert!(primary.join("noise.bin").exists());
+    let stored = load_journal(&fixture.target, &journal.import_id).unwrap();
+    assert_eq!(stored.phase, PortPhase::Restoring);
+    let layout = stored.restored.expect("the restore recorded its layout");
+    assert_eq!(layout.workspace_id, None);
+    assert!(!import_busy(&journal.import_id));
+
+    // Resuming registers the restored copy instead of restoring again into
+    // the now non-empty target.
+    let outcome = run(
+        &source,
+        &fixture.target,
+        &journal.import_id,
+        &control,
+        &progress,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.layout.workspace_id.is_some());
+    let opened = fixture.target_backend.opened.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(Path::new(&opened[0].root_path), primary);
+    assert_eq!(outcome.sessions_imported, 2);
 }
 
 #[test]

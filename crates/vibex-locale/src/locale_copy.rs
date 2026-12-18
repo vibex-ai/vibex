@@ -61574,6 +61574,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Этот хост не может открыть проект удаленно.",
     },
     CopyRow {
+        en: "This import is still restoring files in the background. Try again in a moment.",
+        ja: "このインポートはまだバックグラウンドでファイルを復元しています。しばらくしてからもう一度お試しください。",
+        ko: "이 가져오기는 아직 백그라운드에서 파일을 복원하고 있습니다. 잠시 후 다시 시도하세요.",
+        de: "Dieser Import stellt im Hintergrund noch Dateien wieder her. Versuchen Sie es gleich noch einmal.",
+        fr: "Cette importation restaure encore des fichiers en arrière-plan. Réessayez dans un instant.",
+        es: "Esta importación aún está restaurando archivos en segundo plano. Inténtalo de nuevo en un momento.",
+        pt_br: "Esta importação ainda está restaurando arquivos em segundo plano. Tente novamente em instantes.",
+        ru: "Этот импорт ещё восстанавливает файлы в фоновом режиме. Повторите попытку чуть позже.",
+    },
+    CopyRow {
         en: "This includes the session you are reading.",
         ja: "これには、あなたが読んでいるセッションも含まれます。",
         ko: "여기에는 귀하가 읽고 있는 세션이 포함됩니다.",

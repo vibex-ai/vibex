@@ -674,6 +674,7 @@ mod tests {
             "Downloading {done} of {total}",
             "Paused. You can resume later, even after restarting Vibex.",
             "Closing this dialog pauses the import.",
+            "This import is still restoring files in the background. Try again in a moment.",
             "Project imported to {path}",
             "{count} sessions imported",
             "{count} sessions could not be imported",
