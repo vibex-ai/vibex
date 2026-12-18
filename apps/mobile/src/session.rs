@@ -17960,6 +17960,9 @@ fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) 
             "已更新 {name} 的形象",
         )
         .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::ContextReset => {
+            copy::text("Context reset", "上下文已重置", "上下文已重設").to_string()
+        }
     }
 }
 

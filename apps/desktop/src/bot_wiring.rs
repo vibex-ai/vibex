@@ -760,6 +760,7 @@ impl BotShellState {
             unread_count: 0,
             pending_attention_count: 0,
             archived_at_ms: session.archived_at_ms,
+            pending_context_reset_at_ms: None,
         };
         let list = self.home_sessions_by_bot.entry(bot_id.clone()).or_default();
         if let Some(existing) = list.iter_mut().find(|s| s.session_id == session.id) {
@@ -789,6 +790,26 @@ impl BotShellState {
             } else {
                 self.selected_home_sessions.push(summary);
             }
+        }
+    }
+
+    pub fn set_direct_context_reset_pending(
+        &mut self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        pending_at_ms: Option<i64>,
+    ) {
+        if let Some(topics) = self.home_sessions_by_bot.get_mut(bot_id)
+            && let Some(topic) = topics.iter_mut().find(|t| &t.session_id == session_id)
+        {
+            topic.pending_context_reset_at_ms = pending_at_ms;
+        }
+        if let Some(topic) = self
+            .selected_home_sessions
+            .iter_mut()
+            .find(|t| &t.bot_id == bot_id && &t.session_id == session_id)
+        {
+            topic.pending_context_reset_at_ms = pending_at_ms;
         }
     }
 
@@ -2209,6 +2230,11 @@ impl VibexWorkbench {
                 this.bot_shell.session_send_tasks.remove(&task_sid);
                 match result {
                     Ok(Ok(_)) => {
+                        this.bot_shell.set_direct_context_reset_pending(
+                            &task_bot_id,
+                            &task_sid,
+                            None,
+                        );
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_detail(task_bot_id, cx);
                     }
@@ -2725,6 +2751,131 @@ impl VibexWorkbench {
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn request_direct_context_reset_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let session_busy = self.bot_shell.sending_session_ids.contains(&session_id)
+            || self
+                .sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        AgentSessionState::Initializing
+                            | AgentSessionState::Running
+                            | AgentSessionState::NeedsInput
+                    )
+                });
+        if session_busy {
+            self.bot_shell.action_error = Some(
+                bot_text(
+                    "Please use /stop to stop the current reply before resetting context.",
+                    "请先使用 /stop 停止当前回复后再重置上下文。",
+                    "請先使用 /stop 停止目前回覆後再重設上下文。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let target_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .request_direct_context_reset(bot_id, session_id)
+                .await
+        });
+        self.bot_shell.topic_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(state)) => {
+                        this.bot_shell.set_direct_context_reset_pending(
+                            &state.bot_id,
+                            &state.session_id,
+                            state.pending_at_ms,
+                        );
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bot_home_sessions(target_bot_id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        let message = match err.code.as_str() {
+                            "bot_reset_session_busy" => bot_text(
+                                "Please use /stop to stop the current reply before resetting context.",
+                                "请先使用 /stop 停止当前回复后再重置上下文。",
+                                "請先使用 /stop 停止目前回覆後再重設上下文。",
+                            )
+                            .to_string(),
+                            "bot_reset_direct_only" => bot_text(
+                                "/reset is only available in direct Bot chats.",
+                                "/reset 仅支持在 Bot 直聊中使用。",
+                                "/reset 僅支援在 Bot 直聊中使用。",
+                            )
+                            .to_string(),
+                            _ => err.message,
+                        };
+                        this.bot_shell.action_error = Some(message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn cancel_direct_context_reset_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .cancel_direct_context_reset(bot_id, session_id)
+                .await
+        });
+        self.bot_shell.topic_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(state)) => {
+                        this.bot_shell.set_direct_context_reset_pending(
+                            &state.bot_id,
+                            &state.session_id,
+                            state.pending_at_ms,
+                        );
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bot_home_sessions(target_bot_id, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        this.refresh_bot_home_sessions(target_bot_id, cx);
                     }
                     Err(err) => {
                         this.bot_shell.action_error = Some(err.to_string());

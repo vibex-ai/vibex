@@ -3700,6 +3700,17 @@ impl AgentManager {
         &self,
         request: SendAgentMessageRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
+        self.send_message_with_policy(request, vibex_core::RuntimeSwitchPolicy::Automatic)
+            .await
+    }
+
+    /// Submits a message with an explicit runtime switch policy (such as
+    /// `ForceFreshSession` for a Bot direct-chat `/reset`).
+    pub async fn send_message_with_policy(
+        &self,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: vibex_core::RuntimeSwitchPolicy,
+    ) -> VibexResult<Vec<TimelineItem>> {
         // A terminal session has no runtime binding and no timeline to append
         // to: the reader types into the PTY. Refusing here keeps a queued
         // message or an old client from reaching the ACP materialization path,
@@ -3717,7 +3728,9 @@ impl AgentManager {
                     "durable message submission coordinator is unavailable",
                 )
             })?;
-        coordinator.submit(request).await
+        coordinator
+            .submit_with_policy(request, required_runtime_policy)
+            .await
     }
 
     /// Submits a message and returns once the turn is durably admitted (its
@@ -3751,6 +3764,22 @@ impl AgentManager {
         request: SendAgentMessageRequest,
         on_dispatched: tokio::sync::oneshot::Sender<Vec<TimelineItem>>,
     ) -> VibexResult<Vec<TimelineItem>> {
+        self.send_message_with_dispatch_signal_and_policy(
+            request,
+            vibex_core::RuntimeSwitchPolicy::Automatic,
+            on_dispatched,
+        )
+        .await
+    }
+
+    /// Submits a message with an explicit runtime switch policy, signals
+    /// `on_dispatched` upon turn admission, and awaits full turn completion.
+    pub async fn send_message_with_dispatch_signal_and_policy(
+        &self,
+        request: SendAgentMessageRequest,
+        required_runtime_policy: vibex_core::RuntimeSwitchPolicy,
+        on_dispatched: tokio::sync::oneshot::Sender<Vec<TimelineItem>>,
+    ) -> VibexResult<Vec<TimelineItem>> {
         self.reject_terminal_session(&request.session_id)?;
         let _ =
             self.dismiss_waiting_ui_surfaces_for_session(&request.session_id, "user_sent_message");
@@ -3764,7 +3793,8 @@ impl AgentManager {
                     "durable message submission coordinator is unavailable",
                 )
             })?;
-        let submission_id = coordinator.prepare_submission(request)?;
+        let submission_id =
+            coordinator.prepare_submission_with_policy(request, required_runtime_policy)?;
         let dispatch_wait = coordinator.wait_until_dispatched(&submission_id);
         let terminal_wait = coordinator.wait_for_submission(&submission_id);
         tokio::pin!(dispatch_wait);
@@ -5337,15 +5367,45 @@ impl AgentManager {
                 current_binding_id,
                 runtime_state.activation_generation,
             )?;
-        let provider = self.runtime(&route_key)?;
-        let prepared_context_bridge: Option<PreparedContextBridge> = match context_bridge_behavior {
-            ContextBridgeTurnBehavior::ConsumePending => self.context_bridge.pending_for_turn(
-                &session.id,
-                &expected_execution_identity.binding_id,
-                expected_execution_identity.activation_generation,
-            )?,
-            ContextBridgeTurnBehavior::PreservePending => None,
+        let consumes_pending_bot_context_reset = if request.delivery == UserMessageDelivery::Steer {
+            false
+        } else {
+            let is_pending = matches!(
+                vibex_db::BotSessionRepository::get_context_reset_state(&conn, &session.id)?,
+                Some((Some(_), _))
+            );
+            if !is_pending {
+                false
+            } else if let Some(id) = message_submission_id.as_ref() {
+                MessageSubmissionRepository::get(&conn, id)?.is_some_and(|record| {
+                    record.required_runtime_policy
+                        == vibex_core::RuntimeSwitchPolicy::ForceFreshSession
+                })
+            } else {
+                !matches!(
+                    request.provenance,
+                    vibex_core::MessageProvenance::SystemContinuation { .. }
+                )
+            }
         };
+        let provider = self.runtime(&route_key)?;
+        let prepared_context_bridge: Option<PreparedContextBridge> =
+            if consumes_pending_bot_context_reset {
+                // Defense-in-depth: never inject prior conversation bridge into
+                // a freshly reset Bot direct-chat turn.
+                None
+            } else {
+                match context_bridge_behavior {
+                    ContextBridgeTurnBehavior::ConsumePending => {
+                        self.context_bridge.pending_for_turn(
+                            &session.id,
+                            &expected_execution_identity.binding_id,
+                            expected_execution_identity.activation_generation,
+                        )?
+                    }
+                    ContextBridgeTurnBehavior::PreservePending => None,
+                }
+            };
         if let Some(id) = message_submission_id.as_ref()
             && let Some(payload) = MessageSubmissionRepository::get_payload(&conn, id)?
         {
@@ -5413,6 +5473,67 @@ impl AgentManager {
             );
         }
 
+        let context_reset_item = if consumes_pending_bot_context_reset {
+            let bot_id = vibex_db::BotSessionRepository::get_by_session(&conn, &session.id)
+                .ok()
+                .flatten()
+                .map(|link| link.bot_id);
+            let event_payload = vibex_core::BotTimelineEventPayload {
+                kind: vibex_core::BotTimelineEventKind::ContextReset,
+                bot_id,
+                bot_name: None,
+                task_id: None,
+                title: None,
+                detail: None,
+                avatar: None,
+            };
+            let encoded = match serde_json::to_string(&event_payload) {
+                Ok(text) => text,
+                Err(err) => {
+                    let vibex_err = VibexError::storage(
+                        "bot_timeline_event_encode_failed",
+                        format!("failed to encode bot context reset divider: {err}"),
+                    );
+                    let _ = self.finish_turn_with_error_on_conn(&mut conn, &session.id, &vibex_err);
+                    return Err(vibex_err);
+                }
+            };
+            let correlation = format!(
+                "{}context_reset:{}",
+                vibex_core::BOT_TIMELINE_EVENT_CORRELATION_PREFIX,
+                vibex_core::BotWaitId::new().as_str()
+            );
+            let reset_item = match self.append_timeline_item(
+                &mut conn,
+                &session.id,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message: encoded,
+                }),
+                None,
+                Some(&correlation),
+                TimelineRedactionState::None,
+            ) {
+                Ok(item) => item,
+                Err(err) => {
+                    let _ = self.finish_turn_with_error_on_conn(&mut conn, &session.id, &err);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = vibex_db::BotSessionRepository::consume_pending_context_reset(
+                &conn,
+                &session.id,
+                reset_item.sequence,
+            ) {
+                let _ = self.finish_turn_with_error_on_conn(&mut conn, &session.id, &err);
+                return Err(err);
+            }
+            Some(reset_item)
+        } else {
+            None
+        };
+
         let user_item = if display.display_user_message {
             let appended_user = match self.append_timeline_item(
                 &mut conn,
@@ -5477,8 +5598,9 @@ impl AgentManager {
 
         drop(conn);
 
-        let mut appended = user_item
+        let mut appended = context_reset_item
             .into_iter()
+            .chain(user_item)
             .chain(startup_items)
             .collect::<Vec<_>>();
         let coalesce_after_sequence = appended.iter().map(|item| item.sequence).max().unwrap_or(0);
