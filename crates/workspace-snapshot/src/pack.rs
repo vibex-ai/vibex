@@ -383,6 +383,7 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
                     branch: None,
                     head: None,
                     managed_worktree_name: None,
+                    aliases: root_aliases(options, &dir, &dir.to_string_lossy()),
                 },
                 dir,
                 locked: worktree.locked,
@@ -430,19 +431,7 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
             .or(worktree.branch)
             .filter(|_| !worktree.detached);
         let path = dir.to_string_lossy().into_owned();
-        let mut aliases: Vec<String> = Vec::new();
-        for alias in &options.root_aliases {
-            let text = alias.to_string_lossy().into_owned();
-            if aliases.len() < WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES
-                && alias.is_absolute()
-                && text != path
-                && text.len() <= WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES
-                && !aliases.contains(&text)
-                && same_path(alias, &dir)
-            {
-                aliases.push(text);
-            }
-        }
+        let aliases = root_aliases(options, &dir, &path);
         roots.push(RootInfo {
             root: SnapshotRoot {
                 root_id,
@@ -464,6 +453,25 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
         ));
     }
     Ok(roots)
+}
+
+/// The other spellings of `dir` the caller registered (symlinked or short
+/// paths), bounded like an incoming manifest's aliases.
+fn root_aliases(options: &PackOptions, dir: &Path, path: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    for alias in &options.root_aliases {
+        let text = alias.to_string_lossy().into_owned();
+        if aliases.len() < WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES
+            && alias.is_absolute()
+            && text != path
+            && text.len() <= WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES
+            && !aliases.contains(&text)
+            && same_path(alias, dir)
+        {
+            aliases.push(text);
+        }
+    }
+    aliases
 }
 
 fn git_worktrees(roots: &[RootInfo]) -> Vec<SnapshotWorktree> {
