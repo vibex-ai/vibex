@@ -341,8 +341,12 @@ impl std::io::Write for ByteCounter {
 /// What a message is likely to weigh once sealed (base64 of the ciphertext
 /// plus the envelope). Used for lane thresholds and intake only; the flow
 /// window and the buckets charge the exact sealed size.
-pub(crate) fn estimate_sealed_bytes(message: &RelayRemoteOutbound) -> usize {
+///
+/// `raw_binary`: the peer advertised `relay_binary_v1`, so binary payloads
+/// are sealed as they are instead of base64url-encoded first.
+pub(crate) fn estimate_sealed_bytes(message: &RelayRemoteOutbound, raw_binary: bool) -> usize {
     let plain = match message {
+        RelayRemoteOutbound::Binary(bytes) if raw_binary => bytes.len(),
         RelayRemoteOutbound::Binary(bytes) => bytes.len().div_ceil(3) * 4,
         RelayRemoteOutbound::Json(message) => {
             let mut counter = ByteCounter(0);
@@ -470,6 +474,8 @@ pub(crate) struct PeerPacing {
     background_collapse_at: (usize, usize),
     last_served: u64,
     stats: PeerPacingStats,
+    /// The device opens raw binary plaintexts (`relay_binary_v1`).
+    raw_binary: bool,
 }
 
 impl Drop for PeerPacing {
@@ -507,7 +513,19 @@ impl PeerPacing {
             background_collapse_at: (BACKGROUND_COLLAPSE_FRAMES, BACKGROUND_COLLAPSE_BYTES),
             last_served: 0,
             stats: PeerPacingStats::default(),
+            raw_binary: false,
         }
+    }
+
+    /// `raw_binary`: the device advertised `relay_binary_v1`, so its binary
+    /// frames are estimated without the base64url step they no longer take.
+    pub(crate) fn with_raw_binary(mut self, raw_binary: bool) -> Self {
+        self.raw_binary = raw_binary;
+        self
+    }
+
+    pub(crate) fn raw_binary(&self) -> bool {
+        self.raw_binary
     }
 
     #[cfg(test)]
@@ -587,7 +605,7 @@ impl PeerPacing {
     /// they back up.
     pub(crate) fn enqueue(&mut self, message: RelayRemoteOutbound) -> Lane {
         let lane = self.classify(&message);
-        let bytes = estimate_sealed_bytes(&message);
+        let bytes = estimate_sealed_bytes(&message, self.raw_binary);
         self.push(lane, message, bytes, false);
         let over = |at: (usize, usize)| {
             self.lanes[lane.index()].len() > at.0 || self.lane_bytes[lane.index()] > at.1
@@ -712,7 +730,7 @@ impl PeerPacing {
     fn restore_lane(&mut self, lane: Lane, items: VecDeque<Queued>) {
         for mut queued in items {
             if queued.bytes == 0 {
-                queued.bytes = estimate_sealed_bytes(&queued.message);
+                queued.bytes = estimate_sealed_bytes(&queued.message, self.raw_binary);
             }
             self.lane_bytes[lane.index()] += queued.bytes;
             self.lanes[lane.index()].push_back(queued);
@@ -1758,7 +1776,7 @@ mod tests {
 
     /// What the forwarder does with a frame from the bulk outbound.
     fn enqueue_bulk(peer: &mut PeerPacing, message: RelayRemoteOutbound) {
-        let bytes = estimate_sealed_bytes(&message);
+        let bytes = estimate_sealed_bytes(&message, peer.raw_binary());
         peer.intake().reserve(bytes);
         peer.enqueue_bulk(message, bytes);
     }
