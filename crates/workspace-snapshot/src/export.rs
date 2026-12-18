@@ -38,6 +38,8 @@ use crate::{
 pub const EXPORTS_DIR_NAME: &str = "exports";
 /// Directory under the staging root holding the packer's git staging repos.
 pub const GIT_STAGING_DIR_NAME: &str = "git";
+/// Directory under the staging root where swept transfers are deleted from.
+const EXPORTS_TRASH_DIR_NAME: &str = "exports-trash";
 const TRANSFER_RECORD: &str = "transfer.json";
 const SNAPSHOT_DIR_NAME: &str = "snapshot";
 /// A ready transfer's lease is written to disk at most this often.
@@ -61,6 +63,15 @@ struct TransferRecord {
     last_activity_ms: i64,
     snapshot_id: String,
     manifest_part: ProjectPortPartInfo,
+}
+
+impl TransferRecord {
+    fn expires_at_ms(&self) -> i64 {
+        (self
+            .last_activity_ms
+            .saturating_add(PROJECT_PORT_IDLE_TTL_MS))
+        .min(self.created_at_ms.saturating_add(PROJECT_PORT_MAX_TTL_MS))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -528,7 +539,9 @@ impl SnapshotExports {
     }
 
     /// Deletes every expired transfer, staged directories nobody owns any
-    /// more, and stale git staging repositories.
+    /// more, and stale git staging repositories. An unexpired transfer this
+    /// process does not know yet (a restart of the source) is adopted, so it
+    /// counts towards the export quotas at once.
     pub fn sweep(&self) {
         self.sweep_at(vibex_core::unix_timestamp_ms());
     }
@@ -545,34 +558,51 @@ impl SnapshotExports {
         for id in &expired {
             entries.remove(id);
         }
-        let live: Vec<String> = entries.keys().cloned().collect();
         drop(entries);
         for id in expired {
             let _ = remove_tree(&self.transfer_dir(&id));
         }
         if let Ok(read_dir) = fs::read_dir(self.exports_dir()) {
             for item in read_dir.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if live.contains(&name) {
-                    continue;
-                }
-                let path = item.path();
-                let keep = read_record(&path).is_some_and(|record| {
-                    record
-                        .last_activity_ms
-                        .saturating_add(PROJECT_PORT_IDLE_TTL_MS)
-                        .min(record.created_at_ms.saturating_add(PROJECT_PORT_MAX_TTL_MS))
-                        > now_ms
-                });
-                if !keep {
-                    let _ = remove_tree(&path);
-                }
+                self.sweep_unowned(&item.file_name().to_string_lossy(), now_ms);
             }
         }
+        let _ = remove_tree(&self.staging_root.join(EXPORTS_TRASH_DIR_NAME));
         sweep_stale_staging_repos(
             &self.staging_root.join(GIT_STAGING_DIR_NAME),
             Duration::from_millis(PROJECT_PORT_MAX_TTL_MS as u64),
         );
+    }
+
+    /// Adopts or deletes `<exports>/<name>` unless it belongs to a transfer
+    /// already. The decision is made under the entries lock, which `start`
+    /// holds while it creates a transfer's directory and registers it, so a
+    /// transfer started concurrently is never touched.
+    fn sweep_unowned(&self, name: &str, now_ms: i64) {
+        let path = self.exports_dir().join(name);
+        let mut entries = self.lock();
+        if entries.contains_key(name) {
+            return;
+        }
+        let adopted = validate_transfer_id(name)
+            .ok()
+            .and_then(|()| read_record(&path))
+            .filter(|record| record.transfer_id == name && record.expires_at_ms() > now_ms)
+            .and_then(|record| rehydrate(&path, record));
+        if let Some(entry) = adopted {
+            entries.insert(name.to_string(), entry);
+            return;
+        }
+        // Moved aside under the lock and deleted outside it, so a large
+        // leftover does not stall every other transfer while it goes.
+        let trash = self.staging_root.join(EXPORTS_TRASH_DIR_NAME);
+        let doomed = trash.join(uuid::Uuid::new_v4().hyphenated().to_string());
+        if fs::create_dir_all(&trash).is_ok() && fs::rename(&path, &doomed).is_ok() {
+            drop(entries);
+            let _ = remove_tree(&doomed);
+        } else {
+            let _ = remove_tree(&path);
+        }
     }
 }
 
@@ -696,7 +726,9 @@ mod tests {
         owner: &TransferOwner,
         id: &str,
     ) -> ProjectPortTransferStatus {
-        for _ in 0..600 {
+        // Generous: packing spawns git, which is slow on a loaded CI runner.
+        let deadline = std::time::Instant::now() + Duration::from_secs(180);
+        while std::time::Instant::now() < deadline {
             let status = exports.status(owner, id).unwrap();
             if status.state != ProjectPortExportState::Packing {
                 return status;
@@ -959,5 +991,119 @@ mod tests {
         exports
             .start(owner("device-b", 1), source, options(temp.path()))
             .unwrap();
+    }
+
+    #[test]
+    fn a_sweep_never_deletes_a_transfer_registered_after_it_listed_the_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = repo(temp.path());
+        let exports = SnapshotExports::new(temp.path().join("source-staging"));
+        let me = owner("device-a", 1);
+        // A concurrent sweep listed `exports/` after this transfer created
+        // its directory but decides about it only now.
+        let id = exports
+            .start(me.clone(), source, options(temp.path()))
+            .unwrap()
+            .transfer_id;
+        exports.sweep_unowned(&id, vibex_core::unix_timestamp_ms());
+        assert!(exports.transfer_dir(&id).exists());
+        let ready = wait_ready(&exports, &me, &id);
+        assert_eq!(ready.state, ProjectPortExportState::Ready, "{ready:?}");
+
+        // A directory nobody registered, without a record, still goes.
+        let orphan = exports.transfer_dir(&uuid::Uuid::new_v4().hyphenated().to_string());
+        fs::create_dir_all(orphan.join(SNAPSHOT_DIR_NAME)).unwrap();
+        exports.sweep_at(vibex_core::unix_timestamp_ms());
+        assert!(!orphan.exists());
+        assert!(exports.transfer_dir(&id).exists());
+        assert!(!exports.staging_root().join(EXPORTS_TRASH_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn concurrent_starts_and_sweeps_keep_every_export() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = repo(temp.path());
+        let exports = SnapshotExports::new(temp.path().join("source-staging"));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sweeper = {
+            let exports = exports.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    exports.sweep();
+                }
+            })
+        };
+        let starters: Vec<_> = (0..PROJECT_PORT_MAX_EXPORTS)
+            .map(|device| {
+                let exports = exports.clone();
+                let source = source.clone();
+                let staging = temp.path().to_path_buf();
+                std::thread::spawn(move || {
+                    let me = owner(&format!("device-{device}"), 1);
+                    let id = exports
+                        .start(me.clone(), source, options(&staging))
+                        .unwrap()
+                        .transfer_id;
+                    (me, id)
+                })
+            })
+            .collect();
+        let started: Vec<_> = starters
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        for (me, id) in &started {
+            let ready = wait_ready(&exports, me, id);
+            assert_eq!(ready.state, ProjectPortExportState::Ready, "{ready:?}");
+            exports
+                .read_chunk(me, id, PROJECT_PORT_MANIFEST_PART_ID, 0)
+                .unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        sweeper.join().unwrap();
+        for (me, id) in &started {
+            assert_eq!(
+                exports.status(me, id).unwrap().state,
+                ProjectPortExportState::Ready
+            );
+        }
+    }
+
+    #[test]
+    fn a_restarted_source_counts_the_transfers_it_has_on_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = repo(temp.path());
+        let root = temp.path().join("source-staging");
+        let exports = SnapshotExports::new(&root);
+        let me = owner("device-a", 1);
+        for _ in 0..PROJECT_PORT_MAX_EXPORTS_PER_DEVICE {
+            let id = exports
+                .start(me.clone(), source.clone(), options(temp.path()))
+                .unwrap()
+                .transfer_id;
+            wait_ready(&exports, &me, &id);
+        }
+
+        let restarted = SnapshotExports::new(&root);
+        assert_eq!(
+            restarted
+                .start(me.clone(), source.clone(), options(temp.path()))
+                .unwrap_err()
+                .code,
+            "project_port_export_busy"
+        );
+        // Once they expired they no longer count, and their staging goes.
+        let later = vibex_core::unix_timestamp_ms() + PROJECT_PORT_MAX_TTL_MS + 1;
+        let id = restarted
+            .start_at(me.clone(), source, options(temp.path()), later)
+            .unwrap()
+            .transfer_id;
+        let left: Vec<_> = fs::read_dir(restarted.exports_dir())
+            .unwrap()
+            .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, std::slice::from_ref(&id));
+        wait_ready(&restarted, &me, &id);
     }
 }
