@@ -45,7 +45,8 @@ pub struct BotPromptBuilder;
 
 impl BotPromptBuilder {
     pub fn assemble(ctx: &BotPromptContext<'_>) -> AssembledBotPrompt {
-        let is_home_session = ctx.bot.home_session_id.as_ref() == Some(ctx.session_id);
+        let is_home_session = ctx.bot.home_session_id.as_ref() == Some(ctx.session_id)
+            && ctx.bot.archived_at_ms.is_none();
         let stable = build_stable_prefix(ctx.bot, ctx.allowed_project_labels, is_home_session);
         let today = ctx
             .today_iso
@@ -476,6 +477,20 @@ mod tests {
             today_iso: Some("2026-12-06".to_string()),
         });
 
+        let mut archived_bot = bot.clone();
+        archived_bot.archived_at_ms = Some(100);
+        let archived_home_prompt = BotPromptBuilder::assemble(&BotPromptContext {
+            bot: &archived_bot,
+            paths: &paths,
+            session_id: &sid,
+            open_items: &[],
+            active_workers: &[],
+            memory_deltas: &[],
+            allowed_project_labels: &repos,
+            authorized_forge_repos: &[],
+            today_iso: Some("2026-12-06".to_string()),
+        });
+
         assert_eq!(p1.stable, p2.stable);
         assert!(p1.stable.contains("vibex_bot_update_avatar"));
         assert!(p1.stable.contains("vibex_bot_topic_list"));
@@ -490,6 +505,22 @@ mod tests {
         assert!(!side_prompt.stable.contains("vibex_bot_topic_create"));
         assert!(!side_prompt.stable.contains("vibex_bot_topic_rename"));
         assert!(!side_prompt.stable.contains("vibex_bot_topic_archive"));
+        assert!(!archived_home_prompt.stable.contains("vibex_bot_topic_list"));
+        assert!(
+            !archived_home_prompt
+                .stable
+                .contains("vibex_bot_topic_create")
+        );
+        assert!(
+            !archived_home_prompt
+                .stable
+                .contains("vibex_bot_topic_rename")
+        );
+        assert!(
+            !archived_home_prompt
+                .stable
+                .contains("vibex_bot_topic_archive")
+        );
         assert!(p1.stable.contains("vibex_forge_get_status"));
         assert!(p1.stable.contains("Avatar design:"));
         assert!(p1.stable.contains("group chat and DMs stay isolated"));

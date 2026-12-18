@@ -55,10 +55,11 @@ use vibex_core::{
     ScheduledTaskPrecheckKind, ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskTarget,
     ScheduledTaskUpdateRequest, SendAgentMessageRequest, SendBotMessageRequest,
     SessionRuntimeSelection, SessionToolSettings, SetDesiredAgentSessionRuntimeRequest,
-    SystemNoticeLevel, SystemNoticePayload, TimelineItem, TimelinePayload, TimelineRedactionState,
-    TimelineSource, UpdateBotRequest, UpdateBotRoomRequest, UserMessageDelivery, VibexError,
-    VibexResult, VibexSessionId, WorkspaceMode, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    SystemNoticeLevel, SystemNoticePayload, TimelineErrorPayload, TimelineItem, TimelinePayload,
+    TimelineRedactionState, TimelineSource, UpdateBotRequest, UpdateBotRoomRequest,
+    UserMessageDelivery, VibexError, VibexResult, VibexSessionId, WorkspaceMode,
+    is_bot_quiet_reply, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 use vibex_db::{
     AgentDelegationRepository, BotInboxMarkRepository, BotItemRepository,
@@ -78,6 +79,8 @@ const BOT_BTW_FORK_SEED_CORRELATION_ID: &str = "bot_btw_fork_seed";
 const BOT_TOPIC_SEED_CORRELATION_ID: &str = "bot_topic_seed";
 const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
 const BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID: &str = "bot:direct_topic_kickoff";
+const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE: &str = "bot_direct_topic_kickoff_failed";
+const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID: &str = "bot_direct_topic_kickoff_failed";
 
 enum FirstTurnTopicSeed {
     BtwFork(String),
@@ -2712,6 +2715,11 @@ impl BotService {
                             error = %err,
                             "background direct topic initial prompt dispatch failed"
                         );
+                        service.record_direct_topic_kickoff_failure(
+                            &target_bot_id,
+                            &target_session_id,
+                            &err,
+                        );
                     }
                 });
                 (true, None)
@@ -2726,6 +2734,56 @@ impl BotService {
             started,
             start_skipped_reason,
         })
+    }
+
+    fn record_direct_topic_kickoff_failure(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        err: &VibexError,
+    ) {
+        let notice_item = self.open().ok().and_then(|mut conn| {
+            // Skip if the topic has already been deleted.
+            SessionRepository::get(&conn, session_id).ok().flatten()?;
+            // If the underlying dispatch already persisted a TimelinePayload::Error at the
+            // tail of this topic's timeline, avoid stacking a duplicate error banner.
+            if let Ok(page) = TimelineRepository::fetch_before(&conn, session_id, None, 4)
+                && matches!(
+                    page.items.last().map(|item| &item.payload),
+                    Some(TimelinePayload::Error(_))
+                )
+            {
+                return None;
+            }
+            let detail = err.message.trim();
+            let message = if detail.is_empty() {
+                "Initial prompt failed to start.".to_string()
+            } else {
+                format!("Initial prompt failed to start: {detail}")
+            };
+            TimelineRepository::append(
+                &mut conn,
+                session_id,
+                TimelineSource::System,
+                TimelinePayload::Error(TimelineErrorPayload {
+                    code: BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE.to_string(),
+                    message,
+                    recoverable: true,
+                }),
+                None,
+                Some(BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID),
+                TimelineRedactionState::None,
+            )
+            .ok()
+        });
+        if let Some(item) = notice_item {
+            let _ = self.manager.publish_external_timeline_item(item);
+        }
+        if let Ok(conn) = self.open()
+            && let Ok(Some(current)) = BotRepository::get(&conn, bot_id)
+        {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
     }
 
     fn validate_owned_direct_topic(
@@ -2765,13 +2823,14 @@ impl BotService {
                 format!("session `{}` is not a direct topic", session_id.as_str()),
             ));
         }
-        if let Some(session) = SessionRepository::get(conn, session_id)?
-            && session.deleted_at_ms.is_some()
-        {
-            return Err(VibexError::conflict(
-                "session_deleted",
-                format!("session `{}` has been deleted", session_id.as_str()),
-            ));
+        match SessionRepository::get(conn, session_id)? {
+            Some(session) if session.deleted_at_ms.is_none() => {}
+            _ => {
+                return Err(VibexError::conflict(
+                    "session_deleted",
+                    format!("session `{}` has been deleted", session_id.as_str()),
+                ));
+            }
         }
         Ok(link)
     }
@@ -13380,6 +13439,12 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((request.session_id.clone(), request.text.clone()));
+                if request.text.contains("__SIMULATE_KICKOFF_FAILURE__") {
+                    return Err(VibexError::process(
+                        "mock_kickoff_failed",
+                        "simulated kickoff failure",
+                    ));
+                }
                 Ok(ProviderTurnResult {
                     stop_reason: Some("end_turn".to_string()),
                     events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
@@ -15131,6 +15196,132 @@ mod tests {
             .await
             .expect_err("non-direct thread archive must fail");
         assert_eq!(thread_archive.code, "bot_session_not_home");
+
+        // 4b. Soft-deleted side topics are rejected with `session_deleted`.
+        let deleted_topic = bots
+            .create_direct_topic(&bot.id, Some("Deleted Side Topic".to_string()))
+            .await
+            .expect("create topic to soft-delete");
+        {
+            let conn = bots.service.open().expect("open db");
+            let now = unix_timestamp_ms();
+            conn.execute(
+                "UPDATE agent_sessions SET deleted_at_ms = ?2, updated_at_ms = ?2 WHERE session_id = ?1",
+                rusqlite::params![deleted_topic.id.as_str(), now],
+            )
+            .expect("soft-delete side topic");
+        }
+        let deleted_rename = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicRename,
+                serde_json::json!({ "sessionId": deleted_topic.id.as_str(), "title": "Zombie" }),
+            )
+            .await
+            .expect_err("soft-deleted side topic rename must fail");
+        assert_eq!(deleted_rename.code, "session_deleted");
+
+        let deleted_archive = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicArchive,
+                serde_json::json!({ "sessionId": deleted_topic.id.as_str() }),
+            )
+            .await
+            .expect_err("soft-deleted side topic archive must fail");
+        assert_eq!(deleted_archive.code, "session_deleted");
+
+        // 4c. Async kickoff failures leave a visible TimelinePayload::Error notice instead of
+        //     a silent empty topic, and early-failure fallback avoids duplicating error banners.
+        let failed_kickoff = vibex_use
+            .call(
+                home_actor.clone(),
+                VibexUseTool::BotTopicCreate,
+                serde_json::json!({
+                    "title": "Failing Kickoff",
+                    "initialPrompt": "__SIMULATE_KICKOFF_FAILURE__"
+                }),
+            )
+            .await
+            .expect("create topic with failing kickoff");
+        assert_eq!(failed_kickoff["started"], true);
+        let failed_kickoff_sid =
+            VibexSessionId::parse(failed_kickoff["sessionId"].as_str().expect("sessionId"))
+                .expect("parse failed kickoff session id");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_error = {
+                let conn = bots.service.open().expect("open db");
+                TimelineRepository::fetch_before(&conn, &failed_kickoff_sid, None, 16)
+                    .expect("fetch failed kickoff timeline")
+                    .items
+                    .iter()
+                    .any(|item| matches!(item.payload, TimelinePayload::Error(_)))
+            };
+            if has_error {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for visible timeline error after failed kickoff"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let early_fail_topic = bots
+            .create_direct_topic(&bot.id, Some("Early Kickoff Failure".to_string()))
+            .await
+            .expect("create topic for early kickoff failure notice");
+        let mut events_rx = bots.subscribe_events();
+        bots.service.record_direct_topic_kickoff_failure(
+            &bot.id,
+            &early_fail_topic.id,
+            &VibexError::process("runtime_unavailable", "provider offline"),
+        );
+        // Calling a second time while the tail is already an Error must not duplicate the notice.
+        bots.service.record_direct_topic_kickoff_failure(
+            &bot.id,
+            &early_fail_topic.id,
+            &VibexError::process("runtime_unavailable", "provider offline"),
+        );
+        let early_items = {
+            let conn = bots.service.open().expect("open db");
+            TimelineRepository::fetch_before(&conn, &early_fail_topic.id, None, 16)
+                .expect("fetch early failure timeline")
+                .items
+        };
+        let kickoff_errors: Vec<_> = early_items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelinePayload::Error(err) => Some((item, err)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kickoff_errors.len(), 1);
+        assert_eq!(kickoff_errors[0].0.source, TimelineSource::System);
+        assert_eq!(
+            kickoff_errors[0].0.provider_correlation_id.as_deref(),
+            Some(BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID)
+        );
+        assert_eq!(
+            kickoff_errors[0].1.code,
+            BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE
+        );
+        assert_eq!(
+            kickoff_errors[0].1.message,
+            "Initial prompt failed to start: provider offline"
+        );
+        assert!(kickoff_errors[0].1.recoverable);
+        let mut saw_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_bot_updated = true;
+            }
+        }
+        assert!(
+            saw_bot_updated,
+            "kickoff failure notice must emit BotEvent::BotUpdated"
+        );
 
         // 5. Paused Bot creates topic but skips automated initialPrompt kickoff.
         bots.pause_bot(&bot.id).await.expect("pause bot");
