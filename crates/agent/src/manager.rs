@@ -1446,6 +1446,22 @@ impl AgentManager {
         vibex_db::SessionRepository::set_tool_settings(&conn, session_id, &tools)
     }
 
+    pub(crate) fn session_desired_runtime_selection(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<SessionRuntimeSelection> {
+        if let Some(runtime_selection) = self.runtime_selection.get().and_then(Weak::upgrade)
+            && let Ok(state) = runtime_selection.get_selection_state(session_id)
+        {
+            return Some(state.desired);
+        }
+        let conn = self.open_migrated().ok()?;
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id).ok()??;
+        state
+            .desired_runtime_selection
+            .or(state.effective_runtime_selection)
+    }
+
     pub(crate) fn resolve_initial_runtime_selection(
         &self,
         requested_profile_id: Option<ProviderProfileId>,

@@ -213,20 +213,33 @@ impl<'a> ScheduledTaskRunner<'a> {
         Ok(recovered)
     }
 
+    fn resolve_task_fallback_runtime(
+        &self,
+        task: &ScheduledTask,
+    ) -> VibexResult<vibex_core::SessionRuntimeSelection> {
+        self.manager.resolve_initial_runtime_selection(
+            task.provider_profile_id.clone(),
+            task.provider_kind,
+            task.project_id.as_ref(),
+            task.workspace_id.as_ref(),
+        )
+    }
+
     async fn execute_claimed_task(
         &self,
         task: ScheduledTask,
         run: ScheduledTaskRun,
         now_ms: i64,
     ) -> VibexResult<ScheduledTaskRunOutcome> {
-        let runtime = self.manager.resolve_initial_runtime_selection(
-            task.provider_profile_id.clone(),
-            task.provider_kind,
-            task.project_id.as_ref(),
-            task.workspace_id.as_ref(),
-        )?;
+        struct PreparedScheduledTurn {
+            session: vibex_core::AgentSession,
+            runtime: vibex_core::SessionRuntimeSelection,
+            prompt: String,
+            prompt_context: Option<String>,
+            precheck_fingerprint: Option<String>,
+        }
 
-        let (session, effective_prompt, prompt_context, precheck_fingerprint) = match &task.target {
+        let prepared = match &task.target {
             vibex_core::ScheduledTaskTarget::BotRoutine {
                 bot_id,
                 mode,
@@ -364,8 +377,39 @@ impl<'a> ScheduledTaskRunner<'a> {
                         None
                     };
 
-                let session = match reused_home {
-                    Some(existing) => existing,
+                let (session, effective_runtime) = match reused_home {
+                    Some(existing) => {
+                        let effective_runtime =
+                            match self.manager.session_desired_runtime_selection(&existing.id) {
+                                Some(session_runtime) => session_runtime,
+                                None => {
+                                    let mut fallback_runtime = match bot.default_runtime.clone() {
+                                        Some(default_runtime) => default_runtime,
+                                        None => match self.resolve_task_fallback_runtime(&task) {
+                                            Ok(runtime) => runtime,
+                                            Err(err) => {
+                                                let completed = self.complete_run_with_error(
+                                                    &task,
+                                                    run,
+                                                    ScheduledTaskRunStatus::Failed,
+                                                    now_ms,
+                                                    &err,
+                                                )?;
+                                                return Ok(outcome_from_run(completed));
+                                            }
+                                        },
+                                    };
+                                    vibex_core::clamp_runtime_selection_for_ceiling(
+                                        &mut fallback_runtime,
+                                        vibex_core::effective_mode_ceiling(
+                                            vibex_core::AgentSessionCallerOrigin::Scheduler,
+                                        ),
+                                    );
+                                    fallback_runtime
+                                }
+                            };
+                        (existing, effective_runtime)
+                    }
                     None => {
                         let session_kind = match mode {
                             vibex_core::ScheduledTaskBotRoutineMode::LookAround => {
@@ -388,10 +432,22 @@ impl<'a> ScheduledTaskRunner<'a> {
                                 vibex_core::AgentSessionCallerOrigin::Scheduler,
                             )
                         };
-                        let mut routine_runtime = bot
-                            .default_runtime
-                            .clone()
-                            .unwrap_or_else(|| runtime.clone());
+                        let mut routine_runtime = match bot.default_runtime.clone() {
+                            Some(default_runtime) => default_runtime,
+                            None => match self.resolve_task_fallback_runtime(&task) {
+                                Ok(runtime) => runtime,
+                                Err(err) => {
+                                    let completed = self.complete_run_with_error(
+                                        &task,
+                                        run,
+                                        ScheduledTaskRunStatus::Failed,
+                                        now_ms,
+                                        &err,
+                                    )?;
+                                    return Ok(outcome_from_run(completed));
+                                }
+                            },
+                        };
                         vibex_core::clamp_runtime_selection_for_ceiling(
                             &mut routine_runtime,
                             vibex_core::effective_mode_ceiling(
@@ -403,7 +459,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                             .create_session(CreateAgentSessionRequest {
                                 session_id: None,
                                 defer_runtime_materialization: false,
-                                runtime: routine_runtime,
+                                runtime: routine_runtime.clone(),
                                 workspace_root: bot_workspace_root.clone(),
                                 workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
                                 title: Some(format!("Routine: {}", task.title)),
@@ -426,7 +482,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                                         },
                                     );
                                 }
-                                created
+                                (created, routine_runtime)
                             }
                             Err(err) => {
                                 let completed = self.complete_run_with_error(
@@ -477,10 +533,28 @@ impl<'a> ScheduledTaskRunner<'a> {
                     "[From Routine: {safe_title} · routine · authority=owner_routine]\n{}{quiet_hint}",
                     task.prompt
                 );
-                (session, wrapped, Some(assembled.full), next_fingerprint)
+                PreparedScheduledTurn {
+                    session,
+                    runtime: effective_runtime,
+                    prompt: wrapped,
+                    prompt_context: Some(assembled.full),
+                    precheck_fingerprint: next_fingerprint,
+                }
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
-                let mut scheduled_runtime = runtime.clone();
+                let mut scheduled_runtime = match self.resolve_task_fallback_runtime(&task) {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        let completed = self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Failed,
+                            now_ms,
+                            &err,
+                        )?;
+                        return Ok(outcome_from_run(completed));
+                    }
+                };
                 vibex_core::clamp_runtime_selection_for_ceiling(
                     &mut scheduled_runtime,
                     vibex_core::effective_mode_ceiling(
@@ -496,7 +570,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     .create_session(CreateAgentSessionRequest {
                         session_id: None,
                         defer_runtime_materialization: false,
-                        runtime: scheduled_runtime,
+                        runtime: scheduled_runtime.clone(),
                         workspace_root: task.workspace_root.clone(),
                         workspace_mode: task.workspace_mode,
                         title: Some(format!("Scheduled: {}", task.title)),
@@ -517,9 +591,22 @@ impl<'a> ScheduledTaskRunner<'a> {
                         return Ok(outcome_from_run(completed));
                     }
                 };
-                (session, task.prompt.clone(), None, None)
+                PreparedScheduledTurn {
+                    session,
+                    runtime: scheduled_runtime,
+                    prompt: task.prompt.clone(),
+                    prompt_context: None,
+                    precheck_fingerprint: None,
+                }
             }
         };
+        let PreparedScheduledTurn {
+            session,
+            runtime: effective_runtime,
+            prompt: effective_prompt,
+            prompt_context,
+            precheck_fingerprint,
+        } = prepared;
 
         let conn = self.manager.open_migrated()?;
         let mut run = ScheduledTaskRepository::update_run(
@@ -553,10 +640,10 @@ impl<'a> ScheduledTaskRunner<'a> {
                     task.id.as_str(),
                     run.id.as_str()
                 ),
-                desired_runtime: runtime.clone(),
+                desired_runtime: effective_runtime.clone(),
                 text: effective_prompt,
                 attachments: Vec::new(),
-                reasoning_effort: runtime.reasoning_effort.clone(),
+                reasoning_effort: effective_runtime.reasoning_effort.clone(),
                 correlation_id: None,
                 delivery: UserMessageDelivery::Prompt,
                 prompt_context,
@@ -1387,6 +1474,625 @@ mod tests {
             .unwrap();
         assert_eq!(stored.status, ScheduledTaskStatus::Active);
         assert_eq!(stored.next_run_at_ms, Some(61_000));
+
+        cleanup_db(db_path);
+    }
+
+    type RecordedTurn = (VibexSessionId, Option<vibex_core::SessionRuntimeSelection>);
+
+    #[derive(Clone, Default)]
+    struct RecordingAgentProvider {
+        turns: Arc<std::sync::Mutex<Vec<RecordedTurn>>>,
+    }
+
+    impl RecordingAgentProvider {
+        fn recorded_turns(&self) -> Vec<RecordedTurn> {
+            self.turns.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentProvider for RecordingAgentProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            test_capabilities()
+        }
+
+        async fn create_session(
+            &self,
+            request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding: test_binding(request.session_id, request.provider_profile_id),
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn prepare_turn_execution(
+            &self,
+            _handle: &ProviderSessionHandle,
+            request: &ProviderTurnRequest,
+        ) -> VibexResult<Option<crate::adapter::ProviderTurnExecutionIdentity>> {
+            Ok(request.execution_identity.clone())
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            self.turns
+                .lock()
+                .unwrap()
+                .push((request.session_id, request.required_runtime));
+            Ok(ProviderTurnResult {
+                stop_reason: None,
+                events: vec![ProviderEvent::agent(TimelinePayload::AgentMessage(
+                    vibex_core::AgentMessagePayload {
+                        text: format!("Recorded response to: {}", request.text),
+                        is_final: true,
+                    },
+                ))],
+                binding_update: None,
+                completed: true,
+            })
+        }
+    }
+
+    fn antigravity_selection(
+        conn: &rusqlite::Connection,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+        mode_id: Option<&str>,
+    ) -> vibex_core::SessionRuntimeSelection {
+        let agent_id = vibex_core::AgentId::parse("antigravity").unwrap();
+        let definition = vibex_core::builtin_agent_definitions()
+            .into_iter()
+            .find(|definition| definition.id == agent_id)
+            .expect("antigravity is a builtin agent");
+        let now = unix_timestamp_ms();
+        vibex_db::AgentConfigRepository::upsert(
+            conn,
+            &vibex_core::AgentConfig {
+                agent_id: agent_id.clone(),
+                runtime_kind: definition.runtime_kind,
+                source_kind: definition.source_kind,
+                label_override: None,
+                description_override: None,
+                enabled: true,
+                order_index: definition.order_index,
+                command: definition.command,
+                env: Default::default(),
+                params: definition.params,
+                program_preference: vibex_core::AgentProgramPreference::PreferUser,
+                created_at_ms: now,
+                updated_at_ms: now,
+                deleted_at_ms: None,
+            },
+        )
+        .unwrap();
+        let auth_context =
+            vibex_db::AgentAuthContextRepository::ensure_default(conn, &agent_id).unwrap();
+        let mut selection = vibex_core::SessionRuntimeSelection {
+            agent_id,
+            auth_source: vibex_core::RuntimeAuthSource::agent_account(auth_context.id),
+            model: vibex_core::RuntimeModelSelection::explicit(model_id),
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            mode_id: mode_id.map(str::to_string),
+            config_values: std::collections::BTreeMap::new(),
+        };
+        selection
+            .config_values
+            .insert("thinking".to_string(), "on".to_string());
+        selection
+    }
+
+    fn insert_bot_with_home(
+        conn: &rusqlite::Connection,
+        slug: &str,
+        default_runtime: Option<vibex_core::SessionRuntimeSelection>,
+        home_session_id: Option<VibexSessionId>,
+    ) -> vibex_core::BotRecord {
+        let now = unix_timestamp_ms();
+        let bot = vibex_core::BotRecord {
+            id: vibex_core::BotId::new(),
+            slug: slug.to_string(),
+            name: "Routine Bot".to_string(),
+            description: "Routine test bot".to_string(),
+            template_id: None,
+            avatar: vibex_core::BotAvatar {
+                kind: vibex_core::BotAvatarKind::default(),
+                tile_color: vibex_core::BotAvatarColor::Indigo,
+                outfit: None,
+                revision: 1,
+            },
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: "# Soul\nStay focused.".to_string(),
+            soul_sha256: "test-soul".to_string(),
+            paused: false,
+            first_look_completed: false,
+            default_runtime,
+            autonomy_preset: vibex_core::BotAutonomyPreset::Cautious,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: vibex_core::WorkspaceId::new(),
+            home_session_id,
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            archived_at_ms: None,
+        };
+        vibex_db::BotRepository::insert(conn, &bot).unwrap();
+        bot
+    }
+
+    fn insert_bot_routine_task(
+        conn: &rusqlite::Connection,
+        bot_id: &vibex_core::BotId,
+        title: &str,
+        prompt: &str,
+        mode: vibex_core::ScheduledTaskBotRoutineMode,
+        due_at_ms: i64,
+    ) -> ScheduledTask {
+        let mut task = ScheduledTaskRepository::create(
+            conn,
+            ScheduledTaskCreateRequest {
+                title: title.to_string(),
+                prompt: prompt.to_string(),
+                project_id: None,
+                workspace_id: None,
+                workspace_root: format!("/tmp/vibex-bot-routine-{title}"),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                provider_kind: ProviderKind::Acp,
+                provider_profile_id: None,
+                schedule: ScheduledTaskSchedule::OneShot(ScheduledTaskOneShotSchedule {
+                    run_at_ms: due_at_ms,
+                }),
+                safety: None,
+                next_run_at_ms: Some(due_at_ms),
+            },
+        )
+        .unwrap();
+        let target = vibex_core::ScheduledTaskTarget::BotRoutine {
+            bot_id: bot_id.clone(),
+            mode,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+        };
+        vibex_db::set_scheduled_task_target(conn, &task.id, &target).unwrap();
+        task.target = target;
+        task
+    }
+
+    #[tokio::test]
+    async fn bot_routine_home_session_preserves_manually_switched_runtime() {
+        let db_path = temp_db_path("bot-routine-home-runtime");
+        let antigravity_provider = Arc::new(RecordingAgentProvider::default());
+        let fallback_provider = Arc::new(RecordingAgentProvider::default());
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            Some(vibex_core::AgentId::parse("opencode").unwrap()),
+            vec![
+                (
+                    vibex_core::AgentId::parse("opencode").unwrap(),
+                    fallback_provider.clone(),
+                ),
+                (
+                    vibex_core::AgentId::parse("antigravity").unwrap(),
+                    antigravity_provider.clone(),
+                ),
+            ],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-3-pro", Some("low"), Some("code"));
+        let manually_switched =
+            antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let home_session = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-home".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Bot Home".to_string()),
+                safety: None,
+                tools: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        let before_switch = harness
+            .runtime_selection()
+            .get_selection_state(&home_session.id)
+            .unwrap();
+        let mut switched_state = harness
+            .runtime_selection()
+            .set_desired_runtime(vibex_core::SetDesiredAgentSessionRuntimeRequest {
+                session_id: home_session.id.clone(),
+                idempotency_key: "manual-switch-home".to_string(),
+                expected_revision: before_switch.session_revision,
+                expected_selection_revision: before_switch.selection_revision,
+                desired: manually_switched.clone(),
+                interaction: vibex_core::RuntimeSelectionInteraction::Seamless,
+            })
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if switched_state.status == vibex_core::SessionRuntimeSelectionStatus::Ready
+                && switched_state.effective == manually_switched
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            switched_state = harness
+                .runtime_selection()
+                .get_selection_state(&home_session.id)
+                .unwrap();
+        }
+        assert_eq!(
+            switched_state.status,
+            vibex_core::SessionRuntimeSelectionStatus::Ready
+        );
+        assert_eq!(switched_state.desired, manually_switched);
+        assert_eq!(switched_state.effective, manually_switched);
+
+        let conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "home-runtime-bot",
+            Some(bot_default),
+            Some(home_session.id.clone()),
+        );
+        let task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Daily digest",
+            "Check progress",
+            vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            1_000,
+        );
+        drop(conn);
+
+        let result = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(result.succeeded, 1);
+        assert_eq!(result.outcomes[0].task_id, task.id);
+        assert_eq!(result.outcomes[0].session_id, Some(home_session.id.clone()));
+
+        // Fallback opencode provider must never be invoked.
+        assert!(fallback_provider.recorded_turns().is_empty());
+        let recorded = antigravity_provider.recorded_turns();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, home_session.id);
+        assert_eq!(recorded[0].1.as_ref(), Some(&manually_switched));
+
+        // HomeSession runtime must stay untouched without any extra runtime switch.
+        let after_run = harness
+            .runtime_selection()
+            .get_selection_state(&home_session.id)
+            .unwrap();
+        assert_eq!(after_run.desired, manually_switched);
+        assert_eq!(after_run.effective, manually_switched);
+        assert_eq!(
+            after_run.selection_revision,
+            switched_state.selection_revision
+        );
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn bot_routine_new_sessions_use_bot_default_runtime_without_fallback_override() {
+        let db_path = temp_db_path("bot-routine-new-sessions");
+        let antigravity_provider = Arc::new(RecordingAgentProvider::default());
+        let fallback_provider = Arc::new(RecordingAgentProvider::default());
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            Some(vibex_core::AgentId::parse("opencode").unwrap()),
+            vec![
+                (
+                    vibex_core::AgentId::parse("opencode").unwrap(),
+                    fallback_provider.clone(),
+                ),
+                (
+                    vibex_core::AgentId::parse("antigravity").unwrap(),
+                    antigravity_provider.clone(),
+                ),
+            ],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default =
+            antigravity_selection(&conn, "gemini-4-neon", Some("medium"), Some("code"));
+        let bot = insert_bot_with_home(&conn, "new-session-bot", Some(bot_default.clone()), None);
+        let routine_task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Isolated routine",
+            "Run isolated check",
+            vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            1_000,
+        );
+        drop(conn);
+
+        let first = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(first.succeeded, 1);
+        assert_eq!(first.outcomes[0].task_id, routine_task.id);
+        let routine_sid = first.outcomes[0].session_id.clone().unwrap();
+
+        let conn = harness.open_migrated().unwrap();
+        let look_around_task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Look around",
+            "Inspect workspace",
+            vibex_core::ScheduledTaskBotRoutineMode::LookAround,
+            2_000,
+        );
+        drop(conn);
+
+        let second = ScheduledTaskRunner::new(&harness)
+            .tick(2_000)
+            .await
+            .unwrap();
+        assert_eq!(second.succeeded, 1);
+        assert_eq!(second.outcomes[0].task_id, look_around_task.id);
+        let look_around_sid = second.outcomes[0].session_id.clone().unwrap();
+        assert_ne!(routine_sid, look_around_sid);
+
+        // Generic ProviderKind::Acp fallback (opencode) must never be invoked.
+        assert!(fallback_provider.recorded_turns().is_empty());
+        let recorded = antigravity_provider.recorded_turns();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0],
+            (routine_sid.clone(), Some(bot_default.clone()))
+        );
+        assert_eq!(
+            recorded[1],
+            (look_around_sid.clone(), Some(bot_default.clone()))
+        );
+
+        // Both created sessions must stay at selection_revision 1 with bot.default_runtime
+        // (no fallback-triggered switch during send_message).
+        for sid in [&routine_sid, &look_around_sid] {
+            let state = harness
+                .runtime_selection()
+                .get_selection_state(sid)
+                .unwrap();
+            assert_eq!(state.desired, bot_default);
+            assert_eq!(state.effective, bot_default);
+            assert_eq!(state.selection_revision, 1);
+        }
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn bot_routine_skips_eager_fallback_resolution_when_runtime_is_known() {
+        let db_path = temp_db_path("bot-routine-no-fallback-profile");
+        let antigravity_provider = Arc::new(RecordingAgentProvider::default());
+        // Intentionally install NO default provider profile for `opencode` / ProviderKind::Acp
+        // so calling `resolve_initial_runtime_selection(None, ProviderKind::Acp, ..)` fails.
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("antigravity").unwrap(),
+                antigravity_provider.clone(),
+            )],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let home_session = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-no-fallback".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Bot Home".to_string()),
+                safety: None,
+                tools: Default::default(),
+            })
+            .await
+            .unwrap();
+
+        let conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "no-fallback-bot",
+            Some(bot_default.clone()),
+            Some(home_session.id.clone()),
+        );
+        insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Home ping",
+            "Check home",
+            vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            1_000,
+        );
+        drop(conn);
+
+        let home_tick = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(home_tick.succeeded, 1);
+        assert_eq!(
+            home_tick.outcomes[0].session_id,
+            Some(home_session.id.clone())
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Look around no fallback",
+            "Check read-only",
+            vibex_core::ScheduledTaskBotRoutineMode::LookAround,
+            2_000,
+        );
+        drop(conn);
+
+        let look_tick = ScheduledTaskRunner::new(&harness)
+            .tick(2_000)
+            .await
+            .unwrap();
+        assert_eq!(look_tick.succeeded, 1);
+        let look_sid = look_tick.outcomes[0].session_id.clone().unwrap();
+
+        let recorded = antigravity_provider.recorded_turns();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], (home_session.id, Some(bot_default.clone())));
+        assert_eq!(recorded[1], (look_sid, Some(bot_default)));
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn fresh_workspace_session_resolves_runtime_from_task_provider_kind() {
+        let db_path = temp_db_path("fresh-workspace-runtime");
+        let codex_provider = Arc::new(RecordingAgentProvider::default());
+        let harness = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            vibex_core::AgentId::parse("codex").unwrap(),
+            codex_provider.clone(),
+        );
+        let task = insert_task(
+            &db_path,
+            "Fresh workspace",
+            "run scheduled check",
+            ScheduledTaskSchedule::OneShot(ScheduledTaskOneShotSchedule { run_at_ms: 1_000 }),
+            Some(1_000),
+        );
+
+        let result = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(result.succeeded, 1);
+        assert_eq!(result.outcomes[0].task_id, task.id);
+        let session_id = result.outcomes[0].session_id.clone().unwrap();
+
+        let recorded = codex_provider.recorded_turns();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, session_id);
+        let resolved = recorded[0].1.as_ref().unwrap();
+        assert_eq!(resolved.agent_id.as_str(), "codex");
+        assert_eq!(resolved.model_id(), Some("test-model"));
+
+        let state = harness
+            .runtime_selection()
+            .get_selection_state(&session_id)
+            .unwrap();
+        assert_eq!(state.desired, *resolved);
+        assert_eq!(state.effective, *resolved);
+        assert_eq!(state.selection_revision, 1);
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn fresh_workspace_session_records_failed_run_when_fallback_runtime_resolution_fails() {
+        let db_path = temp_db_path("fresh-workspace-fallback-failure");
+        let codex_provider = Arc::new(RecordingAgentProvider::default());
+        // Install no default provider profile for `codex` so fallback resolution fails.
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("codex").unwrap(),
+                codex_provider.clone(),
+            )],
+        );
+        let task = insert_task(
+            &db_path,
+            "Fresh workspace missing profile",
+            "run scheduled check",
+            ScheduledTaskSchedule::OneShot(ScheduledTaskOneShotSchedule { run_at_ms: 1_000 }),
+            Some(1_000),
+        );
+
+        let result = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(result.checked, 1);
+        assert_eq!(result.claimed, 1);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(result.outcomes[0].task_id, task.id);
+        assert_eq!(result.outcomes[0].status, ScheduledTaskRunStatus::Failed);
+        assert!(result.outcomes[0].session_id.is_none());
+        let outcome_error_code = result.outcomes[0]
+            .error_code
+            .as_deref()
+            .expect("failed run outcome must carry an error code");
+        assert!(!outcome_error_code.is_empty());
+        assert!(codex_provider.recorded_turns().is_empty());
+
+        let conn = open_database(&db_path).unwrap();
+        let runs = ScheduledTaskRepository::list_runs(
+            &conn,
+            vibex_core::ScheduledTaskRunListRequest {
+                task_id: Some(task.id.clone()),
+                session_id: None,
+                status: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, ScheduledTaskRunStatus::Failed);
+        assert_eq!(runs[0].ended_at_ms, Some(1_000));
+        assert_eq!(runs[0].error_code.as_deref(), Some(outcome_error_code));
+        assert!(
+            runs[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert!(
+            ScheduledTaskRepository::list_stale_running_runs(&conn, i64::MAX, Some(10))
+                .unwrap()
+                .is_empty()
+        );
+        let stored = ScheduledTaskRepository::get(&conn, &task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ScheduledTaskStatus::Paused);
+        assert_eq!(stored.next_run_at_ms, None);
 
         cleanup_db(db_path);
     }
