@@ -349,6 +349,18 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     mirror's position to each route). Holding neither, it sends no `replay`.
   - A client queue overflow keeps the queued resync notices (and projection
     invalidations) next to its own overflow marker.
+- Wire compression and binary payloads (see `remote-mobile-transport.md` and
+  `remote-relay.md`):
+  - `frame_deflate_v1` (Direct only, advertised by both sides): JSON frames of
+    at least 1 KiB may travel as binary WebSocket frames holding `0x01` plus
+    raw deflate, toward a peer that advertised it and only when smaller. The
+    gateway deflates events, control answers and answers to read-only RPCs
+    outside device management; the client deflates device answers and
+    events only, because RPC requests carry the auth proof. Text frames stay
+    valid in both directions indefinitely.
+  - `relay_binary_v1` (Relay only: the device's Relay hello, the Relay
+    `ServerInfo`): binary frames are sealed as raw bytes instead of base64url
+    inside the encrypted envelope, toward a peer that advertised it.
 - Bounded reads. Every remote read that can grow with the runtime is bounded
   on the server, for every client, without a capability, keeping the "at least
   one item" rule:
