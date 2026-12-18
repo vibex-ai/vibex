@@ -82,6 +82,26 @@ pub(super) struct BotNshHostState {
     pub revision: u64,
 }
 
+/// Extracts the latest user-visible preview text and timestamp from a direct
+/// Bot session timeline, skipping system continuation triggers (routines,
+/// scheduled tasks, repo steward events, worker wakes, greetings), non-final
+/// agent messages, and `[[QUIET]]` replies.
+fn latest_visible_bot_timeline_preview(
+    items: &[vibex_core::TimelineItem],
+) -> Option<(String, i64)> {
+    items.iter().rev().find_map(|item| match &item.payload {
+        TimelinePayload::AgentMessage(msg) if msg.is_final => {
+            let preview = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+            Some((preview, item.timestamp_ms))
+        }
+        TimelinePayload::UserMessage(msg) if !vibex_core::is_hidden_system_user_message(msg) => {
+            let preview = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+            Some((preview, item.timestamp_ms))
+        }
+        _ => None,
+    })
+}
+
 impl VibexWorkbench {
     /// Initializes (once) and synchronizes both embedded NSH views (`sidebar_view`
     /// and `main_view`) against the latest workbench state, typography, scale,
@@ -92,37 +112,24 @@ impl VibexWorkbench {
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
             if active_sid.is_some() && self.view_session_id == active_sid {
-                let latest =
-                    self.timeline
-                        .items
-                        .iter()
-                        .rev()
-                        .find_map(|item| match &item.payload {
-                            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                                Some((msg.text.trim().to_string(), item.timestamp_ms))
-                            }
-                            TimelinePayload::UserMessage(msg)
-                                if !msg.text.trim().is_empty()
-                                    && !matches!(
-                                        &msg.provenance,
-                                        vibex_core::MessageProvenance::SystemContinuation {
-                                            policy_id,
-                                            ..
-                                        } if policy_id
-                                            == vibex_core::BOT_FIRST_LOOK_GREETING_POLICY_ID
-                                    ) =>
-                            {
-                                Some((msg.text.trim().to_string(), item.timestamp_ms))
-                            }
-                            _ => None,
-                        });
-                if let Some((preview, ts)) = latest {
+                if let Some((preview, ts)) =
+                    latest_visible_bot_timeline_preview(&self.timeline.items)
+                {
                     self.bot_shell.bot_previews.insert(bot_id.clone(), preview);
                     if ts > 0 {
                         self.bot_shell
                             .bot_last_activity_ms
                             .insert(bot_id.clone(), ts);
                     }
+                } else if self
+                    .bot_shell
+                    .bot_previews
+                    .get(&bot_id)
+                    .is_some_and(|existing| {
+                        vibex_core::sanitize_bot_preview_text(existing).is_none()
+                    })
+                {
+                    self.bot_shell.bot_previews.remove(&bot_id);
                 }
             }
 
@@ -907,6 +914,10 @@ impl VibexWorkbench {
             dark_mode,
             theme_palette,
             appearance,
+            left_sidebar_visible: resolve_bot_left_sidebar_visible(
+                self.last_visibility.sidebar_docked,
+                self.ui_state.workbench.sidebar_visible,
+            ),
             inspector_width: self.ui_state.bot_sidebar.inspector_width.map(|w| w as f32),
             host_label,
             host_offline,
@@ -4276,6 +4287,12 @@ fn resolve_active_direct_bot_id(
     }
 }
 
+/// Returns `true` only when the desktop left sidebar is both eligible to dock
+/// inline in the current viewport and expanded by the user.
+fn resolve_bot_left_sidebar_visible(sidebar_docked: bool, sidebar_visible: bool) -> bool {
+    sidebar_docked && sidebar_visible
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4725,5 +4742,109 @@ mod tests {
         );
         assert!(state.selected_btw_by_session.contains_key(&topic_a));
         assert!(!state.selected_btw_by_session.contains_key(&main_sid));
+    }
+
+    #[test]
+    fn latest_visible_bot_timeline_preview_skips_system_and_quiet_messages() {
+        let sid = VibexSessionId::parse("session_preview_filter").expect("session id");
+        let make_user =
+            |seq: i64, ts: i64, text: &str, provenance: vibex_core::MessageProvenance| {
+                vibex_core::TimelineItem {
+                    id: vibex_core::TimelineItemId::parse(format!("timeline_u_{seq}")).unwrap(),
+                    session_id: sid.clone(),
+                    sequence: seq,
+                    timestamp_ms: ts,
+                    source: vibex_core::TimelineSource::User,
+                    kind: vibex_core::TimelineItemKind::UserMessage,
+                    payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: text.to_string(),
+                        attachments: Vec::new(),
+                        delivery: vibex_core::UserMessageDelivery::Prompt,
+                        provenance,
+                        mentions: Vec::new(),
+                    }),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                }
+            };
+        let make_agent = |seq: i64, ts: i64, text: &str, is_final: bool| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::parse(format!("timeline_a_{seq}")).unwrap(),
+            session_id: sid.clone(),
+            sequence: seq,
+            timestamp_ms: ts,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessage,
+            payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: text.to_string(),
+                is_final,
+            }),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        };
+
+        let items = vec![
+            make_user(
+                1,
+                1000,
+                "[From Vibex · routine · authority=owner_routine]\n你刚刚被主人领养",
+                vibex_core::MessageProvenance::SystemContinuation {
+                    policy_id: vibex_core::BOT_FIRST_LOOK_GREETING_POLICY_ID.to_string(),
+                    trigger_event_id: "evt-1".to_string(),
+                },
+            ),
+            make_agent(2, 2000, "你好！[[NEXT]]很高兴认识你", true),
+            make_user(
+                3,
+                3000,
+                "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\n[Repo Steward Event]",
+                vibex_core::MessageProvenance::SystemContinuation {
+                    policy_id: "bot:github_steward_event".to_string(),
+                    trigger_event_id: "evt-2".to_string(),
+                },
+            ),
+            make_agent(4, 4000, "[[QUIET]]", true),
+            make_user(
+                5,
+                5000,
+                "[From Routine: Morning Digest · routine · authority=owner_routine]\nRun check",
+                vibex_core::MessageProvenance::LegacyUnknown,
+            ),
+            make_agent(6, 6000, "Partial streaming draft", false),
+        ];
+
+        assert_eq!(
+            latest_visible_bot_timeline_preview(&items),
+            Some(("你好！ 很高兴认识你".to_string(), 2000))
+        );
+
+        let only_system = vec![items[2].clone(), items[3].clone()];
+        assert_eq!(latest_visible_bot_timeline_preview(&only_system), None);
+    }
+
+    #[test]
+    fn resolve_bot_left_sidebar_visible_requires_docked_and_visible() {
+        assert!(resolve_bot_left_sidebar_visible(true, true));
+        assert!(!resolve_bot_left_sidebar_visible(true, false));
+        assert!(!resolve_bot_left_sidebar_visible(false, true));
+        assert!(!resolve_bot_left_sidebar_visible(false, false));
+
+        let expanded = BotSpaceSnapshot {
+            left_sidebar_visible: true,
+            ..Default::default()
+        };
+        let collapsed = BotSpaceSnapshot {
+            left_sidebar_visible: false,
+            ..Default::default()
+        };
+        assert_ne!(
+            expanded, collapsed,
+            "toggling left_sidebar_visible must invalidate last_snapshot comparison"
+        );
     }
 }

@@ -588,8 +588,8 @@ pub fn render_header_popover_overlay(
         HeaderPopover::Create => {
             let b_pr = bridge.clone();
             let b_issue = bridge.clone();
-            let menu = view()
-                .w(px(212.0))
+            let mut menu = view()
+                .w(px(224.0))
                 .p(px(6.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_elevated)
@@ -625,6 +625,45 @@ pub fn render_header_popover_overlay(
                         ));
                     },
                 ));
+
+            let has_single_repo = !snap.all_projects_scope && snap.repo.is_some();
+            if has_single_repo && (snap.capabilities.ci_runs || snap.capabilities.releases) {
+                menu = menu.child(
+                    view()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(4.0))
+                        .bg(theme.border_subtle),
+                );
+            }
+            if has_single_repo && snap.capabilities.ci_runs {
+                let b_wf = bridge.clone();
+                menu = menu.child(menu_row(
+                    locale.tr("Run Workflow", "手动触发工作流", "手動觸發工作流"),
+                    icons::play_circle(),
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        header_popover.set(HeaderPopover::None);
+                        b_wf.send(ForgeHubCommand::OpenDispatchWorkflowModal);
+                    },
+                ));
+            }
+            if has_single_repo && snap.capabilities.releases {
+                let b_rel = bridge.clone();
+                menu = menu.child(menu_row(
+                    locale.tr("New Release Draft", "新建发布草稿", "新建發佈草稿"),
+                    icons::tag(),
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || {
+                        header_popover.set(HeaderPopover::None);
+                        b_rel.send(ForgeHubCommand::OpenCreateReleaseDraftModal);
+                    },
+                ));
+            }
 
             view()
                 .absolute()

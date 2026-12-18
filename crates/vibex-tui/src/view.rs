@@ -237,6 +237,9 @@ pub const PALETTE: &[PaletteEntry] = &[
         intent: Intent::ToggleHelp,
     },
     PaletteEntry {
+        intent: Intent::OpenBotNeedsYou,
+    },
+    PaletteEntry {
         intent: Intent::NewSession,
     },
     PaletteEntry {
@@ -314,6 +317,7 @@ pub const fn palette_group(intent: Intent) -> PaletteGroup {
         Intent::GotoSessions
         | Intent::GotoManagement
         | Intent::OpenSettings
+        | Intent::OpenBotNeedsYou
         | Intent::ToggleHelp
         | Intent::ToggleSidebar
         | Intent::FocusNext
@@ -3971,6 +3975,20 @@ fn render_status_band(
                 ),
                 Style::default()
                     .fg(theme.roles.accent_attention)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
+    }
+
+    if let Some(badge) =
+        crate::bot::format_tui_needs_you_badge_for_locale(app.bot_needs_you_count(), strings.locale)
+    {
+        push_segment(
+            &mut right,
+            Span::styled(
+                format!("{badge} (Alt+N)"),
+                Style::default()
+                    .fg(theme.roles.warning)
                     .add_modifier(Modifier::BOLD),
             ),
         );
@@ -10396,6 +10414,9 @@ fn render_overlay(
         Overlay::SkillPreview { view } => render_skill_preview(frame, area, app, view, theme),
         Overlay::AgentAuth { view } => render_agent_auth(frame, area, app, view, theme),
         Overlay::Approval { selected } => render_approval(frame, area, app, *selected, theme),
+        Overlay::BotNeedsYou(state) => {
+            crate::bot::render_tui_needs_you_overlay_for_locale(frame, area, state, strings.locale);
+        }
         // The question card is not a box over the page: it is drawn in the
         // composer's band, which the frame paints before it gets here.
         Overlay::Elicitation { .. } => {}
@@ -13589,5 +13610,66 @@ mod tests {
         let legacy = GlyphTier::Legacy;
         let (title, _) = branch_lead(&[false], one, legacy);
         assert_eq!(title, "  ` ", "{title:?}");
+    }
+
+    #[test]
+    fn bot_needs_you_badge_and_overlay_render_cleanly() {
+        let mut app = App::new(
+            vibex_backend::DisconnectedBackend::facade(),
+            crate::app::AppOptions::default(),
+        );
+        app.resize(120, 32);
+        app.bot_needs_you = vec![vibex_core::BotNeedsYouEntry {
+            id: "offer:forge-ci-1".to_string(),
+            bot_id: vibex_core::BotId::new(),
+            bot_name: "Steward".to_string(),
+            item_id: None,
+            item_number: None,
+            session_id: vibex_core::VibexSessionId::new(),
+            worker_session_id: None,
+            title: "Cancel stuck CI run #99".to_string(),
+            detail: "[Cancel CI Run] Running for 110m".to_string(),
+            approval_request_id: None,
+            unread: true,
+            created_at_ms: 100,
+        }];
+
+        let backend = ratatui::backend::TestBackend::new(120, 32);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("status band draws");
+        let render_screen = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|row| {
+                    (0..buf.area.width)
+                        .map(|col| {
+                            buf.cell((col, row))
+                                .map(|cell| cell.symbol().to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let base_screen = render_screen(&terminal);
+        assert!(
+            base_screen.contains("Needs you: 1") && base_screen.contains("Alt+N"),
+            "status band should display Bot Needs you badge with Alt+N hint:\n{base_screen}"
+        );
+
+        let _ = app.perform(Intent::OpenBotNeedsYou);
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("overlay draws");
+        let overlay_screen = render_screen(&terminal);
+        assert!(
+            overlay_screen.contains("Needs you (1)")
+                && overlay_screen.contains("[Steward] Cancel stuck CI run #99")
+                && overlay_screen.contains("a approve"),
+            "overlay should display pending Bot entry and key hints:\n{overlay_screen}"
+        );
     }
 }

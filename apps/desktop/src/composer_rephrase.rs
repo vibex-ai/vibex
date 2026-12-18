@@ -291,6 +291,19 @@ fn rephrase_helper_model_label(state: &HelperAiUiState) -> Option<String> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        HelperAiSource::AgentAccount => state
+            .agent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                state
+                    .agent_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+            })
+            .map(str::to_string),
     }
 }
 

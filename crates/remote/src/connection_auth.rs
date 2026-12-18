@@ -348,6 +348,12 @@ impl ConnectionAuth {
         }
         let rejection = state.rejection.unwrap_or(Rejection::GrantChanged);
         drop(state);
+        // The failure is written before watchers are told: a socket closes as
+        // soon as it sees the rejection, and its close frame must not reach
+        // the client before the audit row that explains it is committed. The
+        // watchers are told even if the write fails, so the connection still
+        // closes.
+        let audited = audit_rejection(conn, &self.inner.device_id, rejection);
         self.inner.rejected.send_if_modified(|reason| match reason {
             Some(_) => false,
             None => {
@@ -355,7 +361,7 @@ impl ConnectionAuth {
                 true
             }
         });
-        audit_rejection(conn, &self.inner.device_id, rejection)?;
+        audited?;
         Err(rejection.error())
     }
 

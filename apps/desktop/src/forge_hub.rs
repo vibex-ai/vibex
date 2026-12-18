@@ -27,17 +27,18 @@ use vibex_core::{
     BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
     ChangeRequestListQuery, ChangeRequestState, ChangeRequestSummary, CheckRollupState,
     CiRunListQuery, CiTriageOutcome, CloseChangeRequestInput, CreateBotRequest,
-    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchWorkflowInput,
-    DraftChangeRequestInput, ForgeAutomationRun, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
-    ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness,
-    ForgeReleaseDetail, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
-    ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkflowRun, IssueListQuery,
-    MergeChangeRequestInput, MergeCleanupStatus, MergeMethod, PostCommentInput, PreviewPrInput,
-    PreviewPrOutcome, RedactedLogTail, ReplyReviewThreadInput, RepoAutomationPolicy,
-    RepoStewardBinding, RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput,
-    SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
-    TriageCiRunInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexSessionId,
-    WorkspaceId, unix_timestamp_ms,
+    CreateChangeRequestInput, CreateIssueInput, CreateReleaseDraftInput, DispatchIssueToBotInput,
+    DispatchWorkflowInput, DraftChangeRequestInput, ForgeAutomationRun, ForgeCapabilities,
+    ForgeCiJob, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
+    ForgeWorkflowDefinition, ForgeWorkflowRun, IssueListQuery, MergeChangeRequestInput,
+    MergeCleanupStatus, MergeMethod, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
+    RedactedLogTail, ReplyReviewThreadInput, RepoAutomationPolicy, RepoStewardBinding,
+    RerunCiInput, ReviewEvent, ReviewStrictness, RunAiPrReviewInput, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexSessionId, WorkspaceId,
+    unix_timestamp_ms,
 };
 use vibex_forge_ui::{
     CreateComposerMode, ForgeHubAppearance, ForgeHubBridge, ForgeHubCommand, ForgeHubLocale,
@@ -222,6 +223,7 @@ pub(crate) struct ForgeHubView {
     releases: Vec<ForgeReleaseSummary>,
     selected_release_tag: Option<String>,
     selected_release_detail: Option<ForgeReleaseDetail>,
+    create_release_draft_open: bool,
 
     project_boards: Vec<ForgeProjectBoard>,
     selected_board_id: Option<String>,
@@ -335,6 +337,7 @@ impl ForgeHubView {
             releases: Vec::new(),
             selected_release_tag: None,
             selected_release_detail: None,
+            create_release_draft_open: false,
             project_boards: Vec::new(),
             selected_board_id: None,
             steward_binding: None,
@@ -402,6 +405,7 @@ impl ForgeHubView {
         self.pending_merge = None;
         self.pending_fork_preview = None;
         self.dispatch_workflow_open = false;
+        self.create_release_draft_open = false;
         self.active_preview = None;
         self.loading = false;
         self.refreshing = false;
@@ -476,6 +480,7 @@ impl ForgeHubView {
         self.releases.clear();
         self.selected_release_tag = None;
         self.selected_release_detail = None;
+        self.create_release_draft_open = false;
         self.project_boards.clear();
         self.selected_board_id = None;
         self.steward_binding = None;
@@ -1597,6 +1602,7 @@ impl ForgeHubView {
             releases: self.releases.clone(),
             selected_release_tag: self.selected_release_tag.clone(),
             selected_release_detail: self.selected_release_detail.clone(),
+            create_release_draft_open: self.create_release_draft_open,
             project_boards: self.project_boards.clone(),
             selected_board_id: self.selected_board_id.clone(),
             steward_binding: self.steward_binding.clone(),
@@ -1803,10 +1809,28 @@ impl ForgeHubView {
             ForgeHubCommand::DispatchWorkflow {
                 workflow_id,
                 git_ref,
-            } => self.dispatch_workflow(workflow_id, git_ref, cx),
+                inputs,
+            } => self.dispatch_workflow(workflow_id, git_ref, inputs, cx),
 
             ForgeHubCommand::SelectRelease(tag) => {
                 self.select_release_inner(tag, false, cx);
+            }
+            ForgeHubCommand::OpenCreateReleaseDraftModal => {
+                self.create_release_draft_open = true;
+                cx.notify();
+            }
+            ForgeHubCommand::CloseCreateReleaseDraftModal => {
+                self.create_release_draft_open = false;
+                cx.notify();
+            }
+            ForgeHubCommand::CreateReleaseDraft {
+                tag_name,
+                target_commitish,
+                title,
+                notes,
+                prerelease,
+            } => {
+                self.create_release_draft(tag_name, target_commitish, title, notes, prerelease, cx)
             }
             ForgeHubCommand::SelectProjectBoard(board_id) => {
                 self.selected_board_id = Some(board_id);
@@ -4833,7 +4857,13 @@ impl ForgeHubView {
         }));
     }
 
-    fn dispatch_workflow(&mut self, workflow_id: String, git_ref: String, cx: &mut Context<Self>) {
+    fn dispatch_workflow(
+        &mut self,
+        workflow_id: String,
+        git_ref: String,
+        inputs: std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo) = self.repo.clone() else {
             return;
         };
@@ -4846,7 +4876,7 @@ impl ForgeHubView {
             repo,
             workflow_id: workflow_id.clone(),
             git_ref: git_ref.clone(),
-            inputs: std::collections::BTreeMap::new(),
+            inputs,
             human_confirmed: true,
         };
         let key = format!(
@@ -4876,6 +4906,82 @@ impl ForgeHubView {
                             .to_string(),
                         );
                         if view.active_tab == RepoHubTab::CiRuns {
+                            view.load_active_tab(None, true, cx);
+                        }
+                    }
+                    Ok(Err(err)) => view.error_message = Some(err.message),
+                    Err(err) => view.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_release_draft(
+        &mut self,
+        tag_name: String,
+        target_commitish: Option<String>,
+        title: String,
+        notes: String,
+        prerelease: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let tag_name = tag_name.trim().to_string();
+        if tag_name.is_empty() {
+            self.error_message = Some(
+                locale::text("Tag name is required", "请输入版本标签", "請輸入版本標籤")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let target_commitish = target_commitish
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let title_trimmed = title.trim();
+        let resolved_title = if title_trimmed.is_empty() {
+            tag_name.clone()
+        } else {
+            title_trimmed.to_string()
+        };
+        let input = CreateReleaseDraftInput {
+            repo,
+            tag_name: tag_name.clone(),
+            target_commitish,
+            title: resolved_title,
+            notes: notes.trim().to_string(),
+            prerelease,
+            draft: true,
+        };
+        let key = format!("create_release_draft:{tag_name}:{}", unix_timestamp_ms());
+        self.busy_action = true;
+        self.create_release_draft_open = false;
+        cx.notify();
+        let backend = self.backend.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.forge().create_release_draft(key, input).await
+        });
+        self._action_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy_action = false;
+                match outcome {
+                    Ok(Ok(_)) => {
+                        view.invalidate_list_cache_for_tab(RepoHubTab::Releases);
+                        view.release_detail_cache.clear();
+                        view.selected_release_tag = Some(tag_name.clone());
+                        view.notice_message = Some(
+                            locale::text(
+                                "Release draft created",
+                                "已创建发布草稿",
+                                "已建立發佈草稿",
+                            )
+                            .to_string(),
+                        );
+                        if view.active_tab == RepoHubTab::Releases {
                             view.load_active_tab(None, true, cx);
                         }
                     }
@@ -5016,6 +5122,35 @@ impl Render for ForgeHubView {
         div()
             .id("forge-hub-view")
             .track_focus(&self.focus_handle)
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key != "escape" {
+                        return;
+                    }
+                    let dismissed = if this.create_release_draft_open {
+                        this.create_release_draft_open = false;
+                        true
+                    } else if this.dispatch_workflow_open {
+                        this.dispatch_workflow_open = false;
+                        true
+                    } else if this.pending_fork_preview.is_some() {
+                        this.pending_fork_preview = None;
+                        true
+                    } else if this.pending_merge.is_some() {
+                        this.pending_merge = None;
+                        true
+                    } else if this.create_mode != CreateComposerMode::None {
+                        this.create_mode = CreateComposerMode::None;
+                        true
+                    } else {
+                        false
+                    };
+                    if dismissed {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .size_full()
             .min_w_0()
             .min_h_0()

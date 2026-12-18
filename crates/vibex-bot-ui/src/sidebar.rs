@@ -882,8 +882,7 @@ fn render_bot_row(
         let txt = snap
             .bot_previews
             .get(&s.bot.id)
-            .cloned()
-            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
             .or_else(|| {
                 if s.bot.description.trim().is_empty() {
                     None
@@ -1949,8 +1948,7 @@ fn render_room_row(
     let preview_text = snap
         .room_previews
         .get(&r.id)
-        .cloned()
-        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
         .unwrap_or_else(|| {
             locale.tr_fmt(
                 "{count} bots in group",

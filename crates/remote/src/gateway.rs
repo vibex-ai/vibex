@@ -14181,7 +14181,9 @@ mod tests {
                     && row.device_id.as_ref() == Some(&auth.device_id)
             })
             .count();
-        assert!(failures >= 1);
+        // Read as soon as the close arrived: the failure is written before the
+        // socket is told to close, so it is already there.
+        assert!(failures >= 1, "the close overtook its auth-failure audit");
         gateway.stop().await.unwrap();
     }
 

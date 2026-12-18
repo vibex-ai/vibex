@@ -420,7 +420,9 @@ pub fn direct_topic_display_title(
     locale: BotSpaceLocale,
 ) -> String {
     let trimmed_title = summary.title.trim();
-    if !is_default_bot_home_title(trimmed_title, bot_name) {
+    if !is_default_bot_home_title(trimmed_title, bot_name)
+        && !vibex_core::is_internal_provenance_envelope_text(trimmed_title)
+    {
         return trimmed_title.to_string();
     }
     if summary.is_home {
@@ -429,10 +431,9 @@ pub fn direct_topic_display_title(
     if let Some(preview) = summary
         .preview
         .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
+        .and_then(vibex_core::sanitize_bot_preview_text)
     {
-        return preview.to_string();
+        return preview;
     }
     locale.tr("New topic", "新话题", "新話題").to_string()
 }
@@ -444,18 +445,18 @@ pub fn home_session_display_label(
     locale: BotSpaceLocale,
 ) -> (String, Option<String>) {
     let trimmed_title = summary.title.trim();
-    let custom_title =
-        (!is_default_bot_home_title(trimmed_title, bot_name)).then_some(trimmed_title);
+    let custom_title = (!is_default_bot_home_title(trimmed_title, bot_name)
+        && !vibex_core::is_internal_provenance_envelope_text(trimmed_title))
+    .then_some(trimmed_title);
     let preview = summary
         .preview
         .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
+        .and_then(vibex_core::sanitize_bot_preview_text);
 
     match (custom_title, preview) {
-        (Some(title), Some(prev)) if title != prev => (title.to_string(), Some(prev.to_string())),
+        (Some(title), Some(prev)) if title != prev => (title.to_string(), Some(prev)),
         (Some(title), _) => (title.to_string(), None),
-        (None, Some(prev)) => (prev.to_string(), None),
+        (None, Some(prev)) => (prev, None),
         (None, None) => {
             let fallback = if summary.message_count == 0 {
                 locale.tr("Empty chat", "空白会话", "空白會話")
@@ -569,6 +570,22 @@ mod tests {
         assert_eq!(
             direct_topic_display_title(&summary, "Nova", BotSpaceLocale::En),
             "New topic"
+        );
+
+        // Internal system provenance envelopes and [[QUIET]] must never leak
+        // as topic titles or secondary previews.
+        summary.title =
+            "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]"
+                .to_string();
+        summary.preview = Some("[[QUIET]]".to_string());
+        summary.message_count = 0;
+        assert_eq!(
+            direct_topic_display_title(&summary, "Nova", BotSpaceLocale::En),
+            "New topic"
+        );
+        assert_eq!(
+            home_session_display_label(&summary, "Nova", BotSpaceLocale::En),
+            ("Empty chat".to_string(), None)
         );
     }
 }

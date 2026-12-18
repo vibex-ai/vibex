@@ -490,7 +490,81 @@ pub fn render_master_list(
             ci_header = ci_header.child(wf_row);
         }
 
+        if snap.capabilities.ci_runs && !snap.all_projects_scope && snap.repo.is_some() {
+            let b_dispatch = bridge.clone();
+            let wf_summary = if snap.ci_workflows.is_empty() {
+                locale.tr("Actions", "工作流", "工作流").to_string()
+            } else {
+                locale.tr_fmt(
+                    "{count} workflows",
+                    "{count} 个工作流",
+                    "{count} 個工作流",
+                    &[("count", snap.ci_workflows.len().to_string())],
+                )
+            };
+            ci_header = ci_header.child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(wf_summary)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    )
+                    .child(ghost_btn(
+                        locale.tr("Run Workflow", "手动触发", "手動觸發"),
+                        Some(icons::play_circle()),
+                        false,
+                        snap.busy_action,
+                        theme,
+                        move || b_dispatch.send(ForgeHubCommand::OpenDispatchWorkflowModal),
+                    )),
+            );
+        }
+
         container = container.child(ci_header);
+    } else if snap.active_tab == RepoHubTab::Releases
+        && snap.capabilities.releases
+        && !snap.all_projects_scope
+        && snap.repo.is_some()
+    {
+        let b_draft = bridge.clone();
+        let rel_count = locale.tr_fmt(
+            "{count} releases",
+            "{count} 个版本",
+            "{count} 個版本",
+            &[("count", snap.releases.len().to_string())],
+        );
+        container = container.child(
+            view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(rel_count)
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                )
+                .child(ghost_btn(
+                    locale.tr("New Draft", "新建草稿", "新建草稿"),
+                    Some(icons::plus()),
+                    false,
+                    snap.busy_action,
+                    theme,
+                    move || b_draft.send(ForgeHubCommand::OpenCreateReleaseDraftModal),
+                )),
+        );
     }
 
     let mut list_col = view().w_full().flex_col().p(px(8.0)).gap(px(2.0));
@@ -1103,12 +1177,30 @@ pub fn render_master_list(
                                             .text_color(theme.fg_muted)
                                             .truncate(),
                                         )
-                                        .child(
-                                            text(right_time)
+                                        .child({
+                                            if let Some(mins) =
+                                                crate::ci_release::stuck_ci_elapsed_minutes(
+                                                    run,
+                                                    snap.now_ms,
+                                                )
+                                            {
+                                                text(locale.tr_fmt(
+                                                    "Stuck {mins}m",
+                                                    "卡死 {mins}m",
+                                                    "卡死 {mins}m",
+                                                    &[("mins", mins.to_string())],
+                                                ))
                                                 .flex_shrink_0()
                                                 .text_size(px(11.0))
-                                                .text_color(theme.fg_muted),
-                                        ),
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.warning)
+                                            } else {
+                                                text(right_time)
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.fg_muted)
+                                            }
+                                        }),
                                 ),
                         );
                     }
