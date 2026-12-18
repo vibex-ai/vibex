@@ -49708,6 +49708,7 @@
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:mdns-sd@0.21.0:c19b7c6f923b580a",
+        "cargo:notify@9.0.0:c19b7c6f923b580a",
         "cargo:reqwest@0.13.4:c19b7c6f923b580a",
         "cargo:rusqlite@0.37.0:c19b7c6f923b580a",
         "cargo:rustls@0.23.46:c19b7c6f923b580a",
