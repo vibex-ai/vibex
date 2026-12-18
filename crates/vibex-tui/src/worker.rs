@@ -83,6 +83,8 @@ pub enum AppMessage {
     },
     Sessions(BackendResult<Vec<AgentSession>>),
     Bots(BackendResult<Vec<vibex_core::BotRecord>>),
+    BotStatuses(BackendResult<Vec<vibex_core::BotStatusSnapshot>>),
+    BotEvent(vibex_core::BotEvent),
     /// One page of the session ownership tree: the children of one session, or
     /// the ownership roots themselves.
     ///
@@ -321,6 +323,18 @@ impl Worker {
                     danger: true,
                 });
             }
+        }
+        // Subscribe to live Bot events (offers, items, expression changes) so
+        // the `Needs you` badge and overlay stay current without polling.
+        if let Ok(mut bot_subscription) = facade.bot().subscribe_bot_events() {
+            let bot_events = sender.clone();
+            worker.runtime.handle().spawn(async move {
+                while let Ok(Some(event)) = bot_subscription.next().await {
+                    if bot_events.send(AppMessage::BotEvent(event)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
         Ok((worker, receiver))
     }
@@ -1291,6 +1305,118 @@ impl Dispatch {
             Effect::ListBots => {
                 let result = self.facade.bot().list_bots(false).await;
                 self.send(AppMessage::Bots(result));
+                let statuses = self.facade.bot().list_bot_statuses().await;
+                self.send(AppMessage::BotStatuses(statuses));
+            }
+            Effect::RefreshBotNeedsYou => {
+                let statuses = self.facade.bot().list_bot_statuses().await;
+                self.send(AppMessage::BotStatuses(statuses));
+            }
+            Effect::ApproveBotNeedsYou {
+                bot_id,
+                entry_id,
+                item_id: _,
+                approval_request_id,
+                session_id,
+            } => {
+                let outcome: BackendResult<()> = if let Some(offer_id) =
+                    entry_id.strip_prefix("offer:")
+                {
+                    self.facade
+                        .bot()
+                        .accept_offer(bot_id, offer_id.to_string(), None)
+                        .await
+                        .map(|_| ())
+                } else if let Some(raw_request_id) = approval_request_id {
+                    match vibex_core::RequestId::parse(raw_request_id) {
+                        Ok(request_id) => {
+                            let resolution = vibex_core::PermissionResolution {
+                                request_id: request_id.clone(),
+                                session_id: session_id.clone(),
+                                response: vibex_core::PermissionResponseKind::Approve,
+                                responder_device_id: None,
+                                provider_resolution_id: None,
+                                note: None,
+                                resolved_at_ms: vibex_core::unix_timestamp_ms(),
+                                responder: Some(vibex_core::ApprovalResponder::Human),
+                            };
+                            let req =
+                                payloads::resolve_permission(session_id, request_id, resolution);
+                            self.facade
+                                .agent()
+                                .resolve_permission(req)
+                                .await
+                                .map(|_| ())
+                        }
+                        Err(err) => Err(BackendError::new(
+                            vibex_backend::BackendErrorKind::Failed,
+                            "invalid_request_id",
+                            err.to_string(),
+                        )),
+                    }
+                } else {
+                    self.facade
+                        .bot()
+                        .mark_inbox_state(bot_id, entry_id, vibex_core::BotInboxMarkState::Cleared)
+                        .await
+                        .map(|_| ())
+                };
+                match outcome {
+                    Ok(()) => self.ok("bot_needs_you_approve"),
+                    Err(error) => self.failure("bot_needs_you_approve", error),
+                }
+                let statuses = self.facade.bot().list_bot_statuses().await;
+                self.send(AppMessage::BotStatuses(statuses));
+            }
+            Effect::DismissBotNeedsYou {
+                bot_id,
+                entry_id,
+                item_id,
+                approval_request_id,
+                session_id,
+            } => {
+                let outcome: BackendResult<()> = if let Some(raw_request_id) = approval_request_id {
+                    match vibex_core::RequestId::parse(raw_request_id) {
+                        Ok(request_id) => {
+                            let resolution = vibex_core::PermissionResolution {
+                                request_id: request_id.clone(),
+                                session_id: session_id.clone(),
+                                response: vibex_core::PermissionResponseKind::Deny,
+                                responder_device_id: None,
+                                provider_resolution_id: None,
+                                note: None,
+                                resolved_at_ms: vibex_core::unix_timestamp_ms(),
+                                responder: Some(vibex_core::ApprovalResponder::Human),
+                            };
+                            let req =
+                                payloads::resolve_permission(session_id, request_id, resolution);
+                            self.facade
+                                .agent()
+                                .resolve_permission(req)
+                                .await
+                                .map(|_| ())
+                        }
+                        Err(err) => Err(BackendError::new(
+                            vibex_backend::BackendErrorKind::Failed,
+                            "invalid_request_id",
+                            err.to_string(),
+                        )),
+                    }
+                } else if let Some(item_id) = item_id {
+                    self.facade.bot().dismiss_item(item_id).await.map(|_| ())
+                } else {
+                    self.facade
+                        .bot()
+                        .mark_inbox_state(bot_id, entry_id, vibex_core::BotInboxMarkState::Cleared)
+                        .await
+                        .map(|_| ())
+                };
+                match outcome {
+                    Ok(()) => self.ok("bot_needs_you_dismiss"),
+                    Err(error) => self.failure("bot_needs_you_dismiss", error),
+                }
+                let statuses = self.facade.bot().list_bot_statuses().await;
+                self.send(AppMessage::BotStatuses(statuses));
             }
             Effect::LoadSessionTree {
                 parent_session_id,

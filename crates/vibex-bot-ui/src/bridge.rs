@@ -515,6 +515,11 @@ pub struct BotSpaceSnapshot {
     pub dark_mode: bool,
     pub theme_palette: Option<BotSpaceThemePalette>,
     pub appearance: BotSpaceAppearance,
+    /// Whether the desktop left sidebar is currently visible and docked inline
+    /// beside the Bot center stage. When `false` (manually collapsed or
+    /// auto-collapsed in a narrow viewport), direct chat shows the top-right
+    /// Topics dropdown switcher.
+    pub left_sidebar_visible: bool,
     pub inspector_width: Option<f32>,
     pub host_label: String,
     pub host_offline: bool,

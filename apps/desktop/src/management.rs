@@ -1389,7 +1389,7 @@ enum AgentAuthTerminalCompletion {
         catalog: Option<AgentAuthCatalog>,
         refresh_error: Option<VibexError>,
     },
-    AgentAccount(AgentAuthContextMutationResult),
+    AgentAccount(Box<AgentAuthContextMutationResult>),
     AuthenticationRequired(VibexError),
 }
 
@@ -5660,7 +5660,7 @@ impl ManagementCenter {
                 await_agent_auth_terminal_exit(&transport, &terminal_id_for_runner).await;
             let completion = wait_for_agent_auth_completion(&backend, &operation_id_for_runner)
                 .await
-                .map(AgentAuthTerminalCompletion::AgentAccount);
+                .map(|result| AgentAuthTerminalCompletion::AgentAccount(Box::new(result)));
             match terminal_error {
                 Some(error) => {
                     Ok::<_, VibexError>(AgentAuthTerminalCompletion::AuthenticationRequired(error))
@@ -28450,6 +28450,74 @@ impl ManagementCenter {
         )
     }
 
+    fn render_user_cli_upgrade_command_row(
+        &self,
+        agent_id: &str,
+        command: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let copy_cmd = command.clone();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(management_locale_text(
+                        "Upgrade command (run in terminal)",
+                        "升级命令（在终端中运行）",
+                        "升級指令（在終端中執行）",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(cx.theme().muted.opacity(0.6))
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().foreground)
+                            .truncate()
+                            .child(command),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "management-agent-copy-upgrade-{agent_id}"
+                        )))
+                        .xsmall()
+                        .secondary()
+                        .icon(IconName::Copy)
+                        .label(management_locale_text("Copy", "复制", "複製"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_cmd.clone(),
+                            ));
+                            this.notice = Some(
+                                management_locale_text(
+                                    "Upgrade command copied to clipboard",
+                                    "升级命令已复制到剪贴板",
+                                    "升級指令已複製到剪貼簿",
+                                )
+                                .to_string(),
+                            );
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_agent_installation_card(
         &mut self,
         agent: &AgentSnapshotEntry,
@@ -28461,6 +28529,7 @@ impl ManagementCenter {
             .resolved_origin
             .as_ref()
             .map(management_resolved_origin_summary);
+        let upgrade_command = management_user_cli_upgrade_command(agent);
         if !state.managed {
             let mut content = v_flex()
                 .w_full()
@@ -28513,6 +28582,13 @@ impl ManagementCenter {
                                 )
                             }),
                     );
+            }
+            if let Some(command) = upgrade_command {
+                content = content.child(self.render_user_cli_upgrade_command_row(
+                    agent.id.as_str(),
+                    command,
+                    cx,
+                ));
             }
             return management_card_with_icon(
                 management_locale_text("Agent installation", "Agent 安装", "Agent 安裝"),
@@ -28631,6 +28707,9 @@ impl ManagementCenter {
                         )
                     }),
             );
+        }
+        if let Some(command) = upgrade_command {
+            content = content.child(self.render_user_cli_upgrade_command_row(&id, command, cx));
         }
         let pending = mutation.is_some();
         if agent.source_kind == vibex_core::AgentSourceKind::Builtin {
@@ -44310,6 +44389,19 @@ fn management_resolved_origin_summary(
     }
 }
 
+fn management_user_cli_upgrade_command(agent: &AgentSnapshotEntry) -> Option<String> {
+    match agent.resolved_origin.as_ref()? {
+        vibex_core::ResolvedAgentProgramOrigin::UserCli { install_method, .. } => {
+            install_method.upgrade_command(agent.id.as_str())
+        }
+        vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_install_method,
+            ..
+        } => cli_install_method.upgrade_command(agent.id.as_str()),
+        _ => None,
+    }
+}
+
 fn management_add_label() -> &'static str {
     management_locale_text("Add", "添加", "新增")
 }
@@ -56588,5 +56680,36 @@ mod auto_include_tests {
                 "the gateway settings surface must keep {marker}"
             );
         }
+    }
+
+    #[test]
+    fn user_cli_upgrade_command_resolves_only_for_user_managed_origins() {
+        let mut entry = vibex_core::AgentSnapshotEntry::from_definition(
+            &vibex_core::builtin_agent_definitions()
+                .into_iter()
+                .find(|d| d.id.as_str() == "claude")
+                .expect("claude builtin"),
+            None,
+            None,
+        );
+        entry.resolved_origin = Some(
+            vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                cli_path: "/opt/homebrew/bin/claude".to_string(),
+                cli_version: Some("2.1.0".to_string()),
+                cli_install_method: vibex_core::CliInstallMethod::Homebrew,
+                adapter_path: "/vibex/claude-agent-acp".to_string(),
+                adapter_version: Some("0.1.0".to_string()),
+            },
+        );
+        assert_eq!(
+            management_user_cli_upgrade_command(&entry).as_deref(),
+            Some("brew upgrade claude-code")
+        );
+
+        entry.resolved_origin = Some(vibex_core::ResolvedAgentProgramOrigin::ManagedCopy {
+            binary_path: "/vibex/managed/claude".to_string(),
+            version: Some("2.1.0".to_string()),
+        });
+        assert_eq!(management_user_cli_upgrade_command(&entry), None);
     }
 }

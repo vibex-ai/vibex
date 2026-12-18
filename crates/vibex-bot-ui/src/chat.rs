@@ -2891,6 +2891,7 @@ struct DirectHeaderMemo {
     active_topic_raw_title: String,
     active_topic_is_home: bool,
     active_topic_is_archived: bool,
+    left_sidebar_visible: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -3057,6 +3058,14 @@ pub fn render_direct_chat_stage(
             }
         });
     }
+
+    // Auto-close the top-right Topics dropdown whenever the desktop left
+    // sidebar becomes docked and visible so no dangling popover stays open.
+    effect(move || {
+        if snapshot.with(|snap| snap.left_sidebar_visible) && history_menu_open.get_untracked() {
+            history_menu_open.set(false);
+        }
+    });
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
     // newly completed assistant replies with a brief joyful avatar hop.
@@ -3403,6 +3412,7 @@ pub fn render_direct_chat_stage(
                     active_topic_raw_title,
                     active_topic_is_home,
                     active_topic_is_archived,
+                    left_sidebar_visible: snap.left_sidebar_visible,
                     locale: snap.locale,
                     theme,
                 })
@@ -3871,81 +3881,87 @@ pub fn render_direct_chat_stage(
                         ),
                 );
 
-                let is_history_open = history_menu_open.get();
-                let history_bg = if is_history_open {
-                    pal.soft_tint
-                } else {
-                    with_alpha(theme.surface_elevated, 0.94)
-                };
-                let history_border = if is_history_open {
-                    with_alpha(pal.accent, 0.34)
-                } else {
-                    theme.border_subtle
-                };
-                let history_fg = if is_history_open {
-                    pal.accent
-                } else {
-                    theme.fg_secondary
-                };
-                let bridge_hist = bridge_top_right.clone();
-                let bid_hist = bid_top_right.clone();
-                let mut history_btn = button()
-                    .pointer_events(PointerEvents::Auto)
-                    .on_press(move || {
-                        let next = !history_menu_open.get();
-                        if next {
-                            quick_menu_open.set(false);
-                            runtime_menu_open.set(false);
-                            bridge_hist
-                                .send(BotSpaceCommand::RefreshHomeSessions(bid_hist.clone()));
-                        }
-                        history_menu_open.set(next);
-                    })
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .bg(history_bg)
-                    .border_1()
-                    .border_color(history_border)
-                    .shadow_sm()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .transition_all()
-                    .duration(130.0)
-                    .hover(move |s| {
-                        s.bg(if is_history_open {
-                            pal.soft_tint
-                        } else {
-                            theme.surface_hover
+                if !hdr.left_sidebar_visible {
+                    let is_history_open = history_menu_open.get();
+                    let history_bg = if is_history_open {
+                        pal.soft_tint
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let history_border = if is_history_open {
+                        with_alpha(pal.accent, 0.34)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let history_fg = if is_history_open {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let bridge_hist = bridge_top_right.clone();
+                    let bid_hist = bid_top_right.clone();
+                    let mut history_btn = button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            let next = !history_menu_open.get();
+                            if next {
+                                quick_menu_open.set(false);
+                                runtime_menu_open.set(false);
+                                bridge_hist
+                                    .send(BotSpaceCommand::RefreshHomeSessions(bid_hist.clone()));
+                            }
+                            history_menu_open.set(next);
                         })
-                    })
-                    .active(|s| s.scale(0.97))
-                    .child(svg(icons::clock()).size(px(12.5)).text_color(history_fg))
-                    .child(
-                        text(hdr.locale.tr("Topics", "话题", "話題"))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(history_bg)
+                        .border_1()
+                        .border_color(history_border)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| {
+                            s.bg(if is_history_open {
+                                pal.soft_tint
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .active(|s| s.scale(0.97))
+                        .child(
+                            svg(icons::message_circle())
+                                .size(px(12.5))
+                                .text_color(history_fg),
+                        )
+                        .child(
+                            text(hdr.locale.tr("Topics", "话题", "話題"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(history_fg),
+                        );
+                    if hdr.home_session_count > 1 {
+                        history_btn = history_btn.child(badge_pill(
+                            hdr.home_session_count.to_string(),
+                            if is_history_open {
+                                with_alpha(pal.accent, 0.18)
+                            } else {
+                                theme.surface_subtle
+                            },
+                            history_fg,
+                        ));
+                    }
+                    history_btn = history_btn.child(
+                        svg(icons::chevron_down())
+                            .size(px(11.0))
                             .text_color(history_fg),
                     );
-                if hdr.home_session_count > 1 {
-                    history_btn = history_btn.child(badge_pill(
-                        hdr.home_session_count.to_string(),
-                        if is_history_open {
-                            with_alpha(pal.accent, 0.18)
-                        } else {
-                            theme.surface_subtle
-                        },
-                        history_fg,
-                    ));
+                    row = row.child(history_btn);
                 }
-                history_btn = history_btn.child(
-                    svg(icons::chevron_down())
-                        .size(px(11.0))
-                        .text_color(history_fg),
-                );
-                row = row.child(history_btn);
 
                 row.into_element()
             }))
@@ -3955,7 +3971,7 @@ pub fn render_direct_chat_stage(
         let bot_id = bot_id.clone();
         let bridge = bridge.clone();
         dynamic(move || {
-            if !history_menu_open.get() {
+            if !history_menu_open.get() || snapshot.with(|snap| snap.left_sidebar_visible) {
                 return view().into_element();
             }
             let snap = snapshot.get();
@@ -3987,7 +4003,11 @@ pub fn render_direct_chat_stage(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(svg(icons::clock()).size(px(13.0)).text_color(pal.accent))
+                        .child(
+                            svg(icons::message_circle())
+                                .size(px(13.0))
+                                .text_color(pal.accent),
+                        )
                         .child(
                             text(locale.tr("Topics", "话题列表", "話題列表"))
                                 .text_size(px(12.5))
@@ -4152,7 +4172,7 @@ pub fn render_direct_chat_stage(
                                     .text_color(pal.accent)
                                     .into_element()
                             } else {
-                                svg(icons::clock())
+                                svg(icons::message_circle())
                                     .size(px(12.0))
                                     .flex_shrink_0()
                                     .text_color(theme.fg_muted)
@@ -14409,5 +14429,462 @@ mod tests {
             }
         }
         assert_eq!(sent_text.as_deref(), Some(chinese_msg));
+    }
+
+    #[test]
+    fn direct_chat_topics_dropdown_tracks_left_sidebar_visibility_and_auto_closes() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, AgentSessionState, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            icons,
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        thread_local! {
+            static HISTORY_OPEN_FLAG: RefCell<Option<Arc<AtomicBool>>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn DirectTopicsStage() -> impl IntoElement {
+            let bot_id = BotId::new();
+            let main_sid = VibexSessionId::new();
+            let sub_sid = VibexSessionId::new();
+            let bot = BotRecord {
+                id: bot_id.clone(),
+                slug: "bot-topics".into(),
+                name: "TopicsBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(main_sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let topics = vec![
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: main_sid.clone(),
+                    is_home: true,
+                    title: "Main".into(),
+                    message_count: 2,
+                    preview: Some("Hello".into()),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 2_000,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+                BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: sub_sid,
+                    is_home: false,
+                    title: "Release checklist".into(),
+                    message_count: 1,
+                    preview: Some("Verify tests".into()),
+                    created_at_ms: 1_500,
+                    updated_at_ms: 2_500,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+            ];
+            let mut snap = BotSpaceSnapshot {
+                left_sidebar_visible: true,
+                direct_home_sessions: topics.clone(),
+                ..Default::default()
+            };
+            snap.bot_topics.insert(bot_id.clone(), topics);
+            snap.selected_session_by_bot
+                .insert(bot_id.clone(), main_sid);
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_timeline.push(make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "hello".into(),
+                    ..Default::default()
+                }),
+            ));
+
+            let snapshot = signal(snap.clone());
+            let history_menu_open = signal(false);
+            let open_flag = Arc::new(AtomicBool::new(false));
+            HISTORY_OPEN_FLAG.with(|cell| {
+                *cell.borrow_mut() = Some(open_flag.clone());
+            });
+            effect(move || {
+                open_flag.store(history_menu_open.get(), Ordering::SeqCst);
+            });
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.left_sidebar_visible = !s.left_sidebar_visible;
+                            });
+                        })
+                        .child(text("__toggle_sidebar__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    history_menu_open,
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[derive(Default)]
+        struct MountedTree {
+            root: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            texts: HashMap<NodeId, String>,
+            canvases: HashMap<NodeId, Arc<nsh_core::canvas::Drawing>>,
+            pressable: HashSet<NodeId>,
+        }
+
+        fn geometry_ops(drawing: &nsh_core::canvas::Drawing) -> Vec<nsh_core::canvas::CanvasOp> {
+            drawing
+                .ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        op,
+                        nsh_core::canvas::CanvasOp::Path(_)
+                            | nsh_core::canvas::CanvasOp::Fill(_, _)
+                            | nsh_core::canvas::CanvasOp::Stroke(_)
+                    )
+                })
+                .cloned()
+                .collect()
+        }
+
+        impl MountedTree {
+            fn apply(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let Some(batch) = core.commit() else {
+                        break;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Insert { parent, child, .. } => {
+                                if self.root.is_none() && !self.parents.contains_key(&parent) {
+                                    self.root = Some(parent);
+                                }
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
+                            MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.texts.remove(&id);
+                                self.canvases.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Canvas { id, drawing } => {
+                                self.canvases.insert(id, drawing);
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn is_mounted(&self, id: NodeId) -> bool {
+                let Some(root) = self.root else {
+                    return false;
+                };
+                self.is_descendant_of(id, root)
+            }
+
+            fn is_descendant_of(&self, id: NodeId, ancestor: NodeId) -> bool {
+                let mut cur = id;
+                for _ in 0..128 {
+                    if cur == ancestor {
+                        return true;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        return false;
+                    };
+                    cur = parent;
+                }
+                false
+            }
+
+            fn has_text(&self, needle: &str) -> bool {
+                self.texts
+                    .iter()
+                    .any(|(&id, txt)| self.is_mounted(id) && txt == needle)
+            }
+
+            fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let (&text_id, _) = self
+                    .texts
+                    .iter()
+                    .find(|&(&id, txt)| self.is_mounted(id) && txt == needle)?;
+                let mut cur = text_id;
+                for _ in 0..32 {
+                    if self.pressable.contains(&cur) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn has_canvas_matching_under(
+                &self,
+                ancestor: NodeId,
+                expected: &[nsh_core::canvas::CanvasOp],
+            ) -> bool {
+                self.canvases.iter().any(|(&id, drawing)| {
+                    self.is_mounted(id)
+                        && self.is_descendant_of(id, ancestor)
+                        && geometry_ops(drawing) == expected
+                })
+            }
+
+            fn count_canvases_matching(&self, expected: &[nsh_core::canvas::CanvasOp]) -> usize {
+                self.canvases
+                    .iter()
+                    .filter(|&(&id, drawing)| {
+                        self.is_mounted(id) && geometry_ops(drawing) == expected
+                    })
+                    .count()
+            }
+        }
+
+        fn icon_geometry(src: nsh_core::element::ImageSrc) -> Vec<nsh_core::canvas::CanvasOp> {
+            thread_local! {
+                static PROBE_SRC: RefCell<Option<nsh_core::element::ImageSrc>> =
+                    const { RefCell::new(None) };
+            }
+
+            #[component]
+            fn IconProbe() -> impl IntoElement {
+                let src = PROBE_SRC.with(|cell| cell.borrow_mut().take().expect("probe icon src"));
+                svg(src).w(px(13.0)).h(px(13.0))
+            }
+
+            PROBE_SRC.with(|cell| {
+                *cell.borrow_mut() = Some(src);
+            });
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(32.0),
+                    height: Points(32.0),
+                },
+            );
+            let root = Root::new::<IconProbe>(|| ());
+            core.mount_root(&root);
+            let mut tree = MountedTree::default();
+            tree.apply(&mut core);
+            tree.canvases
+                .values()
+                .next()
+                .map(|d| geometry_ops(d))
+                .expect("svg icon should mount a canvas drawing")
+        }
+
+        let message_circle_ops = icon_geometry(icons::message_circle());
+        let clock_ops = icon_geometry(icons::clock());
+        assert!(!message_circle_ops.is_empty());
+        assert_ne!(message_circle_ops, clock_ops);
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DirectTopicsStage>(|| ());
+        core.mount_root(&root);
+        let mut tree = MountedTree::default();
+        tree.apply(&mut core);
+
+        let history_open_flag = HISTORY_OPEN_FLAG.with(|cell| {
+            cell.borrow_mut()
+                .take()
+                .expect("mounted stage exposes history_menu_open flag")
+        });
+        let toggle_sidebar_btn = tree
+            .pressable_ancestor_of_text("__toggle_sidebar__")
+            .expect("sidebar toggle test button mounted");
+
+        // 1. Left sidebar expanded/docked: "+ New topic" stays visible,
+        //    while the "Topics" dropdown button is hidden.
+        assert!(tree.has_text("New topic"));
+        assert!(!tree.has_text("Topics"));
+        assert!(!tree.has_text("Release checklist"));
+        assert!(!history_open_flag.load(Ordering::SeqCst));
+
+        // 2. Collapse left sidebar: "Topics" dropdown appears with the
+        //    message-bubble icon (not the legacy clock icon), while "+ New topic" remains.
+        core.component_event(toggle_sidebar_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("New topic"));
+        assert!(tree.has_text("Topics"));
+        assert!(!tree.has_text("Release checklist"));
+        let topics_btn = tree
+            .pressable_ancestor_of_text("Topics")
+            .expect("Topics button should be pressable when sidebar is collapsed");
+        assert!(
+            tree.has_canvas_matching_under(topics_btn, &message_circle_ops),
+            "Topics button should use message_circle icon"
+        );
+        assert!(
+            !tree.has_canvas_matching_under(topics_btn, &clock_ops),
+            "Topics button must not use legacy clock icon"
+        );
+
+        // 3. Click the actual "Topics" dropdown button while sidebar is collapsed.
+        core.component_event(topics_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(history_open_flag.load(Ordering::SeqCst));
+        assert!(tree.has_text("New topic"));
+        assert!(tree.has_text("Release checklist"));
+        assert!(
+            tree.count_canvases_matching(&message_circle_ops) >= 3,
+            "Topics button, popover header, and non-current topic row should use message_circle icon"
+        );
+        assert_eq!(
+            tree.count_canvases_matching(&clock_ops),
+            0,
+            "Topics button and popover must not render legacy clock icon"
+        );
+
+        // 4. Expand left sidebar while the popover is open: popover auto-closes,
+        //    "Topics" button hides, and "+ New topic" remains visible.
+        core.component_event(toggle_sidebar_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(
+            !history_open_flag.load(Ordering::SeqCst),
+            "expanding the left sidebar must automatically close the Topics popover"
+        );
+        assert!(tree.has_text("New topic"));
+        assert!(!tree.has_text("Topics"));
+        assert!(!tree.has_text("Release checklist"));
+
+        // 5. Collapse left sidebar again: "Topics" button reappears in closed state.
+        core.component_event(toggle_sidebar_btn, EventKind::Press, &EventPayload::None);
+        tree.apply(&mut core);
+        assert!(tree.has_text("New topic"));
+        assert!(tree.has_text("Topics"));
+        assert!(!history_open_flag.load(Ordering::SeqCst));
+        assert!(!tree.has_text("Release checklist"));
     }
 }

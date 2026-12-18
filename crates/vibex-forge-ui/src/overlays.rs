@@ -864,6 +864,25 @@ pub fn render_fork_preview_modal(
     })
 }
 
+/// Parse `key=value` lines for manual `workflow_dispatch` inputs.
+/// Ignores blank lines and `#` comments; splits on the first `=` so values may contain `=`.
+pub fn parse_workflow_dispatch_inputs(raw: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                map.insert(key.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
 /// Modal dialog for manually triggering a GitHub Actions `workflow_dispatch` run.
 pub fn render_dispatch_workflow_modal(
     snap: &ForgeHubSnapshot,
@@ -871,6 +890,7 @@ pub fn render_dispatch_workflow_modal(
     bridge: Arc<ForgeHubBridge>,
     selected_workflow_id: Signal<String>,
     git_ref_draft: Signal<String>,
+    inputs_draft: Signal<String>,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let b_bg = bridge.clone();
@@ -895,86 +915,135 @@ pub fn render_dispatch_workflow_modal(
         }
     };
     let current_ref = git_ref_draft.get();
+    let current_inputs = inputs_draft.get();
+    let parsed_input_count = parse_workflow_dispatch_inputs(&current_inputs).len();
     let can_submit =
         !snap.busy_action && !current_wf_id.trim().is_empty() && !current_ref.trim().is_empty();
 
     let mut wf_list = view().w_full().flex_col().gap(px(6.0));
-    for wf in &snap.ci_workflows {
-        let wf_id = wf.id.to_string();
-        let is_selected = wf_id == current_wf_id || wf.path == current_wf_id;
-        let wf_id_click = wf_id.clone();
-        let border_c = if is_selected {
-            theme.primary
-        } else {
-            theme.border_subtle
-        };
-        let bg_c = if is_selected {
-            with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.08 })
-        } else {
-            theme.surface_card
-        };
-        let hover_c = theme.surface_hover;
-
+    if snap.ci_workflows.is_empty() {
         wf_list = wf_list.child(
-            button()
+            view()
                 .w_full()
                 .px(px(12.0))
-                .py(px(9.0))
+                .py(px(14.0))
                 .rounded(px(9.0))
-                .bg(bg_c)
+                .bg(theme.surface_subtle)
                 .border(px(1.0))
-                .border_color(border_c)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .hover(move |s| s.bg(if is_selected { bg_c } else { hover_c }))
-                .on_press(move || selected_workflow_id.set(wf_id_click.clone()))
+                .border_color(theme.border_subtle)
                 .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            text(wf.name.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg)
-                                .truncate(),
+                    text(if snap.loading || snap.refreshing {
+                        locale.tr(
+                            "Loading repository workflows",
+                            "正在加载仓库工作流定义",
+                            "正在載入倉庫工作流定義",
                         )
-                        .child(
-                            text(wf.path.clone())
-                                .text_size(px(11.5))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    view()
-                        .size(px(14.0))
-                        .rounded_full()
-                        .border(px(1.5))
-                        .border_color(if is_selected {
-                            theme.primary
-                        } else {
-                            theme.border_strong
-                        })
-                        .items_center()
-                        .justify_center()
-                        .child(view().size(px(6.5)).rounded_full().bg(if is_selected {
-                            theme.primary
-                        } else {
-                            rgba(0x00000000).into()
-                        })),
+                    } else {
+                        locale.tr(
+                            "No active workflows found in this repository.",
+                            "当前仓库未发现可手动触发的活跃工作流。",
+                            "目前倉庫未發現可手動觸發的活躍工作流。",
+                        )
+                    })
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
                 ),
         );
+    } else {
+        for wf in &snap.ci_workflows {
+            let wf_id = wf.id.to_string();
+            let is_selected = wf_id == current_wf_id || wf.path == current_wf_id;
+            let wf_id_click = wf_id.clone();
+            let border_c = if is_selected {
+                theme.primary
+            } else {
+                theme.border_subtle
+            };
+            let bg_c = if is_selected {
+                with_alpha(theme.primary, if theme.dark { 0.14 } else { 0.08 })
+            } else {
+                theme.surface_card
+            };
+            let hover_c = theme.surface_hover;
+
+            wf_list = wf_list.child(
+                button()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(bg_c)
+                    .border(px(1.0))
+                    .border_color(border_c)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .hover(move |s| s.bg(if is_selected { bg_c } else { hover_c }))
+                    .on_press(move || selected_workflow_id.set(wf_id_click.clone()))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                text(wf.name.clone())
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(wf.path.clone())
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .size(px(14.0))
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(if is_selected {
+                                theme.primary
+                            } else {
+                                theme.border_strong
+                            })
+                            .items_center()
+                            .justify_center()
+                            .child(view().size(px(6.5)).rounded_full().bg(if is_selected {
+                                theme.primary
+                            } else {
+                                rgba(0x00000000).into()
+                            })),
+                    ),
+            );
+        }
     }
+
+    let inputs_label = if parsed_input_count > 0 {
+        locale.tr_fmt(
+            "Inputs (optional · {count} parsed)",
+            "输入参数（可选 · 已解析 {count} 项）",
+            "輸入參數（可選 · 已解析 {count} 項）",
+            &[("count", parsed_input_count.to_string())],
+        )
+    } else {
+        locale
+            .tr(
+                "Inputs (optional, key=value per line)",
+                "输入参数（可选，每行 key=value）",
+                "輸入參數（可選，每行 key=value）",
+            )
+            .to_string()
+    };
 
     let submit_wf_id = current_wf_id.clone();
     let modal = view()
-        .w(px(500.0))
-        .max_w(px(560.0))
+        .w(px(520.0))
+        .max_w(px(580.0))
         .rounded(px(16.0))
         .bg(theme.surface_elevated)
         .border(px(1.0))
@@ -1038,7 +1107,7 @@ pub fn render_dispatch_workflow_modal(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg_secondary),
                         )
-                        .child(scroll().max_h(px(220.0)).w_full().child(wf_list)),
+                        .child(scroll().max_h(px(200.0)).w_full().child(wf_list)),
                 )
                 .child(
                     view()
@@ -1072,6 +1141,41 @@ pub fn render_dispatch_workflow_modal(
                                         .on_change(move |v: &str| git_ref_draft.set(v.to_string())),
                                 ),
                         ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(inputs_label)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .multiline(true)
+                                        .min_h(px(72.0))
+                                        .value(current_inputs)
+                                        .placeholder("environment=staging\ndry_run=true")
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(12.5))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| inputs_draft.set(v.to_string())),
+                                ),
+                        ),
                 ),
         )
         .child(
@@ -1098,11 +1202,13 @@ pub fn render_dispatch_workflow_modal(
                     !can_submit,
                     theme,
                     move || {
-                        let git_ref = git_ref_draft.get().trim().to_string();
+                        let git_ref = git_ref_draft.get_untracked().trim().to_string();
+                        let inputs = parse_workflow_dispatch_inputs(&inputs_draft.get_untracked());
                         if !submit_wf_id.is_empty() && !git_ref.is_empty() {
                             b_run.send(ForgeHubCommand::DispatchWorkflow {
                                 workflow_id: submit_wf_id.clone(),
                                 git_ref,
+                                inputs,
                             });
                         }
                     },
@@ -1111,6 +1217,395 @@ pub fn render_dispatch_workflow_modal(
 
     modal_scrim(theme, modal, move || {
         b_bg.send(ForgeHubCommand::CloseDispatchWorkflowModal)
+    })
+}
+
+/// Modal dialog for creating a new GitHub Release Draft (always saves as draft).
+#[allow(clippy::too_many_arguments)]
+pub fn render_create_release_draft_modal(
+    snap: &ForgeHubSnapshot,
+    theme: ForgeTheme,
+    bridge: Arc<ForgeHubBridge>,
+    tag_draft: Signal<String>,
+    target_draft: Signal<String>,
+    title_draft: Signal<String>,
+    notes_draft: Signal<String>,
+    prerelease_draft: Signal<bool>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let b_bg = bridge.clone();
+    let b_close = bridge.clone();
+    let b_cancel = bridge.clone();
+    let b_submit = bridge.clone();
+
+    let tag_val = tag_draft.get();
+    let target_val = target_draft.get();
+    let title_val = title_draft.get();
+    let notes_val = notes_draft.get();
+    let is_prerelease = prerelease_draft.get();
+    let can_submit = !snap.busy_action && !tag_val.trim().is_empty();
+
+    let repo_label = snap
+        .repo
+        .as_ref()
+        .map(|r| format!("{}/{}", r.owner, r.name))
+        .unwrap_or_default();
+
+    let modal = view()
+        .w(px(560.0))
+        .max_w(px(620.0))
+        .rounded(px(16.0))
+        .bg(theme.surface_elevated)
+        .border(px(1.0))
+        .border_color(theme.border)
+        .shadow_lg()
+        .flex_col()
+        .overflow_hidden()
+        .on_press(|_ev: &PressEvent| {})
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(15.0))
+                .border_b(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg(icons::tag())
+                                .size(px(16.0))
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "New Release Draft",
+                                "新建发布草稿",
+                                "新建發佈草稿",
+                            ))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(if !repo_label.is_empty() {
+                            text(repo_label)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted)
+                                .into_element()
+                        } else {
+                            view().into_element()
+                        }),
+                )
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    14.0,
+                    theme.fg_muted,
+                    None,
+                    false,
+                    theme,
+                    move || b_close.send(ForgeHubCommand::CloseCreateReleaseDraftModal),
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .p(px(20.0))
+                .flex_col()
+                .gap(px(14.0))
+                // Tag + Target row
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    text(locale.tr("Tag Name", "版本标签", "版本標籤"))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(9.0))
+                                        .bg(theme.input_bg)
+                                        .border(px(1.0))
+                                        .border_color(theme.border)
+                                        .child(
+                                            input()
+                                                .w_full()
+                                                .value(tag_val)
+                                                .placeholder("v0.1.18")
+                                                .placeholder_color(theme.fg_muted)
+                                                .caret_color(theme.fg)
+                                                .text_size(px(13.0))
+                                                .text_color(theme.fg)
+                                                .on_change(move |v: &str| {
+                                                    tag_draft.set(v.to_string())
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Target Branch or Commit (optional)",
+                                        "目标分支或提交（可选）",
+                                        "目標分支或提交（可選）",
+                                    ))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(9.0))
+                                        .bg(theme.input_bg)
+                                        .border(px(1.0))
+                                        .border_color(theme.border)
+                                        .child(
+                                            input()
+                                                .w_full()
+                                                .value(target_val)
+                                                .placeholder("main")
+                                                .placeholder_color(theme.fg_muted)
+                                                .caret_color(theme.fg)
+                                                .text_size(px(13.0))
+                                                .text_color(theme.fg)
+                                                .on_change(move |v: &str| {
+                                                    target_draft.set(v.to_string())
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+                // Title
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr(
+                                "Release Title (optional)",
+                                "发布标题（可选）",
+                                "發佈標題（可選）",
+                            ))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .value(title_val)
+                                        .placeholder(locale.tr(
+                                            "Defaults to tag name if left empty",
+                                            "留空时默认使用版本标签",
+                                            "留空時預設使用版本標籤",
+                                        ))
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| title_draft.set(v.to_string())),
+                                ),
+                        ),
+                )
+                // Notes
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text(locale.tr("Release Notes", "发布说明", "發佈說明"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(9.0))
+                                .bg(theme.input_bg)
+                                .border(px(1.0))
+                                .border_color(theme.border)
+                                .child(
+                                    input()
+                                        .w_full()
+                                        .multiline(true)
+                                        .min_h(px(130.0))
+                                        .value(notes_val)
+                                        .placeholder(locale.tr(
+                                            "Highlights, fixes, and upgrade notes (Markdown supported)",
+                                            "填写主要变更、修复与升级说明（支持 Markdown）",
+                                            "填寫主要變更、修復與升級說明（支援 Markdown）",
+                                        ))
+                                        .placeholder_color(theme.fg_muted)
+                                        .caret_color(theme.fg)
+                                        .text_size(px(13.0))
+                                        .text_color(theme.fg)
+                                        .on_change(move |v: &str| notes_draft.set(v.to_string())),
+                                ),
+                        ),
+                )
+                // Pre-release toggle
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(theme.surface_subtle)
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(locale.tr(
+                                        "Mark as Pre-release",
+                                        "标记为预发布版本",
+                                        "標記為預發佈版本",
+                                    ))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                                )
+                                .child(
+                                    text(locale.tr(
+                                        "Flag this draft as a preview build before final publication.",
+                                        "正式发布前标记为测试或候选预览版本。",
+                                        "正式發佈前標記為測試或候選預覽版本。",
+                                    ))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted),
+                                ),
+                        )
+                        .child(toggle_switch(is_prerelease, theme, move || {
+                            prerelease_draft.set(!prerelease_draft.get_untracked());
+                        })),
+                )
+                // Safe draft-only notice
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(with_alpha(theme.info, if theme.dark { 0.14 } else { 0.08 }))
+                        .border(px(1.0))
+                        .border_color(with_alpha(theme.info, if theme.dark { 0.30 } else { 0.22 }))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            svg(icons::shield_check())
+                                .size(px(14.5))
+                                .flex_shrink_0()
+                                .text_color(theme.info),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Always saved as a Draft release — publish manually on the forge after review.",
+                                "始终保存为 Draft 草稿，需在代码托管平台人工核对后手动发布。",
+                                "始終儲存為 Draft 草稿，需在程式碼託管平台人工核對後手動發佈。",
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .px(px(20.0))
+                .py(px(14.0))
+                .border_t(px(1.0))
+                .border_color(theme.border_subtle)
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    snap.busy_action,
+                    theme,
+                    move || b_cancel.send(ForgeHubCommand::CloseCreateReleaseDraftModal),
+                ))
+                .child(primary_btn(
+                    locale.tr("Create Draft", "创建发布草稿", "建立發佈草稿"),
+                    Some(icons::tag()),
+                    !can_submit,
+                    theme,
+                    move || {
+                        let tag_name = tag_draft.get_untracked().trim().to_string();
+                        if tag_name.is_empty() {
+                            return;
+                        }
+                        let target_raw = target_draft.get_untracked();
+                        let target_trimmed = target_raw.trim();
+                        let target_commitish = if target_trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(target_trimmed.to_string())
+                        };
+                        b_submit.send(ForgeHubCommand::CreateReleaseDraft {
+                            tag_name,
+                            target_commitish,
+                            title: title_draft.get_untracked(),
+                            notes: notes_draft.get_untracked(),
+                            prerelease: prerelease_draft.get_untracked(),
+                        });
+                    },
+                )),
+        );
+
+    modal_scrim(theme, modal, move || {
+        b_bg.send(ForgeHubCommand::CloseCreateReleaseDraftModal)
     })
 }
 
@@ -1140,4 +1635,28 @@ fn modal_scrim(theme: ForgeTheme, modal: View, on_dismiss: impl Fn() + 'static) 
         .bind_motion(&scrim_motion)
         .on_press(on_dismiss)
         .child(modal.bind_motion(&card_motion))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_workflow_dispatch_inputs;
+
+    #[test]
+    fn parses_key_value_lines_and_ignores_comments() {
+        let parsed = parse_workflow_dispatch_inputs(
+            "\n# comment\n  environment = staging \nflags=--a=1 --b=2\ninvalid_line\n=missing_key\ndry_run=true\n",
+        );
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            parsed.get("environment").map(String::as_str),
+            Some("staging")
+        );
+        assert_eq!(parsed.get("flags").map(String::as_str), Some("--a=1 --b=2"));
+        assert_eq!(parsed.get("dry_run").map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn empty_input_produces_empty_map() {
+        assert!(parse_workflow_dispatch_inputs("   \n# only comment\n").is_empty());
+    }
 }

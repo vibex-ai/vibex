@@ -248,6 +248,8 @@ pub enum Overlay {
     },
     /// The pending approval card.
     Approval { selected: usize },
+    /// Pending Bot `Needs you` approvals and offer cards (`Alt+N`).
+    BotNeedsYou(crate::bot::TuiNeedsYouOverlayState),
     /// The pending elicitation form.
     ///
     /// The card is not a modal box in the middle of the screen: it is drawn in
@@ -1157,6 +1159,8 @@ pub struct App {
 
     pub agent: AgentWorkflowController,
     pub bots: Vec<vibex_core::BotRecord>,
+    pub bot_needs_you: Vec<vibex_core::BotNeedsYouEntry>,
+    pub dismissed_bot_offer_ids: std::collections::HashSet<String>,
     pub team: vibex_ui::TeamWorkflowController,
     pub team_detail: Option<vibex_core::AgentDelegationId>,
     pub team_confirm_cancel: Option<vibex_core::TeamTaskControlRequest>,
@@ -2149,6 +2153,8 @@ impl App {
             navigation,
             agent,
             bots: Vec::new(),
+            bot_needs_you: Vec::new(),
+            dismissed_bot_offer_ids: std::collections::HashSet::new(),
             team,
             team_detail: None,
             team_confirm_cancel: None,
@@ -2735,6 +2741,23 @@ impl App {
             .as_ref()
             .and_then(|sessions| sessions.iter().find(|session| &session.id == session_id))
             .is_some_and(|session| self.is_bot_session_record(session))
+    }
+
+    pub fn bot_needs_you_count(&self) -> usize {
+        self.bot_needs_you.len()
+    }
+
+    /// Updates `bot_needs_you` (and any open `Overlay::BotNeedsYou`) from
+    /// fresh `BotStatusSnapshot` records returned by the runtime.
+    pub fn apply_bot_statuses(&mut self, statuses: &[vibex_core::BotStatusSnapshot]) {
+        let entries = crate::bot::collect_needs_you_entries_from_statuses(
+            statuses,
+            &self.dismissed_bot_offer_ids,
+        );
+        self.bot_needs_you = entries.clone();
+        if let Some(Overlay::BotNeedsYou(state)) = &mut self.overlay {
+            state.sync_entries(entries);
+        }
     }
 
     /// The index of this page's runtime choice in the loaded catalogue.
@@ -4852,6 +4875,7 @@ impl App {
             | Some(Overlay::Help { .. })
             | Some(Overlay::Prompt { .. })
             | Some(Overlay::Approval { .. })
+            | Some(Overlay::BotNeedsYou(_))
             | Some(Overlay::RuntimePicker {
                 view: RuntimePickerView::Choices,
                 ..
@@ -9952,6 +9976,25 @@ pub enum Effect {
         include_archived: bool,
     },
     ListBots,
+    /// Fetch all Bot statuses so pending `Needs you` items and approval offers
+    /// stay fresh in the TUI status band and approval overlay.
+    RefreshBotNeedsYou,
+    /// Approve a pending Bot `Needs you` entry or offer card (`a`).
+    ApproveBotNeedsYou {
+        bot_id: vibex_core::BotId,
+        entry_id: String,
+        item_id: Option<vibex_core::BotItemId>,
+        approval_request_id: Option<String>,
+        session_id: VibexSessionId,
+    },
+    /// Dismiss/deny a pending Bot `Needs you` entry or offer card (`d`).
+    DismissBotNeedsYou {
+        bot_id: vibex_core::BotId,
+        entry_id: String,
+        item_id: Option<vibex_core::BotItemId>,
+        approval_request_id: Option<String>,
+        session_id: VibexSessionId,
+    },
     /// Read one page of the session ownership tree.
     ///
     /// `parent_session_id` is `None` for the ownership roots and `Some` for one
@@ -10420,6 +10463,9 @@ impl Effect {
             Effect::AcknowledgeTeam { .. } => "team_acknowledge",
             Effect::ListSessions { .. } => "sessions",
             Effect::ListBots => "bots",
+            Effect::RefreshBotNeedsYou => "bot_needs_you",
+            Effect::ApproveBotNeedsYou { .. } => "bot_needs_you_approve",
+            Effect::DismissBotNeedsYou { .. } => "bot_needs_you_dismiss",
             Effect::LoadSessionTree { .. } => "session_tree",
             Effect::LoadSidebarOrganization => "sidebar_organization",
             Effect::ProbeAutoContinue { .. } => "auto_continue_probe",

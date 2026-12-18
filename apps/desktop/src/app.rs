@@ -193,7 +193,6 @@ use vibex_core::{
     agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
     managed_worktree_name_slug, normalize_agent_session_title, unix_timestamp_ms,
 };
-#[cfg(test)]
 use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
 use vibex_desktop_model::{
@@ -246,7 +245,7 @@ use vibex_settings_ui::bridge::{
     ArchivedSelectionKey, ArchivedSessionPreviewSnapshot, BrowserProfileSourceItem,
     BrowserProfileSourcesSnapshot, BrowserSettingsSnapshot, ComputerReadinessKind,
     ComputerSettingsSnapshot, ConnectionRowSnapshot, ConnectionRowStatus, ConnectionTransport,
-    ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiCatalogSnapshot,
+    ConnectionsProbeSnapshot, ConnectionsSnapshot, HelperAiAgentItem, HelperAiCatalogSnapshot,
     HelperAiGatewayModelItem, HelperAiProviderItem, HelperAiTestSnapshot,
     LocalClientsStatusSnapshot, PendingSshSetupItem, ProvisioningPhase, SettingsBridge,
     SettingsCommand, SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance,
@@ -5294,35 +5293,110 @@ impl VibexWorkbench {
     /// resolves to. The committed selection carries the mode the binding will
     /// actually run; reporting the difference is what keeps the control from
     /// appearing to flip back on its own.
+    fn collect_runtime_config_degradation_notices(
+        &self,
+        requested: &SessionRuntimeSelection,
+        effective: &SessionRuntimeSelection,
+    ) -> Vec<(String, String)> {
+        let locale = locale::current_locale().shared();
+        let mut notices = Vec::new();
+        if let Some(requested_mode) = requested
+            .mode_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let effective_mode = effective
+                .mode_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if effective_mode != Some(requested_mode) {
+                let requested_label =
+                    runtime_mode_label(self.runtime_catalog.as_deref(), requested, requested_mode);
+                let effective_label = effective_mode.map(|mode| {
+                    runtime_mode_label(self.runtime_catalog.as_deref(), effective, mode)
+                });
+                let option_label = locale.text("Mode", "模式", "模式");
+                let text = vibex_ui::format_runtime_config_degradation_notice(
+                    option_label,
+                    &requested_label,
+                    effective_label.as_deref(),
+                    locale,
+                );
+                let key = format!(
+                    "mode:{requested_mode}->{}",
+                    effective_mode.unwrap_or("<default>")
+                );
+                notices.push((key, text));
+            }
+        }
+        if let Some(requested_effort) = requested
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            let effective_effort = effective
+                .reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if effective_effort != Some(requested_effort) {
+                let requested_label = runtime_reasoning_effort_label(
+                    self.runtime_catalog.as_deref(),
+                    requested,
+                    requested_effort,
+                );
+                let effective_label = effective_effort.map(|effort| {
+                    runtime_reasoning_effort_label(
+                        self.runtime_catalog.as_deref(),
+                        effective,
+                        effort,
+                    )
+                });
+                let option_label = locale.text("Reasoning effort", "思考深度", "思考深度");
+                let text = vibex_ui::format_runtime_config_degradation_notice(
+                    option_label,
+                    &requested_label,
+                    effective_label.as_deref(),
+                    locale,
+                );
+                let key = format!(
+                    "reasoning_effort:{requested_effort}->{}",
+                    effective_effort.unwrap_or("<default>")
+                );
+                notices.push((key, text));
+            }
+        }
+        notices
+    }
+
     fn queue_runtime_mode_notice(
         &mut self,
         requested: &SessionRuntimeSelection,
         persisted: &SessionRuntimeSelection,
     ) {
-        let (Some(requested_mode), Some(persisted_mode)) =
-            (requested.mode_id.as_deref(), persisted.mode_id.as_deref())
-        else {
-            return;
-        };
-        if requested_mode == persisted_mode {
+        for (_, notice) in self.collect_runtime_config_degradation_notices(requested, persisted) {
+            self.pending_runtime_mode_notices.push(notice);
+        }
+    }
+
+    fn queue_runtime_config_degradation_notices_once(
+        &mut self,
+        scope: &str,
+        requested: &SessionRuntimeSelection,
+        effective: &SessionRuntimeSelection,
+    ) {
+        if requested.agent_id != effective.agent_id || requested.model != effective.model {
             return;
         }
-        let requested_label =
-            runtime_mode_label(self.runtime_catalog.as_deref(), requested, requested_mode);
-        let persisted_label =
-            runtime_mode_label(self.runtime_catalog.as_deref(), persisted, persisted_mode);
-        let notice = match locale::current_locale() {
-            locale::ResolvedLocale::ZhCn => {
-                format!("当前 Agent 与模型不支持 {requested_label} 模式，已改为 {persisted_label}")
+        for (key, notice) in self.collect_runtime_config_degradation_notices(requested, effective) {
+            let dedup_key = format!("{scope}:{key}");
+            if self.notified_config_degradations.insert(dedup_key) {
+                self.pending_runtime_mode_notices.push(notice);
             }
-            locale::ResolvedLocale::ZhTw => {
-                format!("當前 Agent 與模型不支援 {requested_label} 模式，已改為 {persisted_label}")
-            }
-            _ => format!(
-                "{requested_label} mode is unavailable for this Agent and model; using {persisted_label}"
-            ),
-        };
-        self.pending_runtime_mode_notices.push(notice);
+        }
     }
 
     /// Hands the queued mode notices to the window's hint layer.
@@ -15149,6 +15223,7 @@ pub struct VibexWorkbench {
     /// Mode normalizations the authority applied while committing a runtime
     /// selection, waiting for the next frame with a `Window` to announce them.
     pending_runtime_mode_notices: Vec<String>,
+    notified_config_degradations: BTreeSet<String>,
     /// The highest timeline sequence already announced for each session.
     ///
     /// The same committed item reaches the workbench twice: once over the live
@@ -17164,6 +17239,7 @@ impl VibexWorkbench {
             notification_suppressed_session_ids: BTreeSet::new(),
             pending_agent_failure_hints: Vec::new(),
             pending_runtime_mode_notices: Vec::new(),
+            notified_config_degradations: BTreeSet::new(),
             notified_timeline_sequences: BTreeMap::new(),
             auto_continue_enabled_by_default,
             auto_continue_default_project_ids,
@@ -29290,6 +29366,8 @@ impl VibexWorkbench {
         self.unread_agent_message_counts.clear();
         self.unread_completion_watermarks.clear();
         self.pending_user_request_ids.clear();
+        self.pending_runtime_mode_notices.clear();
+        self.notified_config_degradations.clear();
         self.notified_timeline_sequences.clear();
         self.turn_stall_watches.clear();
         self.session_views.clear();
@@ -36612,6 +36690,15 @@ impl VibexWorkbench {
             self.new_session_agent_id.as_ref(),
             preferred.as_ref(),
         );
+        if self.new_session_open
+            && let (Some(preferred), Some(effective)) = (preferred.as_ref(), selection.as_ref())
+        {
+            self.queue_runtime_config_degradation_notices_once(
+                &format!("new-session:{}", preferred.agent_id.as_str()),
+                preferred,
+                effective,
+            );
+        }
         let changed = self.set_new_session_runtime_selection(selection);
         // The Agent id is assigned before the catalog resolves its selection.
         // Now that both are known, the remembered transport can be checked
@@ -46510,6 +46597,16 @@ impl VibexWorkbench {
             false
         };
         self.reconcile_optimistic_runtime_selection(session_id, &state, cx);
+        if selected
+            && state.status == SessionRuntimeSelectionStatus::Ready
+            && state.actionable_error.is_none()
+        {
+            self.queue_runtime_config_degradation_notices_once(
+                session_id.as_str(),
+                &state.desired,
+                &state.effective,
+            );
+        }
         if state.status == SessionRuntimeSelectionStatus::Ready {
             self.maybe_probe_native_steering(session_id, state.activation_generation, cx);
         }
@@ -118799,6 +118896,23 @@ fn runtime_mode_label(
         .unwrap_or_else(|| mode_id.to_string())
 }
 
+fn runtime_reasoning_effort_label(
+    catalog: Option<&SessionRuntimeOptionCatalog>,
+    selection: &SessionRuntimeSelection,
+    effort: &str,
+) -> String {
+    catalog
+        .and_then(|catalog| catalog_option_for(catalog, selection))
+        .and_then(|option| {
+            option
+                .reasoning_efforts
+                .iter()
+                .find(|candidate| candidate.value == effort)
+        })
+        .and_then(|candidate| candidate.label.clone())
+        .unwrap_or_else(|| effort.to_string())
+}
+
 /// A name for an auth source that the catalogue has not described yet.
 fn runtime_auth_source_placeholder_label(auth_source: &RuntimeAuthSource) -> String {
     match auth_source {
@@ -122555,9 +122669,13 @@ struct HelperAiCatalog {
     /// Whether the saved Providers were read; `providers` is only
     /// authoritative when they were.
     providers_loaded: bool,
+    /// Whether local Agent snapshots were read; `agents` is only
+    /// authoritative when they were.
+    agents_loaded: bool,
     gateway_running: bool,
     gateway_models: Vec<HelperAiGatewayModel>,
     providers: Vec<HelperAiProviderChoice>,
+    agents: Vec<HelperAiAgentChoice>,
     error: Option<String>,
 }
 
@@ -122572,6 +122690,13 @@ struct HelperAiGatewayModel {
 struct HelperAiProviderChoice {
     id: String,
     name: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HelperAiAgentChoice {
+    id: String,
+    label: String,
     models: Vec<String>,
 }
 
@@ -122884,20 +123009,34 @@ impl FoundationSettings {
             let management = backend.management();
             let gateway = management.model_gateway_snapshot().await;
             let providers = management.list_model_provider_profiles().await;
-            (gateway, providers)
+            let agents = management
+                .list_agents(vibex_core::AgentListRequest {
+                    include_disabled: true,
+                })
+                .await;
+            (gateway, providers, agents)
         });
         self.helper_ai_catalog_task = Some(cx.spawn(async move |entity, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
                 this.helper_ai_catalog_task = None;
                 this.helper_ai_catalog = match outcome {
-                    Ok((gateway, providers)) => helper_ai_catalog(gateway, providers),
+                    Ok((gateway, providers, agents)) => {
+                        helper_ai_catalog(gateway, providers, agents)
+                    }
                     Err(error) => HelperAiCatalog {
                         loaded: true,
                         error: Some(error.to_string()),
                         ..HelperAiCatalog::default()
                     },
                 };
+                if this.helper_ai(cx).source == HelperAiSource::AgentAccount
+                    && this.helper_ai(cx).agent_id.is_none()
+                    && let Some(first_agent) = this.helper_ai_catalog.agents.first()
+                {
+                    let agent_id = first_agent.id.clone();
+                    this.update_helper_ai(|state| state.agent_id = Some(agent_id), cx);
+                }
                 cx.notify();
             });
         }));
@@ -122922,6 +123061,62 @@ impl FoundationSettings {
         self.helper_ai_test_task = None;
         self.helper_ai_test = HelperAiTestState::Idle;
         cx.notify();
+    }
+
+    fn set_helper_ai_source(&mut self, source: HelperAiSource, cx: &mut Context<Self>) {
+        let auto_agent_id = (source == HelperAiSource::AgentAccount)
+            .then(|| {
+                self.helper_ai_catalog
+                    .agents
+                    .first()
+                    .map(|agent| agent.id.clone())
+            })
+            .flatten();
+        self.update_helper_ai(
+            move |state| {
+                state.source = source;
+                if source == HelperAiSource::AgentAccount
+                    && state.agent_id.is_none()
+                    && auto_agent_id.is_some()
+                {
+                    state.agent_id = auto_agent_id;
+                }
+            },
+            cx,
+        );
+    }
+
+    fn set_helper_ai_agent(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
+        let Some(agent_id) = agent_id else {
+            self.update_helper_ai(
+                |state| {
+                    state.agent_id = None;
+                    state.agent_model = None;
+                },
+                cx,
+            );
+            return;
+        };
+        let models = self
+            .helper_ai_catalog
+            .agents
+            .iter()
+            .find(|agent| agent.id == agent_id)
+            .map(|agent| agent.models.clone())
+            .unwrap_or_default();
+        self.update_helper_ai(
+            move |state| {
+                let keep = state
+                    .agent_model
+                    .as_ref()
+                    .is_some_and(|model| models.contains(model));
+                state.agent_id = Some(agent_id);
+                if !keep {
+                    state.agent_model = None;
+                }
+            },
+            cx,
+        );
     }
 
     fn set_helper_ai_provider(&mut self, profile_id: Option<String>, cx: &mut Context<Self>) {
@@ -126226,6 +126421,7 @@ impl FoundationSettings {
         let helper_ai_catalog = Arc::new(HelperAiCatalogSnapshot {
             loaded: self.helper_ai_catalog.loaded,
             providers_loaded: self.helper_ai_catalog.providers_loaded,
+            agents_loaded: self.helper_ai_catalog.agents_loaded,
             gateway_running: self.helper_ai_catalog.gateway_running,
             gateway_models: self
                 .helper_ai_catalog
@@ -126244,6 +126440,16 @@ impl FoundationSettings {
                     id: p.id.clone(),
                     name: p.name.clone(),
                     models: p.models.clone(),
+                })
+                .collect(),
+            agents: self
+                .helper_ai_catalog
+                .agents
+                .iter()
+                .map(|a| HelperAiAgentItem {
+                    id: a.id.clone(),
+                    label: a.label.clone(),
+                    models: a.models.clone(),
                 })
                 .collect(),
             error: self.helper_ai_catalog.error.clone(),
@@ -127044,7 +127250,7 @@ impl FoundationSettings {
 
             // Helper AI
             SettingsCommand::SetHelperAiSource(source) => {
-                self.update_helper_ai(|state| state.source = source, cx);
+                self.set_helper_ai_source(source, cx);
             }
             SettingsCommand::SetHelperAiGatewayModel(model) => {
                 self.update_helper_ai(|state| state.gateway_model = model, cx);
@@ -127054,6 +127260,12 @@ impl FoundationSettings {
             }
             SettingsCommand::SetHelperAiProviderModel(model) => {
                 self.update_helper_ai(|state| state.provider_model = model, cx);
+            }
+            SettingsCommand::SetHelperAiAgentId(agent_id) => {
+                self.set_helper_ai_agent(agent_id, cx);
+            }
+            SettingsCommand::SetHelperAiAgentModel(model) => {
+                self.update_helper_ai(|state| state.agent_model = model, cx);
             }
             SettingsCommand::SetHelperAiTemperatureTenths(tenths) => {
                 let clamped = tenths.min(20);
@@ -130049,11 +130261,13 @@ fn adjust_u16(value: u16, delta: i16, minimum: u16, maximum: u16) -> u16 {
 
 /// The Helper AI page's choices from what the runtime answered.
 ///
-/// Either read may fail on its own — a runtime without the gateway still has
-/// Providers — so each half degrades separately and only its error is shown.
+/// Each read may fail on its own — a runtime without the gateway still has
+/// Providers or local Agent CLIs — so each slice degrades separately and only
+/// its error is shown.
 fn helper_ai_catalog(
     gateway: vibex_backend::BackendResult<vibex_core::GatewaySnapshot>,
     providers: vibex_backend::BackendResult<Vec<vibex_core::ModelProviderProfile>>,
+    agents: vibex_backend::BackendResult<vibex_core::AgentListResponse>,
 ) -> HelperAiCatalog {
     let mut errors = Vec::new();
     let (gateway_running, gateway_models) = match gateway {
@@ -130112,12 +130326,51 @@ fn helper_ai_catalog(
             Vec::new()
         }
     };
+    let agents_loaded = agents.is_ok();
+    let agents = match agents {
+        Ok(response) => response
+            .agents
+            .into_iter()
+            .filter(|agent| {
+                let has_user_cli = match agent.resolved_origin.as_ref() {
+                    Some(origin) => origin.is_user_backed(),
+                    None => agent.installed,
+                };
+                has_user_cli && vibex_core::supports_helper_agent_account(&agent.id)
+            })
+            .map(|agent| {
+                let mut models = Vec::new();
+                for model in agent.models {
+                    let trimmed = model.trim();
+                    if !trimmed.is_empty() && !models.iter().any(|known| known == trimmed) {
+                        models.push(trimmed.to_string());
+                    }
+                }
+                let label = if agent.label.trim().is_empty() {
+                    agent.id.as_str().to_string()
+                } else {
+                    agent.label
+                };
+                HelperAiAgentChoice {
+                    id: agent.id.as_str().to_string(),
+                    label,
+                    models,
+                }
+            })
+            .collect(),
+        Err(error) => {
+            errors.push(format!("{}: {}", error.code, error.message));
+            Vec::new()
+        }
+    };
     HelperAiCatalog {
         loaded: true,
         providers_loaded,
+        agents_loaded,
         gateway_running,
         gateway_models,
         providers,
+        agents,
         error: (!errors.is_empty()).then(|| errors.join("\n")),
     }
 }
@@ -132702,6 +132955,66 @@ mod tests {
         );
         workbench.read_with(cx, |this, _| {
             assert!(this.pending_runtime_mode_notices.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn runtime_config_degradation_notice_covers_reasoning_and_deduplicates(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let mut option = new_session_runtime_option("claude", "Claude Code");
+        option.reasoning_efforts = vec![SessionConfigValue {
+            value: "high".into(),
+            label: Some("High".into()),
+        }];
+        let mut requested = option.selection.clone();
+        requested.reasoning_effort = Some("xhigh".into());
+        let mut effective = option.selection.clone();
+        effective.reasoning_effort = None;
+
+        workbench.update(cx, |this, _| {
+            this.runtime_catalog = Some(Rc::new(SessionRuntimeOptionCatalog {
+                revision: 1,
+                agents: Vec::new(),
+                auth_sources: Vec::new(),
+                options: vec![option],
+            }));
+            this.queue_runtime_config_degradation_notices_once(
+                "session:test-1",
+                &requested,
+                &effective,
+            );
+            assert_eq!(this.pending_runtime_mode_notices.len(), 1);
+            assert!(
+                this.pending_runtime_mode_notices[0].contains("xhigh")
+                    && this.pending_runtime_mode_notices[0].contains("CLI default"),
+                "fallback to None should report the CLI default notice: {}",
+                this.pending_runtime_mode_notices[0]
+            );
+
+            // Re-running with the same scope & degradation must not spam duplicate hints.
+            this.queue_runtime_config_degradation_notices_once(
+                "session:test-1",
+                &requested,
+                &effective,
+            );
+            assert_eq!(this.pending_runtime_mode_notices.len(), 1);
         });
     }
 
@@ -159695,6 +160008,7 @@ mod tests {
         let catalog = helper_ai_catalog(
             Ok(vibex_core::GatewaySnapshot::default()),
             Ok(vec![profile.clone(), disabled.clone()]),
+            Ok(vibex_core::AgentListResponse { agents: Vec::new() }),
         );
         let mut state = HelperAiUiState {
             source: HelperAiSource::Provider,
@@ -159726,6 +160040,7 @@ mod tests {
                 "unavailable",
                 "no runtime",
             )),
+            Ok(vibex_core::AgentListResponse { agents: Vec::new() }),
         );
         assert!(!helper_ai_saved_provider_missing(&state, &failed));
         assert!(!helper_ai_saved_provider_missing(
@@ -159822,6 +160137,7 @@ mod tests {
                 "no gateway",
             )),
             Ok(vec![profile.clone(), disabled]),
+            Ok(vibex_core::AgentListResponse { agents: Vec::new() }),
         );
         assert!(catalog.loaded);
         assert!(!catalog.gateway_running);
@@ -159842,6 +160158,112 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("model_gateway_unavailable"))
         );
+    }
+
+    #[test]
+    fn helper_ai_catalog_filters_supported_user_backed_local_agents() {
+        let make_agent = |id: &str,
+                          label: &str,
+                          installed: bool,
+                          resolved_origin: Option<vibex_core::ResolvedAgentProgramOrigin>,
+                          models: &[&str]|
+         -> vibex_core::AgentSnapshotEntry {
+            let mut entry: vibex_core::AgentSnapshotEntry =
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "label": label,
+                    "runtimeKind": "acp",
+                    "sourceKind": "builtin",
+                    "added": true,
+                    "enabled": true,
+                    "orderIndex": 0,
+                    "installed": installed,
+                    "configured": true,
+                    "installStatus": if installed { "installed" } else { "missing" },
+                    "managedInstall": {"managed": true, "status": "installed"},
+                    "configStatus": "configured",
+                    "runtimeStatus": "ready",
+                    "models": models,
+                    "modes": [],
+                    "capabilityHints": [],
+                    "env": {},
+                    "params": {},
+                    "diagnostics": [],
+                    "nativeConfigPaths": []
+                }))
+                .expect("agent fixture");
+            entry.resolved_origin = resolved_origin;
+            entry
+        };
+
+        let catalog = helper_ai_catalog(
+            Ok(vibex_core::GatewaySnapshot::default()),
+            Ok(Vec::new()),
+            Ok(vibex_core::AgentListResponse {
+                agents: vec![
+                    make_agent(
+                        "claude",
+                        "Claude Code",
+                        true,
+                        Some(
+                            vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                                cli_path: "/opt/homebrew/bin/claude".to_string(),
+                                cli_version: None,
+                                cli_install_method: vibex_core::CliInstallMethod::Homebrew,
+                                adapter_path: "/vibex/adapters/claude".to_string(),
+                                adapter_version: None,
+                            },
+                        ),
+                        &["claude-sonnet-4-6", "claude-sonnet-4-6", ""],
+                    ),
+                    make_agent(
+                        "codex",
+                        "Codex",
+                        true,
+                        Some(vibex_core::ResolvedAgentProgramOrigin::ManagedCopy {
+                            binary_path: "/vibex/managed/codex".to_string(),
+                            version: None,
+                        }),
+                        &["gpt-5.4"],
+                    ),
+                    make_agent(
+                        "gemini",
+                        "Gemini CLI",
+                        true,
+                        Some(vibex_core::ResolvedAgentProgramOrigin::UserCli {
+                            binary_path: "/usr/local/bin/gemini".to_string(),
+                            version: None,
+                            install_method: vibex_core::CliInstallMethod::NpmGlobal,
+                        }),
+                        &[],
+                    ),
+                    make_agent(
+                        "cursor",
+                        "Cursor",
+                        true,
+                        Some(vibex_core::ResolvedAgentProgramOrigin::UserCli {
+                            binary_path: "/usr/local/bin/cursor".to_string(),
+                            version: None,
+                            install_method: vibex_core::CliInstallMethod::Unknown,
+                        }),
+                        &[],
+                    ),
+                    make_agent("opencode", "OpenCode", false, None, &[]),
+                ],
+            }),
+        );
+
+        assert!(catalog.agents_loaded);
+        assert_eq!(catalog.agents.len(), 2);
+        assert_eq!(catalog.agents[0].id, "claude");
+        assert_eq!(catalog.agents[0].label, "Claude Code");
+        assert_eq!(
+            catalog.agents[0].models,
+            vec!["claude-sonnet-4-6".to_string()]
+        );
+        assert_eq!(catalog.agents[1].id, "gemini");
+        assert_eq!(catalog.agents[1].label, "Gemini CLI");
+        assert!(catalog.agents[1].models.is_empty());
     }
 
     /// The IM channel surface is a beta, so its navigation entry, its search

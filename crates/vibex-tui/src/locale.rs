@@ -2141,6 +2141,9 @@ strings! {
     // `?` cheatsheet, the key editor and the command palette all read these,
     // so a chord and the words beside it can never disagree about language.
     label_command_palette => { "Commands", "命令", "命令" },
+    label_bot_needs_you => { "Bot approvals", "机器人待确认", "機器人待確認" },
+    bot_needs_you_approved => { "Bot action approved.", "已批准机器人操作。", "已批准機器人操作。" },
+    bot_needs_you_dismissed => { "Bot item dismissed.", "已忽略机器人事项。", "已忽略機器人事項。" },
     label_help => { "Help", "帮助", "說明" },
     label_open_settings => { "Settings", "设置", "設定" },
     label_quit => { "Quit", "退出", "退出" },
@@ -2356,6 +2359,7 @@ strings! {
     // The sentence the cheatsheet shows under the selected row, in every
     // language the client ships.
     help_command_palette => { "Fuzzy-search every page and action.", "模糊搜索每个页面与操作。", "模糊搜尋每個頁面與操作。" },
+    help_bot_needs_you => { "Open pending Bot approvals and Needs you actions.", "打开待处理的机器人审批与待你确认事项。", "開啟待處理的機器人審批與待你確認事項。" },
     help_help => { "Show the keys and concepts for whatever has focus right now.", "显示当前焦点处的键位与说明。", "顯示目前焦點處的鍵位與說明。" },
     help_open_settings => { "Theme, language, icons, colour and key bindings.", "主题、语言、图标、配色与键位。", "主題、語言、圖示、配色與鍵位。" },
     help_quit => { "Leave the TUI and restore the terminal. The palette is the only way to ask for it by name.", "退出 TUI 并还原终端。命令面板是唯一按名称请求退出的入口。", "退出 TUI 並還原終端。命令面板是唯一按名稱請求退出的入口。" },

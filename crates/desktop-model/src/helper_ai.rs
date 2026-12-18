@@ -33,6 +33,8 @@ pub enum HelperAiSource {
     Gateway,
     /// A saved Provider, called directly.
     Provider,
+    /// A signed-in local Agent CLI invoked in one-shot mode without extra setup.
+    AgentAccount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +51,12 @@ pub struct HelperAiUiState {
     /// One of that Provider's models.
     #[serde(default)]
     pub provider_model: Option<String>,
+    /// The local Agent CLI used when `source == HelperAiSource::AgentAccount`.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Optional model override passed to the local Agent CLI (`None` uses the CLI default).
+    #[serde(default)]
+    pub agent_model: Option<String>,
     /// Sampling temperature in tenths, so `2` is `0.2`.
     #[serde(default = "default_temperature_tenths")]
     pub temperature_tenths: u8,
@@ -69,6 +77,8 @@ impl Default for HelperAiUiState {
             gateway_model: None,
             provider_profile_id: None,
             provider_model: None,
+            agent_id: None,
+            agent_model: None,
             temperature_tenths: HELPER_AI_TEMPERATURE_TENTHS_DEFAULT,
             max_output_tokens: HELPER_AI_MAX_OUTPUT_TOKENS_DEFAULT,
             timeout_secs: HELPER_AI_TIMEOUT_SECS_DEFAULT,
@@ -95,6 +105,8 @@ impl HelperAiUiState {
         self.gateway_model = bounded_id(self.gateway_model.take());
         self.provider_profile_id = bounded_id(self.provider_profile_id.take());
         self.provider_model = bounded_id(self.provider_model.take());
+        self.agent_id = bounded_id(self.agent_id.take());
+        self.agent_model = bounded_id(self.agent_model.take());
         self.temperature_tenths = self
             .temperature_tenths
             .min(HELPER_AI_TEMPERATURE_TENTHS_MAX);
@@ -123,11 +135,16 @@ impl HelperAiUiState {
             HelperAiSource::Provider => {
                 self.provider_profile_id.is_some() && self.provider_model.is_some()
             }
+            HelperAiSource::AgentAccount => self
+                .agent_id
+                .as_deref()
+                .and_then(|id| vibex_core::AgentId::parse(id).ok())
+                .is_some_and(|id| vibex_core::supports_helper_agent_account(&id)),
         }
     }
 
     /// Where a helper call goes, or `None` when the source is Off or misses
-    /// its model or a valid Provider id. Every helper reads its target here.
+    /// its model or a valid Provider/Agent id. Every helper reads its target here.
     pub fn target(&self) -> Option<vibex_core::HelperTarget> {
         Some(match self.source {
             HelperAiSource::Off => return None,
@@ -141,6 +158,16 @@ impl HelperAiUiState {
                 .ok()?,
                 model: self.provider_model.clone()?,
             },
+            HelperAiSource::AgentAccount => {
+                let agent_id = vibex_core::AgentId::parse(self.agent_id.clone()?).ok()?;
+                if !vibex_core::supports_helper_agent_account(&agent_id) {
+                    return None;
+                }
+                vibex_core::HelperTarget::AgentAccount {
+                    agent_id,
+                    model: self.agent_model.clone(),
+                }
+            }
         })
     }
 }
@@ -179,6 +206,8 @@ mod tests {
             gateway_model: Some("   ".to_string()),
             provider_profile_id: Some(" model_provider_1 ".to_string()),
             provider_model: Some("x".repeat(HELPER_AI_ID_MAX_CHARS + 1)),
+            agent_id: Some(" claude ".to_string()),
+            agent_model: Some("   ".to_string()),
             temperature_tenths: 99,
             max_output_tokens: 1,
             timeout_secs: 9_999,
@@ -191,6 +220,8 @@ mod tests {
             Some("model_provider_1")
         );
         assert_eq!(state.provider_model, None);
+        assert_eq!(state.agent_id.as_deref(), Some("claude"));
+        assert_eq!(state.agent_model, None);
         assert_eq!(state.temperature_tenths, HELPER_AI_TEMPERATURE_TENTHS_MAX);
         assert_eq!(state.max_output_tokens, HELPER_AI_MAX_OUTPUT_TOKENS_MIN);
         assert_eq!(state.timeout_secs, HELPER_AI_TIMEOUT_SECS_MAX);
@@ -212,6 +243,18 @@ mod tests {
             ..HelperAiUiState::default()
         };
         assert!(!provider.is_configured());
+        let agent_default_model = HelperAiUiState {
+            source: HelperAiSource::AgentAccount,
+            agent_id: Some("claude".to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert!(agent_default_model.is_configured());
+        let unsupported_agent = HelperAiUiState {
+            source: HelperAiSource::AgentAccount,
+            agent_id: Some("cursor".to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert!(!unsupported_agent.is_configured());
     }
 
     #[test]
@@ -240,6 +283,19 @@ mod tests {
             Some(vibex_core::HelperTarget::Provider {
                 profile_id,
                 model: "m".to_string()
+            })
+        );
+        let agent = HelperAiUiState {
+            source: HelperAiSource::AgentAccount,
+            agent_id: Some("codex".to_string()),
+            agent_model: Some("gpt-5.4-mini".to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert_eq!(
+            agent.target(),
+            Some(vibex_core::HelperTarget::AgentAccount {
+                agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+                model: Some("gpt-5.4-mini".to_string()),
             })
         );
         let unparsable = HelperAiUiState {
