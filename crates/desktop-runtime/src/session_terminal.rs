@@ -518,14 +518,19 @@ mod tests {
             vibex_config_switch::ProviderConfigService::new(&db_path),
         )
         .unwrap();
-        let node = root.join("runtimes/node/external/bin/node");
+        let node = root
+            .join("runtimes")
+            .join("node")
+            .join("external")
+            .join("bin")
+            .join("node");
         std::fs::create_dir_all(node.parent().unwrap()).unwrap();
         std::fs::write(&node, b"fixture").unwrap();
-        let install_root = root.join("agents/gemini/1.0.0-fixture");
-        let script = install_root.join("node_modules/gemini.js");
+        let install_root = root.join("agents").join("gemini").join("1.0.0-fixture");
+        let script = install_root.join("node_modules").join("gemini.js");
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(&script, b"// gemini").unwrap();
-        let launch_dir = install_root.join("node_modules/.bin");
+        let launch_dir = install_root.join("node_modules").join(".bin");
         std::fs::create_dir_all(&launch_dir).unwrap();
         std::fs::write(
             install_root.join("vibex-install.json"),
@@ -590,8 +595,8 @@ mod tests {
             cols: 100,
         };
         let (argv, env) = launcher.prepare(&spec);
-        assert_eq!(argv[0], node.to_string_lossy());
-        assert_eq!(argv[1], script.to_string_lossy());
+        assert_eq!(Path::new(&argv[0]), node.as_path());
+        assert_eq!(Path::new(&argv[1]), script.as_path());
         assert_eq!(&argv[2..], ["--model", "m"]);
         let path = env
             .iter()
@@ -626,14 +631,19 @@ mod tests {
             )
             .unwrap(),
         );
-        let node = root.join("runtimes/node/v22.0.0/bin/node");
+        let node = root
+            .join("runtimes")
+            .join("node")
+            .join("v22.0.0")
+            .join("bin")
+            .join("node");
         std::fs::create_dir_all(node.parent().unwrap()).unwrap();
         std::fs::write(&node, b"fixture").unwrap();
-        let install_root = root.join("agents/gemini/1.0.0-fixture");
-        let script = install_root.join("node_modules/gemini.js");
+        let install_root = root.join("agents").join("gemini").join("1.0.0-fixture");
+        let script = install_root.join("node_modules").join("gemini.js");
         std::fs::create_dir_all(script.parent().unwrap()).unwrap();
         std::fs::write(&script, b"// gemini").unwrap();
-        std::fs::create_dir_all(install_root.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(install_root.join("node_modules").join(".bin")).unwrap();
         std::fs::write(
             install_root.join("vibex-install.json"),
             serde_json::json!({
@@ -702,7 +712,7 @@ mod tests {
 
         // Default preference is PreferUser -> selects user CLI over managed copy.
         let (prefer_user_argv, _) = launcher.prepare(&spec);
-        assert_eq!(prefer_user_argv[0], user_cli.to_string_lossy());
+        assert_eq!(Path::new(&prefer_user_argv[0]), user_cli.as_path());
         assert_eq!(&prefer_user_argv[1..], ["--model", "m"]);
 
         // Switching preference to PreferManaged -> selects managed Node runtime.
@@ -721,8 +731,8 @@ mod tests {
             })
             .unwrap();
         let (prefer_managed_argv, _) = launcher.prepare(&spec);
-        assert_eq!(prefer_managed_argv[0], node.to_string_lossy());
-        assert_eq!(prefer_managed_argv[1], script.to_string_lossy());
+        assert_eq!(Path::new(&prefer_managed_argv[0]), node.as_path());
+        assert_eq!(Path::new(&prefer_managed_argv[1]), script.as_path());
         assert_eq!(&prefer_managed_argv[2..], ["--model", "m"]);
     }
 

@@ -124,19 +124,26 @@ async fn a_change_is_answered_with_the_revision_the_next_one_is_checked_against(
     runtime.shutdown().await.expect("the runtime shuts down");
 }
 
-// Unix permits moving a directory while the runtime holds database handles.
-// Blocking new connections makes an accidental history query fail reliably,
-// without a timing threshold or a large synthetic timeline.
+// Unix permits atomically swapping a symlink while the runtime holds open
+// database handles. Switching `database` from the real directory to a regular
+// file blocks new connections without any TOCTOU window where a background
+// startup task could recreate the directory via `create_dir_all`.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collapsing_sidebar_headings_does_not_query_sessions() {
     use vibex_core::RemoteSidebarOrganizationMutation as Mutation;
 
     let root = tempfile::tempdir().expect("a temp home");
-    let database_dir = root.path().join("database");
-    let parked_database_dir = root.path().join("parked-database");
+    let real_database_dir = root.path().join("database-real");
+    let blocker_file = root.path().join("database-blocker");
+    let database_link = root.path().join("database");
+    let swap_link = root.path().join("database-swap");
+    std::fs::create_dir_all(&real_database_dir).unwrap();
+    std::fs::write(&blocker_file, b"block new database connections").unwrap();
+    std::os::unix::fs::symlink(&real_database_dir, &database_link).unwrap();
+
     let mut config = DesktopRuntimeConfig::isolated_test(root.path());
-    config.database_path = database_dir.join("vibex.db");
+    config.database_path = database_link.join("vibex.db");
     let runtime = DesktopRuntime::start(config)
         .await
         .expect("an isolated runtime starts");
@@ -155,8 +162,8 @@ async fn collapsing_sidebar_headings_does_not_query_sessions() {
     store.save(&ui_state).expect("the group persists");
     let mut snapshot = backend.sidebar_organization().await.unwrap();
 
-    std::fs::rename(&database_dir, &parked_database_dir).unwrap();
-    std::fs::write(&database_dir, b"block new database connections").unwrap();
+    std::os::unix::fs::symlink(&blocker_file, &swap_link).unwrap();
+    std::fs::rename(&swap_link, &database_link).unwrap();
     let database_error = runtime.agent().list_sessions(false).await.unwrap_err();
 
     for collapsed in [true, false] {
@@ -217,7 +224,7 @@ async fn collapsing_sidebar_headings_does_not_query_sessions() {
         .unwrap_err();
     assert_eq!(pin_error.code, database_error.code);
 
-    std::fs::remove_file(&database_dir).unwrap();
-    std::fs::rename(&parked_database_dir, &database_dir).unwrap();
+    std::os::unix::fs::symlink(&real_database_dir, &swap_link).unwrap();
+    std::fs::rename(&swap_link, &database_link).unwrap();
     runtime.shutdown().await.expect("the runtime shuts down");
 }

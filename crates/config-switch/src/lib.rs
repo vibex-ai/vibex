@@ -13401,6 +13401,7 @@ mod tests {
 
     #[test]
     fn mcp_discovery_import_is_read_only_and_enables_source_agent() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let codex_home = dir.path().join("codex-home");
         fs::create_dir_all(&codex_home).unwrap();
@@ -14292,6 +14293,7 @@ Authorization = "Bearer should-not-be-stored"
 
     #[test]
     fn skill_discovery_import_is_read_only_and_enables_source_agent() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let agents_home = dir.path().join("agents-home");
         let skill_dir = agents_home.join("skills").join("rust-quality");
@@ -14411,6 +14413,7 @@ Authorization = "Bearer should-not-be-stored"
 
     #[test]
     fn model_provider_views_hide_internal_profiles_and_keep_user_profiles() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let service = ProviderConfigService::new(dir.path().join("vibex.db"));
         let agent_id = AgentId::parse("opencode").unwrap();
