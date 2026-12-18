@@ -13,7 +13,10 @@ use vibex_core::{
     unix_timestamp_ms,
 };
 use vibex_ui::agent::ElicitationFormDraft;
-use vibex_ui::ui_surface::{ResolvedUiSurface, UiSurfaceFormState};
+use vibex_ui::ui_surface::{
+    ResolvedUiSurface, UiSurfaceFormState, compute_table_column_weights, display_text_width,
+    format_table_row_copy_text,
+};
 
 use crate::{
     bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale},
@@ -684,10 +687,10 @@ pub(crate) fn render_bot_elicitation_card(
                             text(card_title)
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .whitespace_normal()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
+                                .text_color(theme.fg),
                         ),
                 )
                 .child(badge_pill(
@@ -1314,6 +1317,7 @@ pub(crate) fn render_bot_ui_surface_card(
     max_w: Length,
     bridge: Arc<BotSpaceBridge>,
     forms: Signal<HashMap<String, UiSurfaceFormState>>,
+    reply_quote: Signal<Option<(String, String)>>,
 ) -> AnyElement {
     let surface = &resolved.payload;
     let sid_key = surface.surface_id.as_str().to_string();
@@ -1474,6 +1478,9 @@ pub(crate) fn render_bot_ui_surface_card(
 
     let mut header_left = view().flex_1().min_w(px(0.0)).gap(px(2.0)).child(
         text(surface.title.clone())
+            .w_full()
+            .min_w(px(0.0))
+            .whitespace_normal()
             .text_size(px(14.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.fg),
@@ -1486,6 +1493,9 @@ pub(crate) fn render_bot_ui_surface_card(
     {
         header_left = header_left.child(
             text(sub.to_string())
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
                 .text_size(px(12.0))
                 .text_color(theme.fg_muted),
         );
@@ -1535,6 +1545,7 @@ pub(crate) fn render_bot_ui_surface_card(
             read_only,
             bridge: bridge.clone(),
             forms,
+            reply_quote,
             state: &form_state,
         };
         card = card.child(render_ui_node(&spec.root, &ctx));
@@ -1649,6 +1660,7 @@ struct UiNodeRenderCtx<'a> {
     read_only: bool,
     bridge: Arc<BotSpaceBridge>,
     forms: Signal<HashMap<String, UiSurfaceFormState>>,
+    reply_quote: Signal<Option<(String, String)>>,
     state: &'a UiSurfaceFormState,
 }
 
@@ -1726,12 +1738,16 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             let mut sec = view()
                 .w_full()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .p(px(12.0))
                 .rounded(px(14.0))
                 .bg(theme.surface_subtle)
                 .gap(px(8.0))
                 .child(
                     text(title.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg),
@@ -1739,6 +1755,9 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             if let Some(sub) = subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
                 sec = sec.child(
                     text(sub.to_string())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(11.5))
                         .text_color(theme.fg_muted),
                 );
@@ -1821,6 +1840,8 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
         } => {
             let mut t = text(body.clone())
                 .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
                 .text_size(px(13.0))
                 .line_height(px(19.0))
                 .text_color(if matches!(tone, UiSemanticTone::Neutral) {
@@ -1851,17 +1872,25 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             let col = tone_color(*tone, pal, theme);
             let mut tile = view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .p(px(10.0))
                 .rounded(px(12.0))
                 .bg(theme.surface_subtle)
                 .gap(px(3.0))
                 .child(
                     text(label.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(11.0))
                         .text_color(theme.fg_muted),
                 )
                 .child(
                     text(value.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(18.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if matches!(tone, UiSemanticTone::Neutral) {
@@ -1871,7 +1900,14 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                         }),
                 );
             if let Some(d) = delta.as_deref().filter(|s| !s.trim().is_empty()) {
-                tile = tile.child(text(d.to_string()).text_size(px(11.0)).text_color(col));
+                tile = tile.child(
+                    text(d.to_string())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .text_size(px(11.0))
+                        .text_color(col),
+                );
             }
             tile.into_element()
         }
@@ -1886,30 +1922,50 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                     .tone
                     .map(|t| tone_color(t, pal, theme))
                     .unwrap_or(theme.fg);
+                let long_value = display_text_width(&item.value) > 40 || item.value.contains('\n');
+                let mut val_text = text(item.value.clone())
+                    .w_full()
+                    .min_w(px(0.0))
+                    .whitespace_normal()
+                    .text_size(px(12.5))
+                    .line_height(px(17.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(val_color);
+                if !long_value {
+                    val_text = val_text.text_right();
+                }
                 col = col.child(
                     view()
                         .w_full()
                         .min_w(px(0.0))
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .justify_between()
                         .gap(px(10.0))
                         .child(
                             text(item.key.clone())
+                                .flex_shrink_0()
+                                .max_w(percentage(0.42))
+                                .min_w(px(0.0))
+                                .whitespace_normal()
                                 .text_size(px(12.0))
+                                .line_height(px(17.5))
                                 .text_color(theme.fg_muted),
                         )
                         .child(
-                            text(item.value.clone())
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(val_color),
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .child(val_text),
                         ),
                 );
             }
             col.into_element()
         }
         UiNodeKind::Table { columns, rows } => {
+            let selected_row = ctx.state.selected_table_row(&node.id);
+            let col_weights = compute_table_column_weights(columns, rows);
             let mut tbl = view()
                 .w_full()
                 .min_w(px(0.0))
@@ -1917,50 +1973,320 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                 .border(px(1.0))
                 .border_color(theme.border_subtle)
                 .overflow_hidden();
+
+            // Header row: proportional column weights, wrapped labels, leading spacer for chevron.
             let mut head = view()
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
+                .items_start()
                 .px(px(10.0))
                 .py(px(7.0))
                 .bg(theme.surface_subtle)
-                .gap(px(8.0));
-            for col in columns {
+                .gap(px(8.0))
+                .child(view().w(px(14.0)).flex_shrink_0());
+            for (col_idx, col) in columns.iter().enumerate() {
+                let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
                 head = head.child(
-                    text(col.label.clone())
-                        .flex_1()
+                    view()
+                        .flex_grow(weight.max(0.25))
+                        .flex_shrink(1.0)
+                        .basis(px(0.0))
                         .min_w(px(0.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg_secondary)
-                        .truncate(),
+                        .overflow_hidden()
+                        .child(
+                            text(col.label.clone())
+                                .w_full()
+                                .min_w(px(0.0))
+                                .whitespace_normal()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg_secondary),
+                        ),
                 );
             }
             tbl = tbl.child(head);
+
+            // Body rows: full multi-line wrapped cells + click to expand inline detail drawer.
             for (r_idx, row_cells) in rows.iter().enumerate() {
-                let mut row = view()
+                let is_expanded = selected_row == Some(r_idx);
+                let sk_row = sid_key.clone();
+                let sp_row = spec_clone.clone();
+                let nid_row = node.id.clone();
+                let forms_row = ctx.forms;
+                let row_bg = if is_expanded {
+                    pal.soft_tint
+                } else if r_idx % 2 == 1 {
+                    with_alpha(theme.surface_subtle, 0.45)
+                } else {
+                    with_alpha(theme.surface_card, 0.0)
+                };
+                let hover_bg = if is_expanded {
+                    pal.soft_tint
+                } else {
+                    theme.surface_hover
+                };
+
+                let mut row_btn = button()
+                    .on_press(move || {
+                        forms_row.update(|m| {
+                            let entry = m
+                                .entry(sk_row.clone())
+                                .or_insert_with(|| UiSurfaceFormState::from_spec(Some(&sp_row)));
+                            entry.toggle_table_row(nid_row.clone(), r_idx);
+                        });
+                    })
                     .w_full()
+                    .min_w(px(0.0))
                     .flex_row()
+                    .items_start()
                     .px(px(10.0))
-                    .py(px(7.0))
+                    .py(px(8.0))
                     .gap(px(8.0))
                     .border_t(px(1.0))
                     .border_color(theme.border_subtle)
-                    .bg(if r_idx % 2 == 1 {
-                        with_alpha(theme.surface_subtle, 0.45)
-                    } else {
-                        with_alpha(theme.surface_card, 0.0)
-                    });
-                for cell in row_cells {
-                    row = row.child(
-                        text(cell.clone())
-                            .flex_1()
+                    .bg(row_bg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .child(
+                        view()
+                            .w(px(14.0))
+                            .pt(px(2.5))
+                            .flex_shrink_0()
+                            .items_center()
+                            .child(
+                                svg(if is_expanded {
+                                    icons::chevron_down()
+                                } else {
+                                    icons::chevron_right()
+                                })
+                                .size(px(11.0))
+                                .text_color(if is_expanded {
+                                    pal.accent
+                                } else {
+                                    theme.fg_muted
+                                }),
+                            ),
+                    );
+
+                for (col_idx, _col) in columns.iter().enumerate() {
+                    let weight = col_weights.get(col_idx).copied().unwrap_or(1.0);
+                    let cell_text = row_cells.get(col_idx).cloned().unwrap_or_default();
+                    row_btn = row_btn.child(
+                        view()
+                            .flex_grow(weight.max(0.25))
+                            .flex_shrink(1.0)
+                            .basis(px(0.0))
                             .min_w(px(0.0))
-                            .text_size(px(12.0))
-                            .text_color(theme.fg)
-                            .truncate(),
+                            .overflow_hidden()
+                            .child(
+                                text(cell_text)
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .line_height(px(17.5))
+                                    .text_color(theme.fg),
+                            ),
                     );
                 }
-                tbl = tbl.child(row);
+                tbl = tbl.child(row_btn);
+
+                if is_expanded {
+                    let copy_text = format_table_row_copy_text(columns, row_cells);
+                    let summary_preview = row_cells
+                        .iter()
+                        .map(|s| s.trim())
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("")
+                        .to_string();
+                    let quote_title = ctx.surface.title.clone();
+                    let quote_body = copy_text.clone();
+                    let rq = ctx.reply_quote;
+                    let b_copy = ctx.bridge.clone();
+                    let sk_collapse = sid_key.clone();
+                    let sp_collapse = spec_clone.clone();
+                    let nid_collapse = node.id.clone();
+                    let forms_collapse = ctx.forms;
+
+                    let details_badge = ctx.locale.tr_fmt(
+                        "Details #{n}",
+                        "详情 #{n}",
+                        "詳情 #{n}",
+                        &[("n", (r_idx + 1).to_string())],
+                    );
+
+                    let mut detail_header_left = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(badge_pill(details_badge, pal.soft_tint, pal.accent));
+                    if !summary_preview.is_empty() {
+                        detail_header_left = detail_header_left.child(
+                            text(summary_preview)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        );
+                    }
+
+                    let detail_actions = view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    rq.set(Some((quote_title.clone(), quote_body.clone())));
+                                })
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .bg(theme.surface_card)
+                                .border(px(1.0))
+                                .border_color(theme.border_subtle)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .child(
+                                    svg(icons::reply())
+                                        .size(px(11.0))
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    text(ctx.locale.tr("Quote row", "引用此行", "引用此列"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    b_copy.send(BotSpaceCommand::CopyText(copy_text.clone()));
+                                })
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .bg(theme.surface_card)
+                                .border(px(1.0))
+                                .border_color(theme.border_subtle)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .child(
+                                    svg(icons::copy())
+                                        .size(px(11.0))
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    text(ctx.locale.tr("Copy", "复制", "複製"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    forms_collapse.update(|m| {
+                                        let entry =
+                                            m.entry(sk_collapse.clone()).or_insert_with(|| {
+                                                UiSurfaceFormState::from_spec(Some(&sp_collapse))
+                                            });
+                                        entry.toggle_table_row(nid_collapse.clone(), r_idx);
+                                    });
+                                })
+                                .px(px(8.0))
+                                .h(px(24.0))
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(theme.surface_hover))
+                                .child(
+                                    text(ctx.locale.tr("Collapse", "收起", "收合"))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                ),
+                        );
+
+                    let mut fields_col = view().w_full().min_w(px(0.0)).gap(px(8.0));
+                    for (col_idx, col) in columns.iter().enumerate() {
+                        let raw_value = row_cells
+                            .get(col_idx)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("—");
+                        let is_empty = raw_value == "—";
+                        fields_col = fields_col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text(col.label.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(
+                                    text(raw_value.to_string())
+                                        .selectable(true)
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .whitespace_normal()
+                                        .text_size(px(12.5))
+                                        .line_height(px(18.5))
+                                        .text_color(if is_empty {
+                                            theme.fg_muted
+                                        } else {
+                                            theme.fg
+                                        }),
+                                ),
+                        );
+                    }
+
+                    tbl = tbl.child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .gap(px(10.0))
+                            .border_t(px(1.0))
+                            .border_color(with_alpha(pal.accent, 0.25))
+                            .bg(with_alpha(theme.surface_subtle, 0.72))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(detail_header_left)
+                                    .child(detail_actions),
+                            )
+                            .child(fields_col),
+                    );
+                }
             }
             tbl.into_element()
         }
@@ -1972,6 +2298,8 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             let col = tone_color(*tone, pal, theme);
             let mut box_v = view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .p(px(11.0))
                 .rounded(px(12.0))
                 .bg(with_alpha(col, 0.10))
@@ -1981,6 +2309,9 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             if let Some(t) = title.as_deref().filter(|s| !s.trim().is_empty()) {
                 box_v = box_v.child(
                     text(t.to_string())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(col),
@@ -1989,6 +2320,9 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
             box_v
                 .child(
                     text(body.clone())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
                         .text_size(px(12.5))
                         .line_height(px(18.0))
                         .text_color(theme.fg),
@@ -2932,5 +3266,223 @@ mod tests {
         assert!(title.contains("表情"));
         assert!(body.contains("圆宝"));
         assert_eq!(tech.as_deref(), Some("Agent-delegation_vibex_react"));
+    }
+
+    #[test]
+    fn bot_ui_surface_table_expands_full_row_details_and_quotes_row() {
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+        use vibex_core::{
+            BotId, UiInteractionMode, UiNode, UiNodeKind, UiSpecDocument, UiSurfaceId,
+            UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus, UiTableColumn,
+        };
+        use vibex_ui::ui_surface::ResolvedUiSurface;
+
+        use crate::bridge::BotSpaceSnapshot;
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let long_cell = "Very long Bot interactive table cell value containing complete diagnostic details that must remain readable and inspectable in full without irreversible ellipsis clipping.";
+        let surface_id = UiSurfaceId::new();
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: surface_id.clone(),
+                revision: 1,
+                mode: UiSurfaceMode::Spec,
+                interaction: UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                title: "Diagnostic Table".to_string(),
+                subtitle: None,
+                origin_label: "Agent UI".to_string(),
+                fallback_markdown: String::new(),
+                spec: Some(UiSpecDocument {
+                    version: 1,
+                    root: UiNode {
+                        id: "diag_table".to_string(),
+                        kind: UiNodeKind::Table {
+                            columns: vec![
+                                UiTableColumn {
+                                    key: "item".to_string(),
+                                    label: "Item".to_string(),
+                                },
+                                UiTableColumn {
+                                    key: "detail".to_string(),
+                                    label: "Detail".to_string(),
+                                },
+                            ],
+                            rows: vec![vec!["CI-1".to_string(), long_cell.to_string()]],
+                        },
+                    },
+                }),
+                html_meta: None,
+                pinned: false,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 1,
+        };
+
+        type TableCardSetup = (
+            ResolvedUiSurface,
+            Arc<BotSpaceBridge>,
+            Arc<Mutex<Option<(String, String)>>>,
+        );
+        thread_local! {
+            static TABLE_CARD_SETUP: RefCell<Option<TableCardSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn TableCardHarness() -> impl IntoElement {
+            let (surface, bridge, quote_mirror) = TABLE_CARD_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("table card setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            effect(move || {
+                *quote_mirror.lock().unwrap() = reply_quote.get();
+            });
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Teal, theme.dark);
+            let bot_id = BotId::new();
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    None,
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(680.0),
+            },
+        );
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let quote_mirror: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+
+        TABLE_CARD_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((surface, bridge, quote_mirror.clone()));
+        });
+        let root = Root::new::<TableCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut all_text = Vec::new();
+        let mut initial_views: Vec<NodeId> = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Text { text, .. } => {
+                        all_text.push(text.text.clone());
+                    }
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    } => {
+                        initial_views.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            all_text.iter().any(|t| t == long_cell),
+            "full long table cell text must be rendered without truncation"
+        );
+
+        // Click the table row directly to expand the inline row detail drawer (`Details #1` + `Quote row`).
+        let mut expanded_texts = Vec::new();
+        let mut expanded_nodes: Vec<NodeId> = Vec::new();
+        for id in initial_views {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Text { id, text, .. } => {
+                            expanded_texts.push((id, text.text.clone()));
+                        }
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        } => {
+                            expanded_nodes.push(id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if expanded_texts.iter().any(|(_, t)| t == "Details #1") {
+                break;
+            }
+        }
+        assert!(
+            expanded_texts.iter().any(|(_, t)| t == "Details #1"),
+            "clicking a table row must render the inline row detail panel"
+        );
+        assert!(
+            expanded_texts.iter().any(|(_, t)| t == "Quote row"),
+            "expanded row detail panel must offer Quote row"
+        );
+
+        // Trigger Press on the expanded action buttons until `reply_quote` is populated.
+        for id in expanded_nodes {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
+            if quote_mirror.lock().unwrap().is_some() {
+                break;
+            }
+        }
+        let quoted = quote_mirror
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("clicking Quote row must populate reply_quote");
+        assert_eq!(quoted.0, "Diagnostic Table");
+        assert!(
+            quoted.1.contains("CI-1") && quoted.1.contains(long_cell),
+            "quoted row reference should include complete row fields, got: {:?}",
+            quoted
+        );
     }
 }

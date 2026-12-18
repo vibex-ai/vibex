@@ -6553,6 +6553,9 @@ impl VibexUseService {
             action_label,
             payload,
             accepted,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         let is_look_around_session = bots
             .get_bot_session_link(&actor.session_id)?

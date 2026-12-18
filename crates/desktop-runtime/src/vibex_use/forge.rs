@@ -180,6 +180,9 @@ impl VibexUseService {
                 "details": payload,
             }),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         let recorded =
             bots.record_offer_for_session(&bot.id, Some(actor.session_id.clone()), card)?;
@@ -1053,6 +1056,9 @@ impl VibexUseService {
                 action_label: "Run Workflow".to_string(),
                 payload: serde_json::to_value(&input).unwrap_or_default(),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             };
             let recorded = bots.record_offer(&bot.id, card)?;
             return Ok(json!({

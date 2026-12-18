@@ -9966,6 +9966,14 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         })
     }
 
+    fn dismiss_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DismissOffer { bot_id, offer_key })
+    }
+
     fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
         self.bot_rpc(vibex_core::RemoteBotAction::ListWaits { bot_id })
     }

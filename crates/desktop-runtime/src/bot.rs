@@ -76,6 +76,11 @@ use crate::catalog::RuntimeOptionCatalogService;
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const NEEDS_YOU_MARK_KIND: &str = "needs_you";
+const OFFER_MARK_KIND: &str = "offer";
+
+fn offer_mark_key(bot_id: &BotId, offer_id: &str) -> String {
+    format!("{}:{}", bot_id.as_str(), offer_id.trim())
+}
 const BOT_BTW_FORK_SEED_CORRELATION_ID: &str = "bot_btw_fork_seed";
 const BOT_TOPIC_SEED_CORRELATION_ID: &str = "bot_topic_seed";
 const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
@@ -586,6 +591,10 @@ impl BotHandle {
 
     pub fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
         self.service.accept_offer(bot_id, offer_id)
+    }
+
+    pub fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        self.service.dismiss_offer(bot_id, offer_id)
     }
 
     pub fn list_waits(&self, bot_id: &BotId, pending_only: bool) -> VibexResult<Vec<BotWait>> {
@@ -1209,6 +1218,9 @@ impl BotHandle {
                 &offer_key,
                 grant_project_id,
             )?)),
+            RemoteBotAction::DismissOffer { bot_id, offer_key } => encode(serde_json::to_value(
+                self.dismiss_offer(&bot_id, &offer_key)?,
+            )),
             RemoteBotAction::ListWaits { bot_id } => {
                 encode(serde_json::to_value(self.list_waits(&bot_id, true)?))
             }
@@ -4377,13 +4389,18 @@ impl BotService {
                 .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
         };
 
+        let dismissed_offers = self
+            .dismissed_offer_ids_with_conn(conn, &bot.id)
+            .unwrap_or_default();
         let pending_offers = self
             .load_offers_for_slug(&bot.slug)
             .unwrap_or_default()
             .into_iter()
             .filter(|card| {
                 !card.accepted
+                    && !card.dismissed
                     && !bot.accepted_offers.contains(&card.offer_id)
+                    && !dismissed_offers.contains(&card.offer_id)
                     && marks.get(&format!("offer:{}", card.offer_id))
                         != Some(&BotInboxMarkState::Cleared)
             })
@@ -4766,6 +4783,56 @@ impl BotService {
         BotItemRepository::update(&conn, &item)?;
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
         Ok(item)
+    }
+
+    fn dismissed_offer_ids_with_conn(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+    ) -> VibexResult<HashSet<String>> {
+        let prefix = format!("{}:", bot_id.as_str());
+        let mut dismissed = HashSet::new();
+        for mark in BotInboxMarkRepository::list_by_kind(conn, OFFER_MARK_KIND)? {
+            if mark.state == BotInboxMarkState::Cleared
+                && let Some(offer_id) = mark.target_id.strip_prefix(&prefix)
+            {
+                dismissed.insert(offer_id.to_string());
+            }
+        }
+        Ok(dismissed)
+    }
+
+    fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        let offer_id = offer_id.trim();
+        let conn = self.open()?;
+        let bot = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_not_found",
+                format!("Bot {} was not found", bot_id.as_str()),
+            )
+        })?;
+        if !offer_id.is_empty() {
+            BotInboxMarkRepository::upsert(
+                &conn,
+                OFFER_MARK_KIND,
+                &offer_mark_key(bot_id, offer_id),
+                BotInboxMarkState::Cleared,
+            )?;
+            if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
+                let mut changed = false;
+                for card in &mut offers {
+                    if card.offer_id == offer_id && !card.dismissed {
+                        card.dismissed = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = self.write_offers_for_slug(&bot.slug, &offers);
+                }
+            }
+        }
+        self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+        Ok(bot)
     }
 
     fn accept_offer(self: &Arc<Self>, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
@@ -6830,12 +6897,27 @@ impl BotService {
                 format!("failed to read bot offers: {err}"),
             )
         })?;
-        serde_json::from_str(&raw).map_err(|err| {
+        let mut offers: Vec<BotOfferCard> = serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_offers_decode_failed",
                 format!("failed to decode bot offers: {err}"),
             )
-        })
+        })?;
+        if offers.iter().any(|card| card.created_at_ms <= 0)
+            && let Some(mtime_ms) = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_millis() as i64)
+            && mtime_ms > 0
+        {
+            for card in &mut offers {
+                if card.created_at_ms <= 0 {
+                    card.created_at_ms = mtime_ms;
+                }
+            }
+        }
+        Ok(offers)
     }
 
     fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
@@ -6868,20 +6950,17 @@ impl BotService {
         mut card: BotOfferCard,
     ) -> VibexResult<BotOfferCard> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         if bot.accepted_offers.contains(&card.offer_id) {
             card.accepted = true;
         }
-        let mut offers = self.load_offers_for_slug(&bot.slug)?;
-        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
-            *existing = card.clone();
-        } else {
-            offers.push(card.clone());
-            if offers.len() > 24 {
-                let overflow = offers.len() - 24;
-                offers.drain(0..overflow);
-            }
+        if dismissed_offers.contains(&card.offer_id) {
+            card.dismissed = true;
         }
-        self.write_offers_for_slug(&bot.slug, &offers)?;
         let target_session_id = session_id
             .and_then(|sid| {
                 let conn = self.open().ok()?;
@@ -6893,8 +6972,35 @@ impl BotService {
                 (session.deleted_at_ms.is_none() && session.archived_at_ms.is_none()).then_some(sid)
             })
             .or_else(|| bot.home_session_id.clone());
+        if card.session_id.is_none() {
+            card.session_id = target_session_id.clone();
+        }
+        let mut offers = self.load_offers_for_slug(&bot.slug)?;
+        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
+            if existing.dismissed {
+                card.dismissed = true;
+            }
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = if existing.created_at_ms > 0 {
+                    existing.created_at_ms
+                } else {
+                    unix_timestamp_ms()
+                };
+            }
+            *existing = card.clone();
+        } else {
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = unix_timestamp_ms();
+            }
+            offers.push(card.clone());
+            if offers.len() > 24 {
+                let overflow = offers.len() - 24;
+                offers.drain(0..overflow);
+            }
+        }
+        self.write_offers_for_slug(&bot.slug, &offers)?;
         self.emit(BotEvent::BotUpdated { bot });
-        if !card.accepted {
+        if !card.accepted && !card.dismissed {
             let _ = self
                 .offers_tx
                 .send((bot_id.clone(), target_session_id, card.clone()));
@@ -6904,10 +7010,18 @@ impl BotService {
 
     fn list_offers(&self, bot_id: &BotId) -> VibexResult<Vec<BotOfferCard>> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         let mut offers = self.load_offers_for_slug(&bot.slug)?;
         for card in &mut offers {
             if bot.accepted_offers.contains(&card.offer_id) {
                 card.accepted = true;
+            }
+            if dismissed_offers.contains(&card.offer_id) {
+                card.dismissed = true;
             }
         }
         Ok(offers)
@@ -6976,6 +7090,9 @@ impl BotService {
                         "htmlUrl": item.html_url,
                     }),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 };
                 let _ = self.record_offer(bot_id, offer);
             }
@@ -10490,6 +10607,9 @@ mod tests {
             action_label: "Grant".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer(&created.id, offer.clone())
             .expect("record offer");
@@ -11543,6 +11663,9 @@ mod tests {
                 action_label: "Hand over".to_string(),
                 payload: serde_json::json!({ "sessionId": human_session_1.id.as_str() }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
         )
         .expect("record takeover offer");
@@ -14940,6 +15063,9 @@ mod tests {
             action_label: "Merge".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(live_topic.id.clone()), live_card)
             .expect("record offer on live sub-topic");
@@ -14951,6 +15077,9 @@ mod tests {
             action_label: "Approve".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(archived_topic.id.clone()), archived_card)
             .expect("record offer fallback for archived topic");
@@ -17407,5 +17536,77 @@ mod tests {
             .request_direct_context_reset(&bot.id, &room_session_id)
             .expect_err("group room session must reject /reset");
         assert_eq!(room_err.code, "bot_reset_direct_only");
+    }
+
+    #[tokio::test]
+    async fn dismiss_offer_persists_and_prevents_resurrection() {
+        let (_home, runtime, bots, bot, home_sid) = setup_parallel_topic_bot_fixture().await;
+        let mut offers_rx = bots.service.offers_tx.subscribe();
+
+        let card = vibex_core::BotOfferCard {
+            offer_id: "forge_default_branch_ci_fix:org/repo:run:777".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Investigate default-branch CI failure on 'main' (run #777)".to_string(),
+            description: "Build failed on main".to_string(),
+            action_label: "Investigate & Open Fix PR".to_string(),
+            payload: serde_json::json!({ "repoKey": "org/repo", "runId": 777 }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
+        };
+        let recorded = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("record offer");
+        assert!(
+            recorded.created_at_ms > 0,
+            "offer should be stamped with created_at_ms"
+        );
+        assert_eq!(recorded.session_id.as_ref(), Some(&home_sid));
+        assert!(!recorded.dismissed);
+
+        let (_b, _s, ev_card) = offers_rx.try_recv().expect("initial offer broadcast");
+        assert_eq!(ev_card.offer_id, card.offer_id);
+
+        let status_before = bots.get_bot_status(&bot.id).expect("status before dismiss");
+        assert_eq!(status_before.pending_offers.len(), 1);
+
+        // Dismiss the offer and verify it disappears from pending_offers and is marked dismissed.
+        bots.dismiss_offer(&bot.id, &card.offer_id)
+            .expect("dismiss offer");
+        let status_after = bots.get_bot_status(&bot.id).expect("status after dismiss");
+        assert!(
+            status_after.pending_offers.is_empty(),
+            "dismissed offer must not appear in pending_offers"
+        );
+        let listed = bots.list_offers(&bot.id).expect("list offers");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].dismissed,
+            "list_offers must report dismissed=true"
+        );
+
+        // Re-emitting the same offer_id (e.g. from forge watcher) must stay dismissed
+        // and must NOT broadcast on offers_tx.
+        let re_emitted = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("re-record dismissed offer");
+        assert!(
+            re_emitted.dismissed,
+            "re-emitted offer with dismissed offer_id must remain dismissed"
+        );
+        assert!(
+            offers_rx.try_recv().is_err(),
+            "dismissed offer must not re-broadcast on offers_tx"
+        );
+        let status_reemitted = bots
+            .get_bot_status(&bot.id)
+            .expect("status after re-emission");
+        assert!(
+            status_reemitted.pending_offers.is_empty(),
+            "dismissed offer must not resurrect in pending_offers"
+        );
+
+        let _ = runtime.shutdown().await;
     }
 }

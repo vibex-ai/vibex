@@ -1640,6 +1640,9 @@ impl VibexWorkbench {
             } => {
                 self.accept_bot_offer_from_ui(bot_id, offer_id, grant_project_id, cx);
             }
+            BotSpaceCommand::DismissOffer { bot_id, offer_id } => {
+                self.dismiss_bot_offer_from_ui(bot_id, offer_id, cx);
+            }
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
             }

@@ -279,6 +279,7 @@ pub fn collect_needs_you_entries_from_statuses(
         }
         for offer in &status.pending_offers {
             if offer.accepted
+                || offer.dismissed
                 || status.bot.accepted_offers.contains(&offer.offer_id)
                 || dismissed_offer_ids.contains(&offer.offer_id)
             {
@@ -772,6 +773,9 @@ mod tests {
                     action_label: "Run Workflow".to_string(),
                     payload: serde_json::json!({}),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 },
                 vibex_core::BotOfferCard {
                     offer_id: "offer-accepted".to_string(),
@@ -781,6 +785,9 @@ mod tests {
                     action_label: "Approve".to_string(),
                     payload: serde_json::json!({}),
                     accepted: true,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 },
                 vibex_core::BotOfferCard {
                     offer_id: "offer-dismissed".to_string(),
@@ -790,6 +797,9 @@ mod tests {
                     action_label: "Cancel".to_string(),
                     payload: serde_json::json!({}),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 },
             ],
         };

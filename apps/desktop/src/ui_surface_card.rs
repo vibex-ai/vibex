@@ -4326,42 +4326,11 @@ fn format_json_value(value: &serde_json::Value) -> String {
 }
 
 fn display_text_width(text: &str) -> usize {
-    text.chars()
-        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-        .sum()
+    vibex_ui::ui_surface::display_text_width(text)
 }
 
 fn compute_table_column_weights(columns: &[UiTableColumn], rows: &[Vec<String>]) -> Vec<f32> {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(col_idx, col)| {
-            let header_width = display_text_width(col.label.trim());
-            let mut max_cell_width = 0usize;
-            let mut sum_cell_width = 0usize;
-            let mut non_empty_count = 0usize;
-            for row in rows {
-                if let Some(cell) = row.get(col_idx) {
-                    let trimmed = cell.trim();
-                    if !trimmed.is_empty() {
-                        let w = display_text_width(trimmed);
-                        max_cell_width = max_cell_width.max(w);
-                        sum_cell_width += w;
-                        non_empty_count += 1;
-                    }
-                }
-            }
-            let avg_cell_width = if non_empty_count > 0 {
-                sum_cell_width as f32 / non_empty_count as f32
-            } else {
-                0.0
-            };
-            let blended_cell_width =
-                ((max_cell_width as f32) * 0.65 + avg_cell_width * 0.35).round() as usize;
-            let effective_width = blended_cell_width.max(header_width + 2).max(4);
-            (effective_width as f32).powf(0.8).clamp(4.0, 26.0)
-        })
-        .collect()
+    vibex_ui::ui_surface::compute_table_column_weights(columns, rows)
 }
 
 fn flex_column_cell(weight: f32) -> gpui::Div {
@@ -4416,19 +4385,7 @@ fn build_table_row_quote_reference(
 }
 
 fn format_table_row_copy_text(columns: &[UiTableColumn], row_cells: &[String]) -> String {
-    columns
-        .iter()
-        .enumerate()
-        .map(|(col_idx, col)| {
-            let value = row_cells
-                .get(col_idx)
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("—");
-            format!("{}: {}", col.label, value)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    vibex_ui::ui_surface::format_table_row_copy_text(columns, row_cells)
 }
 
 /// Upgrades legacy sandboxed HTML documents saved before the zero-specificity

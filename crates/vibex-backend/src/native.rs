@@ -6848,6 +6848,21 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn dismiss_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .dismiss_offer(&bot_id, &offer_key)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
         let runtime = self.runtime.clone();
         Box::pin(async move {

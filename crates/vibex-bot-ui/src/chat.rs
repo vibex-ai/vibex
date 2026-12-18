@@ -13,15 +13,15 @@ use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
-    AgentMessagePhase, BotAvatar, BotAvatarKind, BotExpressionState, BotId, BotInboxMarkState,
-    BotManagedSessionState, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind,
-    BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload,
-    BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, PlanStepPayload,
-    PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
-    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
-    VibexSessionId, is_bot_quiet_reply, is_hidden_system_user_message,
-    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
-    unix_timestamp_ms,
+    AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotExpressionState, BotId,
+    BotInboxMarkState, BotManagedSessionState, BotOfferCard, BotRoomMessage, BotRoomReplyMode,
+    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
+    BotTimelineEventPayload, BotWorkerSummary, CommandStatus, ElicitationResolution,
+    FileOperationKind, PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus,
+    TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -2098,6 +2098,49 @@ fn render_bot_tool_activity_bar(
     wrapper.child(pill).into_element()
 }
 
+fn latest_direct_user_message_ts_ms(timeline: &[TimelineItem]) -> i64 {
+    timeline
+        .iter()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::UserMessage(_) => Some(item.timestamp_ms),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn visible_direct_inline_offers(
+    offers: &[BotOfferCard],
+    active_session_id: Option<&VibexSessionId>,
+    latest_user_ts_ms: i64,
+    last_user_send_ms: i64,
+) -> Vec<BotOfferCard> {
+    offers
+        .iter()
+        .filter(|offer| {
+            if offer.accepted || offer.dismissed || offer.kind == "authorize_project" {
+                return false;
+            }
+            if let (Some(offer_sid), Some(active_sid)) =
+                (offer.session_id.as_ref(), active_session_id)
+                && offer_sid != active_sid
+            {
+                return false;
+            }
+            // Hide stale offers once the user has sent a newer message in this conversation
+            // so old cards never remain permanently glued to the chat tail.
+            if offer.created_at_ms > 0 && latest_user_ts_ms > offer.created_at_ms {
+                return false;
+            }
+            if last_user_send_ms > 0 && offer.created_at_ms <= last_user_send_ms {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
+}
+
 /// Collects the latest emoji reaction attached to each user message item ID
 /// from hidden `SystemNotice` timeline entries tagged with
 /// [`VIBEX_USE_REACTION_CORRELATION_PREFIX`]. When the Bot updates its reaction
@@ -2207,7 +2250,14 @@ struct AutoScrollState {
     pinned_to_bottom: bool,
     initialized: bool,
     pending_send_scroll: bool,
+    pending_send_animated: bool,
     programmatic_target_y: Option<f32>,
+    /// Tracks the lowest `overflow` observed while `offset_y > overflow`.
+    /// `nsh-core` defers clamping `offset_y` downward to the next animation frame
+    /// whenever content shrinks or the viewport grows; remembering that floor lets
+    /// us distinguish a delayed platform clamp (even after a transient shrink-then-
+    /// regrow race during streaming) from a genuine user upward scroll.
+    pending_clamp_floor_y: Option<f32>,
     last_offset_y: f32,
     last_viewport_h: f32,
     last_content_h: f32,
@@ -2219,7 +2269,9 @@ impl AutoScrollState {
             pinned_to_bottom: true,
             initialized: false,
             pending_send_scroll: false,
+            pending_send_animated: false,
             programmatic_target_y: None,
+            pending_clamp_floor_y: None,
             last_offset_y: 0.0,
             last_viewport_h: 0.0,
             last_content_h: 0.0,
@@ -2229,14 +2281,25 @@ impl AutoScrollState {
     fn request_scroll_to_end(&mut self) {
         self.pinned_to_bottom = true;
         self.pending_send_scroll = true;
+        self.pending_send_animated = true;
+        self.pending_clamp_floor_y = None;
     }
 
-    fn take_pending_send_scroll(&mut self) -> bool {
+    fn request_scroll_to_end_immediate(&mut self) {
+        self.pinned_to_bottom = true;
+        self.pending_send_scroll = true;
+        self.pending_send_animated = false;
+        self.pending_clamp_floor_y = None;
+    }
+
+    fn take_pending_send_scroll(&mut self) -> Option<bool> {
         if self.pending_send_scroll {
             self.pending_send_scroll = false;
-            true
+            let animated = self.pending_send_animated;
+            self.pending_send_animated = false;
+            Some(animated)
         } else {
-            false
+            None
         }
     }
 
@@ -2258,8 +2321,10 @@ impl AutoScrollState {
             self.last_offset_y = offset_y;
             self.last_viewport_h = viewport_h;
             self.last_content_h = content_h;
-            let animated = self.pending_send_scroll;
+            let animated = self.pending_send_scroll && self.pending_send_animated && !near_bottom;
             self.pending_send_scroll = false;
+            self.pending_send_animated = false;
+            self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
                 return AutoScrollAction::ScrollToEnd { animated };
@@ -2268,29 +2333,65 @@ impl AutoScrollState {
             return AutoScrollAction::None;
         }
 
+        let prev_offset_y = self.last_offset_y;
+        let prev_overflow = (self.last_content_h - self.last_viewport_h).max(0.0);
         let content_changed = (content_h - self.last_content_h).abs() > 0.5;
         let viewport_changed = (viewport_h - self.last_viewport_h).abs() > 0.5;
-        let scrolled_up = offset_y < self.last_offset_y - USER_SCROLL_UP_EPSILON_PX;
+        let scrolled_up = offset_y < prev_offset_y - USER_SCROLL_UP_EPSILON_PX;
         self.last_offset_y = offset_y;
         self.last_viewport_h = viewport_h;
         self.last_content_h = content_h;
 
+        if offset_y > overflow + 0.5 {
+            let floor = self
+                .pending_clamp_floor_y
+                .map_or(overflow, |prev| prev.min(overflow));
+            self.pending_clamp_floor_y = Some(floor);
+        } else if offset_y > prev_offset_y + 0.5 {
+            self.pending_clamp_floor_y = None;
+        }
+
         if self.pending_send_scroll {
             self.pending_send_scroll = false;
+            let want_animated = self.pending_send_animated;
+            self.pending_send_animated = false;
             self.pinned_to_bottom = true;
+            self.pending_clamp_floor_y = None;
             if overflow > 1.0 && (overflow - offset_y) > 1.0 {
                 self.programmatic_target_y = Some(overflow);
-                return AutoScrollAction::ScrollToEnd { animated: true };
+                return AutoScrollAction::ScrollToEnd {
+                    animated: want_animated && !near_bottom,
+                };
             }
             self.programmatic_target_y = None;
             return AutoScrollAction::None;
         }
 
-        // Upward movement that leaves the bottom zone is always user intent
-        // (ignoring downward clamping when content shrinks while already at bottom).
-        if scrolled_up && !(content_changed && near_bottom) {
-            self.pinned_to_bottom = false;
-            self.programmatic_target_y = None;
+        // Upward movement is user intent UNLESS it matches a same-frame or
+        // next-frame deferred platform clamp triggered when content shrinks
+        // (e.g. typing indicator replaced by first streaming chunk, markdown
+        // reflow) or the viewport grows (e.g. composer dock collapses).
+        if scrolled_up {
+            let is_platform_clamp = (prev_offset_y > overflow + 0.5 && offset_y >= overflow - 2.0)
+                || self
+                    .pending_clamp_floor_y
+                    .is_some_and(|floor| offset_y >= floor - 2.0)
+                || ((content_changed || viewport_changed)
+                    && overflow < prev_overflow - 0.5
+                    && near_bottom);
+            if !is_platform_clamp {
+                self.pinned_to_bottom = false;
+                self.programmatic_target_y = None;
+                self.pending_clamp_floor_y = None;
+                return AutoScrollAction::None;
+            }
+            if offset_y <= overflow + 0.5 {
+                self.pending_clamp_floor_y = None;
+            }
+            if self.pinned_to_bottom && overflow > 1.0 && (overflow - offset_y) > 1.0 {
+                self.programmatic_target_y = Some(overflow);
+                return AutoScrollAction::ScrollToEnd { animated: false };
+            }
             return AutoScrollAction::None;
         }
 
@@ -2332,6 +2433,11 @@ impl ChatAutoScroll {
         self.state.borrow_mut().request_scroll_to_end();
         self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
     }
+
+    fn scroll_to_end_immediate(&self) {
+        self.state.borrow_mut().request_scroll_to_end_immediate();
+        self.send_rev.update(|rev| *rev = rev.wrapping_add(1));
+    }
 }
 
 fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
@@ -2363,8 +2469,10 @@ fn bind_chat_autoscroll(scroll_ref: ElementRef) -> ChatAutoScroll {
         }
         let st = fallback_state.clone();
         set_timeout(Duration::from_millis(16), move || {
-            if send_rev.get_untracked() == rev && st.borrow_mut().take_pending_send_scroll() {
-                scroll_ref.scroll_to_end(true);
+            if send_rev.get_untracked() == rev
+                && let Some(animated) = st.borrow_mut().take_pending_send_scroll()
+            {
+                scroll_ref.scroll_to_end(animated);
             }
         });
     });
@@ -2980,6 +3088,15 @@ fn room_composer_queue_tray_memo(
     })
 }
 
+#[derive(Clone, PartialEq)]
+struct DirectOffersMemo {
+    bot_id: BotId,
+    tile_color: BotAvatarColor,
+    offers: Vec<BotOfferCard>,
+    content_max_w: Length,
+    theme: SpaceTheme,
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -3015,6 +3132,7 @@ pub fn render_direct_chat_stage(
     let elicitation_errors = signal(HashMap::<String, String>::new());
     let ui_surface_forms = signal(HashMap::<String, UiSurfaceFormState>::new());
     let tool_drawer_open = signal(false);
+    let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
@@ -3054,8 +3172,9 @@ pub fn render_direct_chat_stage(
                 history_menu_open.set(false);
                 quick_menu_open.set(false);
                 runtime_menu_open.set(false);
+                last_user_send_ms.set(0);
                 renaming_topic.set(false);
-                auto_scroll.scroll_to_end_on_send();
+                auto_scroll.scroll_to_end_immediate();
             }
         });
     }
@@ -3329,6 +3448,11 @@ pub fn render_direct_chat_stage(
             }
 
             if !full_text.trim().is_empty() && !is_btw {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(1);
+                last_user_send_ms.set(now_ms);
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
@@ -4715,6 +4839,7 @@ pub fn render_direct_chat_stage(
                                         bot_max_w,
                                         bridge.clone(),
                                         ui_surface_forms,
+                                        reply_quote,
                                     )),
                             );
                         }
@@ -5676,76 +5801,8 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Inline Offer cards (project authorization prompts are deliberately omitted)
-            for offer in snap
-                .direct_offers
-                .iter()
-                .filter(|o| !o.accepted && o.kind != "authorize_project")
-            {
-                let offer_id = offer.offer_id.clone();
-                let grant_project_id = offer
-                    .payload
-                    .get("projectId")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| ProjectId::parse(s).ok());
-                let b_accept = bridge.clone();
-                let bid = bot.id.clone();
-
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(12.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(
-                            view()
-                                .flex_shrink(1.0)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_w(px(540.0))
-                                .p(px(14.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_card)
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.0))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .gap(px(3.0))
-                                        .child(
-                                            text(offer.title.clone())
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.fg),
-                                        )
-                                        .child(
-                                            text(offer.description.clone())
-                                                .text_size(px(12.0))
-                                                .text_color(theme.fg_muted),
-                                        ),
-                                )
-                                .child(gradient_button(
-                                    offer.action_label.clone(),
-                                    None,
-                                    pal.grad_from,
-                                    pal.grad_to,
-                                    pal.bubble_fg,
-                                    false,
-                                    move || {
-                                        b_accept.send(BotSpaceCommand::AcceptOffer {
-                                            bot_id: bid.clone(),
-                                            offer_id: offer_id.clone(),
-                                            grant_project_id: grant_project_id.clone(),
-                                        })
-                                    },
-                                )),
-                        ),
-                );
-            }
+            // Inline Offer cards are rendered outside `stream_view` in `direct_offers_view`
+            // (backed by a streaming-isolated memo) so accept/dismiss clicks never drop mid-stream.
 
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = snap.direct_btw.as_ref().filter(|b| b.bot_id == bot.id) {
@@ -6115,6 +6172,153 @@ pub fn render_direct_chat_stage(
             }
 
             stream.into_element()
+        })
+    };
+
+    // 2b. Streaming-isolated inline offer cards mounted directly below `stream_view`
+    //     inside the scroll container. Keyed on a memo that omits streaming text deltas
+    //     so accept & close/dismiss buttons never unmount between MouseDown and MouseUp.
+    let direct_offers_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let sent_ms = last_user_send_ms.get();
+            snapshot.with(|snap| {
+                let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let latest_user_ts_ms = latest_direct_user_message_ts_ms(&snap.direct_timeline);
+                let offers = visible_direct_inline_offers(
+                    &snap.direct_offers,
+                    active_session_id.as_ref(),
+                    latest_user_ts_ms,
+                    sent_ms,
+                );
+                Some(DirectOffersMemo {
+                    bot_id: status.bot.id.clone(),
+                    tile_color: status.bot.avatar.tile_color,
+                    offers,
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    theme,
+                })
+            })
+        })
+    };
+
+    let direct_offers_view = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_offers_memo.get() else {
+                return view().into_element();
+            };
+            if memo.offers.is_empty() {
+                return view().into_element();
+            }
+            let theme = memo.theme;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .px(px(24.0))
+                .pb(px(18.0))
+                .gap(px(10.0));
+
+            for offer in memo.offers {
+                let offer_id = offer.offer_id.clone();
+                let offer_id_dismiss = offer.offer_id.clone();
+                let grant_project_id = offer
+                    .payload
+                    .get("projectId")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| ProjectId::parse(s).ok());
+                let b_accept = bridge.clone();
+                let b_dismiss = bridge.clone();
+                let bid_accept = memo.bot_id.clone();
+                let bid_dismiss = memo.bot_id.clone();
+
+                col = col.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .justify_start()
+                        .child(
+                            view()
+                                .flex_shrink(1.0)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_w(px(560.0))
+                                .p(px(14.0))
+                                .rounded(px(16.0))
+                                .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex_row()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(4.0))
+                                        .child(
+                                            text(offer.title)
+                                                .min_w(px(0.0))
+                                                .whitespace_normal()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.fg),
+                                        )
+                                        .child(
+                                            text(offer.description)
+                                                .min_w(px(0.0))
+                                                .whitespace_normal()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.fg_muted),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_shrink_0()
+                                        .child(gradient_button(
+                                            offer.action_label,
+                                            None,
+                                            pal.grad_from,
+                                            pal.grad_to,
+                                            pal.bubble_fg,
+                                            false,
+                                            move || {
+                                                b_accept.send(BotSpaceCommand::AcceptOffer {
+                                                    bot_id: bid_accept.clone(),
+                                                    offer_id: offer_id.clone(),
+                                                    grant_project_id: grant_project_id.clone(),
+                                                })
+                                            },
+                                        ))
+                                        .child(icon_btn(
+                                            icons::x_mark(),
+                                            26.0,
+                                            12.0,
+                                            theme.fg_muted,
+                                            theme.surface_hover,
+                                            None,
+                                            move || {
+                                                b_dismiss.send(BotSpaceCommand::DismissOffer {
+                                                    bot_id: bid_dismiss.clone(),
+                                                    offer_id: offer_id_dismiss.clone(),
+                                                })
+                                            },
+                                        )),
+                                ),
+                        ),
+                );
+            }
+
+            col.into_element()
         })
     };
 
@@ -7844,7 +8048,8 @@ pub fn render_direct_chat_stage(
                         .w_full()
                         .min_w(px(0.0))
                         .items_center()
-                        .child(stream_view),
+                        .child(stream_view)
+                        .child(direct_offers_view),
                 ),
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
@@ -13531,6 +13736,9 @@ mod tests {
                 action_label: "Authorize project".into(),
                 payload: serde_json::Value::Null,
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             });
             for idx in 0..8 {
                 snap.direct_timeline.push(make_item(
@@ -16072,6 +16280,404 @@ mod tests {
         assert!(
             saw_error,
             "typing /reset in a group room must emit ShowActionError"
+        );
+    }
+
+    #[test]
+    fn visible_direct_inline_offers_filters_dismissed_other_topic_and_superseded_offers() {
+        use super::visible_direct_inline_offers;
+        use vibex_core::BotOfferCard;
+
+        let topic_a = VibexSessionId::new();
+        let topic_b = VibexSessionId::new();
+        let make_offer =
+            |id: &str, kind: &str, accepted: bool, dismissed: bool, ts: i64, sid| BotOfferCard {
+                offer_id: id.to_string(),
+                kind: kind.to_string(),
+                title: format!("Offer {id}"),
+                description: "desc".to_string(),
+                action_label: "Run".to_string(),
+                payload: serde_json::json!({}),
+                accepted,
+                dismissed,
+                created_at_ms: ts,
+                session_id: sid,
+            };
+
+        let offers = vec![
+            make_offer(
+                "fresh",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "dismissed",
+                "forge_default_branch_ci_fix",
+                false,
+                true,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "accepted",
+                "forge_default_branch_ci_fix",
+                true,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "auth",
+                "authorize_project",
+                false,
+                false,
+                2_000,
+                Some(topic_a.clone()),
+            ),
+            make_offer(
+                "other_topic",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                2_000,
+                Some(topic_b),
+            ),
+            make_offer(
+                "older_than_user_msg",
+                "forge_default_branch_ci_fix",
+                false,
+                false,
+                1_000,
+                Some(topic_a.clone()),
+            ),
+        ];
+
+        // Latest persisted user message is at 1500ms -> only `fresh` (2000ms) remains visible.
+        let visible = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 0);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].offer_id, "fresh");
+
+        // After the user sends a new message at 2500ms, `fresh` is also retired from the chat tail.
+        let after_send = visible_direct_inline_offers(&offers, Some(&topic_a), 1_500, 2_500);
+        assert!(after_send.is_empty());
+    }
+
+    #[test]
+    fn autoscroll_stays_pinned_through_deferred_shrink_clamp_and_regrow_race() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        let mut st = AutoScrollState::new();
+        // Initial layout: viewport=500, content=1000 (overflow=500), currently at bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(500.0, 500.0, 1000.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 1. Next-frame deferred clamp after content shrinks (e.g. typing indicator removed
+        //    or phase reset): Frame N reports content=920 (overflow=420) while offset is still 500.
+        assert_eq!(
+            st.on_geometry_or_scroll(500.0, 500.0, 920.0),
+            AutoScrollAction::None
+        );
+        //    Frame N+1: nsh-core clamps offset downward to 420 with unchanged geometry.
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 920.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "deferred platform clamp on content shrink must NOT unpin"
+        );
+
+        // 2. Shrink-then-regrow race during active streaming:
+        //    Frame A: content dips to 860 (overflow=360) while offset is 420 -> clamp floor=360.
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 860.0),
+            AutoScrollAction::None
+        );
+        //    Frame B: next streaming token arrives before clamp fires, regrowing content to 1080 (overflow=580).
+        assert_eq!(
+            st.on_geometry_or_scroll(420.0, 500.0, 1080.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        //    Frame C: delayed clamp from Frame A lands at 360 -> must stay pinned AND immediately recover!
+        assert_eq!(
+            st.on_geometry_or_scroll(360.0, 500.0, 1080.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "delayed clamp after shrink-then-regrow race must recover back to bottom"
+        );
+
+        // Scroll settles at bottom 580.
+        assert_eq!(
+            st.on_geometry_or_scroll(580.0, 500.0, 1080.0),
+            AutoScrollAction::None
+        );
+
+        // 3. Next-frame deferred clamp after viewport grows (e.g. composer dock shrinks).
+        assert_eq!(
+            st.on_geometry_or_scroll(580.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(540.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            st.pinned_to_bottom,
+            "deferred platform clamp on viewport growth must NOT unpin"
+        );
+
+        // 4. Genuine user upward scroll afterward MUST still unpin immediately.
+        assert_eq!(
+            st.on_geometry_or_scroll(400.0, 540.0, 1080.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            !st.pinned_to_bottom,
+            "genuine user upward scroll must immediately unpin"
+        );
+    }
+
+    #[test]
+    fn direct_offer_card_dismiss_button_works_mid_stream_and_retires_after_send() {
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePhase, AgentSessionSafety, BotAutonomyPreset,
+            BotAvatar, BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig,
+            BotMemoryConfig, BotOfferCard, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, TimelineItemId, WorkspaceId,
+        };
+
+        #[derive(Default)]
+        struct FixedWidthTextEngine;
+        impl TextEngine for FixedWidthTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+                Size {
+                    width: Points((chars as f32) * 8.0),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "steward".into(),
+                name: "Steward".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(home_sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Working,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        let offer_id = "forge_default_branch_ci_fix:org/repo:run:101".to_string();
+        snap.direct_offers.push(BotOfferCard {
+            offer_id: offer_id.clone(),
+            kind: "forge_default_branch_ci_fix".into(),
+            title: "Investigate default-branch CI failure".into(),
+            description: "Run #101 failed on main".into(),
+            action_label: "Investigate & Open Fix PR".into(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 2_000,
+            session_id: Some(home_sid.clone()),
+        });
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        let pending_snap: Arc<std::sync::Mutex<Option<BotSpaceSnapshot>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        type OfferStageSetup = (
+            BotId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<std::sync::Mutex<Option<BotSpaceSnapshot>>>,
+        );
+        thread_local! {
+            static OFFER_STAGE_SETUP: RefCell<Option<OfferStageSetup>> = const { RefCell::new(None) };
+        }
+        OFFER_STAGE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), snap.clone(), bridge, pending_snap.clone()));
+        });
+
+        #[component]
+        fn OfferStageHarness() -> impl IntoElement {
+            let (bot_id, initial_snap, bridge, pending_snap) = OFFER_STAGE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("offer stage setup populated");
+            let snapshot = signal(initial_snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let composer_text = signal(String::new());
+            let reply_quote = signal(None);
+            let quick_menu_open = signal(false);
+            let runtime_menu_open = signal(false);
+            let runtime_picker = BotRuntimePickerSignals::new();
+            let inspector_open = signal(false);
+            let inspector_tab = signal(0usize);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .on_press(move || {
+                    if let Some(next) = pending_snap.lock().unwrap().take() {
+                        snapshot.set(next);
+                    }
+                })
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    reply_quote,
+                    signal(None),
+                    quick_menu_open,
+                    runtime_menu_open,
+                    signal(false),
+                    signal(false),
+                    runtime_picker,
+                    inspector_open,
+                    inspector_tab,
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            FixedWidthTextEngine,
+            Size {
+                width: Points(720.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<OfferStageHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut mounted_views: Vec<NodeId> = Vec::new();
+        for _ in 0..4 {
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    } = item
+                    {
+                        mounted_views.push(id);
+                    }
+                }
+            }
+        }
+        let trigger_id = mounted_views[0];
+
+        // Push a streaming delta while the offer card is visible — the offer card's
+        // close button must remain mounted (not torn down) and still emit DismissOffer!
+        let mut streaming_snap = snap;
+        streaming_snap.revision = 5;
+        streaming_snap.direct_timeline.push(TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: home_sid.clone(),
+            sequence: 1,
+            timestamp_ms: 2_100,
+            source: TimelineSource::Agent,
+            kind: TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: TimelinePayloadDepth::Summary,
+            payload: TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "Working on something else...".into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        });
+        *pending_snap.lock().unwrap() = Some(streaming_snap);
+        core.component_event(trigger_id, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let mut dismissed_cmd = None;
+        for id in mounted_views.into_iter().skip(1) {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            while let Ok(cmd) = rx.try_recv() {
+                if let BotSpaceCommand::DismissOffer {
+                    bot_id: cmd_bot,
+                    offer_id: cmd_offer,
+                } = cmd
+                {
+                    dismissed_cmd = Some((cmd_bot, cmd_offer));
+                }
+            }
+            if dismissed_cmd.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            dismissed_cmd,
+            Some((bot_id, offer_id)),
+            "clicking the offer card close button mid-stream must emit BotSpaceCommand::DismissOffer"
         );
     }
 }

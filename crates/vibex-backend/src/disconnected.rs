@@ -2139,6 +2139,14 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn dismiss_offer(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        disconnected_future!()
+    }
+
     fn list_waits(
         &self,
         _bot_id: vibex_core::BotId,
