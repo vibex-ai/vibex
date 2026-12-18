@@ -6274,31 +6274,22 @@ impl BotService {
             return Some((ctx.authority, ctx.user_turn_text.clone()));
         }
         let conn = self.open().ok()?;
-        let page = TimelineRepository::fetch_before(&conn, session_id, None, 24).ok()?;
-        page.items
-            .into_iter()
-            .rev()
-            .find_map(|item| match item.payload {
-                TimelinePayload::UserMessage(msg) => {
-                    let authority = match &msg.provenance {
-                        MessageProvenance::HumanInput | MessageProvenance::OperatorInput { .. } => {
-                            BotInputAuthority::Owner
-                        }
-                        MessageProvenance::SystemContinuation { policy_id, .. }
-                            if policy_id == "scheduled_task"
-                                || policy_id.starts_with("bot:routine") =>
-                        {
-                            BotInputAuthority::OwnerRoutine
-                        }
-                        MessageProvenance::SystemContinuation { .. }
-                        | MessageProvenance::DelegatedInput { .. }
-                        | MessageProvenance::TeamResultInput { .. }
-                        | MessageProvenance::LegacyUnknown => BotInputAuthority::InfoOnly,
-                    };
-                    Some((authority, Some(msg.text)))
-                }
-                _ => None,
-            })
+        let msg = TimelineRepository::latest_user_message(&conn, session_id).ok()??;
+        let authority = match &msg.provenance {
+            MessageProvenance::HumanInput | MessageProvenance::OperatorInput { .. } => {
+                BotInputAuthority::Owner
+            }
+            MessageProvenance::SystemContinuation { policy_id, .. }
+                if policy_id == "scheduled_task" || policy_id.starts_with("bot:routine") =>
+            {
+                BotInputAuthority::OwnerRoutine
+            }
+            MessageProvenance::SystemContinuation { .. }
+            | MessageProvenance::DelegatedInput { .. }
+            | MessageProvenance::TeamResultInput { .. }
+            | MessageProvenance::LegacyUnknown => BotInputAuthority::InfoOnly,
+        };
+        Some((authority, Some(msg.text)))
     }
 
     fn mark_noop_turn(&self, session_id: &VibexSessionId, reason: &str) -> VibexResult<()> {
@@ -14246,5 +14237,256 @@ mod tests {
         );
 
         let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_ui_surface_fallback_preserves_bot_owner_authority_beyond_timeline_window() {
+        use crate::sidebar_organization::{
+            SessionGroupPresentationBridge, SidebarOrganizationBridge,
+        };
+        use crate::vibex_use::VibexUseService;
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use vibex_core::{
+            SubmitUiSurfaceRequest, UserMessagePayload, VibexOperationId, VibexUseActor,
+            VibexUseRef, VibexUseTool, VibexUseToolHost,
+        };
+        use vibex_db::UiSurfaceRepository;
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot: _bot,
+            home_sid,
+            delivered,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let service = VibexUseService::new(
+            bots.service.db_path.clone(),
+            "bot-ui-fallback-test",
+            bots.service.manager.clone(),
+            bots.service.runtime_catalog.clone(),
+            SessionGroupPresentationBridge::new(),
+            SidebarOrganizationBridge::new(),
+            1,
+        );
+        service.attach_bots(bots.clone());
+        let actor = VibexUseActor::new("bot-ui-fallback-test", home_sid.clone(), 1);
+
+        // 1. Fail-closed baseline: an empty session or an InfoOnly user turn cannot
+        //    mutate durable global Bot memory or create Bot routines.
+        assert_eq!(bots.active_turn_context(&home_sid), None);
+        {
+            let mut conn = bots.service.open().expect("open db");
+            TimelineRepository::append(
+                &mut conn,
+                &home_sid,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Untrusted delegated summary".to_string(),
+                    attachments: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::DelegatedInput {
+                        actor_session_ref: VibexUseRef::session(&home_sid),
+                        task_ref: None,
+                        operation_ref: VibexUseRef::operation(&VibexOperationId::new()),
+                        actor_bot_id: None,
+                        actor_bot_name: None,
+                    },
+                    mentions: Vec::new(),
+                }),
+                None,
+                None,
+                TimelineRedactionState::None,
+            )
+            .expect("append delegated user message");
+        }
+        assert_eq!(
+            bots.active_turn_context(&home_sid).map(|(auth, _)| auth),
+            Some(BotInputAuthority::InfoOnly)
+        );
+        let denied_memory = service
+            .call(
+                actor.clone(),
+                VibexUseTool::BotMemorySave,
+                json!({
+                    "scope": "global",
+                    "fact": "Should be denied during info-only turn",
+                }),
+            )
+            .await
+            .expect_err("info-only turn must not write global memory");
+        assert_eq!(denied_memory.code, "bot_memory_authority_denied");
+        let denied_routine = service
+            .call(
+                actor.clone(),
+                VibexUseTool::BotRoutineCreate,
+                json!({
+                    "title": "Denied Routine",
+                    "prompt": "Check release health",
+                    "scheduleKind": "daily",
+                }),
+            )
+            .await
+            .expect_err("info-only turn must not create Bot routines");
+        assert_eq!(denied_routine.code, "bot_authority_denied");
+
+        // 2. Render a blocking UI surface on the Bot session, deterministically wait
+        //    for it to persist, then abort the MCP call to simulate client timeout.
+        let spec = json!({
+            "version": 1,
+            "root": {
+                "id": "root",
+                "type": "stack",
+                "children": [
+                    { "id": "f1", "type": "text_input", "state_key": "env", "label": "Env", "required": true },
+                    { "id": "f2", "type": "text_input", "state_key": "region", "label": "Region", "required": true },
+                    { "id": "f3", "type": "text_input", "state_key": "tier", "label": "Tier", "required": true },
+                    { "id": "f4", "type": "text_input", "state_key": "owner", "label": "Owner", "required": true },
+                    { "id": "go", "type": "button", "action_id": "approve", "label": "Approve", "kind": "primary", "submit": true }
+                ]
+            }
+        });
+        let render_service = service.clone();
+        let render_actor = actor.clone();
+        let render_call = tokio::spawn(async move {
+            render_service
+                .call(
+                    render_actor,
+                    VibexUseTool::RenderUi,
+                    json!({
+                        "title": "Confirm Bot Action",
+                        "interaction": "blocking",
+                        "timeoutMs": 60_000,
+                        "spec": spec,
+                    }),
+                )
+                .await
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let surface = loop {
+            let waiting = {
+                let conn = bots.service.open().expect("open db");
+                UiSurfaceRepository::list_waiting_surfaces(&conn, &home_sid)
+                    .expect("list waiting surfaces")
+            };
+            if let Some(surface) = waiting.into_iter().next() {
+                break surface;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "timed out waiting for blocking UI surface on Bot session"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        render_call.abort();
+        let join_err = render_call
+            .await
+            .expect_err("aborted blocking render_ui task should cancel");
+        assert!(join_err.is_cancelled());
+
+        // 3. Submit the orphaned blocking UI card; the fallback background turn runs
+        //    via MessageSubmissionCoordinator -> AgentManager::dispatch_message_direct
+        //    (without populating BotService::active_turn_contexts).
+        let mut values = BTreeMap::new();
+        values.insert("env".to_string(), json!("prod"));
+        values.insert("region".to_string(), json!("eu-west-1"));
+        values.insert("tier".to_string(), json!("gold"));
+        values.insert("owner".to_string(), json!("release-team"));
+
+        bots.service
+            .manager
+            .submit_ui_surface(SubmitUiSurfaceRequest {
+                session_id: home_sid.clone(),
+                surface_id: surface.id.clone(),
+                revision: surface.revision,
+                action_id: Some("approve".to_string()),
+                label: Some("Approve".to_string()),
+                values: values.clone(),
+                actor_device_id: None,
+            })
+            .await
+            .expect("submit orphaned blocking UI surface");
+
+        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !delivered.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < dispatch_deadline,
+                "timed out waiting for Bot fallback background turn dispatch"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            bots.service
+                .active_turn_contexts
+                .lock()
+                .unwrap()
+                .get(&home_sid)
+                .is_none_or(Vec::is_empty),
+            "background UI fallback runs without an in-memory active_turn_contexts entry"
+        );
+
+        // 4. Append >24 non-user timeline items (exceeding the legacy 24-item scan window)
+        //    and verify Bot authority still resolves as Owner with the full UI turn text.
+        {
+            let mut conn = bots.service.open().expect("open db");
+            for idx in 0..26 {
+                TimelineRepository::append(
+                    &mut conn,
+                    &home_sid,
+                    TimelineSource::Agent,
+                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                        text: format!("intermediate tool/assistant step {idx}"),
+                        is_final: false,
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append non-user timeline item");
+            }
+        }
+
+        let (resolved_authority, turn_text) = bots
+            .active_turn_context(&home_sid)
+            .expect("fallback Bot turn should resolve authority from latest user message");
+        assert_eq!(resolved_authority, BotInputAuthority::Owner);
+        let turn_text = turn_text.expect("fallback Bot turn should expose user turn text");
+        assert!(turn_text.contains("[UI Action: Confirm Bot Action]"));
+        assert!(turn_text.contains("\"owner\":\"release-team\""));
+
+        // 5. Privileged Bot MCP tools succeed during the fallback Owner turn.
+        let saved = service
+            .call(
+                actor.clone(),
+                VibexUseTool::BotMemorySave,
+                json!({
+                    "scope": "global",
+                    "fact": "Confirmed prod rollout region is eu-west-1",
+                }),
+            )
+            .await
+            .expect("global Bot memory save should succeed on Owner UI fallback turn");
+        assert_eq!(saved["divertedToArchive"], json!(false));
+
+        let created_routine = service
+            .call(
+                actor,
+                VibexUseTool::BotRoutineCreate,
+                json!({
+                    "title": "Post-rollout check",
+                    "prompt": "Verify eu-west-1 prod metrics",
+                    "scheduleKind": "daily",
+                }),
+            )
+            .await
+            .expect("Bot routine creation should succeed on Owner UI fallback turn");
+        assert!(created_routine["taskId"].as_str().is_some());
     }
 }

@@ -2325,31 +2325,45 @@ async fn blocking_ui_surface_cancel_falls_back_and_live_waiter_does_not_duplicat
     });
 
     // 1. Simulate MCP client cancelling a blocking `vibex_render_ui` call early.
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(40),
-        fixture.call(
-            &actor,
-            VibexUseTool::RenderUi,
-            json!({
-                "title": "Confirm Rollout",
-                "interaction": "blocking",
-                "timeoutMs": 60_000,
-                "spec": spec,
-            }),
-        ),
-    )
-    .await;
-    assert!(
-        cancelled.is_err(),
-        "blocking render_ui should wait until cancelled"
-    );
+    let cancel_service = fixture.service.clone();
+    let cancel_actor = actor.clone();
+    let cancel_spec = spec.clone();
+    let cancel_call = tokio::spawn(async move {
+        cancel_service
+            .call(
+                cancel_actor,
+                VibexUseTool::RenderUi,
+                json!({
+                    "title": "Confirm Rollout",
+                    "interaction": "blocking",
+                    "timeoutMs": 60_000,
+                    "spec": cancel_spec,
+                }),
+            )
+            .await
+    });
 
-    let waiting = {
-        let conn = fixture.service.open().unwrap();
-        UiSurfaceRepository::list_waiting_surfaces(&conn, &session.id).unwrap()
+    let wait_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let cancelled_surface = loop {
+        let waiting = {
+            let conn = fixture.service.open().unwrap();
+            UiSurfaceRepository::list_waiting_surfaces(&conn, &session.id).unwrap()
+        };
+        if let Some(surface) = waiting.into_iter().next() {
+            break surface;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for blocking UI surface to persist"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    assert_eq!(waiting.len(), 1);
-    let cancelled_surface = &waiting[0];
+
+    cancel_call.abort();
+    let join_err = cancel_call
+        .await
+        .expect_err("aborted blocking render_ui task should cancel");
+    assert!(join_err.is_cancelled());
 
     let mut values = BTreeMap::new();
     values.insert("env".to_string(), json!("prod"));
@@ -2418,6 +2432,7 @@ async fn blocking_ui_surface_cancel_falls_back_and_live_waiter_does_not_duplicat
             .unwrap()
     });
 
+    let live_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
     let live_surface = loop {
         let waiting = {
             let conn = fixture.service.open().unwrap();
@@ -2426,6 +2441,10 @@ async fn blocking_ui_surface_cancel_falls_back_and_live_waiter_does_not_duplicat
         if let Some(surface) = waiting.into_iter().next() {
             break surface;
         }
+        assert!(
+            tokio::time::Instant::now() < live_deadline,
+            "timed out waiting for live blocking UI surface to persist"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
 
