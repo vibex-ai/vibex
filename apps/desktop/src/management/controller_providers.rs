@@ -157,7 +157,13 @@ impl ManagementCenter {
             // ── Sidebar Global Commands ──────────────────────────────────
             ManagementCommand::ImportSharedProviders => {
                 self.import_shared_providers(Vec::new(), None, cx);
-                self.present_native_import_picker(window, cx);
+                self.open_native_import_modal(cx);
+            }
+            ManagementCommand::CloseNativeImportModal => {
+                self.close_native_import_modal(cx);
+            }
+            ManagementCommand::ConfirmNativeImport { item_ids } => {
+                self.confirm_native_import_items(item_ids, cx);
             }
             ManagementCommand::RefreshModelCatalog => {
                 self.refresh_catalog(cx);

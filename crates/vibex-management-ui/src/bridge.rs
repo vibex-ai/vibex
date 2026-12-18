@@ -1287,6 +1287,36 @@ pub struct GatewayLiveSlice {
     pub replay_nonce: u64,
 }
 
+/// One candidate row inside the NSH Native Provider Import modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeImportCandidateView {
+    pub item_id: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub brand_slug: String,
+    pub status_note: Option<String>,
+    pub status_tone: ProviderHealthTone,
+}
+
+/// One source tab (e.g., Codex, Claude, CC-Switch) inside the Native Provider Import modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeImportSourceGroupView {
+    pub source_id: String,
+    pub label: String,
+    pub brand_slug: String,
+    pub items: Vec<NativeImportCandidateView>,
+}
+
+/// Projection for the root-layer NSH Native Provider Import modal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderNativeImportModalView {
+    pub generation: u64,
+    pub scoped_to_agent: bool,
+    pub scanning: bool,
+    pub empty_message: Option<String>,
+    pub sources: Vec<NativeImportSourceGroupView>,
+}
+
 /// Complete Arc-sharded snapshot sent from GPUI `ManagementCenter` into NSH
 /// `ManagementRoot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1303,6 +1333,7 @@ pub struct ManagementSnapshot {
     pub agents_section: Arc<AgentsSlice>,
     pub providers_section: Arc<ProvidersSlice>,
     pub gateway_live: Arc<GatewayLiveSlice>,
+    pub native_import_modal: Option<Arc<ProviderNativeImportModalView>>,
     /// Runtime-fetched market & installed resource icons encoded as
     /// `data:<mime>;base64,...` URIs keyed by MCP market `entry.id` or asset URL.
     pub market_icons: Arc<BTreeMap<String, String>>,
@@ -1326,6 +1357,7 @@ impl Default for ManagementSnapshot {
             agents_section: Arc::new(AgentsSlice::default()),
             providers_section: Arc::new(ProvidersSlice::default()),
             gateway_live: Arc::new(GatewayLiveSlice::default()),
+            native_import_modal: None,
             market_icons: Arc::new(BTreeMap::new()),
             mcp: Arc::new(McpSlice::default()),
             skills: Arc::new(SkillsSlice::default()),
@@ -1963,6 +1995,12 @@ pub enum ManagementCommand {
         enabled: bool,
     },
     SaveGatewaySettings(GatewaySettingsSubmit),
+
+    // Native Provider Import Modal
+    CloseNativeImportModal,
+    ConfirmNativeImport {
+        item_ids: Vec<String>,
+    },
 }
 
 // ── Pure Domain Helpers (Shared by NSH Views & Host Controller) ──────────────

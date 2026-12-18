@@ -29,8 +29,10 @@ use vibex_management_ui::{
     AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
     AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, GatewayLiveSlice,
     ManagementBridge, ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit,
-    McpSlice, NavSummarySlice, PromptEditorDraftInit, PromptsSlice, ProviderModelImportModalView,
-    ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit, SkillsSlice,
+    McpSlice, NativeImportCandidateView, NativeImportSourceGroupView, NavSummarySlice,
+    PromptEditorDraftInit, PromptsSlice, ProviderHealthTone, ProviderModelImportModalView,
+    ProviderNativeImportModalView, ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit,
+    SkillsSlice,
 };
 use vibex_nsh_ui::NshLocale;
 
@@ -44,12 +46,14 @@ use super::{
     MarketTransportFilter, agent_auth_catalog_is_externally_managed,
     agent_auth_catalog_supports_reauthentication, agent_auth_input_key,
     agent_auth_method_is_drivable, agent_auth_method_is_visible, agent_bound_profile_ids,
-    management_agent_browser_tool_tip, management_agent_computer_tool_tip, management_agent_group,
+    compact_native_import_url, management_agent_browser_tool_tip,
+    management_agent_computer_tool_tip, management_agent_group,
     management_agent_installation_pending, management_agent_phone_tool_tip,
-    management_agent_status_label, management_locale_text, management_primary_section,
-    management_resolved_origin_summary, management_route_group_models,
+    management_agent_status_label, management_locale_text, management_model_count,
+    management_primary_section, management_resolved_origin_summary, management_route_group_models,
     management_route_group_provider_names, management_unconfigured_label,
-    management_user_cli_upgrade_command,
+    management_user_cli_upgrade_command, native_import_item_status_note,
+    native_import_moves_its_secret, native_import_source_label, native_import_sources,
 };
 
 /// Per-`ManagementCenter` state backing the embedded NSH Config Center surface.
@@ -82,6 +86,7 @@ pub(super) struct ManagementNshState {
     pub model_import_nonce: u64,
     pub model_import_modal: Option<ProviderModelImportModalView>,
     pub model_import_catalog: BTreeMap<String, vibex_core::ModelProviderCatalogEntry>,
+    pub native_import_modal_open: bool,
     pub market_icon_data_uris: BTreeMap<String, String>,
     cached_nav: Option<Arc<NavSummarySlice>>,
     cached_agents: Option<Arc<Vec<AgentTargetInfo>>>,
@@ -197,27 +202,7 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
     Some(format!("data:{normalized};base64,{encoded}"))
 }
 
-/// Returns `true` when `section` is rendered by the NSH `ManagementRoot`
-/// surface (Phase 1–3: Agents, Providers & Gateway, MCP, Skills, Prompts).
-/// Advanced remains in GPUI until Phase 4.
-pub(super) fn section_uses_nsh(section: ManagementSection) -> bool {
-    matches!(
-        management_primary_section(section),
-        ManagementSection::Agents
-            | ManagementSection::Providers
-            | ManagementSection::Mcp
-            | ManagementSection::Skills
-            | ManagementSection::PromptsHooks
-    )
-}
-
 impl ManagementCenter {
-    /// Returns `true` when the currently active Config Center section is
-    /// rendered by the NSH `ManagementRoot` surface.
-    pub(super) fn active_section_uses_nsh(&self) -> bool {
-        section_uses_nsh(self.navigation.active)
-    }
-
     /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
     pub(super) fn render_nsh_surface(
         &mut self,
@@ -540,6 +525,8 @@ impl ManagementCenter {
         let prompts =
             ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_prompts, prompts_slice);
 
+        let native_import_modal = self.build_native_import_modal_view();
+
         ManagementSnapshot {
             revision,
             theme,
@@ -557,7 +544,121 @@ impl ManagementCenter {
             mcp,
             skills,
             prompts,
+            native_import_modal,
         }
+    }
+
+    fn build_native_import_modal_view(&self) -> Option<Arc<ProviderNativeImportModalView>> {
+        if !self.nsh.native_import_modal_open {
+            return None;
+        }
+        let scanning = matches!(
+            &self.mutation,
+            Some(ManagementMutation::ProviderPreview(action))
+                if action == "native-scan" || action == "native-import"
+        );
+        let scoped_to_agent = self.native_import_target.is_some();
+
+        let (sources, empty_message) = if let Some(preview) = self.native_import_picker.as_ref() {
+            let items = self.native_import_picker_items(preview);
+            if items.is_empty() {
+                (Vec::new(), self.native_import_empty_note.clone())
+            } else {
+                let mut groups = Vec::new();
+                for source in native_import_sources() {
+                    let mut source_items: Vec<_> = items
+                        .iter()
+                        .filter(|item| item.source == source)
+                        .cloned()
+                        .collect();
+                    if source_items.is_empty() {
+                        continue;
+                    }
+                    source_items.sort_by_key(|item| item.display_name.to_lowercase());
+                    let source_id = match source {
+                        vibex_core::ProviderNativeImportSource::Codex => "codex",
+                        vibex_core::ProviderNativeImportSource::Claude => "claude",
+                        vibex_core::ProviderNativeImportSource::CcSwitch => "cc-switch",
+                    }
+                    .to_string();
+                    let brand_slug = match source {
+                        vibex_core::ProviderNativeImportSource::Codex => "codex",
+                        vibex_core::ProviderNativeImportSource::Claude => "claude",
+                        vibex_core::ProviderNativeImportSource::CcSwitch => "database",
+                    }
+                    .to_string();
+                    let candidates = source_items
+                        .iter()
+                        .map(|item| {
+                            let mut meta = Vec::new();
+                            if let Some(base_url) = item.base_url.as_deref() {
+                                meta.push(compact_native_import_url(base_url));
+                            }
+                            let model_count = item
+                                .configured_models
+                                .iter()
+                                .filter(|model| model.enabled)
+                                .count();
+                            if model_count > 0 {
+                                meta.push(management_model_count(model_count));
+                            }
+                            if meta.is_empty() {
+                                meta.push(item.provider_kind.to_string());
+                            }
+                            let status_tone = match item.status {
+                                vibex_core::ProviderNativeImportItemStatus::Importable => {
+                                    ProviderHealthTone::Unknown
+                                }
+                                vibex_core::ProviderNativeImportItemStatus::NeedsSecretSetup => {
+                                    if native_import_moves_its_secret(item) {
+                                        ProviderHealthTone::Pass
+                                    } else {
+                                        ProviderHealthTone::Warn
+                                    }
+                                }
+                                vibex_core::ProviderNativeImportItemStatus::Partial => {
+                                    ProviderHealthTone::Skipped
+                                }
+                                vibex_core::ProviderNativeImportItemStatus::BlockedByParseError => {
+                                    ProviderHealthTone::Fail
+                                }
+                            };
+                            NativeImportCandidateView {
+                                item_id: item.import_item_id.as_str().to_string(),
+                                display_name: item.display_name.clone(),
+                                brand_slug: format!("{} {}", item.provider_kind, item.display_name),
+                                subtitle: meta.join(" · "),
+                                status_note: native_import_item_status_note(item)
+                                    .map(str::to_string),
+                                status_tone,
+                            }
+                        })
+                        .collect();
+                    groups.push(NativeImportSourceGroupView {
+                        source_id,
+                        label: native_import_source_label(source).to_string(),
+                        brand_slug,
+                        items: candidates,
+                    });
+                }
+                (groups, None)
+            }
+        } else {
+            (
+                Vec::new(),
+                self.error
+                    .clone()
+                    .or_else(|| self.native_import_empty_note.clone()),
+            )
+        };
+
+        Some(Arc::new(ProviderNativeImportModalView {
+            generation: self.native_import_generation,
+            scoped_to_agent,
+            scanning,
+            empty_message,
+            sources,
+        }))
     }
 
     fn build_agents_slice(&self, ordered_ids: &[String], locale: NshLocale) -> AgentsSlice {
@@ -1371,15 +1472,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phase_three_routes_agents_providers_gateway_mcp_skills_and_prompts_to_nsh() {
-        assert!(section_uses_nsh(ManagementSection::Agents));
-        assert!(section_uses_nsh(ManagementSection::Providers));
-        assert!(section_uses_nsh(ManagementSection::Gateway));
-        assert!(section_uses_nsh(ManagementSection::Mcp));
-        assert!(section_uses_nsh(ManagementSection::Skills));
-        assert!(section_uses_nsh(ManagementSection::PromptsHooks));
+    fn phase_four_normalizes_removed_hidden_sections_to_agents() {
+        assert_eq!(
+            management_primary_section(ManagementSection::Agents),
+            ManagementSection::Agents
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::ModelProviders),
+            ManagementSection::Agents
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::Providers),
+            ManagementSection::Providers
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::Gateway),
+            ManagementSection::Providers
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::Mcp),
+            ManagementSection::Mcp
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::Skills),
+            ManagementSection::Skills
+        );
+        assert_eq!(
+            management_primary_section(ManagementSection::PromptsHooks),
+            ManagementSection::PromptsHooks
+        );
+        for legacy in [
+            ManagementSection::Advanced,
+            ManagementSection::Scheduled,
+            ManagementSection::Automation,
+            ManagementSection::Recovery,
+        ] {
+            assert_eq!(
+                management_primary_section(legacy),
+                ManagementSection::Agents,
+                "removed historical hidden section {legacy:?} must normalize to Agents"
+            );
+        }
+    }
 
-        assert!(!section_uses_nsh(ManagementSection::Advanced));
+    #[gpui::test]
+    fn management_center_renders_unified_nsh_shell_and_dispatches_commands(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        // Selecting any removed hidden section normalizes cleanly to Agents.
+        for legacy in [
+            ManagementSection::Advanced,
+            ManagementSection::Scheduled,
+            ManagementSection::Automation,
+            ManagementSection::Recovery,
+        ] {
+            cx.update(|window, cx| {
+                center.update(cx, |center, cx| {
+                    assert!(center.select_section(legacy, true, cx));
+                    assert_eq!(center.active_section(), ManagementSection::Agents);
+                });
+                let _ = window.draw(cx);
+            });
+        }
+
+        // Dispatch NSH commands across sections and verify snapshot projection.
+        cx.update(|window, cx| {
+            center.update(cx, |center, cx| {
+                center.handle_nsh_management_command(
+                    ManagementCommand::SelectSection {
+                        section: ManagementSection::Providers,
+                        discard_dirty: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(center.active_section(), ManagementSection::Providers);
+                let snap = center.build_management_nsh_snapshot(2, false, cx);
+                assert_eq!(snap.active_section, ManagementSection::Providers);
+                assert_eq!(snap.revision, 2);
+
+                center.handle_nsh_management_command(
+                    ManagementCommand::SelectSection {
+                        section: ManagementSection::PromptsHooks,
+                        discard_dirty: true,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(center.active_section(), ManagementSection::PromptsHooks);
+                let snap = center.build_management_nsh_snapshot(3, false, cx);
+                assert_eq!(snap.active_section, ManagementSection::PromptsHooks);
+                assert_eq!(snap.revision, 3);
+            });
+            let _ = window.draw(cx);
+        });
     }
 
     #[test]

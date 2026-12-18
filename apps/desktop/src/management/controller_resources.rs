@@ -43,11 +43,7 @@ impl ManagementCenter {
                 section,
                 discard_dirty,
             } => {
-                if discard_dirty {
-                    self.select_section(section, true, cx);
-                } else {
-                    self.request_section_switch(section, window, cx);
-                }
+                self.select_section(section, discard_dirty, cx);
             }
             ManagementCommand::RefreshAll => {
                 self.refresh(cx);

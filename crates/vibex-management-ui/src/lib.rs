@@ -35,12 +35,13 @@ pub use bridge::{
     GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView, GatewayUpstreamKeysView,
     MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge,
     ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit, McpSlice,
-    ModelCapabilitySuggestionView, ModelCatalogFooterView, NavSummarySlice, PresetCategoryKind,
-    PromptEditorDraftInit, PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch,
-    ProviderCredentialView, ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView,
-    ProviderExtraBodyRow, ProviderFilterKind, ProviderFormSeed, ProviderFormSubmit,
-    ProviderHealthTone, ProviderModelEditSubmit, ProviderModelImportCandidate,
-    ProviderModelImportModalView, ProviderModelView, ProviderPresetRegionView, ProviderPresetView,
+    ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
+    NativeImportSourceGroupView, NavSummarySlice, PresetCategoryKind, PromptEditorDraftInit,
+    PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch, ProviderCredentialView,
+    ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView, ProviderExtraBodyRow,
+    ProviderFilterKind, ProviderFormSeed, ProviderFormSubmit, ProviderHealthTone,
+    ProviderModelEditSubmit, ProviderModelImportCandidate, ProviderModelImportModalView,
+    ProviderModelView, ProviderNativeImportModalView, ProviderPresetRegionView, ProviderPresetView,
     ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
     ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
     RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
@@ -64,7 +65,10 @@ use crate::{
     nav::{
         COMPACT_LAYOUT_MAX_WIDTH, NAV_RAIL_WIDE_MIN_WIDTH, render_compact_top_nav, render_nav_rail,
     },
-    overlays::{ConfirmModalState, render_confirm_modal},
+    overlays::{
+        ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
+        render_native_import_modal,
+    },
     prompts::PromptsLocalState,
     providers::ProvidersLocalState,
     skills::SkillsLocalState,
@@ -84,6 +88,7 @@ impl Component for ManagementRoot {
         let mcp_local = McpLocalState::init();
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
+        let native_import_local = NativeImportModalLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
 
@@ -107,6 +112,7 @@ impl Component for ManagementRoot {
             mcp_local.sync_from_snapshot(&snap);
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
+            native_import_local.sync_from_snapshot(&snap);
 
             let theme = NshTheme::from_palette(snap.theme);
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
@@ -277,6 +283,12 @@ impl Component for ManagementRoot {
             let snap = snap_sig.get();
             let theme = NshTheme::from_palette(snap.theme);
             let confirm = render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone());
+            let native_import_overlay = render_native_import_modal(
+                snap.clone(),
+                native_import_local,
+                theme,
+                b_modal.clone(),
+            );
             let provider_overlay =
                 providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
             view()
@@ -284,6 +296,7 @@ impl Component for ManagementRoot {
                 .inset(px(0.0))
                 .pointer_events(PointerEvents::BoxNone)
                 .child(provider_overlay)
+                .child(native_import_overlay)
                 .child(confirm)
                 .into_element()
         });

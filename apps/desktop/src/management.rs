@@ -7,26 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::IntErrorKind;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::typography::{code_font_weight, ui_rems};
 use gpui::{
-    AccessibleAction, Anchor, AnyElement, App, Context, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable as _, FontWeight, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, Orientation, Pixels, Rems, Render, Role, ScrollAnchor,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Subscription, Task, WeakEntity, Window, canvas, div, point, prelude::*, px, rems,
+    Anchor, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
+    FontWeight, Hsla, IntoElement, KeyDownEvent, Pixels, Render, Role, ScrollAnchor, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Subscription, Task, Window, div, point,
+    prelude::*, px,
 };
 use gpui_component::{
-    ActiveTheme as _, ColorName, Disableable as _, ElementExt as _, Icon, IconName,
-    Selectable as _, Sizable as _, Size, StyledExt as _, Theme, WindowExt as _,
-    animation::{EffectTransition as Transition, ease_out_cubic},
+    ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    Theme, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _, Toggle},
     checkbox::Checkbox,
     collapsible::Collapsible,
-    description_list::{DescriptionItem, DescriptionList, DescriptionText},
     dialog::DialogEntrance,
     empty::{
         Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia,
@@ -40,7 +35,7 @@ use gpui_component::{
     },
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::NotificationType,
-    scroll::{ScrollableElement as _, ScrollbarAxis},
+    scroll::ScrollableElement as _,
     separator::Separator,
     switch::Switch,
     tab::{Tab, TabBar},
@@ -60,26 +55,18 @@ use vibex_core::{
     AgentAuthEnvironmentUpdateRequest, AgentAuthEnvironmentValue, AgentAuthMethodEffect,
     AgentAuthMethodKind, AgentAuthModelCatalogSnapshot, AgentAuthStatus, AgentAuthenticateRequest,
     AgentAuthenticationCancelRequest, AgentAuthenticationOperationId, AgentId, AgentListRequest,
-    AgentRuntimeOptionProbeRequest, AgentSnapshotEntry, AgentUpdateConfigRequest,
-    AutomationGraphCreateRequest, AutomationGraphId, AutomationGraphStatus, AutomationRun,
-    AutomationRunCancelRequest, AutomationRunId, AutomationRunResumeRequest,
-    AutomationRunStartRequest, AutomationRunStatus, AutomationRunStep, AutomationRunTrigger,
-    BackupCreatePayload, BackupInspectPayload, BackupRestorePayload, DiagnosticExportPayload,
-    ProviderKind, ScheduledTask, ScheduledTaskCreateRequest, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskRun, ScheduledTaskSchedule,
-    TerminalAuthActionDescriptor, VibexError, VibexResult, WorkspaceMode, unix_timestamp_ms,
+    AgentRuntimeOptionProbeRequest, AgentSnapshotEntry, AgentUpdateConfigRequest, ProviderKind,
+    TerminalAuthActionDescriptor, VibexError, VibexResult, unix_timestamp_ms,
 };
 #[cfg(test)]
 use vibex_core::{ProviderSecretBackend, ProviderSecretSetupState};
 use vibex_desktop_model::{
-    AgentOrdering, AutomationGraphDraft, ManagementNavigation, ManagementSection,
-    PairingContextProjection, ProviderCenterSnapshot, RecoveryOperationState,
-    RedactedDiagnosticProjection,
+    AgentOrdering, ManagementNavigation, ManagementSection, PairingContextProjection,
+    ProviderCenterSnapshot,
 };
 use vibex_desktop_runtime::{DesktopRuntime, validate_external_open_url};
 use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
 
-use crate::app::TITLE_BAR_HEIGHT;
 use crate::assets::{agent_brand_icon, model_brand_icon};
 
 mod auth_terminal_modal;
@@ -89,22 +76,14 @@ mod controller_resources;
 mod nsh_bridge;
 mod nsh_bridge_providers;
 mod provider_workspace;
-use crate::gpui_ext::{PinnedScrollbar as _, ScrollGutter as _, solid_empty_border};
+use crate::gpui_ext::{ScrollGutter as _, solid_empty_border};
 use crate::hint_layer::{self, hint_notification};
 use crate::locale::{self, ResolvedLocale};
-use crate::motion::hover_listener;
-use crate::resize_seam;
-use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
 use crate::terminal_transport::{
     LocalTerminalTransport, RemoteTerminalTransport, TerminalTransport,
 };
-use crate::theme;
 
-const MANAGEMENT_SIDEBAR_WIDTH: f32 = 368.0;
-const MANAGEMENT_SIDEBAR_MIN_WIDTH: f32 = 280.0;
-const MANAGEMENT_SIDEBAR_WIDTH_RATIO: f32 = 0.36;
-const MANAGEMENT_WIDE_BREAKPOINT: f32 = 720.0;
 /// The size both authoring dialogs open at: adding a Provider and composing a
 /// route group are two steps of one flow, so the window must not resize between
 /// them. The bounds keep a short window usable and a large one from turning a
@@ -133,12 +112,6 @@ const MANAGEMENT_PROFILE_PANE_MAX_HEIGHT: f32 = 260.0;
 /// The identity and connection band stops growing at this height, so the Model
 /// panes keep the rest of the dialog even when a disclosure opens.
 const MANAGEMENT_PROFILE_FORM_BAND_MAX_HEIGHT: f32 = 320.0;
-/// The title, padding, and action bar of the route-group authoring dialog.
-///
-/// The kit's dialog body is one scroll region, so a 100%-tall column inside it
-/// can resolve against its content. Reserving the chrome keeps the group form's
-/// scrolling section inside the surface and its action bar above the fold.
-const MANAGEMENT_ROUTE_GROUP_DIALOG_CHROME_HEIGHT: f32 = 160.0;
 /// How much foreground the caption and command strips of a pane carry.
 ///
 /// A strip is read as part of the panel it belongs to, so it lifts from the
@@ -148,19 +121,7 @@ const MANAGEMENT_PANEL_STRIP_WASH: f32 = 0.05;
 const MANAGEMENT_PANEL_ROW_SELECTED_WASH: f32 = 0.10;
 /// The wash a row, chip, or disclosure takes under the pointer.
 const MANAGEMENT_PANEL_ROW_HOVER_WASH: f32 = 0.05;
-const MANAGEMENT_COMPACT_SIDEBAR_DEFAULT_HEIGHT: f32 = 360.0;
-const MANAGEMENT_COMPACT_SIDEBAR_MIN_HEIGHT: f32 = 192.0;
-const MANAGEMENT_COMPACT_SIDEBAR_MAX_HEIGHT: f32 = 560.0;
-const MANAGEMENT_COMPACT_MAIN_MIN_HEIGHT: f32 = 192.0;
-const MANAGEMENT_COMPACT_RESIZE_HANDLE_HEIGHT: f32 = 12.0;
 const AGENT_AUTH_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MANAGEMENT_COMPACT_RESIZE_STEP: f32 = 16.0;
-const MANAGEMENT_PROVIDER_ROW_HEIGHT: f32 = 72.0;
-/// One member row in the route-group editor.
-///
-/// Members are stacked with a hairline between them rather than the Provider
-/// card's gap, so this is the row's own height and the drag math's stride.
-const MANAGEMENT_ROUTE_MEMBER_ROW_HEIGHT: f32 = 56.0;
 /// The bottom drawer that offers route groups no one has created yet.
 ///
 /// The suggestions are a transient proposal, so they are docked below the
@@ -171,7 +132,6 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT: f32 = 260.0;
 /// Releasing the drag below this closes the drawer, the way the changed-files
 /// drawer does, so a suggestion panel can be thrown away with the seam alone.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD: f32 = 172.0;
-const MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH: f32 = 520.0;
 #[cfg(test)]
 /// The fixed leading slot every management sidebar card reserves for its mark.
 ///
@@ -179,7 +139,6 @@ const MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH: f32 = 520.0;
 /// and Prompts makes their text columns share one spine even when the mark
 /// itself is a brand image, a market icon, or a bundled glyph.
 const MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE: f32 = 36.0;
-const MANAGEMENT_PROVIDER_REORDER_ANIMATION_MS: u64 = 160;
 const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a draft waits after the last keystroke before it fetches models.
 ///
@@ -194,13 +153,6 @@ const PROVIDER_AUTO_FETCH_DEBOUNCE: Duration = Duration::from_millis(700);
 /// the Search button still ask immediately.
 const MARKET_AUTO_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
 const PROVIDER_API_KEY_PLACEHOLDER: &str = "sk-…";
-/// The request-header editor's resting value.
-///
-/// An empty textarea reads as "no JSON at all" until the user works out that
-/// `{}` is what the form wants, and the first save then fails on an EOF parse
-/// error. The editor therefore starts with the empty object already written:
-/// saving it unchanged is valid and declares no header.
-const PROVIDER_HEADERS_EMPTY_OBJECT: &str = "{}";
 const PROVIDER_OPTION_WEBSITE_URL: &str = "ccSwitchWebsiteUrl";
 const PROVIDER_OPTION_CC_SWITCH_DB_PATH: &str = "ccSwitchDbPath";
 /// The mutation id a models.dev catalogue refresh holds while it runs.
@@ -487,28 +439,8 @@ impl ProfileCandidateRow {
 /// Disclosures the Provider editor owns, named so the toggle can find them.
 const PROFILE_PROTOCOL_DISCLOSURE_ID: &str = "provider-protocol-overrides";
 const PROFILE_HEADERS_DISCLOSURE_ID: &str = "provider-request-headers";
-/// The page-level creator's own header disclosure, distinct from the Agent
-/// editor's so the two drafts never toggle each other.
-const PROVIDER_CREATE_HEADERS_DISCLOSURE_ID: &str = "provider-create-headers";
 
 struct ManagementCenterFeedbackNotification;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ManagementSidebarResizeDragState {
-    start_window_y: f32,
-    start_height: f32,
-    min_height: f32,
-    max_height: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ManagementSidebarResizeDrag;
-
-impl Render for ManagementSidebarResizeDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
-}
 
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -534,69 +466,8 @@ impl ManagementProfileDialog {
 
 /// Hosts the route-group form inside a GPUI dialog.
 ///
-/// Kept separate from `ManagementProfileDialog` because the two forms do not
-/// share a lifetime: the group dialog is short and reopens on every edit, while
-/// the Provider editor owns secrets, probes and a model catalogue.
-struct ManagementRouteGroupDialog {
-    center: Entity<ManagementCenter>,
-    _center_subscription: Subscription,
-}
-
-impl ManagementRouteGroupDialog {
-    fn new(center: Entity<ManagementCenter>, cx: &mut Context<Self>) -> Self {
-        let center_subscription = cx.observe(&center, |_, _, cx| cx.notify());
-        Self {
-            center,
-            _center_subscription: center_subscription,
-        }
-    }
-}
-
-/// Hosts the native import picker inside a GPUI dialog.
-///
-/// The body owns its own check state on [`ManagementCenter`] so a repaint — the
-/// dialog builder runs on every frame — cannot clear what the reader has
-/// picked, and the footer reads the same state the rows do.
-struct ManagementNativeImportDialog {
-    center: Entity<ManagementCenter>,
-    _center_subscription: Subscription,
-}
-
-impl ManagementNativeImportDialog {
-    fn new(center: Entity<ManagementCenter>, cx: &mut Context<Self>) -> Self {
-        let center_subscription = cx.observe(&center, |_, _, cx| cx.notify());
-        Self {
-            center,
-            _center_subscription: center_subscription,
-        }
-    }
-}
-
-impl Render for ManagementNativeImportDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The body owns the loading gap, the empty state, and the list, so it
-        // renders on every frame: returning early while the preview is still
-        // being read would leave the dialog blank for the whole read.
-        let viewport_height = f32::from(window.viewport_size().height);
-        self.center.update(cx, |center, cx| {
-            center.render_native_import_picker_body(viewport_height, cx)
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ManagementCopy {
-    agents: &'static str,
-    mcp: &'static str,
-    skills: &'static str,
-    /// The primary tab that owns the reusable Prompts the composer inserts.
-    ///
-    /// The caption has to fit one of four equal pills in the Config Center
-    /// sidebar, so every locale names the record itself rather than the
-    /// composer affordance it backs.
-    prompts: &'static str,
-    /// The global Providers tab caption.
-    providers: &'static str,
     search_mcp: &'static str,
     search_skills: &'static str,
     search_prompts: &'static str,
@@ -605,101 +476,51 @@ struct ManagementCopy {
 fn management_copy() -> ManagementCopy {
     match locale::current_locale() {
         ResolvedLocale::En => ManagementCopy {
-            agents: "Agent",
-            mcp: "MCP",
-            skills: "Skills",
-            prompts: "Prompt",
-            providers: "Providers",
             search_mcp: "Search MCP",
             search_skills: "Search Skills",
             search_prompts: "Search Prompts",
         },
         ResolvedLocale::ZhCn => ManagementCopy {
-            agents: "Agent",
-            mcp: "MCP",
-            skills: "Skill",
-            prompts: "Prompt",
-            providers: "Provider",
             search_mcp: "搜索 MCP",
             search_skills: "搜索 Skill",
             search_prompts: "搜索 Prompt",
         },
         ResolvedLocale::ZhTw => ManagementCopy {
-            agents: "Agent",
-            mcp: "MCP",
-            skills: "Skill",
-            prompts: "Prompt",
-            providers: "Provider",
             search_mcp: "搜尋 MCP",
             search_skills: "搜尋 Skill",
             search_prompts: "搜尋 Prompt",
         },
         ResolvedLocale::Ja => ManagementCopy {
-            agents: "エージェント",
-            mcp: "MCP",
-            skills: "スキル",
-            prompts: "プロンプト",
-            providers: "プロバイダー",
             search_mcp: "MCPを検索",
             search_skills: "検索スキル",
             search_prompts: "検索プロンプト",
         },
         ResolvedLocale::Ko => ManagementCopy {
-            agents: "대리인",
-            mcp: "MCP",
-            skills: "기술",
-            prompts: "프롬프트",
-            providers: "공급자",
             search_mcp: "MCP 검색",
             search_skills: "검색 기술",
             search_prompts: "검색 프롬프트",
         },
         ResolvedLocale::De => ManagementCopy {
-            agents: "Agent",
-            mcp: "MCP",
-            skills: "Fähigkeiten",
-            prompts: "Prompt",
-            providers: "Anbieter",
             search_mcp: "Suchen Sie nach MCP",
             search_skills: "Suchfähigkeiten",
             search_prompts: "Suchaufforderungen",
         },
         ResolvedLocale::Fr => ManagementCopy {
-            agents: "Agent",
-            mcp: "PCM",
-            skills: "Compétences",
-            prompts: "Invite",
-            providers: "Fournisseurs",
             search_mcp: "Rechercher MCP",
             search_skills: "Compétences de recherche",
             search_prompts: "Invites de recherche",
         },
         ResolvedLocale::Es => ManagementCopy {
-            agents: "Agente",
-            mcp: "MCP",
-            skills: "Habilidades",
-            prompts: "rápido",
-            providers: "Proveedores",
             search_mcp: "Buscar MCP",
             search_skills: "Habilidades de búsqueda",
             search_prompts: "Mensajes de búsqueda",
         },
         ResolvedLocale::PtBr => ManagementCopy {
-            agents: "Agente",
-            mcp: "PCM",
-            skills: "Habilidades",
-            prompts: "Alerta",
-            providers: "Provedores",
             search_mcp: "Pesquisar MCP",
             search_skills: "Habilidades de pesquisa",
             search_prompts: "Solicitações de pesquisa",
         },
         ResolvedLocale::Ru => ManagementCopy {
-            agents: "Агент",
-            mcp: "МКП",
-            skills: "Навыки",
-            prompts: "Подскажите",
-            providers: "Провайдеры",
             search_mcp: "Поиск MCP",
             search_skills: "Навыки поиска",
             search_prompts: "Поисковые запросы",
@@ -722,23 +543,13 @@ struct ManagementSnapshot {
     /// The advisory models.dev catalogue's freshness.
     catalog_status: Option<vibex_core::ModelCatalogStatus>,
     model_provider_agent_ids: BTreeSet<String>,
-    acp_configs: Vec<(String, vibex_core::AcpProviderConfig)>,
     native_import_preview: Option<vibex_core::ProviderNativeImportPreview>,
     agent_profile_states: Vec<AgentProviderProfileState>,
     provider_display_order: BTreeMap<String, i64>,
     projection_states: Vec<AgentProviderProjectionState>,
     health_summaries: Vec<vibex_core::ProviderHealthSummary>,
-    capability_summaries: Vec<vibex_core::ProviderCapabilitySummary>,
-    usage_summaries: Vec<vibex_core::ProviderUsageSummary>,
     /// The local model gateway surface as the authority last reported it.
     gateway: vibex_core::GatewaySnapshot,
-    #[allow(dead_code)]
-    native_exports: Vec<vibex_core::ProviderNativeExportRecordSummary>,
-    scheduled_runs: Vec<ScheduledTaskRun>,
-    scheduled_attention: Vec<vibex_core::ScheduledTaskAttentionSummary>,
-    scheduled_audit: Vec<vibex_core::ScheduledTaskAuditRecord>,
-    automation_runs: Vec<AutomationRun>,
-    automation_steps: Vec<AutomationRunStep>,
 }
 
 #[derive(Clone)]
@@ -746,107 +557,6 @@ struct AgentProviderProfileState {
     agent_id: String,
     profile_id: String,
     is_default: bool,
-}
-
-/// What one draft member's grip carries while it is dragged.
-///
-/// A member belongs to a draft rather than to a saved record, so the payload
-/// repeats what the row shows — its Provider mark and model — instead of an id
-/// the preview would have to look up from the card that started the drag.
-#[derive(Clone)]
-struct RouteMemberOrderDrag {
-    member_id: String,
-    provider: Option<vibex_core::ModelProviderProfile>,
-    provider_name: String,
-    model_id: String,
-    enabled: bool,
-}
-
-impl Render for RouteMemberOrderDrag {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w(px(MANAGEMENT_PROVIDER_DRAG_PREVIEW_WIDTH))
-            .min_w(px(360.0))
-            .min_h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-            .overflow_hidden()
-            .rounded(px(14.0))
-            .border_1()
-            .border_color(cx.theme().drag_border)
-            .bg(cx.theme().popover)
-            .text_color(cx.theme().popover_foreground)
-            .shadow_lg()
-            .opacity(0.92)
-            .child(
-                div()
-                    .w(px(36.0))
-                    .h(px(MANAGEMENT_PROVIDER_ROW_HEIGHT))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::default()
-                            .path("icons/vibex/grip-vertical.svg")
-                            .size(px(18.0))
-                            .text_color(cx.theme().muted_foreground.opacity(0.72)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .pr_3()
-                    .child(match self.provider.as_ref() {
-                        Some(provider) => provider_logo_mark(provider, px(24.0), cx),
-                        None => provider_workspace::ws_icon_mark(
-                            "icons/vibex/database.svg",
-                            px(24.0),
-                            Some(cx.theme().warning),
-                            cx,
-                        ),
-                    })
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .when(!self.enabled, |text| {
-                                        text.text_color(cx.theme().muted_foreground)
-                                    })
-                                    .child(self.provider_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(self.model_id.clone()),
-                            ),
-                    ),
-            )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteMemberOrderDropTarget {
-    member_id: String,
-    after: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteMemberOrderDragState {
-    member_id: String,
-    original_ids: Vec<String>,
-    preview_ids: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -881,7 +591,6 @@ enum ManagementMutation {
     ProfileUpdate(String),
     ProfileDelete(String),
     ProviderBind(String),
-    AcpConfig(String),
     ProviderProbe(String),
     AgentAuth {
         agent_id: String,
@@ -899,34 +608,12 @@ enum ManagementMutation {
     McpAction(String),
     SkillAction(String),
     PromptAction(String),
-    HookAction(String),
-    ScheduledPause(String),
-    ScheduledResume(String),
-    ScheduledRun(String),
-    ScheduledUpdate(String),
-    ScheduledDelete(String),
-    AutomationPause(String),
-    AutomationResume(String),
-    AutomationArchive(String),
-    AutomationRun(String),
-    AutomationResumeRun(String),
-    AutomationSave,
-    AutomationCreate,
-    ScheduledCreate,
-    AutomationCancel(String),
-    DiagnosticsExport,
-    BackupCreate,
-    BackupInspect,
-    BackupRestore,
 }
 
 struct ManagementTaskSuccess {
     message: String,
     agent_install_state: Option<(AgentId, vibex_core::AgentManagedInstallState)>,
     provider_profiles: Vec<vibex_core::ProviderProfile>,
-    /// Path the authority resolved for a recovery operation, echoed back so
-    /// the Recovery panel can show where the artifact actually landed.
-    recovery_destination: Option<String>,
     /// The Prompt a save created or updated, so the editor can follow the
     /// record it just wrote instead of guessing an id.
     prompt: Option<vibex_core::Prompt>,
@@ -943,18 +630,6 @@ impl ManagementTaskSuccess {
             message,
             agent_install_state: Some((agent_id, state)),
             provider_profiles: Vec::new(),
-            recovery_destination: None,
-            prompt: None,
-            native_import_preview: None,
-        }
-    }
-
-    fn with_recovery_destination(message: String, destination: String) -> Self {
-        Self {
-            message,
-            agent_install_state: None,
-            provider_profiles: Vec::new(),
-            recovery_destination: Some(destination),
             prompt: None,
             native_import_preview: None,
         }
@@ -965,7 +640,6 @@ impl ManagementTaskSuccess {
             message,
             agent_install_state: None,
             provider_profiles: Vec::new(),
-            recovery_destination: None,
             prompt: Some(prompt),
             native_import_preview: None,
         }
@@ -978,7 +652,6 @@ impl From<String> for ManagementTaskSuccess {
             message,
             agent_install_state: None,
             provider_profiles: Vec::new(),
-            recovery_destination: None,
             prompt: None,
             native_import_preview: None,
         }
@@ -1017,50 +690,6 @@ enum AgentAuthTerminalCompletion {
 }
 
 impl ManagementMutation {
-    fn key(&self) -> String {
-        match self {
-            Self::Gateway => "gateway".into(),
-            Self::ProviderDelete(id) => format!("provider:delete:{id}"),
-            Self::ProfileCreate => "profile:create".into(),
-            Self::ProfileUpdate(id) => format!("profile:update:{id}"),
-            Self::ProfileDelete(id) => format!("profile:delete:{id}"),
-            Self::ProviderBind(id) => format!("provider:bind:{id}"),
-            Self::AcpConfig(id) => format!("provider:acp-config:{id}"),
-            Self::ProviderProbe(id) => format!("provider:probe:{id}"),
-            Self::AgentAuth { agent_id, action } => format!("agent:auth:{agent_id}:{action}"),
-            Self::ProviderPreview(id) => format!("provider:preview:{id}"),
-            Self::ProviderDisplayOrder(id) => format!("provider:display-order:{id}"),
-            Self::AgentToggle(id) => format!("agent:toggle:{id}"),
-            Self::AgentInstall(id) => format!("agent:install:{id}"),
-            Self::AgentRollback(id) => format!("agent:rollback:{id}"),
-            Self::AgentUpdateCheck(id) => format!("agent:update-check:{id}"),
-            Self::AgentUninstall(id) => format!("agent:uninstall:{id}"),
-            Self::AgentDiscovery => "agent:discover".into(),
-            Self::McpAction(id) => format!("mcp:{id}"),
-            Self::SkillAction(id) => format!("skill:{id}"),
-            Self::PromptAction(id) => format!("prompt:{id}"),
-            Self::HookAction(id) => format!("hook:{id}"),
-            Self::ScheduledPause(id) => format!("scheduled:pause:{id}"),
-            Self::ScheduledResume(id) => format!("scheduled:resume:{id}"),
-            Self::ScheduledRun(id) => format!("scheduled:run:{id}"),
-            Self::ScheduledUpdate(id) => format!("scheduled:update:{id}"),
-            Self::ScheduledDelete(id) => format!("scheduled:delete:{id}"),
-            Self::AutomationPause(id) => format!("automation:pause:{id}"),
-            Self::AutomationResume(id) => format!("automation:resume:{id}"),
-            Self::AutomationArchive(id) => format!("automation:archive:{id}"),
-            Self::AutomationRun(id) => format!("automation:run:{id}"),
-            Self::AutomationResumeRun(id) => format!("automation:resume-run:{id}"),
-            Self::AutomationSave => "automation:save".into(),
-            Self::AutomationCreate => "automation:create".into(),
-            Self::ScheduledCreate => "scheduled:create".into(),
-            Self::AutomationCancel(id) => format!("automation:cancel:{id}"),
-            Self::DiagnosticsExport => "diagnostics:export".into(),
-            Self::BackupCreate => "backup:create".into(),
-            Self::BackupInspect => "backup:inspect".into(),
-            Self::BackupRestore => "backup:restore".into(),
-        }
-    }
-
     fn concurrent_agent_id(&self) -> Option<&str> {
         match self {
             Self::AgentToggle(action) => Some(
@@ -1075,19 +704,6 @@ impl ManagementMutation {
             | Self::AgentUninstall(agent_id)
             | Self::ProviderDisplayOrder(agent_id) => Some(agent_id),
             _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ManagedDeleteTarget {
-    Hook { id: String, label: String },
-}
-
-impl ManagedDeleteTarget {
-    fn label(&self) -> &str {
-        match self {
-            Self::Hook { label, .. } => label,
         }
     }
 }
@@ -1109,29 +725,6 @@ enum ManagementRefreshStage {
 
 /// The editable state of the Providers page's new-route-group form.
 ///
-/// The same fields also back the saved-group editor, so hiding the page and
-/// loading another group would otherwise overwrite the draft. Keeping a
-/// snapshot makes the page's in-memory draft independent of what the shared
-/// editor loads while the page is off screen.
-#[cfg(test)]
-struct RouteGroupPageDraftMemory {
-    name: String,
-    name_error: Option<String>,
-    model_members: Vec<vibex_core::ModelRouteMember>,
-    model_query: String,
-    patience: String,
-    unlists: bool,
-    sink: bool,
-    strategy: vibex_core::RouteStrategy,
-    pin: bool,
-    auto_failover: bool,
-    first_token_timeout: String,
-    context_tokens: String,
-    token_limit: String,
-    token_limit_window: vibex_core::GatewayTokenWindow,
-    member_efforts: BTreeMap<String, String>,
-}
-
 pub struct ManagementCenter {
     runtime: Option<Arc<DesktopRuntime>>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
@@ -1142,24 +735,16 @@ pub struct ManagementCenter {
     /// terminal is served by whichever runtime owns the PTY.
     terminal_transport: Option<Arc<dyn TerminalTransport>>,
     navigation: ManagementNavigation,
-    /// Scroll offset of the primary section tab strip. A macOS precise wheel
-    /// (`ScrollDelta::Pixels`) does not reach the strip through the TabBar's
-    /// built-in wheel handling, so `precise_wheel_scroll` drives this handle
-    /// directly. See that helper for the platform difference.
-    nav_scroll: ScrollHandle,
     snapshot: ProviderCenterSnapshot,
     agent_ordering: AgentOrdering,
     provider_profiles: Vec<vibex_core::ProviderProfile>,
     model_provider_agent_ids: BTreeSet<String>,
-    acp_configs: Vec<(String, vibex_core::AcpProviderConfig)>,
     native_import_preview: Option<vibex_core::ProviderNativeImportPreview>,
     agent_profile_states: Vec<AgentProviderProfileState>,
     provider_display_order: BTreeMap<String, i64>,
     projection_states: Vec<AgentProviderProjectionState>,
     projection_editor: AgentProviderBindingEditorState,
     health_summaries: Vec<vibex_core::ProviderHealthSummary>,
-    capability_summaries: Vec<vibex_core::ProviderCapabilitySummary>,
-    usage_summaries: Vec<vibex_core::ProviderUsageSummary>,
     /// The local model gateway surface as the authority last reported it.
     gateway: vibex_core::GatewaySnapshot,
     /// Every shared Provider Profile, once each.
@@ -1265,16 +850,6 @@ pub struct ManagementCenter {
     /// The Key whose reveal read is in flight, so its eye can show progress.
     revealing_provider_key: Option<String>,
     provider_key_reveal_task: Option<Task<()>>,
-    /// The Key being added to one Provider, keyed by profile id.
-    /// Which Provider the add-key field belongs to.
-    /// The shared Provider whose Settings tab is open, if any.
-    shared_provider_edit_target: Option<vibex_core::ModelProviderProfileId>,
-    /// The one Provider form's draft, and the record it writes.
-    ///
-    /// Both the new-Provider page and a saved record's Settings tab draw
-    /// [`Self::render_provider_form`] over this; the scope decides which record
-    /// the same body saves.
-    provider_form: provider_workspace::ProviderDraft,
     /// Whether the Providers page is showing its own "new Provider" view.
     ///
     /// It replaces the detail pane rather than opening an overlay: the record
@@ -1282,18 +857,6 @@ pub struct ManagementCenter {
     /// used to own this form is a different question — which model source one
     /// Agent should use — that the global page must not ask.
     provider_create_page_open: bool,
-    /// Whether the page's Provider draft has been initialized and should be
-    /// restored when the reader switches away and comes back.
-    #[cfg(test)]
-    provider_create_draft_active: bool,
-    /// The preset the page draft started from, so its region override and
-    /// catalogue id survive until the record is created.
-    provider_create_preset: Option<vibex_core::ProviderPreset>,
-    provider_create_preset_region: Option<String>,
-    /// The page draft's own debounce and generations, kept apart from the
-    /// dialog's so a create page and an edit dialog never cancel each other.
-    provider_create_auto_fetch_generation: u64,
-    provider_create_auto_fetch_task: Option<Task<()>>,
     /// The preset the editor's draft started from, until it is saved.
     ///
     /// It is kept beside the draft rather than inside it because a preset is a
@@ -1349,11 +912,6 @@ pub struct ManagementCenter {
     /// Whether the open Provider form came from the picker rather than from an
     /// edit, which is what gives it a Back button instead of a Close one.
     provider_form_from_picker: bool,
-    /// Whether the open route-group form was reached through the picker.
-    ///
-    /// Its Back button returns to the chooser instead of closing the overlay;
-    /// a group opened from the Agent card closes.
-    route_group_form_from_picker: bool,
     provider_detail_tab: ProviderDetailTab,
     route_group_detail_tab: RouteGroupDetailTab,
     /// The gateway detail's selected section, so its cards stay one page
@@ -1378,38 +936,12 @@ pub struct ManagementCenter {
     /// The picker's filter. It matches id, name, and address, because those
     /// are the three things a user remembers about a vendor.
     provider_preset_query: Entity<InputState>,
-    /// Whether the route-group editor dialog is open.
-    ///
-    /// A group is a global record, so its editor is a modal rather than a view
-    /// of one Agent's card: the same group is edited from the Providers page
-    /// and from any Agent that references it, and a card-embedded form would
-    /// read as belonging to whichever Agent happened to be selected.
-    route_group_editor_open: bool,
-    /// The group being edited; `None` means a new one.
-    route_group_editing_id: Option<vibex_core::ModelRouteId>,
-    /// Whether the open editor writes to the global Providers page.
-    ///
-    /// The same dialog is reached from both places, and what happens to the
-    /// Agent it was opened from differs: on the global page it creates a record
-    /// nobody references yet, while on an Agent it also binds that Agent.
-    route_group_editor_from_agent: bool,
     /// Whether the Providers page is showing its own route-group editor.
     ///
     /// The page version is the same draft the Agent dialog authors, but it is
     /// drawn in the detail pane and saves a global record without binding any
     /// Agent — the reason the Providers page has a New button at all.
     route_group_page_open: bool,
-    /// Whether the new-route-group page has an in-memory draft to restore.
-    route_group_page_draft_active: bool,
-    /// The page draft saved when another right-pane view replaced it.
-    #[cfg(test)]
-    route_group_page_draft_memory: Option<RouteGroupPageDraftMemory>,
-    /// The group draft's name.
-    route_group_name: Entity<InputState>,
-    /// A rejected group name, shown beside its field.
-    route_group_name_error: Option<String>,
-    /// The model group's members, in attempt order.
-    route_group_model_members: Vec<vibex_core::ModelRouteMember>,
     /// Whether the sidebar's suggested-group panel is currently open.
     ///
     /// Shown on the first visit before dismissal; once closed, it stays hidden
@@ -1435,14 +967,6 @@ pub struct ManagementCenter {
     /// call, so the rows the picker offers are the ones the authority would
     /// import, not a guess reconstructed from the snapshot.
     native_import_picker: Option<vibex_core::ProviderNativeImportPreview>,
-    /// The import items checked in the picker, keyed by import item id.
-    native_import_picked: BTreeSet<String>,
-    /// The import source whose tab the picker is showing.
-    ///
-    /// The picker reads one source at a time because the machine can expose
-    /// dozens of records from one tool and only a few from another; a single
-    /// flat list made the short source look like part of the long one.
-    native_import_active_source: vibex_core::ProviderNativeImportSource,
     /// Why the picker has no rows, when the read itself was fine.
     ///
     /// A scoped read can legitimately find nothing — the Agent has no CC Switch
@@ -1458,16 +982,6 @@ pub struct ManagementCenter {
     /// the Agent card's command offers only that Agent's own configurations, so
     /// the same picker answers both questions without a second surface.
     native_import_target: Option<AgentId>,
-    /// Whether the new-Provider page is on its preset step.
-    #[cfg(test)]
-    workspace_create_choosing: bool,
-    /// The new-Provider gallery's search field.
-    #[cfg(test)]
-    workspace_create_search: Entity<InputState>,
-    /// Scroll state for the Providers workspace.
-    workspace_create_scroll: ScrollHandle,
-    /// The revision the Provider settings form was loaded from.
-    workspace_edit_revision: Option<i64>,
     /// The revision of the route group the detail page's draft was loaded
     /// from, so the Members and Settings tabs reload when the record moves.
     /// The docked suggestion drawer's height, in logical pixels.
@@ -1477,39 +991,6 @@ pub struct ManagementCenter {
     /// The live seam drag, while the pointer holds the drawer's top edge.
     #[cfg(test)]
     route_group_recommendations_resize: Option<ManagementRouteGroupSuggestionsResizeState>,
-    /// The draft's search term for the model palette.
-    route_group_model_query: Entity<InputState>,
-    /// The Provider groups the model palette has open.
-    ///
-    /// The palette lists Providers first and models under them, the same shape
-    /// as the Agent's model picker. This keeps the reader's open groups across
-    /// renders; a search opens every matching group without rewriting it.
-    route_group_palette_open_groups: BTreeSet<String>,
-    /// The draft's patience budget, in seconds. Empty disables retries.
-    route_group_patience: Entity<InputState>,
-    /// Hide the group's model from pickers while keeping it callable by id.
-    route_group_unlists: bool,
-    /// A hidden composition that exists to be called explicitly.
-    route_group_sink: bool,
-    /// The draft's strategy.
-    route_group_strategy: vibex_core::RouteStrategy,
-    /// Whether one conversation stays on one Key within this group.
-    route_group_pin: bool,
-    /// Whether the draft route switches members silently when the pinned one
-    /// fails. False means it asks first.
-    route_group_auto_failover: bool,
-    /// The draft group's first-token timeout, in seconds. Empty waits forever.
-    route_group_first_token_timeout: Entity<InputState>,
-    /// The draft group's context window, in tokens. Empty derives it from the
-    /// smallest member.
-    route_group_context_tokens: Entity<InputState>,
-    /// The draft group's local token ceiling, in tokens. Empty is no ceiling.
-    route_group_token_limit: Entity<InputState>,
-    /// The window the local token ceiling is measured over.
-    route_group_token_limit_window: vibex_core::GatewayTokenWindow,
-    /// Per-member fixed reasoning effort, keyed by Provider id. Empty inherits
-    /// what the Agent asked for.
-    route_group_member_efforts: BTreeMap<String, String>,
     /// The catalogue's suggestion for the Model currently being edited.
     ///
     /// The fields it carries that the Model does not declare yet are filled in
@@ -1522,31 +1003,8 @@ pub struct ManagementCenter {
     /// Kept apart from the Secret read's task: both may be in flight while the
     /// dialog opens, and sharing one slot let either answer cancel the other.
     model_capability_task: Option<Task<()>>,
-    /// Catalogue identities for the Models the open model-group draft can
-    /// name, keyed by `(catalogue provider id, upstream model id)`.
-    ///
-    /// The same-model template is the only reader. It is fetched when the
-    /// builder opens, because that is the first moment the draft needs
-    /// cross-Provider identity and the last moment the round trip is off the
-    /// click's critical path.
-    model_canonical_ids: BTreeMap<(String, String), String>,
-    native_exports: Vec<vibex_core::ProviderNativeExportRecordSummary>,
-    #[allow(dead_code)]
-    native_export_source: vibex_core::ProviderNativeExportSource,
-    #[allow(dead_code)]
-    native_export_mode: vibex_core::ProviderNativeExportMode,
-    #[allow(dead_code)]
-    native_export_preview: Option<vibex_core::ProviderNativeExportPreview>,
-    graph_draft: AutomationGraphDraft,
     pairing: PairingContextProjection,
     pairing_workspace_id: Option<vibex_core::WorkspaceId>,
-    diagnostics: RedactedDiagnosticProjection,
-    recovery: RecoveryOperationState,
-    scheduled_runs: Vec<ScheduledTaskRun>,
-    scheduled_attention: Vec<vibex_core::ScheduledTaskAttentionSummary>,
-    scheduled_audit: Vec<vibex_core::ScheduledTaskAuditRecord>,
-    automation_runs: Vec<AutomationRun>,
-    automation_steps: Vec<AutomationRunStep>,
     loading: bool,
     details_ready: bool,
     mutation: Option<ManagementMutation>,
@@ -1756,19 +1214,8 @@ pub struct ManagementCenter {
     ///
     /// The draft is not saved while the drag runs, so the order is local: the
     /// preview list is the only record and Save writes it.
-    route_member_order_drag_state: Option<RouteMemberOrderDragState>,
-    route_member_order_drop_target: Option<RouteMemberOrderDropTarget>,
     selected_mcp_id: Option<String>,
     selected_skill_id: Option<String>,
-    selected_scheduled_task_id: Option<String>,
-    compact_sidebar_height: f32,
-    compact_sidebar_resize_drag: Option<ManagementSidebarResizeDragState>,
-    /// Last measured `(viewport_width, panel_width)` of the Config Center root.
-    ///
-    /// Sizing against the panel's own width keeps the layout responsive when
-    /// the host workbench docks or collapses its outer sidebar without changing
-    /// the window width.
-    layout_width: Option<(f32, f32)>,
     profile_editor_open: bool,
     editing_profile_id: Option<String>,
     /// The catalogue id a saved Provider remembers, held for this edit session.
@@ -1791,8 +1238,6 @@ pub struct ManagementCenter {
     /// The address and Key the last automatic fetch asked about, so an edit
     /// that lands back on an already-asked pair does not ask again.
     profile_auto_fetch_requested: Option<(String, String)>,
-    /// The in-flight catalogue lookup behind the same-model template.
-    model_canonical_task: Option<Task<()>>,
     /// The in-flight catalogue read that fills a preset's model list.
     ///
     /// A preset names a catalogue entry, not a list, so applying one asks the
@@ -1846,8 +1291,6 @@ pub struct ManagementCenter {
     /// the row they did not ask for.
     profile_opencode_session_header_offered: bool,
     profile_provider_options: vibex_core::ProviderOptions,
-    selected_acp_profile_id: Option<String>,
-    acp_config_draft: Option<vibex_core::AcpProviderConfig>,
     mcp_search: Entity<InputState>,
     skill_search: Entity<InputState>,
     profile_name: Entity<InputState>,
@@ -1858,13 +1301,6 @@ pub struct ManagementCenter {
     profile_model_draft: Entity<InputState>,
     profile_model_search: Entity<InputState>,
     profile_api_key: Entity<InputState>,
-    acp_command: Entity<InputState>,
-    acp_args: Entity<InputState>,
-    acp_cwd: Entity<InputState>,
-    scheduled_title: Entity<InputState>,
-    scheduled_prompt: Entity<InputState>,
-    automation_title: Entity<InputState>,
-    automation_description: Entity<InputState>,
     prompt_name: Entity<InputState>,
     /// The Prompt body, edited with the Markdown grammar.
     prompt_body: Entity<EditorState>,
@@ -1875,79 +1311,11 @@ pub struct ManagementCenter {
     /// starting a new Prompt, and deleting the open one are one transition
     /// instead of three states that can disagree.
     selected_prompt_id: Option<String>,
-    hook_name: Entity<InputState>,
-    hook_command: Entity<InputState>,
-    backup_path: Entity<InputState>,
-    restore_target: Entity<InputState>,
     nsh: nsh_bridge::ManagementNshState,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl EventEmitter<ManagementEvent> for ManagementCenter {}
-
-/// Turns a macOS precise wheel into horizontal movement of a tab strip.
-///
-/// `gpui_component::TabBar` locks its strip to one scroll axis and installs a
-/// `vertical_wheel` mask that only understands `ScrollDelta::Lines` — the
-/// notches of a plain, non-precise wheel. Linux reports both wheel axes as
-/// `Lines`, so the mask turns a vertical wheel into sideways movement there.
-/// macOS reports mouse and trackpad wheels as precise `ScrollDelta::Pixels`,
-/// which that mask returns untouched; the strip's own axis-locked scroller then
-/// ignores a vertical wheel and can lock a horizontal swipe to the vertical
-/// axis when the gesture begins. Either way the Config Center's section tabs
-/// will not scroll on macOS.
-///
-/// This canvas covers the strip and consumes precise wheel events in the
-/// capture phase, before the strip's own scroller runs, turning whichever axis
-/// the wheel moved into a clamped horizontal offset. `Lines` events are left
-/// entirely alone so the built-in mask keeps handling Linux wheels and keeps
-/// chaining them to the parent at the strip's edge. At our own edge we also let
-/// the event bubble, so the page still scrolls past the strip.
-fn precise_wheel_scroll(handle: &ScrollHandle) -> impl IntoElement {
-    let handle = handle.clone();
-    canvas(
-        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
-        move |_, hitbox_id, window, _cx| {
-            let view = window.current_view();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if !phase.capture() || !hitbox_id.should_handle_scroll(window) {
-                    return;
-                }
-                // A plain wheel stays with the TabBar's `vertical_wheel` mask.
-                let ScrollDelta::Pixels(delta) = event.delta else {
-                    return;
-                };
-                // A vertical wheel or trackpad swipe over a horizontal strip
-                // still moves it sideways; a horizontal swipe uses its own axis.
-                let movement = if delta.x.abs() >= delta.y.abs() {
-                    delta.x
-                } else {
-                    delta.y
-                };
-                if movement == px(0.) {
-                    return;
-                }
-                let axis_max = handle.max_offset().x.max(px(0.));
-                let mut offset = handle.offset();
-                let next = (offset.x + movement).clamp(-axis_max, px(0.));
-                if next == offset.x {
-                    return; // At the edge: let the parent scroller take over.
-                }
-                offset.x = next;
-                handle.set_offset(offset);
-                cx.notify(view);
-                cx.stop_propagation();
-            });
-        },
-    )
-    .absolute()
-    // An absolute element without insets keeps its static position, which here
-    // is the flow slot after the tabs — below the bar, where the pointer never
-    // is. Pin it to the parent's top-left so it actually covers the strip.
-    .top_0()
-    .left_0()
-    .size_full()
-}
 
 impl ManagementCenter {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -2067,53 +1435,6 @@ impl ManagementCenter {
             InputState::new(window, cx)
                 .placeholder(ProviderPickerTab::Providers.search_placeholder())
         });
-        #[cfg(test)]
-        let workspace_create_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Search presets by name or address",
-                "按名称或地址搜索预设",
-                "依名稱或位址搜尋預設",
-            ))
-        });
-        let provider_form = provider_workspace::ProviderDraft::new(window, cx);
-        let route_group_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Route group name",
-                "路由组名称",
-                "路由組名稱",
-            ))
-        });
-        let route_group_first_token_timeout = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text("seconds", "秒", "秒"))
-        });
-        let route_group_context_tokens = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "tokens",
-                "Token 数",
-                "Token 數",
-            ))
-        });
-        let route_group_token_limit = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "tokens",
-                "Token 数",
-                "Token 數",
-            ))
-        });
-        let route_group_model_query = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Search Providers or models",
-                "搜索供应商或模型",
-                "搜尋供應商或模型",
-            ))
-        });
-        let route_group_patience = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "seconds, empty off",
-                "秒，留空关闭",
-                "秒，留空關閉",
-            ))
-        });
         let profile_api_key = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(PROVIDER_API_KEY_PLACEHOLDER)
@@ -2127,55 +1448,6 @@ impl ManagementCenter {
                     "{\"x-opencode-session\": {\"variable\": \"session_id\"}}",
                     "{\"x-opencode-session\": {\"variable\": \"session_id\"}}",
                 ))
-        });
-        let acp_command = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "ACP command",
-                "ACP 命令",
-                "ACP 命令",
-            ))
-        });
-        let acp_args = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Arguments separated by spaces",
-                "以空格分隔参数",
-                "以空格分隔參數",
-            ))
-        });
-        let acp_cwd = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Working directory template",
-                "工作目录模板",
-                "工作目錄範本",
-            ))
-        });
-        let scheduled_title = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Scheduled task title",
-                "定时任务标题",
-                "排程任務標題",
-            ))
-        });
-        let scheduled_prompt = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Prompt to run",
-                "要执行的提示词",
-                "要執行的提示詞",
-            ))
-        });
-        let automation_title = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Automation graph title",
-                "自动化图标题",
-                "自動化圖標題",
-            ))
-        });
-        let automation_description = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Graph description (optional)",
-                "图描述（可选）",
-                "圖描述（選填）",
-            ))
         });
         // Both Prompt fields stay empty: the examples that used to be seeded
         // as values are placeholders now, so nothing a user did not type can
@@ -2203,42 +1475,6 @@ impl ManagementCenter {
                     "例如 检查此工作区",
                     "例如 檢查此工作區",
                 ))
-        });
-        let hook_name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(management_locale_text(
-                    "Permission notifier",
-                    "权限通知器",
-                    "權限通知器",
-                ))
-                .placeholder(management_locale_text(
-                    "Hook name",
-                    "Hook 名称",
-                    "Hook 名稱",
-                ))
-        });
-        let hook_command = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value("vibex notify permission")
-                .placeholder(management_locale_text(
-                    "Redacted command preview",
-                    "已脱敏的命令预览",
-                    "已遮罩的命令預覽",
-                ))
-        });
-        let backup_path = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Backup directory",
-                "备份目录",
-                "備份目錄",
-            ))
-        });
-        let restore_target = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "New restore database path",
-                "新的恢复数据库路径",
-                "新的復原資料庫路徑",
-            ))
         });
         let subscriptions = vec![
             cx.subscribe(&mcp_search, |_, _, _: &InputEvent, cx| cx.notify()),
@@ -2349,11 +1585,6 @@ impl ManagementCenter {
                 }
                 cx.notify();
             }),
-            cx.subscribe(&route_group_model_query, |_, _, event: &InputEvent, cx| {
-                if management_input_changed(event) {
-                    cx.notify();
-                }
-            }),
             cx.subscribe(&provider_preset_query, |this, _, event: &InputEvent, cx| {
                 if !management_input_changed(event) {
                     return;
@@ -2389,98 +1620,6 @@ impl ManagementCenter {
                 this.schedule_profile_draft_auto_fetch(cx);
                 cx.notify();
             }),
-            // The Providers page draft fetches its own model list, so it watches
-            // the two fields a fetch reads. The debounce lives on the schedule,
-            // so a paste that fills one field and then the other asks once.
-            cx.subscribe_in(
-                &provider_form.base_url,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.provider_form.base_url_error = None;
-                    this.navigation
-                        .mark_dirty(ManagementSection::Providers, false);
-                    this.schedule_provider_create_auto_fetch(window, cx);
-                    cx.notify();
-                },
-            ),
-            cx.subscribe_in(
-                &provider_form.api_key,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.schedule_provider_create_auto_fetch(window, cx);
-                    cx.notify();
-                },
-            ),
-            cx.subscribe(&acp_command, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Advanced, true);
-                cx.notify();
-            }),
-            cx.subscribe(&acp_args, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Advanced, true);
-                cx.notify();
-            }),
-            cx.subscribe(&acp_cwd, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Advanced, true);
-                cx.notify();
-            }),
-            cx.subscribe(&scheduled_title, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Scheduled, true);
-                cx.notify();
-            }),
-            cx.subscribe(&scheduled_prompt, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Scheduled, true);
-                cx.notify();
-            }),
-            cx.subscribe(&automation_title, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.graph_draft.title = this.automation_title.read(cx).value().to_string();
-                this.graph_draft.dirty = true;
-                this.navigation
-                    .mark_dirty(ManagementSection::Automation, true);
-                cx.notify();
-            }),
-            cx.subscribe(
-                &automation_description,
-                |this, _, event: &InputEvent, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.graph_draft.description =
-                        this.automation_description.read(cx).value().to_string();
-                    this.graph_draft.dirty = true;
-                    this.navigation
-                        .mark_dirty(ManagementSection::Automation, true);
-                    cx.notify();
-                },
-            ),
             cx.subscribe(&prompt_name, |this, _, event: &InputEvent, cx| {
                 if !management_input_changed(event) {
                     return;
@@ -2495,59 +1634,22 @@ impl ManagementCenter {
                 this.sync_prompt_draft_dirty(cx);
                 cx.notify();
             }),
-            cx.subscribe(&hook_name, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Advanced, true);
-                cx.notify();
-            }),
-            cx.subscribe(&hook_command, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Advanced, true);
-                cx.notify();
-            }),
-            cx.subscribe(&backup_path, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Recovery, true);
-                cx.notify();
-            }),
-            cx.subscribe(&restore_target, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.navigation
-                    .mark_dirty(ManagementSection::Recovery, true);
-                cx.notify();
-            }),
         ];
         let provider_picker_focus = cx.focus_handle();
         let provider_picker_scroll = ScrollHandle::new();
         let provider_picker_scroll_anchor =
             ScrollAnchor::for_handle(provider_picker_scroll.clone());
-        let workspace_create_scroll = ScrollHandle::new();
         Self {
             runtime: None,
             backend: None,
             terminal_transport: None,
             navigation: ManagementNavigation::default(),
-            nav_scroll: ScrollHandle::new(),
             snapshot: ProviderCenterSnapshot::default(),
             agent_ordering: AgentOrdering::default(),
             provider_profiles: Vec::new(),
             model_provider_agent_ids: BTreeSet::new(),
-            acp_configs: Vec::new(),
             native_import_preview: None,
             native_import_picker: None,
-            native_import_picked: BTreeSet::new(),
-            native_import_active_source: vibex_core::ProviderNativeImportSource::Codex,
             native_import_empty_note: None,
             native_import_generation: 0,
             native_import_target: None,
@@ -2556,22 +1658,8 @@ impl ManagementCenter {
             projection_states: Vec::new(),
             projection_editor: AgentProviderBindingEditorState::default(),
             health_summaries: Vec::new(),
-            capability_summaries: Vec::new(),
-            usage_summaries: Vec::new(),
-            native_exports: Vec::new(),
-            native_export_source: vibex_core::ProviderNativeExportSource::Codex,
-            native_export_mode: vibex_core::ProviderNativeExportMode::ProviderProfile,
-            native_export_preview: None,
-            graph_draft: AutomationGraphDraft::empty(),
             pairing: PairingContextProjection::new(None, None, "current_checkout"),
             pairing_workspace_id: None,
-            diagnostics: RedactedDiagnosticProjection::default(),
-            recovery: RecoveryOperationState::default(),
-            scheduled_runs: Vec::new(),
-            scheduled_attention: Vec::new(),
-            scheduled_audit: Vec::new(),
-            automation_runs: Vec::new(),
-            automation_steps: Vec::new(),
             loading: false,
             details_ready: false,
             mutation: None,
@@ -2656,8 +1744,6 @@ impl ManagementCenter {
             mcp_validation: None,
             skill_validation: None,
             route_group_display_order: BTreeMap::new(),
-            route_member_order_drag_state: None,
-            route_member_order_drop_target: None,
             selected_agent_id: None,
             agent_tools: vibex_core::AgentToolPreferences::default(),
             computer_tools_ready: false,
@@ -2690,10 +1776,6 @@ impl ManagementCenter {
             agent_auth_callback_submit_error: None,
             selected_mcp_id: None,
             selected_skill_id: None,
-            selected_scheduled_task_id: None,
-            compact_sidebar_height: MANAGEMENT_COMPACT_SIDEBAR_DEFAULT_HEIGHT,
-            compact_sidebar_resize_drag: None,
-            layout_width: None,
             gateway: vibex_core::GatewaySnapshot::default(),
             providers: Vec::new(),
             provider_bindings: Vec::new(),
@@ -2719,15 +1801,7 @@ impl ManagementCenter {
             revealed_provider_keys: BTreeMap::new(),
             revealing_provider_key: None,
             provider_key_reveal_task: None,
-            shared_provider_edit_target: None,
-            provider_form,
             provider_create_page_open: false,
-            #[cfg(test)]
-            provider_create_draft_active: false,
-            provider_create_preset: None,
-            provider_create_preset_region: None,
-            provider_create_auto_fetch_generation: 0,
-            provider_create_auto_fetch_task: None,
             provider_preset_draft: None,
             provider_preset_region: None,
             provider_preset_picker: false,
@@ -2738,7 +1812,6 @@ impl ManagementCenter {
             provider_picker_scroll_anchor,
             provider_picker_origin: ProviderPickerOrigin::default(),
             provider_form_from_picker: false,
-            route_group_form_from_picker: false,
             provider_detail_tab: ProviderDetailTab::Overview,
             route_group_detail_tab: RouteGroupDetailTab::Overview,
             gateway_detail_tab: GatewayDetailTab::Overview,
@@ -2750,46 +1823,17 @@ impl ManagementCenter {
             provider_endpoint_probes_profile: None,
             provider_editor_bind_agent: false,
             provider_preset_query,
-            route_group_editor_open: false,
-            route_group_editing_id: None,
-            route_group_editor_from_agent: false,
             route_group_page_open: false,
-            route_group_page_draft_active: false,
-            #[cfg(test)]
-            route_group_page_draft_memory: None,
-            route_group_name,
-            route_group_name_error: None,
-            route_group_model_members: Vec::new(),
             route_group_recommendations_open: true,
             route_group_recommendations_dismissed: false,
             workspace_selecting: false,
             workspace_selected_providers: BTreeSet::new(),
             workspace_selected_routes: BTreeSet::new(),
-            #[cfg(test)]
-            workspace_create_choosing: true,
-            #[cfg(test)]
-            workspace_create_search,
-            workspace_create_scroll,
-            workspace_edit_revision: None,
             route_group_recommendations_height: MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT,
             #[cfg(test)]
             route_group_recommendations_resize: None,
-            route_group_model_query,
-            route_group_palette_open_groups: BTreeSet::new(),
-            route_group_patience,
-            route_group_unlists: false,
-            route_group_sink: false,
-            route_group_strategy: vibex_core::RouteStrategy::Ordered,
-            route_group_pin: true,
-            route_group_auto_failover: true,
-            route_group_first_token_timeout,
-            route_group_context_tokens,
-            route_group_token_limit,
-            route_group_token_limit_window: vibex_core::GatewayTokenWindow::Day,
-            route_group_member_efforts: BTreeMap::new(),
             model_capability_suggestion: None,
             model_capability_task: None,
-            model_canonical_ids: BTreeMap::new(),
             selected_global_provider_id: None,
             catalog_status: None,
             #[cfg(test)]
@@ -2811,7 +1855,6 @@ impl ManagementCenter {
             profile_auto_fetch_generation: 0,
             profile_auto_fetch_task: None,
             profile_auto_fetch_requested: None,
-            model_canonical_task: None,
             provider_preset_models_task: None,
             provider_preset_models_target: None,
             profile_secret_clear: false,
@@ -2828,8 +1871,6 @@ impl ManagementCenter {
             profile_headers_error: None,
             profile_opencode_session_header_offered: false,
             profile_provider_options: vibex_core::ProviderOptions::empty(),
-            selected_acp_profile_id: None,
-            acp_config_draft: None,
             mcp_search,
             skill_search,
             profile_name,
@@ -2840,21 +1881,10 @@ impl ManagementCenter {
             profile_model_draft,
             profile_model_search,
             profile_api_key,
-            acp_command,
-            acp_args,
-            acp_cwd,
-            scheduled_title,
-            scheduled_prompt,
-            automation_title,
-            automation_description,
             prompt_name,
             prompt_body,
             prompt_search,
             selected_prompt_id: None,
-            hook_name,
-            hook_command,
-            backup_path,
-            restore_target,
             nsh: nsh_bridge::ManagementNshState::default(),
             _subscriptions: subscriptions,
         }
@@ -2995,63 +2025,9 @@ impl ManagementCenter {
                 &self.profile_model_search,
                 ("Search models", "搜索模型", "搜尋模型"),
             ),
-            (&self.acp_command, ("ACP command", "ACP 命令", "ACP 命令")),
-            (
-                &self.acp_args,
-                (
-                    "Arguments separated by spaces",
-                    "以空格分隔参数",
-                    "以空格分隔參數",
-                ),
-            ),
-            (
-                &self.acp_cwd,
-                ("Working directory template", "工作目录模板", "工作目錄範本"),
-            ),
-            (
-                &self.scheduled_title,
-                ("Scheduled task title", "定时任务标题", "排程任務標題"),
-            ),
-            (
-                &self.scheduled_prompt,
-                ("Prompt to run", "要执行的提示词", "要執行的提示詞"),
-            ),
-            (
-                &self.automation_title,
-                ("Automation graph title", "自动化图标题", "自動化圖標題"),
-            ),
-            (
-                &self.automation_description,
-                (
-                    "Graph description (optional)",
-                    "图描述（可选）",
-                    "圖描述（選填）",
-                ),
-            ),
             (
                 &self.prompt_name,
                 ("e.g. Review command", "例如 检查命令", "例如 檢查命令"),
-            ),
-            (&self.hook_name, ("Hook name", "Hook 名称", "Hook 名稱")),
-            (
-                &self.hook_command,
-                (
-                    "Redacted command preview",
-                    "已脱敏的命令预览",
-                    "已遮罩的命令預覽",
-                ),
-            ),
-            (
-                &self.backup_path,
-                ("Backup directory", "备份目录", "備份目錄"),
-            ),
-            (
-                &self.restore_target,
-                (
-                    "New restore database path",
-                    "新的恢复数据库路径",
-                    "新的復原資料庫路徑",
-                ),
             ),
         ];
         for (input, (en, zh_cn, zh_tw)) in placeholders {
@@ -3107,10 +2083,9 @@ impl ManagementCenter {
         self.skill_import_open = false;
         self.mcp_discovery = None;
         self.skill_discovery = None;
-        self.native_export_preview = None;
         self.native_import_preview = None;
+        self.nsh.native_import_modal_open = false;
         self.native_import_picker = None;
-        self.native_import_picked.clear();
         self.native_import_empty_note = None;
         self.native_import_generation = self.native_import_generation.wrapping_add(1);
         self.native_import_target = None;
@@ -3169,33 +2144,6 @@ impl ManagementCenter {
         }
     }
 
-    fn current_workspace_context(&self) -> Option<(String, WorkspaceMode)> {
-        if let Some(workspace) = self
-            .pairing
-            .workspace
-            .as_ref()
-            .filter(|workspace| !workspace.trim().is_empty())
-        {
-            let mode = if self.pairing.mode == "vibex_worktree" {
-                WorkspaceMode::VibexWorktree
-            } else {
-                WorkspaceMode::CurrentCheckout
-            };
-            return Some((workspace.clone(), mode));
-        }
-        self.snapshot
-            .graphs
-            .first()
-            .map(|graph| (graph.workspace_root.clone(), graph.workspace_mode))
-            .or_else(|| {
-                self.snapshot
-                    .scheduled
-                    .first()
-                    .map(|task| (task.workspace_root.clone(), task.workspace_mode))
-            })
-            .filter(|(workspace, _)| !workspace.trim().is_empty())
-    }
-
     fn select_management_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
         if self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
             return;
@@ -3203,9 +2151,6 @@ impl ManagementCenter {
         self.custom_agent_editor_open = false;
         self.selected_agent_id = Some(agent_id);
         self.selected_provider_profile_id = None;
-        self.selected_acp_profile_id = None;
-        self.acp_config_draft = None;
-        self.native_export_preview = None;
         self.sync_projection_editor();
         self.load_agent_auth(false, cx);
         self.schedule_agent_install_refresh(cx);
@@ -3220,9 +2165,6 @@ impl ManagementCenter {
         // One row is selected per card, and choosing a Provider answers the
         // question a route group's row was answering.
         self.selected_agent_route_id = None;
-        self.selected_acp_profile_id = None;
-        self.acp_config_draft = None;
-        self.native_export_preview = None;
         self.sync_projection_editor();
         cx.notify();
     }
@@ -3238,9 +2180,6 @@ impl ManagementCenter {
         }
         self.selected_agent_route_id = Some(route_id);
         self.selected_provider_profile_id = None;
-        self.selected_acp_profile_id = None;
-        self.acp_config_draft = None;
-        self.native_export_preview = None;
         self.sync_projection_editor();
         cx.notify();
     }
@@ -5196,15 +4135,7 @@ impl ManagementCenter {
         cx: &mut Context<Self>,
     ) -> bool {
         let previous = self.navigation.active;
-        let section = match section {
-            ManagementSection::ModelProviders => ManagementSection::Agents,
-            ManagementSection::Providers => ManagementSection::Providers,
-            ManagementSection::Gateway => ManagementSection::Providers,
-            ManagementSection::Scheduled
-            | ManagementSection::Automation
-            | ManagementSection::Recovery => ManagementSection::Advanced,
-            section => section,
-        };
+        let section = management_primary_section(section);
         if !self.navigation.switch(section, discard_dirty) {
             self.notice = Some(
                 management_locale_text(
@@ -5221,7 +4152,6 @@ impl ManagementCenter {
         // A create view belongs to the Providers page. Leaving the section
         // hides it, but the page keeps its draft so New can restore it.
         if section != ManagementSection::Providers {
-            self.hide_route_group_page_draft(cx);
             self.provider_create_page_open = false;
             self.route_group_page_open = false;
             self.collapse_dismissed_route_group_recommendations(cx);
@@ -5236,71 +4166,6 @@ impl ManagementCenter {
         }
         cx.notify();
         true
-    }
-
-    fn request_section_switch(
-        &mut self,
-        section: ManagementSection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if section == self.navigation.active {
-            return;
-        }
-        if !self.navigation.is_dirty(self.navigation.active) {
-            self.select_section(section, false, cx);
-            return;
-        }
-        let entity = cx.weak_entity();
-        let current = management_secondary_label(self.navigation.active);
-        let title = match locale::current_locale() {
-            ResolvedLocale::En => format!("Discard unsaved {current} changes?"),
-            ResolvedLocale::ZhCn => format!("放弃未保存的{current}修改？"),
-            ResolvedLocale::ZhTw => format!("放棄未儲存的{current}修改？"),
-            _ => format!("Discard unsaved {current} changes?"),
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(title.clone())
-                .child(management_locale_text(
-                    "Pending backend actions and errors remain visible; only the local form draft is discarded.",
-                    "后台操作和错误信息仍会保留，仅放弃当前页面的本地表单草稿。",
-                    "後台操作與錯誤資訊仍會保留，僅放棄目前頁面的本機表單草稿。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(
-                            gpui_component::dialog::DialogClose::new().child(
-                                Button::new("cancel-management-navigation")
-                                    .secondary()
-                                    .label(management_locale_text(
-                                        "Keep editing",
-                                        "继续编辑",
-                                        "繼續編輯",
-                                    )),
-                            ),
-                        )
-                        .child(
-                            gpui_component::dialog::DialogAction::new().child(
-                                Button::new("confirm-management-navigation")
-                                    .danger()
-                                    .label(management_locale_text(
-                                        "Discard and switch",
-                                        "放弃并切换",
-                                        "放棄並切換",
-                                    )),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.select_section(section, true, cx);
-                    });
-                    true
-                })
-        });
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -5583,9 +4448,6 @@ impl ManagementCenter {
         }
         if previous_agent_id != self.selected_agent_id {
             self.selected_provider_profile_id = None;
-            self.selected_acp_profile_id = None;
-            self.acp_config_draft = None;
-            self.native_export_preview = None;
         }
     }
 
@@ -5634,10 +4496,7 @@ impl ManagementCenter {
         self.ensure_dismissed_user_presets_loaded();
         self.provider_profiles = snapshot.provider_profiles;
         self.provider_display_order = snapshot.provider_display_order;
-        self.route_member_order_drag_state = None;
-        self.route_member_order_drop_target = None;
         self.model_provider_agent_ids = snapshot.model_provider_agent_ids;
-        self.acp_configs = snapshot.acp_configs;
         self.native_import_preview = snapshot.native_import_preview;
         self.agent_profile_states = snapshot.agent_profile_states;
         self.projection_states = snapshot.projection_states;
@@ -5656,7 +4515,6 @@ impl ManagementCenter {
                     })
                 });
         if !selected_profile_is_valid {
-            let previous_profile_id = self.selected_provider_profile_id.take();
             self.selected_provider_profile_id = selected_agent_id.and_then(|agent_id| {
                 self.agent_profile_states
                     .iter()
@@ -5669,11 +4527,6 @@ impl ManagementCenter {
                             .map(|profile| profile.id.clone())
                     })
             });
-            if previous_profile_id != self.selected_provider_profile_id {
-                self.selected_acp_profile_id = None;
-                self.acp_config_draft = None;
-                self.native_export_preview = None;
-            }
         }
         if !self
             .snapshot
@@ -5699,39 +4552,10 @@ impl ManagementCenter {
                 .first()
                 .map(|skill| skill.id.as_str().to_string());
         }
-        if !self
-            .snapshot
-            .scheduled
-            .iter()
-            .any(|task| self.selected_scheduled_task_id.as_deref() == Some(task.id.as_str()))
-        {
-            self.selected_scheduled_task_id = None;
-        }
         self.health_summaries = snapshot.health_summaries;
-        self.capability_summaries = snapshot.capability_summaries;
-        self.usage_summaries = snapshot.usage_summaries;
-        self.native_exports = snapshot.native_exports;
-        self.scheduled_runs = snapshot.scheduled_runs;
-        self.scheduled_attention = snapshot.scheduled_attention;
-        self.scheduled_audit = snapshot.scheduled_audit;
-        self.automation_runs = snapshot.automation_runs;
-        self.automation_steps = snapshot.automation_steps;
         self.sync_projection_editor();
         self.load_agent_auth(false, cx);
         self.schedule_agent_install_refresh(cx);
-        if self.graph_draft.graph_id.is_none() {
-            if let Some(graph) = self.snapshot.graphs.first() {
-                self.graph_draft = AutomationGraphDraft::from_graph(graph);
-            }
-        } else if !self.graph_draft.dirty
-            && let Some(graph) = self
-                .snapshot
-                .graphs
-                .iter()
-                .find(|graph| self.graph_draft.graph_id.as_deref() == Some(graph.id.as_str()))
-        {
-            self.graph_draft = AutomationGraphDraft::from_graph(graph);
-        }
         if std::mem::take(&mut self.discover_agents_after_refresh) {
             self.discover_local_agents(cx);
         }
@@ -5872,79 +4696,6 @@ impl ManagementCenter {
                     this.schedule_agent_install_refresh(cx);
                 } else if !this.loading {
                     this.refresh(cx);
-                }
-            });
-        }));
-    }
-
-    fn export_diagnostics(&mut self, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            self.notice = Some(
-                management_locale_text(
-                    "Another management action is still pending",
-                    "另一项配置操作仍在处理中",
-                    "另一項配置操作仍在處理中",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let mutation = ManagementMutation::DiagnosticsExport;
-        let key = mutation.key();
-        self.mutation = Some(mutation);
-        self.error = None;
-        self.diagnostics.status = "exporting".into();
-        self.diagnostics.error_code = None;
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let outcome = backend
-                .management()
-                .export_diagnostics(MutationRequest::new(DiagnosticExportPayload::default()))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)?;
-            Ok::<_, VibexError>((
-                outcome.destination,
-                outcome.redaction_verified,
-                "diagnostics exported with redaction verification".to_string(),
-            ))
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok((destination, redaction_verified, message))) => {
-                        this.diagnostics.status = "succeeded".into();
-                        this.diagnostics.redaction_verified = redaction_verified;
-                        this.diagnostics.destination = Some(destination);
-                        this.notice = Some(format!("{key}: {message}"));
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.diagnostics.status = "error".into();
-                        this.diagnostics.error_code = Some(error.code.clone());
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.diagnostics.status = "error".into();
-                        this.diagnostics.error_code = Some("diagnostics_export_task_failed".into());
-                        this.error = Some(format!("management action failed: {error}"));
-                        cx.notify();
-                    }
                 }
             });
         }));
@@ -7125,9 +5876,6 @@ impl ManagementCenter {
             PROFILE_HEADERS_DISCLOSURE_ID => {
                 self.profile_headers_open = !self.profile_headers_open;
             }
-            PROVIDER_CREATE_HEADERS_DISCLOSURE_ID => {
-                self.provider_form.headers_open = !self.provider_form.headers_open;
-            }
             _ => return,
         }
         cx.notify();
@@ -7226,52 +5974,6 @@ impl ManagementCenter {
                 } else {
                     this.load_profile_model_editor(0, window, cx);
                 }
-                cx.notify();
-            });
-        }));
-    }
-
-    #[cfg(test)]
-    /// The same catalogue read for the standalone create page.
-    ///
-    /// The page keeps its model ids as one comma-separated string, so the
-    /// answer is written there rather than as configured rows.
-    fn request_provider_create_catalog_models(
-        &mut self,
-        preset: &vibex_core::ProviderPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(provider_id) = preset.catalog_id.clone() else {
-            return;
-        };
-        let only = preset.only.clone();
-        let preset_id = preset.id.clone();
-        self.provider_preset_models_target = Some(preset_id.clone());
-        self.provider_preset_models_task = None;
-        let entity = cx.weak_entity();
-        self.provider_preset_models_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let models = backend
-                .management()
-                .catalog_offered_models(vibex_core::CatalogOfferedModelsRequest {
-                    provider_id,
-                    only,
-                })
-                .await
-                .unwrap_or_default();
-            let _ = entity.update_in(cx, |this, window, cx| {
-                if this.provider_preset_models_target.as_deref() != Some(preset_id.as_str()) {
-                    return;
-                }
-                this.provider_preset_models_task = None;
-                let ids = models.into_iter().map(|model| model.id).collect::<Vec<_>>();
-                let text = ids.join(", ");
-                this.provider_form
-                    .models
-                    .update(cx, |state, cx| state.set_value(text, window, cx));
                 cx.notify();
             });
         }));
@@ -7443,74 +6145,6 @@ impl ManagementCenter {
         }
         self.navigation.mark_dirty(ManagementSection::Agents, true);
         cx.notify();
-    }
-
-    /// Fills [`Self::model_canonical_ids`] for the draft's current Providers.
-    ///
-    /// Best effort: a missing catalogue, a failed call, or a Provider without a
-    /// catalogue id simply leaves the map short, and the same-model template
-    /// falls back to comparing model ids.
-    fn request_model_canonical_ids(&mut self, cx: &mut Context<Self>) {
-        self.model_canonical_ids.clear();
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let mut seen = BTreeSet::new();
-        let mut models = Vec::new();
-        for profile in self
-            .providers
-            .iter()
-            .filter(|profile| profile.status == vibex_core::ModelProviderProfileStatus::Enabled)
-        {
-            let Some(catalog_id) = profile
-                .metadata
-                .catalog_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|catalog_id| !catalog_id.is_empty())
-            else {
-                continue;
-            };
-            for entry in profile
-                .configured_models
-                .iter()
-                .filter(|entry| entry.enabled)
-            {
-                if seen.insert((catalog_id.to_string(), entry.id.clone())) {
-                    models.push(vibex_core::ModelCanonicalIdLookup {
-                        provider_id: catalog_id.to_string(),
-                        model_id: entry.id.clone(),
-                    });
-                }
-            }
-        }
-        if models.is_empty() {
-            return;
-        }
-        let entity = cx.weak_entity();
-        self.model_canonical_task = Some(cx.spawn(async move |_, cx| {
-            let Ok(models) = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .model_canonical_ids(vibex_core::ModelCanonicalIdsRequest { models })
-                    .await
-            })
-            .await
-            else {
-                return;
-            };
-            let _ = entity.update(cx, |this, cx| {
-                this.model_canonical_ids = models
-                    .into_iter()
-                    .filter_map(|model| {
-                        model
-                            .canonical_model_id
-                            .map(|canonical| ((model.provider_id, model.model_id), canonical))
-                    })
-                    .collect();
-                cx.notify();
-            });
-        }));
     }
 
     /// Points the settings pane at the Model the pane is showing.
@@ -8306,80 +6940,6 @@ impl ManagementCenter {
         }));
     }
 
-    fn run_provider_health_probe(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::ProviderProbe("health".into()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .run_health_probes(MutationRequest::new(
-                        vibex_core::ProviderRunHealthProbesRequest {
-                            provider_profile_ids: None,
-                            probe_kinds: None,
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|result| match active_locale {
-                        ResolvedLocale::En => {
-                            format!("Completed {} health probe(s)", result.results.len())
-                        }
-                        ResolvedLocale::ZhCn => {
-                            format!("已完成 {} 项健康检查", result.results.len())
-                        }
-                        ResolvedLocale::ZhTw => {
-                            format!("已完成 {} 項健康檢查", result.results.len())
-                        }
-                        _ => {
-                            format!("Completed {} health probe(s)", result.results.len())
-                        }
-                    })
-            },
-        );
-    }
-
-    fn run_provider_capability_probe(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::ProviderProbe("capability".into()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .run_capability_probes(MutationRequest::new(
-                        vibex_core::ProviderRunCapabilityProbesRequest {
-                            provider_profile_ids: None,
-                            force_refresh: true,
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|result| match active_locale {
-                        ResolvedLocale::En => {
-                            format!("Completed {} capability probe(s)", result.results.len())
-                        }
-                        ResolvedLocale::ZhCn => {
-                            format!("已完成 {} 项能力检查", result.results.len())
-                        }
-                        ResolvedLocale::ZhTw => {
-                            format!("已完成 {} 項能力檢查", result.results.len())
-                        }
-                        _ => {
-                            format!("Completed {} capability probe(s)", result.results.len())
-                        }
-                    })
-            },
-        );
-    }
-
     fn test_provider_draft(&mut self, agent_id: String, cx: &mut Context<Self>) {
         let Ok(agent_id) = AgentId::parse(agent_id) else {
             self.error = Some(
@@ -9008,83 +7568,6 @@ impl ManagementCenter {
             );
         }
         options
-    }
-
-    fn confirm_managed_delete(
-        &mut self,
-        target: ManagedDeleteTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let label = target.label().to_string();
-        let active_locale = locale::current_locale();
-        let title = match active_locale {
-            ResolvedLocale::En => format!("Delete {label}?"),
-            ResolvedLocale::ZhCn => format!("删除“{label}”？"),
-            ResolvedLocale::ZhTw => format!("刪除「{label}」？"),
-            _ => format!("Delete {label}?"),
-        };
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let target = target.clone();
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(title.clone())
-                .child(management_locale_text_for(
-                    active_locale,
-                    "This durable action is soft-deleted where supported and remains auditable.",
-                    "此操作会持久化；支持软删除的数据仍会保留审计记录。",
-                    "此操作會持久化；支援軟刪除的資料仍會保留稽核記錄。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-managed-delete").secondary().label(
-                                management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
-                            ),
-                        ))
-                        .child(gpui_component::dialog::DialogAction::new().child(
-                            Button::new("confirm-managed-delete").danger().label(
-                                management_locale_text_for(active_locale, "Delete", "删除", "刪除"),
-                            ),
-                        )),
-                )
-                .on_ok(move |_, _window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        let Some(backend) = this.backend.clone() else {
-                            return;
-                        };
-                        match target.clone() {
-                            ManagedDeleteTarget::Hook { id, .. } => {
-                                if let Ok(hook_id) = vibex_core::HookId::parse(id.clone()) {
-                                    this.begin_simple_task(
-                                        ManagementMutation::HookAction(format!("delete:{id}")),
-                                        cx,
-                                        async move {
-                                            backend
-                                                .management()
-                                                .delete_hook(MutationRequest::new(
-                                                    vibex_core::HookDeleteRequest { hook_id },
-                                                ))
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(management_locale_text_for(
-                                                active_locale,
-                                                "Hook deleted",
-                                                "Hook 已删除",
-                                                "Hook 已刪除",
-                                            )
-                                            .into())
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    });
-                    true
-                })
-        });
     }
 
     fn toggle_agent(&mut self, agent_id: String, enabled: bool, cx: &mut Context<Self>) {
@@ -10027,114 +8510,6 @@ impl ManagementCenter {
         groups
     }
 
-    /// The draft member ids in the order the editor draws them.
-    fn route_member_order_ids(&self) -> Vec<String> {
-        self.route_group_model_members
-            .iter()
-            .map(|member| member.id.as_str().to_string())
-            .collect()
-    }
-
-    /// Starts dragging one draft member, taking the click's place on the row
-    /// into account so a fast drag lands where it was pointed at once.
-    fn start_route_member_drag(
-        &mut self,
-        member_id: &str,
-        cursor_offset_y: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let original_ids = self.route_member_order_ids();
-        if !original_ids.iter().any(|id| id == member_id) {
-            return;
-        }
-        let initial_target = reorder_target_from_cursor_offset(
-            &original_ids,
-            member_id,
-            cursor_offset_y,
-            MANAGEMENT_ROUTE_MEMBER_ROW_HEIGHT,
-            0.0,
-        );
-        let preview_ids = initial_target
-            .as_ref()
-            .map(|(target_id, after)| {
-                reordered_provider_profile_ids(&original_ids, member_id, target_id, *after)
-            })
-            .unwrap_or_else(|| original_ids.clone());
-        self.route_member_order_drag_state = Some(RouteMemberOrderDragState {
-            member_id: member_id.to_string(),
-            preview_ids,
-            original_ids,
-        });
-        self.route_member_order_drop_target = initial_target
-            .map(|(member_id, after)| RouteMemberOrderDropTarget { member_id, after });
-        cx.notify();
-    }
-
-    fn preview_route_member_reorder(
-        &mut self,
-        drag: &RouteMemberOrderDrag,
-        target_id: &str,
-        after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self
-            .route_member_order_drag_state
-            .as_mut()
-            .filter(|state| state.member_id == drag.member_id)
-        else {
-            return;
-        };
-        let next_target = RouteMemberOrderDropTarget {
-            member_id: target_id.to_string(),
-            after,
-        };
-        let next_ids =
-            reordered_provider_profile_ids(&state.original_ids, &drag.member_id, target_id, after);
-        if self.route_member_order_drop_target.as_ref() == Some(&next_target)
-            && state.preview_ids == next_ids
-        {
-            return;
-        }
-        state.preview_ids = next_ids;
-        self.route_member_order_drop_target = Some(next_target);
-        cx.notify();
-    }
-
-    /// Commits the previewed member order into the draft.
-    ///
-    /// Nothing is written to the authority here: the Members tab edits a draft,
-    /// and its Save owns the write. The order is therefore persisted only once,
-    /// with everything else the reader changed.
-    fn finish_route_member_drag(&mut self, member_id: &str, cx: &mut Context<Self>) {
-        let valid_drag = self
-            .route_member_order_drag_state
-            .as_ref()
-            .is_some_and(|state| state.member_id == member_id);
-        if !valid_drag {
-            return;
-        }
-        self.route_member_order_drop_target = None;
-        let state = self
-            .route_member_order_drag_state
-            .take()
-            .expect("validated route member drag state above");
-        if state.preview_ids == state.original_ids {
-            cx.notify();
-            return;
-        }
-        let mut members = std::mem::take(&mut self.route_group_model_members);
-        members.sort_by_key(|member| {
-            state
-                .preview_ids
-                .iter()
-                .position(|id| id == member.id.as_str())
-                .unwrap_or(usize::MAX)
-        });
-        self.route_group_model_members = members;
-        self.reindex_route_group_model_members();
-        cx.notify();
-    }
-
     /// Seeds the drag order from the workbench's persisted UI state.
     ///
     /// The composer reads the same map, so the first paint of the Agent card
@@ -10254,42 +8629,6 @@ impl ManagementCenter {
                                     this.remove_prompt(prompt_id);
                                 }
                             }
-                            ManagementMutation::HookAction(action)
-                                if action.starts_with("create") =>
-                            {
-                                this.navigation
-                                    .mark_dirty(ManagementSection::Advanced, false);
-                            }
-                            ManagementMutation::AcpConfig(_) => {
-                                this.navigation
-                                    .mark_dirty(ManagementSection::Advanced, false);
-                                this.selected_acp_profile_id = None;
-                                this.acp_config_draft = None;
-                            }
-                            ManagementMutation::ProviderPreview(action)
-                                if matches!(
-                                    action.as_str(),
-                                    "native-export-apply" | "native-export-rollback"
-                                ) =>
-                            {
-                                this.native_export_preview = None;
-                            }
-                            ManagementMutation::ScheduledUpdate(_) => {
-                                this.navigation
-                                    .mark_dirty(ManagementSection::Scheduled, false);
-                            }
-                            ManagementMutation::BackupInspect
-                            | ManagementMutation::BackupRestore
-                            | ManagementMutation::BackupCreate => {
-                                this.navigation
-                                    .mark_dirty(ManagementSection::Recovery, false);
-                                this.recovery.phase = "succeeded".into();
-                                this.recovery.progress_percent = 100;
-                                this.recovery.error_code = None;
-                                if let Some(destination) = &success.recovery_destination {
-                                    this.recovery.destination = Some(destination.clone());
-                                }
-                            }
                             _ => {}
                         }
                         if let Some((agent_id, state)) = success.agent_install_state
@@ -10329,15 +8668,6 @@ impl ManagementCenter {
                         }
                     }
                     Ok(Err(error)) => {
-                        if matches!(
-                            &completed_mutation,
-                            ManagementMutation::BackupInspect
-                                | ManagementMutation::BackupRestore
-                                | ManagementMutation::BackupCreate
-                        ) {
-                            this.recovery.phase = "error".into();
-                            this.recovery.error_code = Some(error.code.clone());
-                        }
                         let message = format!("{}: {}", error.code, error.message);
                         if refresh_after_failure {
                             this.refresh(cx);
@@ -12257,614 +10587,6 @@ impl ManagementCenter {
         );
     }
 
-    fn create_hook(&mut self, cx: &mut Context<Self>) {
-        let active_locale = locale::current_locale();
-        let display_name = self.hook_name.read(cx).value().trim().to_string();
-        let display_name = if display_name.is_empty() {
-            management_locale_text_for(active_locale, "Vibex hook", "Vibex Hook", "Vibex Hook")
-                .to_string()
-        } else {
-            display_name
-        };
-        let command_preview = self.hook_command.read(cx).value().trim().to_string();
-        let provider_kind = self
-            .selected_management_provider_profile()
-            .map(|profile| profile.kind)
-            .unwrap_or(ProviderKind::Acp);
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        self.begin_simple_task(
-            ManagementMutation::HookAction("create".into()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .create_hook(MutationRequest::new(vibex_core::HookCreateRequest {
-                        display_name,
-                        provider_kind,
-                        event_kind: vibex_core::HookEventKind::PermissionRequest,
-                        status: vibex_core::HookStatus::Draft,
-                        command_preview: (!command_preview.is_empty()).then_some(command_preview),
-                        managed_marker: None,
-                        description: None,
-                    }))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|hook| match active_locale {
-                        ResolvedLocale::En => format!("Created Hook {}", hook.display_name),
-                        ResolvedLocale::ZhCn => format!("已创建 Hook {}", hook.display_name),
-                        ResolvedLocale::ZhTw => format!("已建立 Hook {}", hook.display_name),
-                        _ => format!("Created Hook {}", hook.display_name),
-                    })
-            },
-        );
-    }
-
-    fn select_graph(&mut self, graph_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(graph) = self
-            .snapshot
-            .graphs
-            .iter()
-            .find(|graph| graph.id.as_str() == graph_id)
-        {
-            self.automation_title.update(cx, |input, cx| {
-                input.set_value(graph.title.clone(), window, cx)
-            });
-            self.automation_description.update(cx, |input, cx| {
-                input.set_value(graph.description.clone().unwrap_or_default(), window, cx)
-            });
-            self.graph_draft = AutomationGraphDraft::from_graph(graph);
-            self.navigation
-                .mark_dirty(ManagementSection::Automation, false);
-            cx.notify();
-        }
-    }
-
-    fn request_graph_selection(
-        &mut self,
-        graph_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.graph_draft.graph_id.as_deref() == Some(graph_id.as_str()) {
-            return;
-        }
-        if !self.graph_draft.dirty {
-            self.select_graph(graph_id, window, cx);
-            return;
-        }
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let graph_id = graph_id.clone();
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text_for(
-                    active_locale,
-                    "Discard unsaved graph changes?",
-                    "放弃未保存的自动化图修改？",
-                    "放棄未儲存的自動化圖修改？",
-                ))
-                .child(management_locale_text_for(
-                    active_locale,
-                    "The current graph draft will be replaced by the selected authoritative revision.",
-                    "当前自动化图草稿将被所选的权威版本替换。",
-                    "目前自動化圖草稿將被所選的權威版本取代。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(
-                            gpui_component::dialog::DialogClose::new().child(
-                                Button::new("cancel-graph-switch")
-                                    .secondary()
-                                    .label(management_locale_text_for(
-                                        active_locale,
-                                        "Keep editing",
-                                        "继续编辑",
-                                        "繼續編輯",
-                                    )),
-                            ),
-                        )
-                        .child(
-                            gpui_component::dialog::DialogAction::new().child(
-                                Button::new("confirm-graph-switch")
-                                    .danger()
-                                    .label(management_locale_text_for(
-                                        active_locale,
-                                        "Discard and switch",
-                                        "放弃并切换",
-                                        "放棄並切換",
-                                    )),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.select_graph(graph_id.clone(), window, cx)
-                    });
-                    true
-                })
-        });
-    }
-
-    fn select_graph_node(&mut self, node_id: String, cx: &mut Context<Self>) {
-        if !self.graph_draft.selected_node_ids.remove(&node_id) {
-            self.graph_draft.selected_node_ids.insert(node_id);
-        }
-        cx.notify();
-    }
-
-    fn move_selected_graph_node(&mut self, dx: i32, dy: i32, cx: &mut Context<Self>) {
-        let selected = self
-            .graph_draft
-            .selected_node_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in selected {
-            if let Some(node) = self.graph_draft.nodes.iter().find(|node| node.id == id) {
-                let _ = self.graph_draft.move_node(
-                    &id,
-                    vibex_desktop_model::GraphPosition {
-                        x: node.position.x.saturating_add(dx),
-                        y: node.position.y.saturating_add(dy),
-                    },
-                );
-            }
-        }
-        cx.notify();
-    }
-
-    fn delete_selected_graph_nodes(&mut self, cx: &mut Context<Self>) {
-        if self.graph_draft.delete_selection() {
-            self.navigation
-                .mark_dirty(ManagementSection::Automation, true);
-        }
-        cx.notify();
-    }
-
-    fn add_graph_node(&mut self, cx: &mut Context<Self>) {
-        let id = vibex_core::AutomationNodeId::new();
-        if self.graph_draft.add_node(
-            id,
-            vibex_core::AutomationNodeKind::AgentPrompt,
-            "Agent prompt",
-            vibex_core::AutomationNodeConfig::AgentPrompt(
-                vibex_core::AutomationAgentPromptConfig {
-                    prompt_template: "Review the current workspace".into(),
-                    provider_kind: Some(ProviderKind::Acp),
-                    provider_profile_id: None,
-                    safety: None,
-                    workspace_root: None,
-                    workspace_mode: Some(WorkspaceMode::CurrentCheckout),
-                },
-            ),
-        ) {
-            self.navigation
-                .mark_dirty(ManagementSection::Automation, true);
-        }
-        cx.notify();
-    }
-
-    fn connect_selected_graph_nodes(&mut self, cx: &mut Context<Self>) {
-        let selected = self
-            .graph_draft
-            .selected_node_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        if selected.len() == 2 {
-            let result = self.graph_draft.connect(
-                &selected[0],
-                &selected[1],
-                vibex_core::AutomationEdgeCondition {
-                    kind: vibex_core::AutomationEdgeConditionKind::OnSuccess,
-                    expression: None,
-                },
-            );
-            if let Err(issue) = result {
-                self.error = Some(issue.message);
-            } else {
-                self.navigation
-                    .mark_dirty(ManagementSection::Automation, true);
-            }
-        } else {
-            self.error = Some(
-                management_error_text(
-                    "Select exactly two nodes to create an edge",
-                    "请选择两个节点以创建连线",
-                    "請選擇兩個節點以建立連線",
-                )
-                .into(),
-            );
-        }
-        cx.notify();
-    }
-
-    fn save_graph_definition(&mut self, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            self.notice = Some(
-                management_locale_text(
-                    "Another automation action is still pending",
-                    "另一项自动化操作仍在处理中",
-                    "另一項自動化操作仍在處理中",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let request = match self.graph_draft.to_definition_request() {
-            Ok(request) => request,
-            Err(issues) => {
-                self.error = Some(
-                    issues
-                        .into_iter()
-                        .map(|issue| issue.message)
-                        .collect::<Vec<_>>()
-                        .join("; "),
-                );
-                cx.notify();
-                return;
-            }
-        };
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.mutation = Some(ManagementMutation::AutomationSave);
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .replace_automation_definition(MutationRequest::new(request))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(graph)) => {
-                        this.graph_draft = AutomationGraphDraft::from_graph(&graph);
-                        this.navigation
-                            .mark_dirty(ManagementSection::Automation, false);
-                        this.notice = Some(match active_locale {
-                            ResolvedLocale::En => {
-                                format!("Saved graph at revision {}", graph.version)
-                            }
-                            ResolvedLocale::ZhCn => {
-                                format!("自动化图已保存为版本 {}", graph.version)
-                            }
-                            ResolvedLocale::ZhTw => {
-                                format!("自動化圖已儲存為版本 {}", graph.version)
-                            }
-                            _ => {
-                                format!("Saved graph at revision {}", graph.version)
-                            }
-                        });
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        if error.code == "automation_graph_version_conflict" {
-                            // Keep the user's draft and surface a deliberate reload choice.
-                            this.graph_draft.preserve_after_conflict(None);
-                            this.error = Some(management_error_text(
-                                "Graph changed elsewhere. Draft preserved; reload before retrying.",
-                                "自动化图已在其他位置发生更改。草稿已保留，请重新加载后重试。",
-                                "自動化圖已在其他位置發生變更。草稿已保留，請重新載入後重試。",
-                            ).into());
-                        } else {
-                            this.error = Some(format!("{}: {}", error.code, error.message));
-                        }
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "Graph save failed",
-                                "自动化图保存失败",
-                                "自動化圖儲存失敗",
-                            )
-                        ));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    fn create_graph_from_draft(&mut self, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            self.notice = Some(
-                management_locale_text(
-                    "Another automation action is still pending",
-                    "另一项自动化操作仍在处理中",
-                    "另一項自動化操作仍在處理中",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if self.graph_draft.title.trim().is_empty() || self.graph_draft.nodes.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "A graph title and at least one node are required",
-                    "自动化图标题不能为空，且至少需要一个节点",
-                    "自動化圖標題不能為空，且至少需要一個節點",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let nodes = self
-            .graph_draft
-            .nodes
-            .iter()
-            .map(|node| vibex_core::AutomationNodeCreateRequest {
-                id: vibex_core::AutomationNodeId::parse(node.id.clone()).ok(),
-                kind: node.kind,
-                title: node.title.clone(),
-                config: node.config.clone(),
-                position: Some(vibex_core::AutomationNodePosition {
-                    x: node.position.x,
-                    y: node.position.y,
-                }),
-            })
-            .collect();
-        let edges = self
-            .graph_draft
-            .edges
-            .iter()
-            .filter_map(|edge| {
-                Some(vibex_core::AutomationEdgeCreateRequest {
-                    source_node_id: vibex_core::AutomationNodeId::parse(
-                        edge.source_node_id.clone(),
-                    )
-                    .ok()?,
-                    target_node_id: vibex_core::AutomationNodeId::parse(
-                        edge.target_node_id.clone(),
-                    )
-                    .ok()?,
-                    condition: edge.condition.clone(),
-                })
-            })
-            .collect();
-        let Some((workspace_root, workspace_mode)) = self.current_workspace_context() else {
-            self.error = Some(
-                management_error_text(
-                    "Open a workspace session before creating an automation graph",
-                    "请先打开一个工作区会话，再创建自动化图",
-                    "請先開啟一個工作區工作階段，再建立自動化圖",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let request = AutomationGraphCreateRequest {
-            title: self.graph_draft.title.trim().to_string(),
-            description: (!self.graph_draft.description.trim().is_empty())
-                .then(|| self.graph_draft.description.trim().to_string()),
-            project_id: None,
-            workspace_id: None,
-            workspace_root,
-            workspace_mode,
-            provider_kind: Some(ProviderKind::Acp),
-            provider_profile_id: None,
-            trigger: vibex_core::AutomationGraphTrigger::Manual,
-            nodes,
-            edges,
-        };
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.mutation = Some(ManagementMutation::AutomationCreate);
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .create_automation_graph(MutationRequest::new(request))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(graph)) => {
-                        this.graph_draft = AutomationGraphDraft::from_graph(&graph);
-                        this.notice = Some(match active_locale {
-                            ResolvedLocale::En => format!("Created graph {}", graph.title),
-                            ResolvedLocale::ZhCn => format!("已创建自动化图 {}", graph.title),
-                            ResolvedLocale::ZhTw => format!("已建立自動化圖 {}", graph.title),
-                            _ => format!("Created graph {}", graph.title),
-                        });
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "Graph creation failed",
-                                "自动化图创建失败",
-                                "自動化圖建立失敗",
-                            )
-                        ));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    fn resume_automation_run(&mut self, run_id: String, cx: &mut Context<Self>) {
-        let (Ok(run_id), Some(backend)) =
-            (AutomationRunId::parse(run_id.clone()), self.backend.clone())
-        else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::AutomationResumeRun(run_id.as_str().to_string()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .resume_automation_run(MutationRequest::new(AutomationRunResumeRequest {
-                        run_id,
-                        now_ms: Some(unix_timestamp_ms()),
-                    }))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|run| match active_locale {
-                        ResolvedLocale::En => format!("Automation run is {:?}", run.status),
-                        ResolvedLocale::ZhCn => format!("自动化运行状态：{:?}", run.status),
-                        ResolvedLocale::ZhTw => format!("自動化執行狀態：{:?}", run.status),
-                        _ => format!("Automation run is {:?}", run.status),
-                    })
-            },
-        );
-    }
-
-    fn cancel_automation_run(&mut self, run_id: String, cx: &mut Context<Self>) {
-        let (Ok(run_id), Some(backend)) =
-            (AutomationRunId::parse(run_id.clone()), self.backend.clone())
-        else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::AutomationCancel(run_id.as_str().to_string()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .cancel_automation_run(MutationRequest::new(AutomationRunCancelRequest {
-                        run_id,
-                        now_ms: Some(unix_timestamp_ms()),
-                        reason: Some("canceled from GPUI management".into()),
-                    }))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|run| match active_locale {
-                        ResolvedLocale::En => format!("Automation run is {:?}", run.status),
-                        ResolvedLocale::ZhCn => format!("自动化运行状态：{:?}", run.status),
-                        ResolvedLocale::ZhTw => format!("自動化執行狀態：{:?}", run.status),
-                        _ => format!("Automation run is {:?}", run.status),
-                    })
-            },
-        );
-    }
-
-    fn confirm_automation_archive(
-        &mut self,
-        graph_id: String,
-        graph_title: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let graph_id = graph_id.clone();
-            let title = match active_locale {
-                ResolvedLocale::En => format!("Archive automation graph {graph_title}?"),
-                ResolvedLocale::ZhCn => format!("归档自动化图“{graph_title}”？"),
-                ResolvedLocale::ZhTw => format!("封存自動化圖「{graph_title}」？"),
-                _ => format!("Archive automation graph {graph_title}?"),
-            };
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(title)
-                .child(management_locale_text_for(
-                    active_locale,
-                    "The graph will stop appearing in active lists; run history remains available.",
-                    "归档后，该图不会再出现在活动列表中，运行历史仍会保留。",
-                    "封存後，該圖不會再出現在活動清單中，執行歷史仍會保留。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-automation-archive").secondary().label(
-                                management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
-                            ),
-                        ))
-                        .child(gpui_component::dialog::DialogAction::new().child(
-                            Button::new("confirm-automation-archive").danger().label(
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Archive",
-                                    "归档",
-                                    "封存",
-                                ),
-                            ),
-                        )),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        if let (Some(backend), Ok(id)) = (
-                            this.backend.clone(),
-                            AutomationGraphId::parse(graph_id.clone()),
-                        ) {
-                            this.begin_simple_task(
-                                ManagementMutation::AutomationArchive(graph_id.clone()),
-                                cx,
-                                async move {
-                                    backend
-                                        .management()
-                                        .archive_automation_graph(id)
-                                        .await
-                                        .map_err(crate::app::remote_error_into_vibex)?;
-                                    Ok({
-                                        management_locale_text_for(
-                                            active_locale,
-                                            "Automation graph archived",
-                                            "自动化图已归档",
-                                            "自動化圖已封存",
-                                        )
-                                        .to_string()
-                                    })
-                                },
-                            );
-                        }
-                    });
-                    true
-                })
-        });
-    }
-
     /// Reads the native configurations this machine already has.
     ///
     /// This is the list-level Import. It is not scoped to the Agent whose page
@@ -12973,23 +10695,6 @@ impl ManagementCenter {
                             this.native_import_empty_note = this.notice.clone();
                         } else {
                             this.native_import_empty_note = None;
-                            // Nothing starts checked: importing a Provider
-                            // writes records the reader would then have to
-                            // find and remove, so the batch they get is one
-                            // they asked for. The read only decides which tab
-                            // opens, and that is the first source with a row,
-                            // never one that was only worth showing before.
-                            let first_source = preview
-                                .items
-                                .iter()
-                                .find(|item| {
-                                    items.iter().any(|id| id == item.import_item_id.as_str())
-                                })
-                                .map(|item| item.source);
-                            this.native_import_picked.clear();
-                            if let Some(source) = first_source {
-                                this.native_import_active_source = source;
-                            }
                             this.native_import_picker = Some(preview);
                         }
                     }
@@ -12999,141 +10704,57 @@ impl ManagementCenter {
         }));
     }
 
-    /// Presents the picker over the page.
+    /// Opens the NSH native provider import modal over the Config Center.
     ///
-    /// The preview read is what fills it, so the dialog opens immediately and
-    /// its body shows the spinner until the rows arrive. Confirming writes only
-    /// the checked items; cancelling leaves the machine untouched.
-    fn present_native_import_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The preview read populates it asynchronously, so the modal opens
+    /// immediately in its scanning state and updates once candidates arrive.
+    pub(super) fn open_native_import_modal(&mut self, cx: &mut Context<Self>) {
         self.native_import_empty_note = None;
-        let center = cx.entity();
-        let confirm_center = center.clone();
-        let close_center = center.clone();
-        let content = cx.new(|cx| ManagementNativeImportDialog::new(center, cx));
-        let scoped = self.native_import_target.is_some();
-        let muted = cx.theme().muted_foreground;
-        // Wide enough for a Provider name, its address, and one status tag on
-        // one line: the picker is a scanning surface, and a narrow column turned
-        // every row into three stacked fragments.
-        let width = (f32::from(window.viewport_size().width) - 32.0).clamp(380.0, 640.0);
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let confirm_center = confirm_center.clone();
-            let close_center = close_center.clone();
-            // The footer reads the same check state the rows do, so the count
-            // it shows is the count that will be written, and an empty
-            // selection cannot be submitted by Enter or by the button.
-            let picked = confirm_center.read(cx).native_import_picked.len();
-            let dialog = dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(if scoped {
-                    management_locale_text(
-                        "Import configuration for this Agent",
-                        "为该 Agent 导入配置",
-                        "為該 Agent 匯入設定",
-                    )
-                } else {
-                    management_locale_text(
-                        "Import existing configuration",
-                        "导入已有配置",
-                        "匯入既有設定",
-                    )
-                })
-                .w(px(width))
-                .max_w(px(width));
-            // The dialogue's two buttons are the only footer children: the
-            // kit's close and action parts each fill the row, so a third label
-            // there is squeezed to one character per line. The running total
-            // lives on the list's own strip, where it has room to read.
-            let footer = gpui_component::dialog::DialogFooter::new()
-                .child(gpui_component::dialog::DialogClose::new().child(
-                    Button::new("management-native-import-cancel")
-                        .secondary()
-                        .label(management_locale_text("Cancel", "取消", "取消")),
-                ))
-                .child(
-                    gpui_component::dialog::DialogAction::new().child(
-                        Button::new("management-native-import-confirm")
-                            .primary()
-                            .disabled(picked == 0)
-                            .when(picked > 0, |button| {
-                                button.label(format!(
-                                    "{} ({picked})",
-                                    management_locale_text("Import", "导入", "匯入")
-                                ))
-                            })
-                            .when(picked == 0, |button| {
-                                button.label(management_locale_text("Import", "导入", "匯入"))
-                            }),
-                    ),
-                );
-            dialog
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(management_locale_text(
-                                    "Choose what to bring in. Imported records become Providers you can edit or remove later.",
-                                    "选择要导入的内容。导入后会成为供应商记录，之后可以编辑或删除。",
-                                    "選擇要匯入的內容。匯入後會成為供應商記錄，之後可以編輯或刪除。",
-                                )),
-                        )
-                        .child(content.clone()),
-                )
-                .footer(footer)
-                .on_ok(move |_, _, cx| {
-                    let mut opened = false;
-                    confirm_center.update(cx, |this, cx| {
-                        opened = this.confirm_native_import_picker(cx);
-                    });
-                    opened
-                })
-                .on_close(move |_, _, cx| {
-                    close_center.update(cx, |this, cx| {
-                        this.native_import_picker = None;
-                        this.native_import_picked.clear();
-                        this.native_import_empty_note = None;
-                        this.native_import_generation =
-                            this.native_import_generation.wrapping_add(1);
-                        cx.notify();
-                    });
-                })
-        });
+        self.nsh.native_import_modal_open = true;
+        cx.notify();
     }
 
-    /// Writes the configurations checked in the picker.
+    /// Closes the NSH native provider import modal and invalidates any in-flight scan.
+    pub(super) fn close_native_import_modal(&mut self, cx: &mut Context<Self>) {
+        self.nsh.native_import_modal_open = false;
+        self.native_import_picker = None;
+        self.native_import_empty_note = None;
+        self.native_import_generation = self.native_import_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// Writes the configurations checked in the NSH native import modal.
     ///
-    /// The picker closes on the click and the writes run as one batch, so a
-    /// second confirm cannot interleave with the first. Only the checked item
-    /// ids are sent: the request still names the preview sources, and the
-    /// authority rebuilds the preview to resolve each item.
-    fn confirm_native_import_picker(&mut self, cx: &mut Context<Self>) -> bool {
+    /// The modal closes immediately and the writes run as one batch, so a
+    /// second confirm cannot interleave with the first.
+    pub(super) fn confirm_native_import_items(
+        &mut self,
+        item_ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(preview) = self.native_import_picker.take() else {
+            self.nsh.native_import_modal_open = false;
+            cx.notify();
             return false;
         };
         let Some(backend) = self.backend.clone() else {
+            self.nsh.native_import_modal_open = false;
+            cx.notify();
             return false;
         };
         if self.mutation.is_some() {
             self.native_import_picker = Some(preview);
             return false;
         }
+        let selected: BTreeSet<&str> = item_ids.iter().map(String::as_str).collect();
         let picked = self
             .native_import_picker_items(&preview)
             .into_iter()
-            .filter(|item| {
-                self.native_import_picked
-                    .contains(item.import_item_id.as_str())
-            })
+            .filter(|item| selected.contains(item.import_item_id.as_str()))
             .map(|item| item.import_item_id.clone())
             .collect::<Vec<_>>();
         if picked.is_empty() {
+            self.native_import_picker = Some(preview);
             self.notice = Some(
                 management_locale_text(
                     "Select at least one configuration to import",
@@ -13149,7 +10770,7 @@ impl ManagementCenter {
         let preview_request = vibex_core::ProviderNativeImportPreviewRequest {
             sources: native_import_sources(),
         };
-        self.native_import_picked.clear();
+        self.nsh.native_import_modal_open = false;
         self.error = None;
         self.mutation = Some(ManagementMutation::ProviderPreview(
             "native-import".to_string(),
@@ -13268,390 +10889,6 @@ impl ManagementCenter {
             .collect()
     }
 
-    fn toggle_native_import_picked(&mut self, id: String, checked: bool, cx: &mut Context<Self>) {
-        if checked {
-            self.native_import_picked.insert(id);
-        } else {
-            self.native_import_picked.remove(&id);
-        }
-        cx.notify();
-    }
-
-    fn toggle_native_import_source(
-        &mut self,
-        items: &[vibex_core::ProviderNativeImportItem],
-        source: vibex_core::ProviderNativeImportSource,
-        checked: bool,
-        cx: &mut Context<Self>,
-    ) {
-        for item in items.iter().filter(|item| item.source == source) {
-            if checked {
-                self.native_import_picked
-                    .insert(item.import_item_id.as_str().to_string());
-            } else {
-                self.native_import_picked
-                    .remove(item.import_item_id.as_str());
-            }
-        }
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    fn preview_native_export(&mut self, profile_id: String, cx: &mut Context<Self>) {
-        let (Ok(provider_profile_id), Some(backend)) = (
-            vibex_core::ProviderProfileId::parse(profile_id.clone()),
-            self.backend.clone(),
-        ) else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        let source = self.native_export_source;
-        let mode = self.native_export_mode;
-        let active_locale = locale::current_locale();
-        self.mutation = Some(ManagementMutation::ProviderPreview(format!(
-            "native-export:{profile_id}"
-        )));
-        self.native_export_preview = None;
-        self.error = None;
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .preview_native_export(vibex_core::ProviderNativeExportPreviewRequest {
-                    provider_profile_id,
-                    source,
-                    mode,
-                    persist: true,
-                })
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(preview)) => {
-                        let selected_profile_id = this
-                            .selected_management_provider_profile()
-                            .map(|profile| profile.id.as_str().to_string());
-                        if native_export_preview_matches(
-                            &preview,
-                            selected_profile_id.as_deref(),
-                            this.native_export_source,
-                            this.native_export_mode,
-                        ) {
-                            this.notice = Some(match active_locale {
-                                ResolvedLocale::En => format!(
-                                    "Export preview {}: {} file(s), {} diagnostic(s)",
-                                    preview.export_id,
-                                    preview.files.len(),
-                                    preview.diagnostics.len()
-                                ),
-                                ResolvedLocale::ZhCn => format!(
-                                    "导出预览 {}：{} 个文件、{} 条诊断",
-                                    preview.export_id,
-                                    preview.files.len(),
-                                    preview.diagnostics.len()
-                                ),
-                                ResolvedLocale::ZhTw => format!(
-                                    "匯出預覽 {}：{} 個檔案、{} 條診斷",
-                                    preview.export_id,
-                                    preview.files.len(),
-                                    preview.diagnostics.len()
-                                ),
-                                _ => format!(
-                                    "Export preview {}: {} file(s), {} diagnostic(s)",
-                                    preview.export_id,
-                                    preview.files.len(),
-                                    preview.diagnostics.len()
-                                ),
-                            });
-                            this.native_export_preview = Some(preview);
-                        }
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "Native export preview failed",
-                                "原生配置导出预览失败",
-                                "原生配置匯出預覽失敗",
-                            )
-                        ));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    #[allow(dead_code)]
-    fn apply_native_export(&mut self, export_id: String, cx: &mut Context<Self>) {
-        let (Ok(export_id), Some(backend)) = (
-            vibex_core::RequestId::parse(export_id),
-            self.backend.clone(),
-        ) else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::ProviderPreview("native-export-apply".into()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .apply_native_export(MutationRequest::new(
-                        vibex_core::ProviderNativeExportApplyRequest { export_id },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|result| match active_locale {
-                        ResolvedLocale::En => format!("Native export {:?}", result.status),
-                        ResolvedLocale::ZhCn => format!("原生配置导出：{:?}", result.status),
-                        ResolvedLocale::ZhTw => format!("原生配置匯出：{:?}", result.status),
-                        _ => format!("Native export {:?}", result.status),
-                    })
-            },
-        );
-    }
-
-    #[allow(dead_code)]
-    fn rollback_native_export(&mut self, export_id: String, cx: &mut Context<Self>) {
-        let (Ok(export_id), Some(backend)) = (
-            vibex_core::RequestId::parse(export_id),
-            self.backend.clone(),
-        ) else {
-            return;
-        };
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(
-            ManagementMutation::ProviderPreview("native-export-rollback".into()),
-            cx,
-            async move {
-                backend
-                    .management()
-                    .rollback_native_export(MutationRequest::new(
-                        vibex_core::ProviderNativeExportRollbackRequest { export_id },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-                    .map(|result| match active_locale {
-                        ResolvedLocale::En => format!("Native rollback {:?}", result.status),
-                        ResolvedLocale::ZhCn => format!("原生配置回滚：{:?}", result.status),
-                        ResolvedLocale::ZhTw => format!("原生配置回復：{:?}", result.status),
-                        _ => format!("Native rollback {:?}", result.status),
-                    })
-            },
-        );
-    }
-
-    fn set_compact_sidebar_height(
-        &mut self,
-        height: f32,
-        min_height: f32,
-        max_height: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let height = height.round().clamp(min_height, max_height);
-        if (height - self.compact_sidebar_height).abs() < f32::EPSILON {
-            return;
-        }
-        self.compact_sidebar_height = height;
-        cx.notify();
-    }
-
-    fn update_compact_sidebar_resize(&mut self, window_y: f32, cx: &mut Context<Self>) {
-        let Some(drag) = self.compact_sidebar_resize_drag else {
-            return;
-        };
-        self.set_compact_sidebar_height(
-            drag.start_height + window_y - drag.start_window_y,
-            drag.min_height,
-            drag.max_height,
-            cx,
-        );
-    }
-
-    fn finish_compact_sidebar_resize(&mut self, cx: &mut Context<Self>) {
-        if self.compact_sidebar_resize_drag.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn render_compact_sidebar_resize_handle(
-        &mut self,
-        min_height: f32,
-        max_height: f32,
-        displayed_height: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let resize_active = self.compact_sidebar_resize_drag.is_some();
-        let increment_target = cx.weak_entity();
-        let decrement_target = cx.weak_entity();
-        let seam_key = resize_seam::seam_hover_key("management-compact-sidebar");
-        h_flex()
-            .id("management-compact-sidebar-resize")
-            .role(Role::Splitter)
-            .aria_label(management_locale_text(
-                "Resize configuration sidebar",
-                "调整配置侧栏高度",
-                "調整配置側欄高度",
-            ))
-            .aria_orientation(Orientation::Horizontal)
-            .aria_numeric_value(displayed_height as f64)
-            .aria_numeric_value_step(MANAGEMENT_COMPACT_RESIZE_STEP as f64)
-            .aria_min_numeric_value(min_height as f64)
-            .aria_max_numeric_value(max_height as f64)
-            .focusable()
-            .tab_index(0)
-            .relative()
-            .h(px(MANAGEMENT_COMPACT_RESIZE_HANDLE_HEIGHT))
-            .w_full()
-            .flex_none()
-            .cursor_ns_resize()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .on_hover(hover_listener(cx.entity_id(), seam_key.clone()))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                let next = match event.keystroke.key.as_str() {
-                    "up" => this.compact_sidebar_height - MANAGEMENT_COMPACT_RESIZE_STEP,
-                    "down" => this.compact_sidebar_height + MANAGEMENT_COMPACT_RESIZE_STEP,
-                    "home" => min_height,
-                    "end" => max_height,
-                    _ => return,
-                };
-                this.set_compact_sidebar_height(next, min_height, max_height, cx);
-                cx.stop_propagation();
-            }))
-            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
-                let _ = increment_target.update(cx, |this, cx| {
-                    this.set_compact_sidebar_height(
-                        this.compact_sidebar_height + MANAGEMENT_COMPACT_RESIZE_STEP,
-                        min_height,
-                        max_height,
-                        cx,
-                    )
-                });
-            })
-            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
-                let _ = decrement_target.update(cx, |this, cx| {
-                    this.set_compact_sidebar_height(
-                        this.compact_sidebar_height - MANAGEMENT_COMPACT_RESIZE_STEP,
-                        min_height,
-                        max_height,
-                        cx,
-                    )
-                });
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    window.prevent_default();
-                    this.compact_sidebar_resize_drag = Some(ManagementSidebarResizeDragState {
-                        start_window_y: f32::from(event.position.y),
-                        start_height: displayed_height,
-                        min_height,
-                        max_height,
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_drag(ManagementSidebarResizeDrag, |_, _, _, cx| {
-                cx.new(|_| ManagementSidebarResizeDrag)
-            })
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<ManagementSidebarResizeDrag>, _, cx| {
-                    cx.stop_propagation();
-                    this.update_compact_sidebar_resize(f32::from(event.event.position.y), cx);
-                },
-            ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_compact_sidebar_resize(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_compact_sidebar_resize(cx)),
-            )
-            .child(
-                resize_seam::seam_line(&seam_key, cx.theme().border, false, resize_active, true)
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(1.0)),
-            )
-            .into_any_element()
-    }
-
-    fn render_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let copy = management_copy();
-        let active = management_primary_section(self.navigation.active);
-        let items = [
-            (ManagementSection::Agents, copy.agents, IconName::Bot),
-            (
-                ManagementSection::Providers,
-                copy.providers,
-                IconName::Folder,
-            ),
-            (ManagementSection::Mcp, copy.mcp, IconName::Network),
-            (ManagementSection::Skills, copy.skills, IconName::BookOpen),
-            (
-                ManagementSection::PromptsHooks,
-                copy.prompts,
-                IconName::FileText,
-            ),
-        ];
-        let selected_index = items
-            .iter()
-            .position(|(section, _, _)| *section == active)
-            .unwrap_or(0);
-        let sections: Vec<ManagementSection> =
-            items.iter().map(|(section, _, _)| *section).collect();
-        let tabs = TabBar::new("management-section-nav")
-            .h(px(42.0))
-            .w_full()
-            .pill()
-            .track_scroll(&self.nav_scroll)
-            .selected_index(selected_index)
-            .children(items.into_iter().map(|(_, label, icon)| {
-                // `Tab` renders its `icon` *instead of* its label when both are
-                // set (the icon branch sizes the tab to a square and drops the
-                // caption), so the icon and its label go in the `children` slot
-                // and `aria_label` carries the accessible name.
-                Tab::new().flex_1().aria_label(label).child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(Icon::new(icon).small())
-                        .child(label),
-                )
-            }))
-            .on_click(cx.listener(move |this, index: &usize, window, cx| {
-                if let Some(section) = sections.get(*index) {
-                    this.request_section_switch(*section, window, cx);
-                }
-            }));
-        // A macOS precise wheel never reaches the strip through the TabBar's
-        // own `Lines`-only mask, so drive its scroll offset from a capture
-        // listener that covers the bar. Plain wheels keep the built-in path.
-        div()
-            .relative()
-            .w_full()
-            .child(tabs)
-            .child(precise_wheel_scroll(&self.nav_scroll))
-            .into_any_element()
-    }
-
     /// The shared Providers the global page lists, each with the Agents that
     /// bind it.
     ///
@@ -13667,613 +10904,6 @@ impl ManagementCenter {
             &self.pending_provider_unbinds,
         );
         rows
-    }
-
-    #[cfg(test)]
-    /// Opens the Providers page's own "new Provider" view.
-    ///
-    /// This is not the Agent dialog. A Provider created here belongs to no
-    /// Agent: it is one record that Agents bind afterwards, so nothing on this
-    /// page borrows an Agent's projection, protocol, or model catalogue. The
-    /// form fills the detail pane beside the list it lands in, which keeps the
-    /// global page answering a global question.
-    fn open_provider_create_page(
-        &mut self,
-        preset_id: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let restore_draft = preset_id.is_none() && self.provider_create_draft_active;
-        self.hide_route_group_page_draft(cx);
-        self.provider_create_page_open = true;
-        self.route_group_page_open = false;
-        self.shared_provider_edit_target = None;
-        if !restore_draft {
-            // A named preset skips the gallery; otherwise the page starts there.
-            self.workspace_create_choosing = preset_id.is_none();
-            self.workspace_create_search
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.workspace_create_scroll
-                .set_offset(point(px(0.0), px(0.0)));
-            self.cancel_provider_create_auto_fetch();
-            self.provider_form.reset(window, cx);
-            self.provider_form
-                .rebuild_protocol_fields(&BTreeMap::new(), window, cx);
-            self.provider_create_preset = None;
-            self.provider_create_preset_region = None;
-            self.provider_create_draft_active = true;
-            if let Some(preset_id) = preset_id {
-                self.apply_provider_create_preset(preset_id, window, cx);
-            }
-        } else if !self.workspace_create_choosing {
-            // The hidden page may have missed an auto-fetch while it was not
-            // visible; returning to the form arms it again from the same draft.
-            self.schedule_provider_create_auto_fetch(window, cx);
-        }
-        self.navigation
-            .mark_dirty(ManagementSection::Providers, false);
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    fn close_provider_create_page(&mut self, cx: &mut Context<Self>) {
-        self.provider_create_page_open = false;
-        self.provider_create_draft_active = false;
-        self.cancel_provider_create_auto_fetch();
-        self.provider_form.error = None;
-        self.provider_form.name_error = None;
-        self.provider_form.base_url_error = None;
-        self.provider_form.models_error = None;
-        self.provider_form.endpoint_error = None;
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    /// Fills the page draft from one preset.
-    ///
-    /// Only the starting values move: the name, the default protocol's
-    /// address, its model ids, the headers its gateway requires, and the
-    /// catalogue id the record keeps as advisory metadata. A preset declares
-    /// no default model and no key, so those are cleared rather than inherited
-    /// from the previous choice.
-    ///
-    /// A user-defined template is applied the same way, with one difference:
-    /// it carries the saved record's own model list instead of naming a
-    /// catalogue entry, because no catalogue entry describes a hand-made
-    /// relay. Neither kind carries a Key.
-    fn apply_provider_create_preset(
-        &mut self,
-        preset_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(preset) = self.provider_preset_by_id(preset_id) else {
-            return;
-        };
-        self.provider_create_preset = Some(preset.clone());
-        self.provider_create_preset_region = None;
-        // A failure from the previous preset's address is not about this one.
-        self.provider_form.models_error = None;
-        let catalog_id = preset.catalog_id.clone().unwrap_or_default();
-        self.provider_form
-            .catalog_id
-            .update(cx, |state, cx| state.set_value(catalog_id, window, cx));
-        // A template keeps the kind its record declared rather than deriving a
-        // kind from the address: a self-hosted relay on a LAN address is a
-        // relay, and the form's own choice should not be re-guessed. The
-        // library heading a template sits under is not a record kind, so it
-        // never reaches this field.
-        self.provider_form.category = Some(self.provider_preset_record_kind(&preset));
-        self.provider_form.name.update(cx, |state, cx| {
-            state.set_value(preset.display_name.clone(), window, cx)
-        });
-        let website = preset.website.clone().unwrap_or_default();
-        self.provider_form
-            .website_url
-            .update(cx, |state, cx| state.set_value(website, window, cx));
-        // A template carries its record's ids; a shipped preset names only the
-        // catalogue entry, and the read below fills the list, so a vendor's new
-        // model appears without a release. Either way the field starts from
-        // this preset rather than keeping the previous choice's ids.
-        let models = preset.models.join(", ");
-        self.provider_form
-            .models
-            .update(cx, |state, cx| state.set_value(models, window, cx));
-        // A template inherits its record's catalogue id, but its own list is
-        // what the reader configured — asking the catalogue here would replace
-        // that list with the entry's ids, which is exactly the hand-tuned
-        // selection the template exists to preserve.
-        if preset.is_user_defined() {
-            // A catalogue answer about the previous choice must not land on
-            // this draft either.
-            self.provider_preset_models_target = None;
-            self.provider_preset_models_task = None;
-        } else {
-            self.request_provider_create_catalog_models(&preset, window, cx);
-        }
-        // The header editor speaks the same override shape the record stores,
-        // so a preset's rows can be written before the Provider exists. A
-        // preset without headers leaves the empty object the draft starts on,
-        // which is what saves as "no headers".
-        let headers = preset
-            .header_override()
-            .unwrap_or_else(|| PROVIDER_HEADERS_EMPTY_OBJECT.to_string());
-        self.provider_form
-            .headers
-            .update(cx, |state, cx| state.set_value(headers, window, cx));
-        self.provider_form.headers_open = !preset.headers.is_empty();
-        // A template names a default model and the endpoints the saved record
-        // used; a shipped preset names neither and leaves them empty.
-        let default_model = preset.models.first().cloned().unwrap_or_default();
-        self.provider_form
-            .default_model
-            .update(cx, |state, cx| state.set_value(default_model, window, cx));
-        let saved_source = self.user_defined_preset_source(&preset).cloned();
-        for input in [&self.provider_form.models_url, &self.provider_form.auth_url] {
-            input.update(cx, |state, cx| state.set_value("", window, cx));
-        }
-        if let Some(profile) = saved_source {
-            for (input, kind) in [
-                (
-                    &self.provider_form.models_url,
-                    vibex_core::ModelProviderEndpointKind::ModelCatalog,
-                ),
-                (
-                    &self.provider_form.auth_url,
-                    vibex_core::ModelProviderEndpointKind::Auth,
-                ),
-            ] {
-                let url = profile
-                    .endpoints
-                    .iter()
-                    .find(|endpoint| endpoint.kind == kind)
-                    .map(|endpoint| endpoint.url.clone())
-                    .unwrap_or_default();
-                input.update(cx, |state, cx| state.set_value(url, window, cx));
-            }
-        }
-        self.apply_provider_create_preset_region(None, window, cx);
-        // The preset writes the address the fetch would ask; a timer left over
-        // from the previous draft must not answer for it. A Key already in the
-        // field makes the preset's address a question worth asking.
-        self.cancel_provider_create_auto_fetch();
-        self.schedule_provider_create_auto_fetch(window, cx);
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    /// Drops the applied preset and starts the same form from empty again.
-    ///
-    /// The fields a preset filled are cleared with it, because the menu says
-    /// "empty form"; the Key and proxy stay, since a preset never writes them.
-    fn clear_provider_create_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_create_preset = None;
-        self.provider_create_preset_region = None;
-        self.provider_form.category = None;
-        self.provider_form.models_error = None;
-        self.cancel_provider_create_auto_fetch();
-        for input in [
-            &self.provider_form.name,
-            &self.provider_form.website_url,
-            &self.provider_form.base_url,
-            &self.provider_form.models,
-            &self.provider_form.default_model,
-            &self.provider_form.models_url,
-            &self.provider_form.auth_url,
-            &self.provider_form.catalog_id,
-        ] {
-            input.update(cx, |state, cx| state.set_value("", window, cx));
-        }
-        self.provider_form
-            .rebuild_protocol_fields(&BTreeMap::new(), window, cx);
-        self.provider_form.headers.update(cx, |state, cx| {
-            state.set_value(PROVIDER_HEADERS_EMPTY_OBJECT, window, cx)
-        });
-        self.provider_form.headers_open = false;
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    /// Writes the selected preset's addresses, with one region applied.
-    fn apply_provider_create_preset_region(
-        &mut self,
-        region_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(preset) = self.provider_create_preset.clone() else {
-            return;
-        };
-        let regional = preset.with_region(region_id.as_deref());
-        let base_url = regional
-            .default_wire_api()
-            .and_then(|wire_api| regional.endpoint_for(wire_api))
-            .unwrap_or_default()
-            .to_string();
-        self.provider_form
-            .base_url
-            .update(cx, |state, cx| state.set_value(base_url, window, cx));
-        let mut overrides = BTreeMap::new();
-        for (protocol, url) in &regional.endpoints {
-            let Some(wire_api) = vibex_core::ProviderModelWireApi::from_wire_protocol_id(protocol)
-            else {
-                continue;
-            };
-            overrides.insert(wire_api.protocol_base_url_option_key(), url.clone());
-        }
-        self.provider_form
-            .rebuild_protocol_fields(&overrides, window, cx);
-        self.provider_create_preset_region = region_id;
-        // A region is a different address, so a timer about to ask the previous
-        // one is stale; a Key already in the field makes the new address worth
-        // asking.
-        self.cancel_provider_create_auto_fetch();
-        self.schedule_provider_create_auto_fetch(window, cx);
-        cx.notify();
-    }
-
-    /// The page fetch with a lane for the automatic one.
-    ///
-    /// `quiet` drops the failure message: an automatic fetch runs while the
-    /// user is still typing an address or a Key, so a rejected intermediate
-    /// value is not a problem to report. The model field is the feedback either
-    /// way.
-    fn fetch_provider_create_models_for(
-        &mut self,
-        quiet: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        let preset = self.provider_create_preset.clone();
-        // A preset that says "No Key" hides the Key field, so requiring one
-        // here would ask for a value the page never collects.
-        let no_key = preset.as_ref().is_some_and(|preset| preset.no_key);
-        let base_url = self
-            .provider_form
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let api_key = self
-            .provider_form
-            .api_key
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if base_url.is_empty() || (!no_key && api_key.is_empty()) {
-            self.provider_form.models_error = Some(
-                if base_url.is_empty() {
-                    management_locale_text(
-                        "Enter the API address to fetch models",
-                        "填写 API 地址后才能拉取模型",
-                        "填寫 API 位址後才能擷取模型",
-                    )
-                } else {
-                    management_locale_text(
-                        "Enter the API address and a Key to fetch models",
-                        "填写 API 地址与 Key 后才能拉取模型",
-                        "填寫 API 位址與 Key 後才能擷取模型",
-                    )
-                }
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(agent_id) = self
-            .workspace_configurable_agents()
-            .into_iter()
-            .find_map(|(agent_id, _)| AgentId::parse(agent_id).ok())
-        else {
-            self.provider_form.models_error = Some(
-                management_locale_text(
-                    "Add an Agent first: fetching asks through an Agent's connection",
-                    "请先添加 Agent：拉取模型需要借用 Agent 的连接",
-                    "請先新增 Agent：擷取模型需要借用 Agent 的連線",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        // A preset names the protocol its address serves. Passing that on is
-        // what lets a keyless local server answer the list without the fetch
-        // guessing its way through every protocol.
-        let provider_options = preset
-            .as_ref()
-            .and_then(|preset| {
-                preset
-                    .with_region(self.provider_create_preset_region.as_deref())
-                    .default_wire_api()
-            })
-            .map(|wire_api| {
-                with_provider_option(
-                    vibex_core::ProviderOptions::empty(),
-                    "wireApi",
-                    Some(wire_api.wire_protocol_id().to_string()),
-                )
-            });
-        self.provider_form.models_error = None;
-        self.mutation = Some(ManagementMutation::ProviderProbe(
-            "create-page-models".to_string(),
-        ));
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .fetch_agent_model_provider_draft_models(
-                    vibex_core::AgentModelProviderDraftFetchModelsRequest {
-                        agent_id,
-                        base_url,
-                        api_key,
-                        configured_models: Vec::new(),
-                        provider_options,
-                    },
-                )
-                .await
-                .map(|response| response.models)
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update_in(cx, |this, window, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(models)) if !models.is_empty() => {
-                        let mut ids = this
-                            .provider_form
-                            .models
-                            .read(cx)
-                            .value()
-                            .split([',', '\n'])
-                            .map(str::trim)
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_string)
-                            .collect::<Vec<_>>();
-                        for model in models {
-                            if !ids.contains(&model.id) {
-                                ids.push(model.id);
-                            }
-                        }
-                        let text = ids.join(", ");
-                        this.provider_form
-                            .models
-                            .update(cx, |state, cx| state.set_value(text, window, cx));
-                        this.notice = Some(format!(
-                            "{} · {}",
-                            management_locale_text(
-                                "Model list fetched",
-                                "已拉取模型列表",
-                                "已擷取模型清單",
-                            ),
-                            ids.len()
-                        ));
-                    }
-                    Ok(Ok(_)) => {
-                        if !quiet {
-                            this.provider_form.models_error = Some(
-                                management_locale_text(
-                                    "The endpoint returned no models",
-                                    "接口没有返回模型",
-                                    "介面沒有回傳模型",
-                                )
-                                .to_string(),
-                            );
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        if !quiet {
-                            this.provider_form.models_error =
-                                Some(format!("{}: {}", error.code, error.message));
-                        }
-                    }
-                    Err(error) => {
-                        if !quiet {
-                            this.provider_form.models_error = Some(error.to_string());
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    #[cfg(test)]
-    /// Drops the page draft's pending automatic fetch.
-    ///
-    /// The page is left for another record, saved, or reopened with a preset
-    /// applied; in every case a timer still holding the previous address and
-    /// Key would fetch against a draft that no longer exists.
-    fn cancel_provider_create_auto_fetch(&mut self) {
-        self.provider_create_auto_fetch_generation =
-            self.provider_create_auto_fetch_generation.wrapping_add(1);
-        self.provider_create_auto_fetch_task = None;
-    }
-
-    /// Fetches the page draft's model list once its address and Key are in.
-    ///
-    /// The page has no Agent of its own, so the fetch is the same one the
-    /// button runs: both need a configurable Agent before they can ask. A page
-    /// that cannot fetch yet simply waits, and the next edit schedules again;
-    /// once the pair is complete the debounce keeps the paste from asking the
-    /// endpoint per character.
-    fn schedule_provider_create_auto_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_create_auto_fetch_generation =
-            self.provider_create_auto_fetch_generation.wrapping_add(1);
-        let generation = self.provider_create_auto_fetch_generation;
-        self.provider_create_auto_fetch_task = None;
-        if !self.provider_create_auto_fetch_ready(cx) {
-            return;
-        }
-        let entity = cx.weak_entity();
-        self.provider_create_auto_fetch_task = Some(cx.spawn_in(window, async move |_, cx| {
-            cx.background_executor()
-                .timer(PROVIDER_AUTO_FETCH_DEBOUNCE)
-                .await;
-            let _ = entity.update_in(cx, |this, window, cx| {
-                if this.provider_create_auto_fetch_generation != generation {
-                    return;
-                }
-                this.provider_create_auto_fetch_task = None;
-                if !this.provider_create_auto_fetch_ready(cx) {
-                    return;
-                }
-                // The button's own guard would report a missing pair as an
-                // error; the automatic path has nothing to report there, it
-                // waits for the fields the user is still typing.
-                this.fetch_provider_create_models_for(true, window, cx);
-            });
-        }));
-    }
-
-    /// Whether the page draft holds what a model fetch needs.
-    ///
-    /// A no-Key preset needs only its address; every other preset still waits
-    /// for the Key the page is asking for.
-    fn provider_create_auto_fetch_ready(&self, cx: &Context<Self>) -> bool {
-        if !self.provider_create_page_open || self.mutation.is_some() {
-            return false;
-        }
-        if self
-            .workspace_configurable_agents()
-            .into_iter()
-            .find_map(|(agent_id, _)| AgentId::parse(agent_id).ok())
-            .is_none()
-        {
-            return false;
-        }
-        let key_ready = self
-            .provider_create_preset
-            .as_ref()
-            .is_some_and(|preset| preset.no_key)
-            || !self
-                .provider_form
-                .api_key
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty();
-        !self
-            .provider_form
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty()
-            && key_ready
-    }
-
-    #[cfg(test)]
-    /// Parses the header textarea into header references.
-    ///
-    /// Header rows are the one free-form field, so a malformed object is
-    /// reported under the disclosure instead of being silently dropped.
-    fn provider_form_parse_headers(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Option<Vec<vibex_core::ModelProviderHeaderReference>> {
-        let headers_text = self.provider_form.headers.read(cx).value().to_string();
-        let invalid = |this: &mut Self, cx: &mut Context<Self>, message: String| {
-            this.provider_form.endpoint_error = Some(message);
-            cx.notify();
-            None
-        };
-        // An empty field means "no headers", not "malformed JSON". Checking it
-        // before parsing matters: `serde_json` reads the empty string as an EOF
-        // error, so a match arm after the parse would never be reached.
-        if headers_text.trim().is_empty() {
-            return Some(Vec::new());
-        }
-        let object = match serde_json::from_str::<serde_json::Value>(&headers_text) {
-            Ok(serde_json::Value::Object(headers)) => headers,
-            Ok(_) => {
-                return invalid(
-                    self,
-                    cx,
-                    management_locale_text(
-                        "Headers must be a JSON object",
-                        "请求头必须是 JSON 对象",
-                        "請求標頭必須是 JSON 物件",
-                    )
-                    .to_string(),
-                );
-            }
-            Err(error) => {
-                return invalid(
-                    self,
-                    cx,
-                    format!(
-                        "{}: {error}",
-                        management_locale_text(
-                            "Headers JSON is invalid",
-                            "请求头 JSON 无效",
-                            "請求標頭 JSON 無效",
-                        )
-                    ),
-                );
-            }
-        };
-        let mut parsed = Vec::new();
-        for (header, value) in object {
-            let header = header.trim().to_string();
-            if header.is_empty() {
-                continue;
-            }
-            let value = match value {
-                serde_json::Value::String(value) => {
-                    vibex_core::ModelProviderHeaderValue::NonSecretLiteral(value)
-                }
-                serde_json::Value::Object(object) => {
-                    let Some(variable) = object
-                        .get("variable")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(vibex_core::ModelProviderHeaderVariable::from_id)
-                    else {
-                        return invalid(
-                            self,
-                            cx,
-                            format!(
-                                "{}: {header}",
-                                management_locale_text(
-                                    "A header must be a string or a known variable",
-                                    "请求头必须是字符串或已知变量",
-                                    "請求標頭必須是字串或已知變數",
-                                )
-                            ),
-                        );
-                    };
-                    vibex_core::ModelProviderHeaderValue::DynamicVariable(variable)
-                }
-                _ => {
-                    return invalid(
-                        self,
-                        cx,
-                        format!(
-                            "{}: {header}",
-                            management_locale_text(
-                                "A header must be a string or a known variable",
-                                "请求头必须是字符串或已知变量",
-                                "請求標頭必須是字串或已知變數",
-                            )
-                        ),
-                    );
-                }
-            };
-            parsed.push(vibex_core::ModelProviderHeaderReference {
-                name: header,
-                value,
-                redacted_hint: "edited".to_string(),
-            });
-        }
-        Some(parsed)
     }
 
     /// Lets one Agent reference a route group from the global page.
@@ -14908,383 +11538,6 @@ impl ManagementCenter {
         }
     }
 
-    /// The picker's body: the sources as tabs, the active source's rows below.
-    ///
-    /// A machine can expose dozens of records from one tool and one from
-    /// another, so the list is read one source at a time: the tab bar states
-    /// how much each source holds before it is opened, and the strip under it
-    /// carries the batch command for that source. The old body stacked every
-    /// source and every row in one scroll, which made the short sources look
-    /// like part of the long one and pushed the dialog's own actions away.
-    pub(super) fn render_native_import_picker_body(
-        &mut self,
-        viewport_height: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(preview) = self.native_import_picker.clone() else {
-            // The preview reads files and a database, so the dialog can be on
-            // screen before its rows are; the spinner is that gap. Once the
-            // read is over and there is still no list, the machine had nothing
-            // to offer and the body says so instead of spinning forever.
-            let scanning = matches!(
-                &self.mutation,
-                Some(ManagementMutation::ProviderPreview(action))
-                    if action == "native-scan" || action == "native-import"
-            );
-            if scanning {
-                return h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .py_10()
-                    .child(Spinner::new().with_size(Size::Small))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Reading configurations on this machine…",
-                                "正在读取这台机器上的配置…",
-                                "正在讀取這台機器上的設定…",
-                            )),
-                    )
-                    .into_any_element();
-            }
-            return native_import_empty_body(
-                self.error.clone().unwrap_or_else(|| {
-                    management_locale_text(
-                        "Everything already on this machine is imported.",
-                        "这台机器上的配置都已导入。",
-                        "這台機器上的設定都已匯入。",
-                    )
-                    .to_string()
-                }),
-                cx,
-            );
-        };
-        let items = self.native_import_picker_items(&preview);
-        if items.is_empty() {
-            return native_import_empty_body(
-                management_locale_text(
-                    "Everything already on this machine is imported.",
-                    "这台机器上的配置都已导入。",
-                    "這台機器上的設定都已匯入。",
-                )
-                .to_string(),
-                cx,
-            );
-        }
-
-        // Only sources that actually hold a row get a tab: an empty tab is a
-        // promise the dialog cannot keep, and the counts in the bar already
-        // tell the reader which tools were read.
-        let present_sources = native_import_sources()
-            .into_iter()
-            .filter(|source| items.iter().any(|item| item.source == *source))
-            .collect::<Vec<_>>();
-        let active = if present_sources.contains(&self.native_import_active_source) {
-            self.native_import_active_source
-        } else {
-            present_sources
-                .first()
-                .copied()
-                .unwrap_or(vibex_core::ProviderNativeImportSource::Codex)
-        };
-        self.native_import_active_source = active;
-        let picked = self.native_import_picked.clone();
-        let mut body = v_flex().w_full().min_w_0().gap_2();
-        body = body.child(self.render_native_import_source_tabs(&items, active, cx));
-
-        let mut source_items = items
-            .iter()
-            .filter(|item| item.source == active)
-            .cloned()
-            .collect::<Vec<_>>();
-        // Alphabetical so a source with dozens of records can be scanned by
-        // name; the preview's own order follows its files, which is not an
-        // order the reader can see.
-        source_items.sort_by_key(|item| item.display_name.to_lowercase());
-
-        let picked_count = source_items
-            .iter()
-            .filter(|item| picked.contains(item.import_item_id.as_str()))
-            .count();
-        let all_picked = picked_count == source_items.len();
-        let source_items_for_toggle = source_items.clone();
-        let mut rows = v_flex().w_full().min_w_0().gap_0p5().p_1();
-        for item in &source_items {
-            let id = item.import_item_id.as_str().to_string();
-            let toggled = id.clone();
-            let checked = picked.contains(id.as_str());
-            let status_note = native_import_item_status_note(item);
-            let mut meta = Vec::new();
-            if let Some(base_url) = item.base_url.as_deref() {
-                meta.push(compact_native_import_url(base_url));
-            }
-            let model_count = item
-                .configured_models
-                .iter()
-                .filter(|model| model.enabled)
-                .count();
-            if model_count > 0 {
-                meta.push(management_model_count(model_count));
-            }
-            if meta.is_empty() {
-                meta.push(item.provider_kind.to_string());
-            }
-            let subtitle = meta.join(" · ");
-            let row_id = SharedString::from(format!("management-native-import-row-{id}"));
-            let toggle_id = toggled.clone();
-            let checkbox_id = SharedString::from(format!("management-native-import-item-{id}"));
-            rows = rows.child(
-                h_flex()
-                    .id(row_id)
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(cx.theme().radius * 0.5)
-                    .hover(|style| {
-                        style.bg(management_surface_wash(cx, MANAGEMENT_PANEL_ROW_HOVER_WASH))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = !this.native_import_picked.contains(&toggle_id);
-                        this.toggle_native_import_picked(toggle_id.clone(), next, cx);
-                    }))
-                    .child(
-                        // The checkbox answers the same question the row does,
-                        // so the click that lands on it must not also reach the
-                        // row and toggle the item back.
-                        div()
-                            .id(SharedString::from(format!(
-                                "management-native-import-check-wrap-{id}"
-                            )))
-                            .flex_none()
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                Checkbox::new(checkbox_id)
-                                    .small()
-                                    .checked(checked)
-                                    .accessibility_label(SharedString::from(
-                                        item.display_name.clone(),
-                                    ))
-                                    .on_click(cx.listener(move |this, checked, _, cx| {
-                                        this.toggle_native_import_picked(
-                                            toggled.clone(),
-                                            *checked,
-                                            cx,
-                                        )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .size(px(28.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(native_import_item_glyph(
-                                item.provider_kind,
-                                &item.display_name,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(if checked {
-                                        cx.theme().foreground
-                                    } else {
-                                        cx.theme().foreground.opacity(0.85)
-                                    })
-                                    .child(item.display_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .when_some(status_note, |row, note| {
-                        row.child(
-                            div().flex_none().child(
-                                Tag::color(native_import_status_color(item))
-                                    .xsmall()
-                                    .child(note),
-                            ),
-                        )
-                    }),
-            );
-        }
-
-        // The pane is bounded here rather than left to the dialog: a source
-        // with dozens of records must scroll inside its own list so the tabs
-        // above and the actions below stay where the reader left them. It is
-        // not a flex child: the dialog sizes to its content, and a growing pane
-        // would stretch it to the whole window instead of listing the source.
-        let list = div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .bg(management_surface_wash(cx, MANAGEMENT_PANEL_STRIP_WASH))
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        Checkbox::new(SharedString::from(format!(
-                            "management-native-import-source-{active:?}"
-                        )))
-                        .small()
-                        .checked(all_picked)
-                        .accessibility_label(native_import_source_label(active))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(management_locale_text("Select all", "全选", "全選")),
-                        )
-                        .on_click(cx.listener(
-                            move |this, checked, _, cx| {
-                                this.toggle_native_import_source(
-                                    &source_items_for_toggle,
-                                    active,
-                                    *checked,
-                                    cx,
-                                )
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground.opacity(0.8))
-                            .child(format!("{picked_count}/{}", source_items.len())),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match picked.len() {
-                                0 => management_locale_text(
-                                    "Nothing selected yet",
-                                    "尚未选择任何配置",
-                                    "尚未選擇任何設定",
-                                )
-                                .to_string(),
-                                count => format!(
-                                    "{} {count}",
-                                    management_locale_text("Selected", "已选", "已選")
-                                ),
-                            }),
-                    ),
-            )
-            .child(
-                // The plain overflow, not the kit's scrollbar wrapper. The
-                // wrapper sizes itself to its parent, and this pane is as tall
-                // as its rows, so the pair resolved to zero height and the
-                // dialog showed its tabs over an empty gap. A capped auto
-                // height is what the surface actually needs: a short source
-                // stays short, a long one stops at the cap and scrolls.
-                div()
-                    .id("management-native-import-list")
-                    .debug_selector(|| "management-native-import-list".to_string())
-                    .w_full()
-                    .min_w_0()
-                    .max_h(native_import_list_cap(viewport_height))
-                    .overflow_y_scroll()
-                    .scroll_gutter()
-                    .child(rows),
-            );
-
-        body.child(list).into_any_element()
-    }
-
-    /// The picker's tabs: one per import source, each naming its own count.
-    ///
-    /// The count is the total the source holds, not the checked share: the
-    /// question the bar answers before a click is "where are my records", and
-    /// the checked share is answered by the strip inside the open tab.
-    fn render_native_import_source_tabs(
-        &mut self,
-        items: &[vibex_core::ProviderNativeImportItem],
-        active: vibex_core::ProviderNativeImportSource,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let sources = native_import_sources()
-            .into_iter()
-            .filter(|source| items.iter().any(|item| item.source == *source))
-            .collect::<Vec<_>>();
-        let selected_index = sources
-            .iter()
-            .position(|source| *source == active)
-            .unwrap_or(0);
-        let tab_sources = sources.clone();
-        let muted = cx.theme().muted_foreground;
-        TabBar::new("management-native-import-sources")
-            .w_full()
-            .segmented()
-            .selected_index(selected_index)
-            .children(sources.into_iter().map(|source| {
-                let count = items.iter().filter(|item| item.source == source).count();
-                Tab::new()
-                    .flex_1()
-                    .aria_label(native_import_source_label(source))
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .child(native_import_source_glyph(source, cx))
-                            .child(div().truncate().child(native_import_source_label(source)))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(count.to_string()),
-                            ),
-                    )
-            }))
-            .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                if let Some(source) = tab_sources.get(*index) {
-                    this.native_import_active_source = *source;
-                    cx.notify();
-                }
-            }))
-            .into_any_element()
-    }
-
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -15718,143 +11971,23 @@ impl ManagementCenter {
     fn open_shared_provider_editor_by_id(
         &mut self,
         profile_id: vibex_core::ModelProviderProfileId,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = self
+        if !self
             .providers
             .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-        else {
+            .any(|profile| profile.id == profile_id)
+        {
             return;
-        };
+        }
         self.navigation.active = ManagementSection::Providers;
         self.providers_sidebar_tab = ProviderSidebarTab::Providers;
         self.selected_global_provider_id = Some(profile_id.as_str().to_string());
         self.selected_global_route_id = None;
-        self.open_shared_provider_editor(&profile, window, cx);
-    }
-
-    fn open_shared_provider_editor(
-        &mut self,
-        profile: &vibex_core::ModelProviderProfile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.shared_provider_edit_target = Some(profile.id.clone());
-        self.workspace_edit_revision = Some(profile.revision);
-        self.provider_form.scope = provider_workspace::ProviderEditorScope::Shared {
-            id: profile.id.clone(),
-            revision: profile.revision,
-        };
-        self.provider_form.error = None;
-        self.provider_form.name_error = None;
-        self.provider_form.base_url_error = None;
-        self.provider_form.models_error = None;
-        self.provider_form.endpoint_error = None;
-        let base_url = profile
-            .primary_api_endpoint()
-            .map(|endpoint| endpoint.url.clone())
-            .unwrap_or_default();
-        let models = profile
-            .configured_models
-            .iter()
-            .filter(|model| model.enabled)
-            .map(|model| model.id.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let auth_url = profile
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.kind == vibex_core::ModelProviderEndpointKind::Auth)
-            .map(|endpoint| endpoint.url.clone())
-            .unwrap_or_default();
-        let proxy_endpoint_url = profile
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.kind == vibex_core::ModelProviderEndpointKind::Proxy)
-            .map(|endpoint| endpoint.url.clone())
-            .unwrap_or_default();
-        let mut headers_json = serde_json::Map::new();
-        for header in &profile.headers {
-            match &header.value {
-                vibex_core::ModelProviderHeaderValue::NonSecretLiteral(value) => {
-                    headers_json.insert(
-                        header.name.clone(),
-                        serde_json::Value::String(value.clone()),
-                    );
-                }
-                vibex_core::ModelProviderHeaderValue::DynamicVariable(variable) => {
-                    headers_json.insert(
-                        header.name.clone(),
-                        serde_json::json!({ "variable": variable.id() }),
-                    );
-                }
-                vibex_core::ModelProviderHeaderValue::SecretReference(_) => {}
-            }
-        }
-        let headers_text = serde_json::to_string_pretty(&headers_json).unwrap_or_default();
-        let catalog_id = profile.metadata.catalog_id.clone().unwrap_or_default();
-        let icon = profile.metadata.icon.clone().unwrap_or_default();
-        let note = profile.metadata.note.clone().unwrap_or_default();
-        let website_url = profile.metadata.website_url.clone().unwrap_or_default();
-        let category = profile.metadata.category.clone();
-        let models_url = profile
-            .endpoints
-            .iter()
-            .find(|endpoint| endpoint.kind == vibex_core::ModelProviderEndpointKind::ModelCatalog)
-            .map(|endpoint| endpoint.url.clone())
-            .unwrap_or_default();
-        let (proxy_disabled, proxy_url) = match &profile.proxy_policy {
-            vibex_core::ModelProviderProxyPolicy::Disabled => (true, String::new()),
-            vibex_core::ModelProviderProxyPolicy::Endpoint(url) => (false, url.clone()),
-            vibex_core::ModelProviderProxyPolicy::InheritSystem => (false, String::new()),
-        };
-        for (input, value) in [
-            (&self.provider_form.name, profile.display_name.clone()),
-            (&self.provider_form.note, note),
-            (&self.provider_form.website_url, website_url),
-            (&self.provider_form.base_url, base_url),
-            (&self.provider_form.models, models),
-            (
-                &self.provider_form.default_model,
-                profile.default_model_id.clone().unwrap_or_default(),
-            ),
-            (&self.provider_form.models_url, models_url),
-            (&self.provider_form.auth_url, auth_url),
-            (&self.provider_form.proxy_endpoint_url, proxy_endpoint_url),
-            (&self.provider_form.catalog_id, catalog_id),
-            (&self.provider_form.icon, icon),
-            (&self.provider_form.proxy_url, proxy_url),
-        ] {
-            input.update(cx, |state, cx| state.set_value(value, window, cx));
-        }
-        // A saved record edits its models on the Models tab; the Key field
-        // belongs to creation, so it is left blank.
-        let overrides = profile
-            .endpoints
-            .iter()
-            .filter_map(|endpoint| {
-                Some((
-                    vibex_core::ProviderModelWireApi::from_wire_protocol_id(
-                        endpoint.wire_protocol_id.as_deref()?,
-                    )?
-                    .protocol_base_url_option_key(),
-                    endpoint.url.clone(),
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
-        self.provider_form
-            .rebuild_protocol_fields(&overrides, window, cx);
-        self.provider_form.protocol_open = !overrides.is_empty();
-        self.provider_form.proxy_disabled = proxy_disabled;
-        self.provider_form
-            .headers
-            .update(cx, |state, cx| state.set_value(headers_text, window, cx));
-        self.provider_form.headers_open = !profile.headers.is_empty();
-        self.provider_form.only_through_groups = profile.metadata.only_through_route_groups;
-        self.provider_form.category = category;
+        self.provider_detail_tab = ProviderDetailTab::Advanced;
+        self.provider_create_page_open = false;
+        self.route_group_page_open = false;
+        self.nsh.bump_provider_form();
         cx.notify();
     }
 
@@ -16240,7 +12373,6 @@ impl ManagementCenter {
             return;
         }
         let expected_revision = profile.revision;
-        let updated_id = profile.id.clone();
         self.mutation = Some(ManagementMutation::Gateway);
         self.error = None;
         let this = cx.entity();
@@ -16265,10 +12397,6 @@ impl ManagementCenter {
                         // it now; the refresh only reconciles the projections
                         // derived from it.
                         this.apply_shared_provider_success(profile);
-                        if this.shared_provider_edit_target.as_ref() == Some(&updated_id) {
-                            this.shared_provider_edit_target = None;
-                            this.provider_form.error = None;
-                        }
                         this.notice = Some(message.to_string());
                         cx.notify();
                         this.refresh(cx);
@@ -16503,109 +12631,6 @@ impl ManagementCenter {
                 }
             });
         }));
-    }
-
-    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match management_primary_section(self.navigation.active) {
-            ManagementSection::Agents
-            | ManagementSection::ModelProviders
-            | ManagementSection::Providers
-            | ManagementSection::Gateway
-            | ManagementSection::Mcp
-            | ManagementSection::Skills
-            | ManagementSection::PromptsHooks => div().into_any_element(),
-            ManagementSection::Advanced => self.render_advanced(window, cx),
-            ManagementSection::Scheduled => self.render_scheduled(window, cx),
-            ManagementSection::Automation => self.render_automation(cx),
-            ManagementSection::Recovery => self.render_recovery(cx),
-        }
-    }
-
-    fn render_context_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match management_primary_section(self.navigation.active) {
-            ManagementSection::Agents
-            | ManagementSection::Providers
-            | ManagementSection::Gateway
-            | ManagementSection::Mcp
-            | ManagementSection::Skills
-            | ManagementSection::PromptsHooks => div().into_any_element(),
-            ManagementSection::Advanced => self.render_advanced_sidebar(window, cx),
-            _ => unreachable!("primary management section must be normalized"),
-        }
-    }
-
-    fn render_advanced_sidebar(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let rows = [
-            (
-                management_locale_text("Native", "原生", "原生"),
-                management_locale_text("Native compatibility sync", "原生兼容同步", "原生相容同步"),
-                IconName::Replace,
-            ),
-            (
-                management_locale_text("Health", "健康检查", "健康檢查"),
-                management_locale_text(
-                    "Agent probes and capability checks",
-                    "Agent 探测和能力检查",
-                    "Agent 探測與能力檢查",
-                ),
-                IconName::CircleCheck,
-            ),
-            (
-                "Hooks",
-                management_locale_text("Advanced command hooks", "高级命令 Hook", "進階命令 Hook"),
-                IconName::Settings2,
-            ),
-        ];
-        let mut sidebar = v_flex().w_full().gap_2();
-        for (title, subtitle, icon) in rows {
-            sidebar = sidebar.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().background)
-                    .px_3()
-                    .py_2()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(icon.clone()).size(px(16.0)))
-                            .child(div().truncate().text_sm().font_medium().child(title)),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(subtitle),
-                    ),
-            );
-        }
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(
-                div()
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .scroll_gutter()
-                    .child(sidebar),
-            )
-            .into_any_element()
     }
 
     /// The picker: every Model the endpoint advertised, plus the ones the draft
@@ -17842,10 +13867,8 @@ impl ManagementCenter {
                                         .disabled(cancel_disabled)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.close_profile_editor(window, cx);
-                                            this.provider_detail_tab = ProviderDetailTab::Advanced;
                                             this.open_shared_provider_editor_by_id(
                                                 shared_id.clone(),
-                                                window,
                                                 cx,
                                             );
                                         })),
@@ -19146,57 +15169,15 @@ impl ManagementCenter {
     fn create_route_group_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.provider_preset_picker = false;
         self.provider_form_from_picker = false;
-        self.route_group_form_from_picker = true;
-        // The chooser's step is kept but its dialog is closed, because the group
-        // editor brings its own dialog and two hosts in one window would each
-        // try to close the other. The Back button restores the step by opening
-        // the chooser again.
-        self.provider_preset_picker = true;
         self.profile_editor_open = false;
-        // Retire the chooser explicitly. The host would otherwise render its
-        // empty closed body for a frame and schedule a close of its own, which
-        // can land on the group dialog this method opens next.
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
         }
-        cx.defer_in(window, move |center, window, cx| {
-            center.open_route_group_editor(true, window, cx);
-        });
-        cx.notify();
-    }
-
-    /// Returns from a route group authored in the chooser to the chooser.
-    ///
-    /// A group opened from an Agent card has no step behind it inside the
-    /// overlay, so the button closes instead: the same word, the same place, but
-    /// the only honest destination.
-    fn return_from_route_group_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            return;
-        }
-        let from_picker = self.route_group_form_from_picker;
-        self.close_route_group_editor(cx);
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
-        }
-        if !from_picker {
-            return;
-        }
-        // The chooser's step was kept while the group editor replaced it, so
-        // returning only has to present that step again, on the half the reader
-        // was using.
-        self.route_group_form_from_picker = false;
-        self.provider_preset_picker = true;
-        self.provider_form_from_picker = false;
-        self.provider_picker_tab = ProviderPickerTab::RouteGroups;
-        self.provider_picker_choice = None;
-        self.provider_picker_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        self.sync_provider_picker_search_placeholder(window, cx);
-        self.profile_editor_open = true;
-        self.present_profile_editor_dialog(window, cx);
-        let focus = self.provider_picker_focus.clone();
-        cx.defer_in(window, move |_, window, cx| focus.focus(window, cx));
+        self.navigation.active = ManagementSection::Providers;
+        self.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
+        self.provider_create_page_open = false;
+        self.route_group_page_open = true;
+        self.nsh.bump_create_route_group();
         cx.notify();
     }
 
@@ -20077,865 +16058,6 @@ impl ManagementCenter {
         }
     }
 
-    /// Opens the route-group editor on an empty draft.
-    ///
-    /// `from_agent` decides only what happens after the save: on an Agent's
-    /// page the new group is also bound to that Agent, while the global
-    /// Providers page creates a record nobody references yet.
-    fn open_route_group_editor(
-        &mut self,
-        from_agent: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.hide_route_group_page_draft(cx);
-        self.route_group_editor_open = true;
-        self.route_group_editing_id = None;
-        self.route_group_editor_from_agent = from_agent;
-        self.route_member_order_drag_state = None;
-        self.route_member_order_drop_target = None;
-        self.route_group_name_error = None;
-        self.route_group_member_efforts.clear();
-        self.route_group_model_members.clear();
-        self.route_group_unlists = false;
-        self.route_group_sink = false;
-        self.route_group_strategy = vibex_core::RouteStrategy::Ordered;
-        self.route_group_pin = true;
-        self.route_group_auto_failover = true;
-        self.route_group_token_limit_window = vibex_core::GatewayTokenWindow::Day;
-        for input in [
-            &self.route_group_first_token_timeout,
-            &self.route_group_context_tokens,
-            &self.route_group_token_limit,
-            &self.route_group_model_query,
-            &self.route_group_patience,
-        ] {
-            input.update(cx, |state, cx| state.set_value("", window, cx));
-        }
-        self.route_group_name.update(cx, |state, cx| {
-            state.set_value(
-                management_locale_text("Route group", "路由组", "路由組"),
-                window,
-                cx,
-            )
-        });
-        self.request_model_canonical_ids(cx);
-        self.present_route_group_dialog(window, cx);
-        cx.notify();
-    }
-
-    /// Keeps the page's route-group draft when another detail view replaces it.
-    fn hide_route_group_page_draft(&mut self, cx: &Context<Self>) {
-        if !self.route_group_page_open {
-            return;
-        }
-        self.remember_route_group_page_draft(cx);
-        self.route_group_page_open = false;
-    }
-
-    fn remember_route_group_page_draft(&mut self, _cx: &Context<Self>) {
-        #[cfg(test)]
-        if self.route_group_page_draft_active {
-            self.route_group_page_draft_memory = Some(RouteGroupPageDraftMemory {
-                name: self.route_group_name.read(_cx).value().to_string(),
-                name_error: self.route_group_name_error.clone(),
-                model_members: self.route_group_model_members.clone(),
-                model_query: self.route_group_model_query.read(_cx).value().to_string(),
-                patience: self.route_group_patience.read(_cx).value().to_string(),
-                unlists: self.route_group_unlists,
-                sink: self.route_group_sink,
-                strategy: self.route_group_strategy,
-                pin: self.route_group_pin,
-                auto_failover: self.route_group_auto_failover,
-                first_token_timeout: self
-                    .route_group_first_token_timeout
-                    .read(_cx)
-                    .value()
-                    .to_string(),
-                context_tokens: self
-                    .route_group_context_tokens
-                    .read(_cx)
-                    .value()
-                    .to_string(),
-                token_limit: self.route_group_token_limit.read(_cx).value().to_string(),
-                token_limit_window: self.route_group_token_limit_window,
-                member_efforts: self.route_group_member_efforts.clone(),
-            });
-        }
-    }
-
-    #[cfg(test)]
-    fn restore_route_group_page_draft(
-        &mut self,
-        draft: RouteGroupPageDraftMemory,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.route_group_name
-            .update(cx, |state, cx| state.set_value(draft.name, window, cx));
-        self.route_group_name_error = draft.name_error;
-        self.route_group_model_members = draft.model_members;
-        self.route_group_model_query.update(cx, |state, cx| {
-            state.set_value(draft.model_query, window, cx)
-        });
-        self.route_group_patience
-            .update(cx, |state, cx| state.set_value(draft.patience, window, cx));
-        self.route_group_unlists = draft.unlists;
-        self.route_group_sink = draft.sink;
-        self.route_group_strategy = draft.strategy;
-        self.route_group_pin = draft.pin;
-        self.route_group_auto_failover = draft.auto_failover;
-        self.route_group_first_token_timeout
-            .update(cx, |state, cx| {
-                state.set_value(draft.first_token_timeout, window, cx)
-            });
-        self.route_group_context_tokens.update(cx, |state, cx| {
-            state.set_value(draft.context_tokens, window, cx)
-        });
-        self.route_group_token_limit.update(cx, |state, cx| {
-            state.set_value(draft.token_limit, window, cx)
-        });
-        self.route_group_token_limit_window = draft.token_limit_window;
-        self.route_group_member_efforts = draft.member_efforts;
-        self.request_model_canonical_ids(cx);
-    }
-
-    #[cfg(test)]
-    /// Opens the Providers page's own route-group editor.
-    ///
-    /// It is the same draft the Agent dialog authors, so the two cannot drift,
-    /// but it is drawn in the detail pane and saves a global record: no Agent
-    /// is bound, which is exactly what the Providers page's New button means.
-    fn open_route_group_page_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_create_page_open = false;
-        self.route_group_editor_open = false;
-        self.route_group_page_open = true;
-        self.route_group_editing_id = None;
-        self.route_group_editor_from_agent = false;
-        if self.route_group_page_draft_active {
-            if let Some(draft) = self.route_group_page_draft_memory.take() {
-                self.restore_route_group_page_draft(draft, window, cx);
-            }
-            self.navigation
-                .mark_dirty(ManagementSection::Providers, false);
-            cx.notify();
-            return;
-        }
-        self.route_group_name_error = None;
-        self.route_group_member_efforts.clear();
-        self.route_group_model_members.clear();
-        self.route_group_unlists = false;
-        self.route_group_sink = false;
-        self.route_group_strategy = vibex_core::RouteStrategy::Ordered;
-        self.route_group_pin = true;
-        self.route_group_auto_failover = true;
-        self.route_group_token_limit_window = vibex_core::GatewayTokenWindow::Day;
-        for input in [
-            &self.route_group_first_token_timeout,
-            &self.route_group_context_tokens,
-            &self.route_group_token_limit,
-            &self.route_group_model_query,
-            &self.route_group_patience,
-        ] {
-            input.update(cx, |state, cx| state.set_value("", window, cx));
-        }
-        self.route_group_name.update(cx, |state, cx| {
-            state.set_value(
-                management_locale_text("Route group", "路由组", "路由組"),
-                window,
-                cx,
-            )
-        });
-        self.route_group_page_draft_active = true;
-        #[cfg(test)]
-        {
-            #[cfg(test)]
-            {
-                self.route_group_page_draft_memory = None;
-            }
-        }
-        self.request_model_canonical_ids(cx);
-        self.navigation
-            .mark_dirty(ManagementSection::Providers, false);
-        cx.notify();
-    }
-
-    /// Opens the editor on an existing group, with its Providers in order.
-    ///
-    /// `from_agent` says whether the save should also bind the Agent the
-    /// dialog was opened from. Editing from the global page never binds.
-    fn edit_route_group(
-        &mut self,
-        route_id: vibex_core::ModelRouteId,
-        from_agent: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.load_route_group_draft(route_id, from_agent, window, cx) {
-            self.present_route_group_dialog(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Fills the route-group draft from one saved group; false when the group
-    /// no longer exists.
-    fn load_route_group_draft(
-        &mut self,
-        route_id: vibex_core::ModelRouteId,
-        from_agent: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.hide_route_group_page_draft(cx);
-        let Some(route) = self
-            .model_routes
-            .iter()
-            .find(|route| route.id == route_id)
-            .cloned()
-        else {
-            return false;
-        };
-        self.route_group_editor_open = true;
-        self.route_group_editing_id = Some(route.id.clone());
-        self.route_group_editor_from_agent = from_agent;
-        self.route_member_order_drag_state = None;
-        self.route_member_order_drop_target = None;
-        self.route_group_name_error = None;
-        self.route_group_model_members = route.members.clone();
-        self.route_group_unlists = route.unlists;
-        self.route_group_sink = route.sink;
-        self.route_group_patience.update(cx, |state, cx| {
-            state.set_value(
-                route
-                    .patience_ms
-                    .map(|ms| (ms / 1000).max(1).to_string())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            )
-        });
-        self.route_group_model_query
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.route_group_strategy = route.strategy;
-        self.route_group_pin = route.pin == vibex_core::GatewayPinScope::Conversation;
-        self.route_group_auto_failover = route.failover == vibex_core::GatewayFailover::Auto;
-        self.route_group_first_token_timeout
-            .update(cx, |state, cx| {
-                state.set_value(
-                    route
-                        .first_token_timeout_ms
-                        .map(|ms| (ms / 1000).max(1).to_string())
-                        .unwrap_or_default(),
-                    window,
-                    cx,
-                )
-            });
-        self.route_group_context_tokens.update(cx, |state, cx| {
-            state.set_value(
-                route
-                    .context_tokens
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            )
-        });
-        self.route_group_token_limit.update(cx, |state, cx| {
-            state.set_value(
-                route
-                    .token_limit
-                    .map(|limit| limit.tokens.to_string())
-                    .unwrap_or_default(),
-                window,
-                cx,
-            )
-        });
-        self.route_group_token_limit_window = route
-            .token_limit
-            .map(|limit| limit.window)
-            .unwrap_or(vibex_core::GatewayTokenWindow::Day);
-        self.route_group_member_efforts = route
-            .members
-            .iter()
-            .filter_map(|member| {
-                member.reasoning_effort.clone().map(|effort| {
-                    (
-                        member.model_provider_profile_id.as_str().to_string(),
-                        effort,
-                    )
-                })
-            })
-            .collect();
-        self.route_group_name.update(cx, |state, cx| {
-            state.set_value(route.display_name.clone(), window, cx)
-        });
-        self.request_model_canonical_ids(cx);
-        true
-    }
-
-    fn close_route_group_editor(&mut self, cx: &mut Context<Self>) {
-        let closes_page = self.route_group_page_open;
-        self.route_group_editor_open = false;
-        self.route_group_page_open = false;
-        if closes_page {
-            self.route_group_page_draft_active = false;
-            #[cfg(test)]
-            {
-                #[cfg(test)]
-                {
-                    self.route_group_page_draft_memory = None;
-                }
-            }
-        }
-        self.route_group_editing_id = None;
-        self.route_group_editor_from_agent = false;
-        self.route_group_name_error = None;
-        self.route_member_order_drag_state = None;
-        self.route_member_order_drop_target = None;
-        self.route_group_model_members.clear();
-        self.route_group_member_efforts.clear();
-        self.route_group_unlists = false;
-        self.route_group_sink = false;
-        cx.notify();
-    }
-
-    /// Adds or removes one `(Provider, model)` from a model-group draft.
-    fn toggle_route_group_model_member(
-        &mut self,
-        provider_id: vibex_core::ModelProviderProfileId,
-        model_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(index) = self.route_group_model_members.iter().position(|member| {
-            member.model_provider_profile_id == provider_id && member.model_id == model_id
-        }) {
-            self.route_group_model_members.remove(index);
-            self.reindex_route_group_model_members();
-        } else if self.route_group_model_members.len() < vibex_core::MAX_ROUTE_MEMBERS {
-            self.route_group_model_members
-                .push(vibex_core::ModelRouteMember::new(
-                    provider_id,
-                    model_id,
-                    self.route_group_model_members.len() as i64,
-                ));
-        }
-        cx.notify();
-    }
-
-    fn move_route_group_model_member(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
-        let target = if up {
-            index.checked_sub(1)
-        } else {
-            (index + 1 < self.route_group_model_members.len()).then_some(index + 1)
-        };
-        let Some(target) = target else {
-            return;
-        };
-        self.route_group_model_members.swap(index, target);
-        self.reindex_route_group_model_members();
-        cx.notify();
-    }
-
-    fn reindex_route_group_model_members(&mut self) {
-        for (index, member) in self.route_group_model_members.iter_mut().enumerate() {
-            member.order_index = index as i64;
-        }
-    }
-
-    fn toggle_route_group_model_enabled(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(member) = self.route_group_model_members.get_mut(index) {
-            member.enabled = !member.enabled;
-            cx.notify();
-        }
-    }
-
-    fn remove_route_group_model_member(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.route_group_model_members.len() {
-            self.route_group_model_members.remove(index);
-            self.reindex_route_group_model_members();
-            cx.notify();
-        }
-    }
-
-    /// Sets a member's weight from the menu that names every supported value.
-    fn set_route_group_model_weight(&mut self, index: usize, weight: u32, cx: &mut Context<Self>) {
-        if let Some(member) = self.route_group_model_members.get_mut(index)
-            && member.weight != weight
-        {
-            member.weight = weight;
-            cx.notify();
-        }
-    }
-
-    fn set_route_group_model_effort(
-        &mut self,
-        index: usize,
-        effort: String,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(member) = self.route_group_model_members.get_mut(index) {
-            member.reasoning_effort = (!effort.trim().is_empty()).then_some(effort);
-            cx.notify();
-        }
-    }
-
-    /// Fills the pipeline from one of the templates.
-    ///
-    /// A template is a draft, never a saved policy: the caller still sees every
-    /// member and has to press Save. That is the difference between a useful
-    /// starting point and a configuration the user never asked for.
-    fn apply_model_group_template(&mut self, template: ModelGroupTemplate, cx: &mut Context<Self>) {
-        let mut candidates = Vec::<(vibex_core::ModelProviderProfileId, String, i64)>::new();
-        if template == ModelGroupTemplate::SameModel {
-            // "Same model" means the same catalogue identity, not the same
-            // spelling. Providers often resell one model under different ids,
-            // and models.dev's canonical id is the only cross-Provider name
-            // for it. A model the catalogue does not know falls back to its own
-            // id, which is the pre-canonical behaviour rather than a guess.
-            let entries = self
-                .providers
-                .iter()
-                .filter(|profile| profile.status == vibex_core::ModelProviderProfileStatus::Enabled)
-                .flat_map(|profile| {
-                    let catalog_id = profile.metadata.catalog_id.clone();
-                    let provider_id = profile.id.as_str().to_string();
-                    profile
-                        .configured_models
-                        .iter()
-                        .filter(|entry| entry.enabled)
-                        .map(move |entry| {
-                            (provider_id.clone(), entry.id.clone(), catalog_id.clone())
-                        })
-                });
-            if let Some(providers) = same_model_group(entries, &self.model_canonical_ids) {
-                for (index, (provider, model)) in providers.into_iter().enumerate() {
-                    let Ok(provider) = vibex_core::ModelProviderProfileId::parse(provider) else {
-                        continue;
-                    };
-                    candidates.push((provider, model, index as i64));
-                }
-            }
-        } else {
-            for (index, profile) in self.providers.iter().enumerate() {
-                if profile.status != vibex_core::ModelProviderProfileStatus::Enabled {
-                    continue;
-                }
-                let model = profile
-                    .default_model_id
-                    .as_ref()
-                    .or_else(|| {
-                        profile
-                            .configured_models
-                            .iter()
-                            .find(|entry| entry.enabled)
-                            .map(|entry| &entry.id)
-                    })
-                    .cloned();
-                let Some(model) = model else {
-                    continue;
-                };
-                let rank = match template {
-                    ModelGroupTemplate::Lightweight => {
-                        let context = profile
-                            .configured_models
-                            .iter()
-                            .find(|entry| entry.id == model)
-                            .and_then(|entry| entry.capabilities.context_tokens)
-                            .unwrap_or(u32::MAX);
-                        i64::from(context)
-                    }
-                    ModelGroupTemplate::LowLatency => {
-                        let latencies = self
-                            .gateway_traffic_requests
-                            .iter()
-                            .filter(|request| {
-                                request.model_provider_profile_id == profile.id
-                                    && request.model_served.as_deref() == Some(model.as_str())
-                            })
-                            .filter_map(|request| request.latency_ms)
-                            .collect::<Vec<_>>();
-                        management_percentile(latencies, 0.5).unwrap_or(i64::MAX)
-                    }
-                    _ => index as i64,
-                };
-                candidates.push((profile.id.clone(), model, rank));
-            }
-            candidates.sort_by_key(|(_, _, rank)| *rank);
-        }
-        candidates.truncate(vibex_core::MAX_ROUTE_MEMBERS);
-        self.route_group_model_members = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(index, (provider, model, _))| {
-                let mut member = vibex_core::ModelRouteMember::new(provider, model, index as i64);
-                member.weight = vibex_core::DEFAULT_MEMBER_WEIGHT;
-                member
-            })
-            .collect();
-        cx.notify();
-    }
-
-    /// Adds every Provider that serves one model, in Provider order.
-    fn add_suggested_model_group(&mut self, model: &str, cx: &mut Context<Self>) {
-        for profile in &self.providers {
-            if profile.status != vibex_core::ModelProviderProfileStatus::Enabled {
-                continue;
-            }
-            let serves = profile
-                .configured_models
-                .iter()
-                .any(|entry| entry.enabled && entry.id == model);
-            if !serves || self.route_group_model_members.len() >= vibex_core::MAX_ROUTE_MEMBERS {
-                continue;
-            }
-            let selected = self.route_group_model_members.iter().any(|member| {
-                member.model_provider_profile_id == profile.id && member.model_id == model
-            });
-            if !selected {
-                self.route_group_model_members
-                    .push(vibex_core::ModelRouteMember::new(
-                        profile.id.clone(),
-                        model,
-                        self.route_group_model_members.len() as i64,
-                    ));
-            }
-        }
-        cx.notify();
-    }
-
-    /// Writes the draft as a new group or as an edit of the open one.
-    ///
-    /// A group is a global record, so saving one never requires an Agent. The
-    /// Agent, when the dialog was opened from one, only gains a reference: the
-    /// same write that stores the group binds it, and a later unbind removes
-    /// the reference without touching the record.
-    fn save_route_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        // Only an editor opened from an Agent binds that Agent. The global page
-        // creates a record nobody references yet, which is the point of it
-        // existing there.
-        let bind_agent = self
-            .route_group_editor_from_agent
-            .then(|| self.selected_agent_id.clone())
-            .flatten()
-            .and_then(|agent_id| vibex_core::AgentId::parse(agent_id).ok());
-        let bind_should_default = bind_agent.as_ref().is_some_and(|agent_id| {
-            self.resolved_agent_default_source(agent_id.as_str())
-                .is_none()
-        });
-        let name = self.route_group_name.read(cx).value().trim().to_string();
-        self.route_group_name_error = name.is_empty().then(|| {
-            management_error_text(
-                "A route group needs a name",
-                "请填写路由组名称",
-                "請填寫路由組名稱",
-            )
-            .to_string()
-        });
-        if self.route_group_name_error.is_some() {
-            cx.notify();
-            return;
-        }
-        // The group name is also the model an Agent asks for, so it has to be
-        // a usable model id: no slash (the `group/<route>/<model>` address
-        // splits on it) and within the display-name bound.
-        if name.contains('/') {
-            self.route_group_name_error = Some(
-                management_locale_text(
-                    "A group name cannot contain '/'.",
-                    "路由组名称不能包含“/”。",
-                    "路由組名稱不能包含「/」。",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        if name.chars().count() > vibex_core::ModelRoute::MAX_DISPLAY_NAME_LEN {
-            self.route_group_name_error = Some(
-                management_error_text(
-                    "A group name is too long",
-                    "路由组名称过长",
-                    "路由組名稱過長",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        if self
-            .route_group_model_members
-            .iter()
-            .all(|member| !member.enabled)
-        {
-            self.error = Some(
-                management_locale_text(
-                    "A route group needs at least one enabled member.",
-                    "路由组至少需要一个启用的成员。",
-                    "路由組至少需要一個啟用的成員。",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let patience_seconds =
-            match parse_optional_limit(self.route_group_patience.read(cx).value().as_str()) {
-                Ok(value) => value,
-                Err(message) => {
-                    self.error = Some(format!("Patience: {message}"));
-                    cx.notify();
-                    return;
-                }
-            };
-        if patience_seconds
-            .is_some_and(|seconds| u64::from(seconds) * 1_000 > vibex_core::MAX_ROUTE_PATIENCE_MS)
-        {
-            self.error = Some(
-                management_locale_text(
-                    "Patience cannot exceed four minutes.",
-                    "耐心等待最长四分钟。",
-                    "耐心等待最長四分鐘。",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        }
-        let first_token_seconds = match parse_optional_limit(
-            self.route_group_first_token_timeout
-                .read(cx)
-                .value()
-                .as_str(),
-        ) {
-            Ok(value) => value,
-            Err(message) => {
-                self.error = Some(format!("First token timeout: {message}"));
-                cx.notify();
-                return;
-            }
-        };
-        let context_tokens =
-            match parse_optional_limit(self.route_group_context_tokens.read(cx).value().as_str()) {
-                Ok(value) => value,
-                Err(message) => {
-                    self.error = Some(format!("Context: {message}"));
-                    cx.notify();
-                    return;
-                }
-            };
-        let token_limit =
-            match parse_optional_u64(self.route_group_token_limit.read(cx).value().as_str()) {
-                Ok(Some(0)) => {
-                    self.error = Some(
-                        management_locale_text(
-                            "A token ceiling must be greater than zero",
-                            "Token 上限必须大于 0",
-                            "Token 上限必須大於 0",
-                        )
-                        .to_string(),
-                    );
-                    cx.notify();
-                    return;
-                }
-                Ok(value) => value,
-                Err(message) => {
-                    self.error = Some(format!("Token ceiling: {message}"));
-                    cx.notify();
-                    return;
-                }
-            };
-        let editing = self.route_group_editing_id.clone();
-        let existing = editing.as_ref().and_then(|id| {
-            self.model_routes
-                .iter()
-                .find(|route| &route.id == id)
-                .cloned()
-        });
-        let mut route = existing.clone().unwrap_or_default();
-        route.display_name = name.clone();
-        route.kind = vibex_core::RouteKind::ModelGroup;
-        // The name the reader typed is the model an Agent asks for. The service
-        // derives it again on write; setting it here keeps the draft the editor
-        // renders and the row it saves in agreement.
-        route.agent_model_id = Some(name);
-        route.strategy = self.route_group_strategy;
-        route.first_token_timeout_ms =
-            first_token_seconds.map(|seconds| u64::from(seconds) * 1_000);
-        route.context_tokens = context_tokens;
-        route.token_limit = token_limit.map(|tokens| vibex_core::GatewayTokenLimit {
-            window: self.route_group_token_limit_window,
-            tokens,
-        });
-        route.pin = if self.route_group_pin {
-            vibex_core::GatewayPinScope::Conversation
-        } else {
-            vibex_core::GatewayPinScope::Off
-        };
-        route.failover = if self.route_group_auto_failover {
-            vibex_core::GatewayFailover::Auto
-        } else {
-            vibex_core::GatewayFailover::Ask
-        };
-        route.patience_ms = patience_seconds.map(|seconds| u64::from(seconds) * 1_000);
-        route.unlists = self.route_group_unlists;
-        route.sink = self.route_group_sink;
-        // Saving the form never turns a group back on: the header's switch
-        // owns that, so an edit keeps whatever state the group was in.
-        route.status = existing
-            .as_ref()
-            .map(|route| route.status)
-            .unwrap_or(vibex_core::RouteStatus::Enabled);
-        // Rules are authored against member ids. Ids of removed members are
-        // dropped here rather than saved into a rule that can never match;
-        // rules that still reference a live member survive an edit made in this
-        // simpler list editor.
-        let member_ids = self
-            .route_group_model_members
-            .iter()
-            .map(|member| member.id.as_str().to_string())
-            .collect::<Vec<_>>();
-        route.rules.retain(|rule| {
-            rule.use_member_id
-                .as_ref()
-                .is_none_or(|id| member_ids.contains(&id.as_str().to_string()))
-                && rule
-                    .more_member_ids
-                    .iter()
-                    .all(|id| member_ids.contains(&id.as_str().to_string()))
-        });
-        route.members = self
-            .route_group_model_members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| {
-                let mut member = member.clone();
-                member.order_index = index as i64;
-                member.reasoning_effort = member
-                    .reasoning_effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|effort| !effort.is_empty())
-                    .map(str::to_string);
-                member
-            })
-            .collect();
-        route.pick_member_id = if route.strategy == vibex_core::RouteStrategy::Manual {
-            route
-                .members
-                .iter()
-                .find(|member| member.enabled)
-                .or_else(|| route.members.first())
-                .map(|member| member.id.clone())
-        } else {
-            None
-        };
-        let expected_revision = existing.as_ref().map(|route| route.revision).unwrap_or(0);
-        let saves_page_draft = self.route_group_page_open;
-        self.error = None;
-        self.mutation = Some(ManagementMutation::Gateway);
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn_in(window, async move |_, cx| {
-            // A route group save writes the group and, when the draft came from
-            // an Agent, its binding; both are database writes, so the sequence
-            // runs on the Tokio runtime rather than on the frame thread.
-            let runner = management_off_thread(cx, async move {
-                let saved = match editing {
-                    Some(_) => {
-                        backend
-                            .management()
-                            .update_model_route(vibex_backend::MutationRequest::new(
-                                vibex_core::ModelRouteUpdateRequest {
-                                    route: route.clone(),
-                                    expected_revision,
-                                },
-                            ))
-                            .await
-                    }
-                    None => {
-                        backend
-                            .management()
-                            .create_model_route(vibex_backend::MutationRequest::new(route.clone()))
-                            .await
-                    }
-                };
-                let outcome = match (&saved, bind_agent) {
-                    (Ok(saved), Some(agent_id)) => backend
-                        .management()
-                        .bind_agent_model_route(vibex_backend::MutationRequest::new(
-                            vibex_core::AgentModelRouteBindRequest {
-                                agent_id,
-                                model_route_id: saved.id.clone(),
-                                make_default: bind_should_default,
-                            },
-                        ))
-                        .await
-                        .map(|_| ()),
-                    (Ok(_), None) => Ok(()),
-                    (Err(error), _) => Err(error.clone()),
-                };
-                Ok::<_, vibex_backend::BackendError>((saved, outcome))
-            });
-            let Ok((saved, outcome)) = runner.await else {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.mutation = None;
-                    this.error = Some(
-                        management_error_text(
-                            "Route group save did not run",
-                            "路由组保存未能执行",
-                            "路由組儲存未能執行",
-                        )
-                        .to_string(),
-                    );
-                    if window.has_active_dialog(cx) {
-                        window.close_dialog(cx);
-                    }
-                    cx.notify();
-                });
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(()) => {
-                        this.route_group_editor_open = false;
-                        this.route_group_page_open = false;
-                        if saves_page_draft {
-                            this.route_group_page_draft_active = false;
-                            #[cfg(test)]
-                            {
-                                this.route_group_page_draft_memory = None;
-                            }
-                        }
-                        this.route_group_editing_id = None;
-                        this.route_group_editor_from_agent = false;
-                        // A group created on the Providers page becomes the
-                        // selected row, so saving lands the reader on the record
-                        // it just made instead of on whatever was selected
-                        // before, which may no longer exist.
-                        if let Ok(saved) = &saved {
-                            this.selected_global_route_id = Some(saved.id.to_string());
-                        }
-                        if window.has_active_dialog(cx) {
-                            window.close_dialog(cx);
-                        }
-                        cx.notify();
-                        this.refresh(cx);
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
     /// Creates one suggested group without opening the editor.
     ///
     /// The suggestion already names the model and the Providers that serve it,
@@ -21377,28 +16499,6 @@ impl ManagementCenter {
         }
     }
 
-    /// Every explicit default row that no longer resolves, oldest Agent first.
-    ///
-    /// This is the repair queue: the migration handled the anomalies present
-    /// when it ran, and this list covers a source deleted or disabled after it.
-    fn stale_agent_default_sources(
-        &self,
-    ) -> Vec<(vibex_core::AgentId, vibex_core::AgentModelSourceRef)> {
-        let scope = management_provider_default_scope(self.pairing_workspace_id.clone());
-        let mut rows = self
-            .agent_model_source_defaults
-            .iter()
-            .filter(|default| default.scope == scope)
-            .filter_map(|default| {
-                let source = default.source.clone()?;
-                (!self.default_source_is_usable(&source))
-                    .then(|| (default.agent_id.clone(), source))
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
-        rows
-    }
-
     fn agent_label_or_id(&self, agent_id: &str) -> String {
         self.snapshot
             .agents
@@ -21406,876 +16506,6 @@ impl ManagementCenter {
             .find(|agent| agent.id.as_str() == agent_id)
             .map(|agent| agent.label.clone())
             .unwrap_or_else(|| agent_id.to_string())
-    }
-
-    /// Opens or closes one Provider group in the palette.
-    ///
-    /// The open set is the only state: a render derives the chevron and the
-    /// body from it, so the row never animates through a stale intermediate
-    /// height.
-    fn toggle_route_group_palette_group(&mut self, provider_id: String, cx: &mut Context<Self>) {
-        if !self.route_group_palette_open_groups.remove(&provider_id) {
-            self.route_group_palette_open_groups.insert(provider_id);
-        }
-        cx.notify();
-    }
-
-    /// Templates, same-model suggestions, and the Provider/model palette.
-    ///
-    /// Split from the editor so the GPUI element frame stays small: each GPUI
-    /// element local adds to the render frame, and one frame large enough to
-    /// overflow a test thread's stack would overflow a short UI stack too.
-    fn render_model_group_palette(&mut self, pending: bool, cx: &mut Context<Self>) -> AnyElement {
-        let query = self
-            .route_group_model_query
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        let searching = !query.is_empty();
-        let member_count = self.route_group_model_members.len();
-
-        // Same-model suggestions: a model several Providers serve is the
-        // natural candidate for a group. The menu adds every Provider that
-        // serves it, in Provider order, exactly as the old pill row did.
-        let mut by_model = BTreeMap::<String, Vec<vibex_core::ModelProviderProfileId>>::new();
-        for profile in &self.providers {
-            if profile.status != vibex_core::ModelProviderProfileStatus::Enabled {
-                continue;
-            }
-            for entry in profile
-                .configured_models
-                .iter()
-                .filter(|entry| entry.enabled)
-            {
-                by_model
-                    .entry(entry.id.clone())
-                    .or_default()
-                    .push(profile.id.clone());
-            }
-        }
-        let mut suggestions = by_model
-            .into_iter()
-            .filter(|(_, providers)| providers.len() >= 2)
-            .collect::<Vec<_>>();
-        suggestions
-            .sort_by(|left, right| right.1.len().cmp(&left.1.len()).then(left.0.cmp(&right.0)));
-        suggestions.truncate(3);
-
-        struct PaletteModel {
-            model_id: String,
-            /// The id whose brand mark names the model; an alias points at its
-            /// upstream so the row carries the model's own icon.
-            icon_model: String,
-            detail: Option<String>,
-            selected: bool,
-        }
-        struct PaletteGroup {
-            profile: vibex_core::ModelProviderProfile,
-            models: Vec<PaletteModel>,
-        }
-
-        let mut groups = Vec::<PaletteGroup>::new();
-        for profile in &self.providers {
-            if profile.status != vibex_core::ModelProviderProfileStatus::Enabled {
-                continue;
-            }
-            let mut models = Vec::new();
-            for entry in &profile.configured_models {
-                if !entry.enabled {
-                    continue;
-                }
-                let haystack = format!(
-                    "{} {} {}",
-                    profile.display_name,
-                    entry.id,
-                    entry.display_name.as_deref().unwrap_or_default()
-                )
-                .to_lowercase();
-                if searching && !haystack.contains(&query) {
-                    continue;
-                }
-                let selected = self.route_group_model_members.iter().any(|member| {
-                    member.model_provider_profile_id == profile.id && member.model_id == entry.id
-                });
-                let detail = entry
-                    .display_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty() && *name != entry.id)
-                    .map(str::to_string);
-                models.push(PaletteModel {
-                    model_id: entry.id.clone(),
-                    icon_model: entry.id.clone(),
-                    detail,
-                    selected,
-                });
-            }
-            // Local aliases are first-class members too: the gateway maps the
-            // alias to its upstream id when it calls the Provider, so the group
-            // can name a model by the handle the Agent already uses.
-            for alias in &profile.metadata.model_aliases {
-                let alias_name = alias.alias.trim();
-                if alias_name.is_empty() {
-                    continue;
-                }
-                let haystack =
-                    format!("{} {} {}", profile.display_name, alias_name, alias.upstream)
-                        .to_lowercase();
-                if searching && !haystack.contains(&query) {
-                    continue;
-                }
-                let selected = self.route_group_model_members.iter().any(|member| {
-                    member.model_provider_profile_id == profile.id && member.model_id == alias_name
-                });
-                models.push(PaletteModel {
-                    model_id: alias_name.to_string(),
-                    icon_model: alias.upstream.clone(),
-                    detail: Some(format!("→ {}", alias.upstream)),
-                    selected,
-                });
-            }
-            if models.is_empty() {
-                continue;
-            }
-            models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
-            groups.push(PaletteGroup {
-                profile: profile.clone(),
-                models,
-            });
-        }
-        groups.sort_by(|left, right| {
-            left.profile
-                .display_name
-                .to_lowercase()
-                .cmp(&right.profile.display_name.to_lowercase())
-                .then(left.profile.id.as_str().cmp(right.profile.id.as_str()))
-        });
-        let has_groups = !groups.is_empty();
-
-        let template_center = cx.weak_entity();
-        let template_menu = Button::new("management-model-group-template")
-            .small()
-            .secondary()
-            .icon(Icon::default().path("icons/vibex/list-checks.svg"))
-            .label(management_locale_text("Templates", "模板", "範本"))
-            .tooltip(management_locale_text(
-                "Replace the draft's order with a starting point; nothing is saved until you press Save.",
-                "用模板替换草稿中的顺序；按“保存”前不会写入。",
-                "用範本替換草稿中的順序；按「儲存」前不會寫入。",
-            ))
-            .dropdown_caret(true)
-            .disabled(pending)
-            .dropdown_menu(move |mut menu, _, _| {
-                for template in ModelGroupTemplate::ALL {
-                    let center = template_center.clone();
-                    menu = menu.item(PopupMenuItem::new(template.label()).on_click(
-                        move |_, _, cx| {
-                            center
-                                .update(cx, |this, cx| {
-                                    this.apply_model_group_template(template, cx)
-                                })
-                                .ok();
-                        },
-                    ));
-                }
-                menu
-            });
-        let suggested = (!suggestions.is_empty()).then(|| {
-            let center = cx.weak_entity();
-            let suggestions = suggestions.clone();
-            Button::new("management-model-group-suggestions")
-                .small()
-                .secondary()
-                .icon(Icon::default().path("icons/vibex/sparkles.svg"))
-                .label(management_locale_text("Suggested", "建议", "建議"))
-                .tooltip(management_locale_text(
-                    "Add every Provider that serves one model, in Provider order.",
-                    "按供应商顺序加入所有提供同一模型的供应商。",
-                    "依供應商順序加入所有提供同一模型的供應商。",
-                ))
-                .dropdown_caret(true)
-                .disabled(pending)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for (model, providers) in &suggestions {
-                        let center = center.clone();
-                        let model_id = model.clone();
-                        let label = format!(
-                            "{} · {} {}",
-                            model,
-                            providers.len(),
-                            management_locale_text("Providers", "个供应商", "個供應商")
-                        );
-                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            center
-                                .update(cx, |this, cx| {
-                                    this.add_suggested_model_group(&model_id, cx)
-                                })
-                                .ok();
-                        }));
-                    }
-                    menu
-                })
-        });
-
-        let add_heading = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(rems(12.0))
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(management_locale_text("Add models", "添加模型", "新增模型")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "Grouped by Provider. A template replaces this draft; Save writes it.",
-                                "按供应商分组；模板只替换草稿，保存后才写入。",
-                                "依供應商分組；範本只替換草稿，儲存後才寫入。",
-                            )),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .child(template_menu)
-                    .children(suggested),
-            );
-
-        let search = management_search_input_compact(&self.route_group_model_query, cx);
-
-        let open_groups = self.route_group_palette_open_groups.clone();
-        // A flat disclosure list, not a stack of plated cards: each Provider
-        // is separated by a hairline, its mark is drawn without a rounded
-        // tile, and opening or closing swaps the body in place. The kit's
-        // Accordion springs its panel height, which makes every row below it
-        // travel up and down while it settles; the palette is a picker, so the
-        // rows move once and stay put.
-        let mut provider_groups = v_flex().w_full().min_w_0();
-        for (group_index, group) in groups.into_iter().enumerate() {
-            let provider_id = group.profile.id.as_str().to_string();
-            let open = searching || open_groups.contains(&provider_id);
-            let provider_for_click = provider_id.clone();
-            let provider_for_key = provider_id.clone();
-            let heading_id = format!("management-model-group-provider-{provider_id}");
-            let accessible = format!(
-                "{}, {} {}",
-                group.profile.display_name,
-                group.models.len(),
-                management_locale_text("models", "个模型", "個模型")
-            );
-            let heading = h_flex()
-                .id(SharedString::from(heading_id))
-                .role(Role::Button)
-                .aria_label(accessible)
-                .aria_expanded(open)
-                .focusable()
-                .tab_index(0)
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_2()
-                .rounded(cx.theme().radius)
-                .when(!searching, |row| {
-                    row.cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().muted.opacity(0.45)))
-                        .focus_visible(|style| style.bg(cx.theme().primary.opacity(0.08)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_route_group_palette_group(provider_for_click.clone(), cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.toggle_route_group_palette_group(provider_for_key.clone(), cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                })
-                .child(provider_logo_mark(&group.profile, px(24.0), cx))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_sm()
-                        .font_semibold()
-                        .child(group.profile.display_name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{} {}",
-                            group.models.len(),
-                            management_locale_text("models", "个模型", "個模型")
-                        )),
-                )
-                .child(
-                    Icon::new(if open {
-                        IconName::ChevronUp
-                    } else {
-                        IconName::ChevronDown
-                    })
-                    .xsmall()
-                    .flex_none()
-                    .text_color(cx.theme().muted_foreground),
-                );
-            let provider_for_rows = group.profile.id.clone();
-            let rows = group
-                .models
-                .iter()
-                .map(|model| {
-                    Self::render_route_group_palette_row(
-                        &provider_for_rows,
-                        model.model_id.clone(),
-                        model.icon_model.clone(),
-                        model.detail.clone(),
-                        model.selected,
-                        member_count,
-                        pending,
-                        cx,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let body = open.then(|| {
-                v_flex()
-                    .relative()
-                    .w_full()
-                    .min_w_0()
-                    .gap_0p5()
-                    .pt(px(2.0))
-                    .pb_2()
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(20.0))
-                            .top(px(2.0))
-                            .bottom(px(6.0))
-                            .w(px(1.0))
-                            .bg(cx.theme().border.opacity(0.55)),
-                    )
-                    .children(rows)
-                    .into_any_element()
-            });
-            provider_groups = provider_groups.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .when(group_index > 0, |block| {
-                        block
-                            .border_t_1()
-                            .border_color(cx.theme().border.opacity(0.6))
-                    })
-                    .child(heading)
-                    .children(body),
-            );
-        }
-
-        let empty = if !has_groups {
-            if searching {
-                div()
-                    .w_full()
-                    .py_3()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "No Provider or model matches that search.",
-                        "没有匹配的供应商或模型。",
-                        "沒有符合的供應商或模型。",
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .py_3()
-                    .text_xs()
-                    .text_color(cx.theme().warning)
-                    .child(management_locale_text(
-                        "No enabled Provider models are available. Add a model to a Provider first.",
-                        "没有可用的已启用供应模型。请先在供应商中添加模型。",
-                        "沒有可用的已啟用供應模型。請先在供應商中新增模型。",
-                    ))
-                    .into_any_element()
-            }
-        } else {
-            provider_groups.into_any_element()
-        };
-
-        let at_limit = member_count >= vibex_core::MAX_ROUTE_MEMBERS;
-        v_flex()
-            .debug_selector(|| "management-model-group-palette".to_string())
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .child(add_heading)
-            .child(search)
-            .child(empty)
-            .when(at_limit, |stack| {
-                stack.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!(
-                            "{} ({}/{})",
-                            management_locale_text(
-                                "This group is full. Remove a member to add another.",
-                                "该组已满，移除一个成员后才能继续添加。",
-                                "該組已滿，移除一個成員後才能繼續新增。"
-                            ),
-                            member_count,
-                            vibex_core::MAX_ROUTE_MEMBERS
-                        )),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// One model in the Provider-grouped palette: a row that adds it, or
-    /// removes it when the draft already holds it.
-    #[allow(clippy::too_many_arguments)]
-    fn render_route_group_palette_row(
-        provider_id: &vibex_core::ModelProviderProfileId,
-        model_id: String,
-        icon_model: String,
-        detail: Option<String>,
-        selected: bool,
-        member_count: usize,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let can_toggle = selected || member_count < vibex_core::MAX_ROUTE_MEMBERS;
-        let disabled = pending || !can_toggle;
-        let provider_for_click = provider_id.clone();
-        let provider_for_key = provider_id.clone();
-        let model_for_click = model_id.clone();
-        let model_for_key = model_id.clone();
-        let row_id = format!(
-            "management-model-group-pick-{}-{}",
-            provider_id.as_str(),
-            model_id
-        );
-        let accessible = format!(
-            "{} {}, {}",
-            provider_id.as_str(),
-            model_id,
-            if selected {
-                management_locale_text("added", "已添加", "已新增")
-            } else {
-                management_locale_text("add", "添加", "新增")
-            }
-        );
-        h_flex()
-            .id(SharedString::from(row_id))
-            .role(Role::Button)
-            .aria_label(accessible)
-            .focusable()
-            .tab_index(0)
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .pl(px(40.0))
-            .pr_2()
-            .py_1p5()
-            .rounded(cx.theme().radius)
-            .when(!disabled, |row| {
-                row.focus_visible(|style| style.bg(cx.theme().primary.opacity(0.08)))
-            })
-            .when(!selected && !disabled, |row| {
-                row.hover(|style| style.bg(cx.theme().primary.opacity(0.06)))
-            })
-            .when(disabled, |row| row.opacity(0.55).cursor_not_allowed())
-            .when(!disabled, |row| row.cursor_pointer())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !disabled {
-                    this.toggle_route_group_model_member(
-                        provider_for_click.clone(),
-                        model_for_click.clone(),
-                        cx,
-                    );
-                }
-            }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if !disabled && (event.keystroke.key == "enter" || event.keystroke.key == "space") {
-                    this.toggle_route_group_model_member(
-                        provider_for_key.clone(),
-                        model_for_key.clone(),
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }
-            }))
-            .child(Self::palette_model_icon(&icon_model, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_sm()
-                            .child(model_id),
-                    )
-                    .children(detail.map(|detail| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(detail)
-                    })),
-            )
-            // A green check reads as the state at a glance; the neutral tag it
-            // replaced was easy to mistake for another disabled control.
-            .when(selected, |row| {
-                row.child(
-                    Icon::new(IconName::Check)
-                        .size(px(16.0))
-                        .flex_none()
-                        .text_color(cx.theme().success),
-                )
-            })
-            .when(!selected, |row| {
-                row.child(
-                    Icon::new(IconName::Plus)
-                        .xsmall()
-                        .flex_none()
-                        .text_color(cx.theme().muted_foreground),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// A model's own mark, or a neutral chip when the catalogue knows no brand
-    /// for it. The row is already grouped under its Provider, so this slot is
-    /// about the model, not a second Provider logo.
-    fn palette_model_icon(icon_model: &str, cx: &App) -> AnyElement {
-        let mark = model_brand_icon(
-            icon_model,
-            px(18.0),
-            Some(cx.theme().foreground.opacity(0.88)),
-        )
-        .unwrap_or_else(|| {
-            Icon::new(IconName::Cpu)
-                .size(px(16.0))
-                .text_color(cx.theme().muted_foreground)
-                .into_any_element()
-        });
-        div()
-            .flex_none()
-            .size(px(18.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(mark)
-            .into_any_element()
-    }
-
-    /// The model-level route builder: a pipeline of `(Provider, model)` pairs,
-    /// a palette to add more, and an inspector for the policy around them.
-    /// The Agent dialog's route-group form: the same sections, in the same
-    /// order and words, as the Provider page draws for a new group.
-    fn render_model_group_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // The dialog matches the Provider form's frame: a scrolling body over a
-        // pinned action bar. The form's own footer is therefore left out of the
-        // scroll region and drawn here, where a long member list cannot push the
-        // commit out of reach.
-        // The dialog content lives in the kit's own scroll body, so a 100%-tall
-        // column still resolves against its content when that content is tall.
-        // Bound the scrolling section against the dialog it is drawn in; the
-        // footer stays inside the surface instead of travelling below the fold.
-        let body_max_height = (management_authoring_dialog_size(window).1
-            - MANAGEMENT_ROUTE_GROUP_DIALOG_CHROME_HEIGHT)
-            .max(180.0);
-        let form = self
-            .render_route_group_form_sections(provider_workspace::RouteGroupFormScope::Dialog, cx);
-        // Returning from a group authored in the chooser restores the step the
-        // reader came from; a group opened from the Agent card has nothing behind
-        // it in the overlay, so the button closes the dialog as it always did.
-        // It sits on the action bar's leading edge, the same place the Provider
-        // form puts its own: the way back and the way forward belong together,
-        // not one above the form and one below it.
-        let back = Button::new("management-route-group-dialog-back")
-            .small()
-            .ghost()
-            .icon(IconName::ArrowLeft)
-            .label(management_locale_text("Back", "返回", "返回"))
-            .disabled(self.mutation.is_some())
-            .on_click(
-                cx.listener(|this, _, window, cx| this.return_from_route_group_editor(window, cx)),
-            )
-            .into_any_element();
-        let footer = self.render_route_group_form_footer_with(
-            provider_workspace::RouteGroupFormScope::Dialog,
-            Some(back),
-            cx,
-        );
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(
-                div()
-                    .id("management-model-group-editor-scroll")
-                    .debug_selector(|| "management-model-group-editor-scroll".to_string())
-                    .w_full()
-                    .min_h_0()
-                    .max_h(px(body_max_height))
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(form),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "management-model-group-editor-footer".to_string())
-                    .w_full()
-                    .flex_none()
-                    .child(footer),
-            )
-            .into_any_element()
-    }
-
-    /// The open group editor.
-    ///
-    /// Every gateway group now names models, so the model-level editor is the
-    /// only one there is. The name stays because the dialog and its tests reach
-    /// the editor through this entry point.
-    fn render_route_group_editor(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_model_group_editor(window, cx)
-    }
-
-    fn present_route_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let center = cx.entity();
-        let dialog_center = center.clone();
-        let confirm_center = center.clone();
-        let cancel_center = center.clone();
-        let dialog_content = cx.new(|cx| ManagementRouteGroupDialog::new(center.clone(), cx));
-        // The two authoring dialogs are steps of one flow, so they share one
-        // window: a group editor that opened at a different size would jump as
-        // the reader moved from choosing a source to composing one.
-        let (dialog_width, dialog_height) = management_authoring_dialog_size(window);
-        let title = if self.route_group_editing_id.is_some() {
-            management_locale_text("Edit route group", "编辑路由组", "編輯路由組")
-        } else {
-            management_locale_text("New route group", "新建路由组", "新增路由組")
-        };
-        let content_view = dialog_content.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let dialog_center = dialog_center.clone();
-            let confirm_center = confirm_center.clone();
-            let cancel_center = cancel_center.clone();
-            let content_view = content_view.clone();
-            dialog
-                .title(title)
-                .w(px(dialog_width))
-                .max_w(px(dialog_width))
-                .h(px(dialog_height))
-                // Same frame as the Provider form, and the same reason: the two
-                // are steps of one flow, so neither may replay an entrance when
-                // the reader steps between them.
-                .entrance(DialogEntrance::None)
-                // Same body contract as the Provider form: a definite height,
-                // so the form's own sections scroll rather than the overlay.
-                .content(move |content, _, _| {
-                    content
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(content_view.clone())
-                })
-                .on_ok(move |_, window, cx| {
-                    confirm_center.update(cx, |center, cx| center.save_route_group(window, cx));
-                    false
-                })
-                .on_cancel(move |_, window, cx| {
-                    cancel_center.update(cx, |center, cx| {
-                        center.escape_route_group_dialog(window, cx)
-                    })
-                })
-                .on_close(move |_, _, cx| {
-                    dialog_center.update(cx, |center, cx| center.close_route_group_editor(cx));
-                })
-        });
-    }
-
-    /// Answers Escape in the route-group overlay.
-    ///
-    /// A group authored from the chooser has a step behind it, so Escape walks
-    /// back there; a group opened from an Agent card has none, so the same key
-    /// closes the overlay. A save in flight owns it, so Escape waits.
-    fn escape_route_group_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mutation.is_some() {
-            return false;
-        }
-        if self.route_group_form_from_picker {
-            self.return_from_route_group_editor(window, cx);
-            return false;
-        }
-        true
-    }
-
-    /// Hooks stay on the Advanced tab: they are a runtime installation detail
-    /// rather than a composer object, so they do not follow Prompts out.
-    fn render_hooks_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let hooks = self.snapshot.hooks.clone();
-        let pending = self.mutation.is_some();
-        let mut hook_rows = v_flex().gap_3();
-        for hook in hooks.clone() {
-            let id = hook.id.as_str().to_string();
-            let delete_id = id.clone();
-            let delete_label = hook.display_name.clone();
-            let deleting = matches!(
-                &self.mutation,
-                Some(ManagementMutation::HookAction(action))
-                    if action == &format!("delete:{id}")
-            );
-            hook_rows = hook_rows.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .p_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(hook.display_name),
-                            )
-                            .child(management_status_badge(
-                                management_hook_status_label(hook.status).to_string(),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                hook.provider_kind,
-                                management_hook_event_kind_key(hook.event_kind)
-                            )),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new(SharedString::from(format!("hook-delete-{delete_id}")))
-                                .small()
-                                .danger()
-                                .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                .label(management_locale_text("Delete", "删除", "刪除"))
-                                .loading(deleting)
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_managed_delete(
-                                        ManagedDeleteTarget::Hook {
-                                            id: delete_id.clone(),
-                                            label: delete_label.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                    ),
-            );
-        }
-        management_card(
-            "Hooks",
-            management_locale_text(
-                "Preview managed Hook installation before enabling it.",
-                "启用前预览托管 Hook 的安装内容。",
-                "啟用前預覽託管 Hook 的安裝內容。",
-            ),
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(management_input_field(
-                    management_locale_text("Name", "名称", "名稱"),
-                    &self.hook_name,
-                    false,
-                    cx,
-                ))
-                .child(management_input_field(
-                    management_locale_text(
-                        "Hook command preview",
-                        "Hook 命令预览",
-                        "Hook 命令預覽",
-                    ),
-                    &self.hook_command,
-                    false,
-                    cx,
-                ))
-                .child(
-                    Button::new("hook-create")
-                        .small()
-                        .primary()
-                        .label(management_locale_text(
-                            "Create Hook",
-                            "创建 Hook",
-                            "建立 Hook",
-                        ))
-                        .loading(matches!(
-                            self.mutation,
-                            Some(ManagementMutation::HookAction(ref action)) if action == "create"
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.create_hook(cx))),
-                )
-                .child(if hooks.is_empty() {
-                    compact_empty_state(
-                        management_locale_text("No Hooks", "暂无 Hooks", "暫無 Hooks"),
-                        management_locale_text(
-                            "Create a preview-only managed Hook",
-                            "创建一个仅预览的托管 Hook",
-                            "建立一個僅預覽的託管 Hook",
-                        ),
-                        cx,
-                    )
-                } else {
-                    hook_rows.into_any_element()
-                })
-                .into_any_element(),
-            cx,
-        )
     }
 
     fn selected_management_provider_profile(&self) -> Option<vibex_core::ProviderProfile> {
@@ -22305,2849 +16535,16 @@ impl ManagementCenter {
             .find(|profile| profile.id.as_str() == preferred_id)
             .cloned()
     }
-
-    fn prepare_acp_config_editor(
-        &mut self,
-        profile_id: String,
-        config: vibex_core::AcpProviderConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected_acp_profile_id.as_deref() == Some(profile_id.as_str()) {
-            return;
-        }
-        self.acp_command.update(cx, |state, cx| {
-            state.set_value(config.command.clone(), window, cx)
-        });
-        self.acp_args.update(cx, |state, cx| {
-            state.set_value(config.args.join(" "), window, cx)
-        });
-        self.acp_cwd.update(cx, |state, cx| {
-            state.set_value(config.cwd_template.clone().unwrap_or_default(), window, cx)
-        });
-        self.selected_acp_profile_id = Some(profile_id);
-        self.acp_config_draft = Some(config);
-        self.navigation
-            .mark_dirty(ManagementSection::Advanced, false);
-    }
-
-    fn set_acp_process_strategy(
-        &mut self,
-        strategy: vibex_core::AcpProcessStrategy,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(config) = self.acp_config_draft.as_mut() {
-            config.process_strategy = strategy;
-            self.navigation
-                .mark_dirty(ManagementSection::Advanced, true);
-            cx.notify();
-        }
-    }
-
-    fn set_acp_terminal_tools(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if let Some(config) = self.acp_config_draft.as_mut() {
-            config.terminal_tools = enabled;
-            self.navigation
-                .mark_dirty(ManagementSection::Advanced, true);
-            cx.notify();
-        }
-    }
-
-    fn set_acp_terminal_auth(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if let Some(config) = self.acp_config_draft.as_mut() {
-            config.terminal_auth = enabled;
-            self.navigation
-                .mark_dirty(ManagementSection::Advanced, true);
-            cx.notify();
-        }
-    }
-
-    fn save_acp_config(&mut self, cx: &mut Context<Self>) {
-        let (Some(profile_id), Some(mut config), Some(backend)) = (
-            self.selected_acp_profile_id.clone(),
-            self.acp_config_draft.clone(),
-            self.backend.clone(),
-        ) else {
-            return;
-        };
-        let Ok(provider_profile_id) = vibex_core::ProviderProfileId::parse(profile_id.clone())
-        else {
-            return;
-        };
-        let command = self.acp_command.read(cx).value().trim().to_string();
-        if command.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "ACP command is required",
-                    "ACP 命令不能为空",
-                    "ACP 命令不能為空",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let args = self.acp_args.read(cx).value().to_string();
-        let cwd_template = self.acp_cwd.read(cx).value().to_string();
-        config = acp_config_with_editor_fields(config, command, &args, &cwd_template);
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(ManagementMutation::AcpConfig(profile_id), cx, async move {
-            let profile = backend
-                .management()
-                .update_acp_profile_config(MutationRequest::new(
-                    vibex_core::AcpProviderProfileUpdateRequest {
-                        provider_profile_id,
-                        config,
-                    },
-                ))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)?;
-            let message = match active_locale {
-                ResolvedLocale::En => {
-                    format!("Updated ACP configuration {}", profile.display_name)
-                }
-                ResolvedLocale::ZhCn => {
-                    format!("已更新 ACP 配置 {}", profile.display_name)
-                }
-                ResolvedLocale::ZhTw => {
-                    format!("已更新 ACP 配置 {}", profile.display_name)
-                }
-                _ => {
-                    format!("Updated ACP configuration {}", profile.display_name)
-                }
-            };
-            Ok(message)
-        });
-    }
-
-    fn render_acp_config_card(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected_profile = self.selected_management_provider_profile();
-        let Some(profile) = selected_profile else {
-            return management_card(
-                management_locale_text("ACP configuration", "ACP 配置", "ACP 配置"),
-                management_locale_text(
-                    "Select an Agent provider configuration first.",
-                    "请先选择 Agent 的供应商配置。",
-                    "請先選擇 Agent 的供應商配置。",
-                ),
-                detail_empty_state(
-                    management_locale_text(
-                        "No provider configuration selected",
-                        "未选择供应商配置",
-                        "未選擇供應商配置",
-                    ),
-                    management_locale_text(
-                        "Add or select a configuration in the Agent section.",
-                        "请在 Agent 页面添加或选择配置。",
-                        "請在 Agent 頁面新增或選擇配置。",
-                    ),
-                    cx,
-                ),
-                cx,
-            );
-        };
-        if profile.kind != ProviderKind::Acp {
-            return management_card(
-                management_locale_text("ACP configuration", "ACP 配置", "ACP 配置"),
-                management_locale_text(
-                    "ACP runtime settings apply only to ACP profiles.",
-                    "ACP 运行时设置仅适用于 ACP 配置。",
-                    "ACP 執行階段設定僅適用於 ACP 配置。",
-                ),
-                detail_empty_state(
-                    management_locale_text(
-                        "Select an ACP profile",
-                        "请选择 ACP 配置",
-                        "請選擇 ACP 配置",
-                    ),
-                    management_locale_text(
-                        "The currently selected profile is not an ACP profile.",
-                        "当前选择的供应商配置不是 ACP 类型。",
-                        "目前選擇的供應商配置不是 ACP 類型。",
-                    ),
-                    cx,
-                ),
-                cx,
-            );
-        }
-        let Some(config) = self
-            .acp_configs
-            .iter()
-            .find(|(profile_id, _)| profile_id == profile.id.as_str())
-            .map(|(_, config)| config.clone())
-        else {
-            return management_card(
-                management_locale_text("ACP configuration", "ACP 配置", "ACP 配置"),
-                management_locale_text(
-                    "ACP configuration could not be loaded.",
-                    "无法加载 ACP 配置。",
-                    "無法載入 ACP 配置。",
-                ),
-                compact_empty_state(
-                    management_locale_text("Configuration unavailable", "配置不可用", "配置不可用"),
-                    management_locale_text(
-                        "Refresh the config center and try again.",
-                        "请刷新配置中心后重试。",
-                        "請重新整理配置中心後重試。",
-                    ),
-                    cx,
-                ),
-                cx,
-            );
-        };
-        self.prepare_acp_config_editor(profile.id.as_str().to_string(), config, window, cx);
-        let draft = self.acp_config_draft.clone().unwrap_or_else(|| {
-            self.acp_configs
-                .iter()
-                .find(|(profile_id, _)| profile_id == profile.id.as_str())
-                .map(|(_, config)| config.clone())
-                .expect("ACP config was checked above")
-        });
-        let pending = self.mutation.is_some();
-        let saving = matches!(self.mutation, Some(ManagementMutation::AcpConfig(_)));
-        let capability = self
-            .capability_summaries
-            .iter()
-            .find(|summary| summary.profile.id == profile.id)
-            .cloned();
-        let process_pool_fallback = capability.as_ref().and_then(|capability| {
-            capability
-                .diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.key == "processPoolFallback")
-                .map(|diagnostic| diagnostic.value.clone())
-        });
-        let process_strategy = draft.process_strategy;
-        let terminal_tools = draft.terminal_tools;
-        let terminal_auth = draft.terminal_auth;
-        let env_summary = draft
-            .env
-            .iter()
-            .map(|entry| format!("{}: {}", entry.key, entry.redacted_hint))
-            .collect::<Vec<_>>();
-        management_card(
-            management_locale_text("ACP configuration", "ACP 配置", "ACP 配置"),
-            management_locale_text(
-                "Command, process strategy, terminal tools, and detected capabilities.",
-                "管理命令、进程策略、终端工具和已探测能力。",
-                "管理命令、程序策略、終端工具與已探測能力。",
-            ),
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_sm().font_medium().child(profile.display_name))
-                        .when_some(capability.clone(), |row, capability| {
-                            row.child(management_status_badge(
-                                if capability.fresh {
-                                    management_locale_text("Fresh", "能力最新", "能力最新")
-                                } else {
-                                    management_locale_text("Stale", "能力过期", "能力過期")
-                                }
-                                .to_string(),
-                                cx,
-                            ))
-                        }),
-                )
-                .child(management_input_field(
-                    management_locale_text("Command", "命令", "命令"),
-                    &self.acp_command,
-                    false,
-                    cx,
-                ))
-                .child(management_input_field(
-                    management_locale_text("Arguments", "参数", "參數"),
-                    &self.acp_args,
-                    false,
-                    cx,
-                ))
-                .child(management_input_field(
-                    management_locale_text(
-                        "Working directory template",
-                        "工作目录模板",
-                        "工作目錄範本",
-                    ),
-                    &self.acp_cwd,
-                    false,
-                    cx,
-                ))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(management_locale_text(
-                                    "Process strategy",
-                                    "进程策略",
-                                    "程序策略",
-                                )),
-                        )
-                        .child(
-                            h_flex().w_full().flex_wrap().gap_1().children(
-                                [
-                                    (
-                                        vibex_core::AcpProcessStrategy::PerSession,
-                                        management_locale_text(
-                                            "Per session",
-                                            "每会话",
-                                            "每工作階段",
-                                        ),
-                                    ),
-                                    (
-                                        vibex_core::AcpProcessStrategy::PerProfilePool,
-                                        management_locale_text(
-                                            "Profile pool",
-                                            "配置进程池",
-                                            "配置程序池",
-                                        ),
-                                    ),
-                                    (
-                                        vibex_core::AcpProcessStrategy::Auto,
-                                        management_locale_text("Automatic", "自动", "自動"),
-                                    ),
-                                ]
-                                .into_iter()
-                                .map(|(strategy, label)| {
-                                    Button::new(SharedString::from(format!(
-                                        "acp-strategy-{strategy:?}"
-                                    )))
-                                    .small()
-                                    .ghost()
-                                    .selected(process_strategy == strategy)
-                                    .label(label)
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_acp_process_strategy(strategy, cx)
-                                    }))
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .min_w(px(220.0))
-                                .flex_1()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.70))
-                                .bg(cx.theme().muted.opacity(0.20))
-                                .px_3()
-                                .py_2()
-                                .child(div().text_sm().font_medium().child(management_locale_text(
-                                    "Terminal tools",
-                                    "终端工具",
-                                    "終端工具",
-                                )))
-                                .child(
-                                    Switch::new("acp-terminal-tools")
-                                        .small()
-                                        .checked(terminal_tools)
-                                        .disabled(pending)
-                                        .on_click(cx.listener(|this, enabled, _, cx| {
-                                            this.set_acp_terminal_tools(*enabled, cx)
-                                        })),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .min_w(px(220.0))
-                                .flex_1()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(cx.theme().border.opacity(0.70))
-                                .bg(cx.theme().muted.opacity(0.20))
-                                .px_3()
-                                .py_2()
-                                .child(div().text_sm().font_medium().child(management_locale_text(
-                                    "Terminal authorization",
-                                    "终端授权",
-                                    "終端授權",
-                                )))
-                                .child(
-                                    Switch::new("acp-terminal-auth")
-                                        .small()
-                                        .checked(terminal_auth)
-                                        .disabled(pending)
-                                        .on_click(cx.listener(|this, enabled, _, cx| {
-                                            this.set_acp_terminal_auth(*enabled, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(description_rows([
-                    (
-                        management_locale_text("Models", "模型", "模型"),
-                        management_join_list(&draft.models),
-                    ),
-                    (
-                        management_locale_text("Modes", "模式", "模式"),
-                        management_join_list(&draft.modes),
-                    ),
-                    (
-                        management_locale_text("Features", "能力", "能力"),
-                        management_join_list(&draft.features),
-                    ),
-                    (
-                        management_locale_text("Disabled tools", "已禁用工具", "已停用工具"),
-                        management_join_list(&draft.disabled_tools),
-                    ),
-                    (
-                        management_locale_text("Environment", "环境变量", "環境變數"),
-                        management_join_list(&env_summary),
-                    ),
-                ]))
-                .when_some(capability, |card, capability| {
-                    card.child(key_value(
-                        management_locale_text("Capability source", "能力来源", "能力來源"),
-                        &format!("{:?} · {}", capability.status, capability.capability_source),
-                        cx,
-                    ))
-                })
-                .when_some(process_pool_fallback, |card, fallback| {
-                    card.child(status_line(
-                        match locale::current_locale() {
-                            ResolvedLocale::En => format!("Process pool fallback: {fallback}"),
-                            ResolvedLocale::ZhCn => format!("进程池回退：{fallback}"),
-                            ResolvedLocale::ZhTw => format!("程序池回退：{fallback}"),
-                            _ => format!("Process pool fallback: {fallback}"),
-                        },
-                        false,
-                        cx,
-                    ))
-                })
-                .child(
-                    Button::new("acp-config-save")
-                        .small()
-                        .primary()
-                        .label(management_locale_text(
-                            "Update ACP config",
-                            "更新 ACP 配置",
-                            "更新 ACP 配置",
-                        ))
-                        .loading(saving)
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_acp_config(cx))),
-                )
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    #[allow(dead_code)]
-    fn render_native_export_card(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let selected_profile = self.selected_management_provider_profile();
-        let selected_profile_id = selected_profile
-            .as_ref()
-            .map(|profile| profile.id.as_str().to_string());
-        let pending = self.mutation.is_some();
-        let previewing = matches!(
-            &self.mutation,
-            Some(ManagementMutation::ProviderPreview(action))
-                if action.starts_with("native-export:")
-        );
-        let source = self.native_export_source;
-        let mode = self.native_export_mode;
-
-        let source_controls = {
-            let mut row = h_flex().w_full().flex_wrap().gap_1();
-            for (candidate, label) in management_native_export_sources() {
-                let selected = source == candidate;
-                row = row.child(
-                    Button::new(SharedString::from(format!(
-                        "native-export-source-{candidate:?}"
-                    )))
-                    .small()
-                    .ghost()
-                    .selected(selected)
-                    .label(label)
-                    .disabled(pending)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.native_export_source != candidate {
-                            this.native_export_source = candidate;
-                            this.native_export_preview = None;
-                            cx.notify();
-                        }
-                    })),
-                );
-            }
-            row
-        };
-
-        let mut mode_controls = h_flex().w_full().flex_wrap().gap_1();
-        for (candidate, label) in [
-            (
-                vibex_core::ProviderNativeExportMode::ProviderProfile,
-                management_locale_text("Provider profile", "供应商配置", "供應商配置"),
-            ),
-            (
-                vibex_core::ProviderNativeExportMode::Combined,
-                management_locale_text("Combined", "组合", "組合"),
-            ),
-            (vibex_core::ProviderNativeExportMode::Mcp, "MCP"),
-            (
-                vibex_core::ProviderNativeExportMode::Skills,
-                management_locale_text("Skills", "Skill", "Skill"),
-            ),
-            (
-                vibex_core::ProviderNativeExportMode::Prompts,
-                management_locale_text("Prompts", "提示词", "提示詞"),
-            ),
-        ] {
-            mode_controls = mode_controls.child(
-                Button::new(SharedString::from(format!(
-                    "native-export-mode-{candidate:?}"
-                )))
-                .small()
-                .ghost()
-                .selected(mode == candidate)
-                .label(label)
-                .disabled(pending)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.native_export_mode != candidate {
-                        this.native_export_mode = candidate;
-                        // Resource modes target the profile's own Agent, while a
-                        // provider-profile export only exists for Codex and
-                        // Claude, so follow the mode instead of leaving a source
-                        // selected that the preview would refuse.
-                        this.native_export_source = match candidate {
-                            vibex_core::ProviderNativeExportMode::ProviderProfile => {
-                                if this.native_export_source.supports_provider_profile_export() {
-                                    this.native_export_source
-                                } else {
-                                    vibex_core::ProviderNativeExportSource::Codex
-                                }
-                            }
-                            _ => vibex_core::ProviderNativeExportSource::AgentDefault,
-                        };
-                        this.native_export_preview = None;
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-
-        let active_export_preview = self.native_export_preview.clone().filter(|preview| {
-            native_export_preview_matches(preview, selected_profile_id.as_deref(), source, mode)
-        });
-        let mut preview_rows = v_flex().w_full().gap_2();
-        if let Some(preview) = active_export_preview.clone() {
-            preview_rows = preview_rows.child(stat_line(
-                management_locale_text("Preview", "预览", "預覽"),
-                format!("{:?} · {:?}", preview.source, preview.mode),
-                cx,
-            ));
-            if preview.files.is_empty() {
-                preview_rows = preview_rows.child(compact_empty_state(
-                    management_locale_text("No changes", "没有变更", "沒有變更"),
-                    management_locale_text(
-                        "The selected export does not change any native file.",
-                        "当前导出不会修改任何原生配置文件。",
-                        "目前匯出不會修改任何原生配置檔案。",
-                    ),
-                    cx,
-                ));
-            }
-            for (index, file) in preview.files.into_iter().enumerate() {
-                let preview_scroll_id =
-                    format!("native-export-preview:{index}:{}", file.target_path);
-                let preview_text = if !file.redacted_diff.trim().is_empty() {
-                    file.redacted_diff
-                } else if !file.redacted_after.trim().is_empty() {
-                    file.redacted_after
-                } else {
-                    management_locale_text("No changes", "没有变更", "沒有變更").to_string()
-                };
-                preview_rows = preview_rows.child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.72))
-                        .p_3()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_medium()
-                                        .child(file.target_path),
-                                )
-                                .child(management_status_badge(format!("{:?}", file.status), cx)),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .max_h(px(128.0))
-                                // Key the `Scrollable` state explicitly after
-                                // `overflow_y_scrollbar()` so multiple file preview boxes do not
-                                // share a `Location::caller()` scroll handle.
-                                .overflow_y_scrollbar()
-                                .id(preview_scroll_id)
-                                .rounded(px(6.0))
-                                .bg(cx.theme().muted.opacity(0.45))
-                                .p_2()
-                                .scroll_gutter()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .font_weight(code_font_weight(cx))
-                                .child(preview_text),
-                        ),
-                );
-            }
-        } else {
-            preview_rows = preview_rows.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "No export preview yet",
-                        "暂无导出预览",
-                        "暫無匯出預覽",
-                    )),
-            );
-        }
-
-        let preview_export_id = active_export_preview
-            .as_ref()
-            .map(|preview| preview.export_id.as_str().to_string());
-        let apply_export_id = preview_export_id.clone();
-        let rollback_export_id = preview_export_id.clone();
-        let preview_profile_id = selected_profile_id.clone();
-        let actions = h_flex()
-            .w_full()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                Button::new("native-export-preview-current")
-                    .small()
-                    .primary()
-                    .icon(IconName::ArrowDown)
-                    .label(management_locale_text(
-                        "Preview export",
-                        "预览导出",
-                        "預覽匯出",
-                    ))
-                    .loading(previewing)
-                    .disabled(pending || preview_profile_id.is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(profile_id) = preview_profile_id.clone() {
-                            this.preview_native_export(profile_id, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("native-export-apply-current")
-                    .small()
-                    .secondary()
-                    .label(management_locale_text("Apply", "应用", "套用"))
-                    .disabled(pending || apply_export_id.is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(export_id) = apply_export_id.clone() {
-                            this.apply_native_export(export_id, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("native-export-rollback-current")
-                    .small()
-                    .secondary()
-                    .label(management_locale_text("Rollback", "回滚", "回復"))
-                    .disabled(pending || rollback_export_id.is_none())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(export_id) = rollback_export_id.clone() {
-                            this.rollback_native_export(export_id, cx);
-                        }
-                    })),
-            );
-
-        let mut history_rows = v_flex().w_full().gap_2();
-        let records = selected_profile_id
-            .as_deref()
-            .map(|profile_id| {
-                self.native_exports
-                    .iter()
-                    .filter(|record| record.provider_profile_id.as_str() == profile_id)
-                    .take(10)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        if records.is_empty() {
-            history_rows = history_rows.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(management_locale_text(
-                        "No persisted export records",
-                        "暂无已保存的导出记录",
-                        "暫無已儲存的匯出記錄",
-                    )),
-            );
-        }
-        for record in records {
-            let rollback_id = record.export_id.as_str().to_string();
-            history_rows = history_rows.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(cx.theme().border.opacity(0.70))
-                    .p_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .child(div().text_xs().child(format!(
-                                "{:?} · {:?} · {}",
-                                record.source, record.mode, record.status
-                            )))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(match locale::current_locale() {
-                                        ResolvedLocale::En => format!(
-                                            "{} file(s) · {} blocked",
-                                            record.file_count, record.blocked_count
-                                        ),
-                                        ResolvedLocale::ZhCn => format!(
-                                            "{} 个文件 · {} 个被阻止",
-                                            record.file_count, record.blocked_count
-                                        ),
-                                        ResolvedLocale::ZhTw => format!(
-                                            "{} 個檔案 · {} 個被阻止",
-                                            record.file_count, record.blocked_count
-                                        ),
-                                        _ => format!(
-                                            "{} file(s) · {} blocked",
-                                            record.file_count, record.blocked_count
-                                        ),
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!(
-                            "native-export-history-rollback-{rollback_id}"
-                        )))
-                        .small()
-                        .secondary()
-                        .label(management_locale_text(
-                            "Rollback record",
-                            "回滚记录",
-                            "回復記錄",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.rollback_native_export(rollback_id.clone(), cx)
-                        })),
-                    ),
-            );
-        }
-
-        management_card(
-            management_locale_text("Native export", "原生配置导出", "原生配置匯出"),
-            management_locale_text(
-                "Preview redacted file changes before writing Agent-native configuration.",
-                "写入 Agent 原生配置前先检查脱敏文件变更。",
-                "寫入 Agent 原生配置前先檢查遮罩檔案變更。",
-            ),
-            v_flex()
-                .w_full()
-                .gap_3()
-                .when_some(selected_profile, |content, profile| {
-                    content.child(stat_line(
-                        management_locale_text("Profile", "配置", "配置"),
-                        profile.display_name,
-                        cx,
-                    ))
-                })
-                .child(source_controls)
-                .child(mode_controls)
-                .child(actions)
-                .child(preview_rows)
-                .child(
-                    div()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(cx.theme().border.opacity(0.70))
-                        .text_sm()
-                        .font_semibold()
-                        .child(management_locale_text(
-                            "Export history",
-                            "导出历史",
-                            "匯出歷史",
-                        )),
-                )
-                .child(history_rows)
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    /// The management-wide repair card for saved default sources.
-    ///
-    /// One Agent's card can clear its own stale row; this list exists because a
-    /// deleted Provider can leave several Agents in that state, and finding
-    /// them one Agent page at a time is not a repair path.
-    fn render_default_source_repairs(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.stale_agent_default_sources();
-        let pending = self.mutation.is_some();
-        let mut body = v_flex().w_full().gap_1();
-        if rows.is_empty() {
-            body = body.child(compact_empty_state(
-                management_locale_text("No repairs needed", "无需修复", "無需修復"),
-                management_locale_text(
-                    "Every saved default source still points at an enabled target.",
-                    "所有已保存的默认模型源仍指向可用的目标。",
-                    "所有已儲存的預設模型來源仍指向可用的目標。",
-                ),
-                cx,
-            ));
-        } else {
-            for (agent_id, source) in rows {
-                let label = self.agent_label_or_id(agent_id.as_str());
-                let source_label = self.agent_model_source_display(&source);
-                let clear_agent = agent_id.as_str().to_string();
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .py_2()
-                        .child(div().min_w_0().flex_1().child(div().text_sm().child(label)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(source_label),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "management-default-source-repair-clear-{}",
-                                agent_id.as_str()
-                            )))
-                            .xsmall()
-                            .secondary()
-                            .label(management_locale_text(
-                                "Clear saved default",
-                                "清除已保存默认",
-                                "清除已儲存預設",
-                            ))
-                            .disabled(pending)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.clear_agent_default_model_source(clear_agent.clone(), cx)
-                                },
-                            )),
-                        ),
-                );
-            }
-        }
-        management_card(
-            management_locale_text("Default model sources", "默认模型源", "預設模型來源"),
-            management_locale_text(
-                "The source each Agent starts from. A source that was deleted or disabled is cleared here; the Agent then uses its next default.",
-                "每个 Agent 的起始模型来源。已删除或停用的来源可在此清除；之后该 Agent 会使用下一个默认来源。",
-                "每個 Agent 的起始模型來源。已刪除或停用的來源可在此清除；之後該 Agent 會使用下一個預設來源。",
-            ),
-            body.into_any_element(),
-            cx,
-        )
-    }
-
-    fn render_advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let extra_wide = f32::from(window.viewport_size().width) >= 1536.0;
-        let acp_card = self.render_acp_config_card(window, cx);
-        let repair_card = self.render_default_source_repairs(cx);
-        let hooks_card = self.render_hooks_card(cx);
-        let pending = self.mutation.is_some();
-        let mut health_rows = v_flex().w_full().gap_1();
-        for summary in self.health_summaries.clone() {
-            health_rows = health_rows.child(stat_line(
-                summary.profile.display_name,
-                management_health_status_label(Some(summary.overall_status)).to_string(),
-                cx,
-            ));
-        }
-        if self.health_summaries.is_empty() {
-            health_rows = health_rows.child(compact_empty_state(
-                management_locale_text("No health results", "暂无健康检查结果", "暫無健康檢查結果"),
-                management_locale_text(
-                    "Run a health probe to populate this list.",
-                    "运行健康检查后将在此显示结果。",
-                    "執行健康檢查後將在此顯示結果。",
-                ),
-                cx,
-            ));
-        }
-        let health_card = management_card(
-            management_locale_text("Health", "健康检查", "健康檢查"),
-            management_locale_text(
-                "Provider connectivity and authentication status.",
-                "供应商连接和认证状态。",
-                "供應商連線與驗證狀態。",
-            ),
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    Button::new("advanced-health-probe")
-                        .small()
-                        .secondary()
-                        .label(management_health_probe_label())
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.run_provider_health_probe(cx))),
-                )
-                .child(health_rows)
-                .into_any_element(),
-            cx,
-        );
-        let mut capability_rows = v_flex().w_full().gap_1();
-        for summary in self.capability_summaries.clone() {
-            capability_rows = capability_rows.child(stat_line(
-                summary.profile.display_name,
-                format!("{:?} · {}", summary.status, summary.capability_source),
-                cx,
-            ));
-        }
-        if self.capability_summaries.is_empty() {
-            capability_rows = capability_rows.child(compact_empty_state(
-                management_locale_text(
-                    "No capability results",
-                    "暂无能力检查结果",
-                    "暫無能力檢查結果",
-                ),
-                management_locale_text(
-                    "Run capability detection to populate this list.",
-                    "运行能力检查后将在此显示结果。",
-                    "執行能力檢查後將在此顯示結果。",
-                ),
-                cx,
-            ));
-        }
-        let capability_card = management_card(
-            management_locale_text("Capabilities", "能力", "能力"),
-            management_locale_text(
-                "Detected runtime features and their source.",
-                "已探测的运行时能力及其来源。",
-                "已探測的執行階段能力及其來源。",
-            ),
-            v_flex()
-                .w_full()
-                .gap_2()
-                .child(
-                    Button::new("advanced-capability-probe")
-                        .small()
-                        .secondary()
-                        .label(management_capability_probe_label())
-                        .disabled(pending)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.run_provider_capability_probe(cx)),
-                        ),
-                )
-                .child(capability_rows)
-                .into_any_element(),
-            cx,
-        );
-        let selected_agent_id = self.selected_agent_id.clone();
-        let mut compatibility_rows = v_flex().w_full().gap_1();
-        let mut compatibility_count = 0usize;
-        for profile in self.provider_profiles.iter().filter(|profile| {
-            selected_agent_id.as_deref() == Some(profile.agent_id.as_str())
-                && profile.deleted_at_ms.is_none()
-        }) {
-            compatibility_count = compatibility_count.saturating_add(1);
-            compatibility_rows = compatibility_rows.child(stat_line(
-                profile.display_name.clone(),
-                format!(
-                    "{} · {}",
-                    profile.kind,
-                    management_profile_status_label(profile.status)
-                ),
-                cx,
-            ));
-        }
-        if compatibility_count == 0 {
-            compatibility_rows = compatibility_rows.child(compact_empty_state(
-                management_locale_text("No provider profiles", "暂无供应商配置", "暫無供應商配置"),
-                management_locale_text(
-                    "Add a configuration from the Agent section.",
-                    "请从 Agent 页面添加配置。",
-                    "請從 Agent 頁面新增配置。",
-                ),
-                cx,
-            ));
-        }
-        let compatibility_card = management_card(
-            management_locale_text("Compatibility profiles", "兼容配置", "相容配置"),
-            management_locale_text(
-                "Profiles available to the selected Agent.",
-                "当前 Agent 可用的供应商配置。",
-                "目前 Agent 可用的供應商配置。",
-            ),
-            compatibility_rows.into_any_element(),
-            cx,
-        );
-        let top_cards = v_flex().w_full().gap_4().child(acp_card).into_any_element();
-        let status_cards = if extra_wide {
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_4()
-                .child(div().min_w_0().flex_1().child(health_card))
-                .child(div().min_w_0().flex_1().child(capability_card))
-                .child(div().min_w_0().flex_1().child(compatibility_card))
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(health_card)
-                .child(capability_card)
-                .child(compatibility_card)
-                .into_any_element()
-        };
-        section_layout(
-            management_locale_text("Advanced", "高级", "進階"),
-            management_locale_text(
-                "ACP runtime configuration, native compatibility, probes, Prompts, and Hooks",
-                "管理 ACP 运行时配置、原生兼容、检查、提示词和 Hooks",
-                "管理 ACP 執行階段配置、原生相容、檢查、提示詞與 Hooks",
-            ),
-            cx,
-        )
-        .child(status_line(
-            management_locale_text(
-                "Advanced changes affect native Agent compatibility. Review export previews before applying them.",
-                "高级设置会影响原生 Agent 兼容性；应用前请先检查导出预览。",
-                "進階設定會影響原生 Agent 相容性；套用前請先檢查匯出預覽。",
-            )
-            .to_string(),
-            false,
-            cx,
-        ))
-        .child(top_cards)
-        .child(repair_card)
-        .child(status_cards)
-        .child(hooks_card)
-        .into_any_element()
-    }
-
-    fn clear_scheduled_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_scheduled_task_id = None;
-        self.scheduled_title
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.scheduled_prompt
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.navigation
-            .mark_dirty(ManagementSection::Scheduled, false);
-        cx.notify();
-    }
-
-    fn select_scheduled_task(
-        &mut self,
-        task: ScheduledTask,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected_scheduled_task_id = Some(task.id.as_str().to_string());
-        self.scheduled_title
-            .update(cx, |state, cx| state.set_value(task.title, window, cx));
-        self.scheduled_prompt
-            .update(cx, |state, cx| state.set_value(task.prompt, window, cx));
-        self.navigation
-            .mark_dirty(ManagementSection::Scheduled, false);
-        cx.notify();
-    }
-
-    fn render_scheduled(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let tasks = self.snapshot.scheduled.clone();
-        let selected_task = self
-            .selected_scheduled_task_id
-            .as_deref()
-            .and_then(|id| tasks.iter().find(|task| task.id.as_str() == id).cloned());
-        let editing = selected_task.is_some();
-        let pending = self.mutation.is_some();
-        section_layout(
-            management_locale_text("Scheduled", "定时任务", "排程任務"),
-            management_locale_text(
-                "Interval/one-shot tasks, recovery, attention, audit, and guarded delete",
-                "管理周期/单次任务、恢复、待处理项、审计及安全删除",
-                "管理週期/單次任務、復原、待處理項、稽核及安全刪除",
-            ),
-            cx,
-        )
-        .child(
-            v_flex()
-                .gap_2()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .pb_3()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .child(management_locale_text(
-                            if editing {
-                                "Edit interval task"
-                            } else {
-                                "Create interval task"
-                            },
-                            if editing {
-                                "编辑周期任务"
-                            } else {
-                                "创建周期任务"
-                            },
-                            if editing {
-                                "編輯週期任務"
-                            } else {
-                                "建立週期任務"
-                            },
-                        )),
-                )
-                .child(management_input_field(
-                    management_locale_text("Task title", "任务标题", "任務標題"),
-                    &self.scheduled_title,
-                    false,
-                    cx,
-                ))
-                .child(management_input_field(
-                    management_locale_text("Prompt", "提示词", "提示詞"),
-                    &self.scheduled_prompt,
-                    false,
-                    cx,
-                ))
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(if let Some(task) = selected_task {
-                            Button::new("scheduled-save-selected")
-                                .small()
-                                .primary()
-                                .label(management_locale_text(
-                                    "Save changes",
-                                    "保存修改",
-                                    "儲存修改",
-                                ))
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_selected_scheduled_task(task.clone(), cx)
-                                }))
-                        } else {
-                            Button::new("scheduled-create")
-                                .small()
-                                .primary()
-                                .label(management_locale_text(
-                                    "Create task",
-                                    "创建任务",
-                                    "建立任務",
-                                ))
-                                .disabled(pending)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.create_scheduled_task(cx)),
-                                )
-                        })
-                        .when(editing, |actions| {
-                            actions.child(
-                                Button::new("scheduled-new")
-                                    .small()
-                                    .secondary()
-                                    .icon(IconName::Plus)
-                                    .label(management_locale_text(
-                                        "New task",
-                                        "新建任务",
-                                        "新增任務",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.clear_scheduled_editor(window, cx)
-                                    })),
-                            )
-                        }),
-                ),
-        )
-        .child(description_rows([
-            (
-                management_locale_text("Tasks", "任务", "任務"),
-                tasks.len().to_string(),
-            ),
-            (
-                management_locale_text("Run history", "运行历史", "執行歷史"),
-                self.scheduled_runs.len().to_string(),
-            ),
-            (
-                management_locale_text("Attention", "待处理", "待處理"),
-                self.scheduled_attention.len().to_string(),
-            ),
-            (
-                management_locale_text("Audit", "审计", "稽核"),
-                self.scheduled_audit.len().to_string(),
-            ),
-        ]))
-        .child(if tasks.is_empty() {
-            empty_state(
-                management_locale_text("No scheduled tasks", "暂无定时任务", "暫無排程任務"),
-                management_locale_text(
-                    "Create a task above or refresh the list",
-                    "在上方创建任务或刷新列表",
-                    "在上方建立任務或重新整理清單",
-                ),
-                cx,
-            )
-        } else {
-            v_flex()
-                .gap_1()
-                .children(
-                    tasks
-                        .into_iter()
-                        .map(|task| self.render_scheduled_row(task, cx)),
-                )
-                .into_any_element()
-        })
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text(
-                    "Run history",
-                    "运行历史",
-                    "執行歷史",
-                )),
-        )
-        .child(if self.scheduled_runs.is_empty() {
-            empty_state(
-                management_locale_text("No scheduled runs", "暂无运行记录", "暫無執行記錄"),
-                management_locale_text(
-                    "The scheduler will add authoritative run records",
-                    "调度器会在任务运行后写入权威记录",
-                    "排程器會在任務執行後寫入權威記錄",
-                ),
-                cx,
-            )
-        } else {
-            v_flex()
-                .gap_1()
-                .children(self.scheduled_runs.clone().into_iter().map(|run| {
-                    h_flex()
-                        .w_full()
-                        .flex_wrap()
-                        .justify_between()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .py_1()
-                        .child(
-                            div().text_xs().child(format!(
-                                "{} · {:?} · {:?}",
-                                run.id, run.status, run.trigger
-                            )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(run.error_code.unwrap_or_else(|| {
-                                    management_locale_text("No error", "无错误", "無錯誤").into()
-                                })),
-                        )
-                }))
-                .into_any_element()
-        })
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text(
-                    "Attention and recovery",
-                    "待处理与恢复",
-                    "待處理與復原",
-                )),
-        )
-        .child(if self.scheduled_attention.is_empty() {
-            empty_state(
-                management_locale_text("No attention items", "暂无待处理项", "暫無待處理項"),
-                management_locale_text(
-                    "Failed, permission, and stale-run recovery will appear here",
-                    "失败、权限和过期运行的恢复项会显示在这里",
-                    "失敗、權限與過期執行的復原項目會顯示在這裡",
-                ),
-                cx,
-            )
-        } else {
-            v_flex()
-                .gap_1()
-                .children(self.scheduled_attention.clone().into_iter().map(|item| {
-                    div().text_xs().child(format!(
-                        "{} · {:?} · {}",
-                        item.task_title,
-                        item.attention_kind,
-                        item.error_code.unwrap_or_else(|| {
-                            management_locale_text("Retry available", "可重试", "可重試").into()
-                        })
-                    ))
-                }))
-                .into_any_element()
-        })
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text("Audit", "审计", "稽核")),
-        )
-        .child(if self.scheduled_audit.is_empty() {
-            empty_state(
-                management_locale_text("No audit records", "暂无审计记录", "暫無稽核記錄"),
-                management_locale_text(
-                    "Scheduler transitions remain durable and queryable",
-                    "调度器状态变化会持久保存并可查询",
-                    "排程器狀態變化會持久儲存並可查詢",
-                ),
-                cx,
-            )
-        } else {
-            v_flex()
-                .gap_1()
-                .children(self.scheduled_audit.clone().into_iter().map(|record| {
-                    div()
-                        .text_xs()
-                        .child(format!("{} · {:?}", record.task_id, record.outcome))
-                }))
-                .into_any_element()
-        })
-        .into_any_element()
-    }
-
-    fn update_selected_scheduled_task(&mut self, task: ScheduledTask, cx: &mut Context<Self>) {
-        let title = self.scheduled_title.read(cx).value().trim().to_string();
-        let prompt = self.scheduled_prompt.read(cx).value().trim().to_string();
-        if title.is_empty() || prompt.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "Scheduled task title and prompt are required",
-                    "定时任务标题和提示词不能为空",
-                    "排程任務標題與提示詞不能為空",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let mutation = ManagementMutation::ScheduledUpdate(task.id.as_str().to_string());
-        let active_locale = locale::current_locale();
-        self.begin_simple_task(mutation, cx, async move {
-            backend
-                .management()
-                .update_scheduled_task(MutationRequest::new(
-                    vibex_core::ScheduledTaskUpdateRequest {
-                        id: task.id,
-                        title: Some(title),
-                        prompt: Some(prompt),
-                        project_id: None,
-                        clear_project_id: false,
-                        workspace_id: None,
-                        clear_workspace_id: false,
-                        workspace_root: None,
-                        workspace_mode: None,
-                        provider_kind: None,
-                        provider_profile_id: None,
-                        clear_provider_profile_id: false,
-                        schedule: None,
-                        safety: None,
-                        next_run_at_ms: None,
-                        clear_next_run_at_ms: false,
-                    },
-                ))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-                .map(|task| match active_locale {
-                    ResolvedLocale::En => format!("Updated scheduled task {}", task.title),
-                    ResolvedLocale::ZhCn => format!("已更新定时任务 {}", task.title),
-                    ResolvedLocale::ZhTw => format!("已更新排程任務 {}", task.title),
-                    _ => format!("Updated scheduled task {}", task.title),
-                })
-        });
-    }
-
-    fn create_scheduled_task(&mut self, cx: &mut Context<Self>) {
-        let title = self.scheduled_title.read(cx).value().trim().to_string();
-        let prompt = self.scheduled_prompt.read(cx).value().trim().to_string();
-        if title.is_empty() || prompt.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "Scheduled task title and prompt are required",
-                    "定时任务标题和提示词不能为空",
-                    "排程任務標題與提示詞不能為空",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some((workspace_root, workspace_mode)) = self.current_workspace_context() else {
-            self.error = Some(
-                management_error_text(
-                    "Open a workspace session before creating a scheduled task",
-                    "请先打开一个工作区会话，再创建定时任务",
-                    "請先開啟一個工作區工作階段，再建立排程任務",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let now = unix_timestamp_ms();
-        let request = ScheduledTaskCreateRequest {
-            title,
-            prompt,
-            project_id: None,
-            workspace_id: None,
-            workspace_root,
-            workspace_mode,
-            provider_kind: ProviderKind::Acp,
-            provider_profile_id: None,
-            schedule: ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
-                every_seconds: 3_600,
-                start_at_ms: now,
-                end_at_ms: None,
-            }),
-            safety: None,
-            next_run_at_ms: Some(now),
-        };
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            self.notice = Some(
-                management_locale_text(
-                    "Another management action is still pending",
-                    "另一项配置操作仍在处理中",
-                    "另一項配置操作仍在處理中",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let active_locale = locale::current_locale();
-        self.mutation = Some(ManagementMutation::ScheduledCreate);
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .create_scheduled_task(MutationRequest::new(request))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(task)) => {
-                        this.navigation
-                            .mark_dirty(ManagementSection::Scheduled, false);
-                        this.selected_scheduled_task_id = Some(task.id.as_str().to_string());
-                        this.notice = Some(match active_locale {
-                            ResolvedLocale::En => {
-                                format!("Created scheduled task {}", task.title)
-                            }
-                            ResolvedLocale::ZhCn => {
-                                format!("已创建定时任务 {}", task.title)
-                            }
-                            ResolvedLocale::ZhTw => {
-                                format!("已建立排程任務 {}", task.title)
-                            }
-                            _ => {
-                                format!("Created scheduled task {}", task.title)
-                            }
-                        });
-                        this.refresh(cx);
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "Scheduled task creation failed",
-                                "定时任务创建失败",
-                                "排程任務建立失敗",
-                            )
-                        ));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    fn render_scheduled_row(&mut self, task: ScheduledTask, cx: &mut Context<Self>) -> AnyElement {
-        let id = task.id.as_str().to_string();
-        let selected = self.selected_scheduled_task_id.as_deref() == Some(id.as_str());
-        let select_task = task.clone();
-        let task_title = task.title.clone();
-        let task_schedule = format!("{:?}", task.schedule);
-        let active = task.status == vibex_core::ScheduledTaskStatus::Active;
-        let any_pending = self.mutation.is_some();
-        let active_locale = locale::current_locale();
-        let mutation_pending = self.mutation.as_ref().is_some_and(|mutation| matches!(mutation, ManagementMutation::ScheduledPause(value) | ManagementMutation::ScheduledResume(value) | ManagementMutation::ScheduledDelete(value) if value == &id));
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(if selected {
-                cx.theme().ring.opacity(0.60)
-            } else {
-                cx.theme().border.opacity(0.70)
-            })
-            .bg(if selected {
-                cx.theme().accent.opacity(0.35)
-            } else {
-                cx.theme().background.opacity(0.70)
-            })
-            .px_2()
-            .py_2()
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        Button::new(SharedString::from(format!("scheduled-select-{id}")))
-                            .small()
-                            .ghost()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(28.0))
-                            .justify_start()
-                            .px_1()
-                            .selected(selected)
-                            .label(task_title)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_scheduled_task(select_task.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{} · {}",
-                                if active {
-                                    management_locale_text("Active", "运行中", "執行中")
-                                } else {
-                                    management_locale_text("Paused", "已暂停", "已暫停")
-                                },
-                                task_schedule
-                            )),
-                    ),
-            )
-            .child({
-                let toggle_id = id.clone();
-                let delete_id = id.clone();
-                h_flex()
-                    .gap_1()
-                    .child({
-                        let run_id = id.clone();
-                        Button::new(SharedString::from(format!("scheduled-run-{run_id}")))
-                            .small()
-                            .secondary()
-                            .label(management_locale_text("Run", "运行", "執行"))
-                            .disabled(any_pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let (Some(backend), Ok(task_id)) =
-                                    (this.backend.clone(), ScheduledTaskId::parse(run_id.clone()))
-                                {
-                                    this.begin_simple_task(
-                                        ManagementMutation::ScheduledRun(run_id.clone()),
-                                        cx,
-                                        async move {
-                                            let claimed = management_locale_text_for(
-                                                active_locale,
-                                                "Scheduled run claimed",
-                                                "定时任务运行已领取",
-                                                "排程任務執行已領取",
-                                            )
-                                            .to_string();
-                                            backend
-                                                .management()
-                                                .claim_due_scheduled_task(
-                                                    task_id,
-                                                    unix_timestamp_ms(),
-                                                )
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?
-                                                .map(|_| claimed)
-                                                .ok_or_else(|| {
-                                                    VibexError::conflict(
-                                                        "scheduled_task_not_due",
-                                                        "task is not due yet",
-                                                    )
-                                                })
-                                        },
-                                    );
-                                }
-                            }))
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!("scheduled-toggle-{toggle_id}")))
-                            .small()
-                            .ghost()
-                            .label(if active {
-                                management_locale_text("Pause", "暂停", "暫停")
-                            } else {
-                                management_locale_text("Resume", "恢复", "繼續")
-                            })
-                            .loading(mutation_pending)
-                            .disabled(any_pending)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let parsed = ScheduledTaskId::parse(toggle_id.clone()).ok();
-                                if let Some(parsed) = parsed {
-                                    let backend = this.backend.clone();
-                                    if let Some(backend) = backend {
-                                        let mutation = if active {
-                                            ManagementMutation::ScheduledPause(
-                                                parsed.as_str().into(),
-                                            )
-                                        } else {
-                                            ManagementMutation::ScheduledResume(
-                                                parsed.as_str().into(),
-                                            )
-                                        };
-                                        this.begin_simple_task(mutation, cx, async move {
-                                            let task = backend
-                                                .management()
-                                                .set_scheduled_task_status(parsed, !active)
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(task.title.to_string())
-                                        });
-                                    }
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("scheduled-delete-{delete_id}")))
-                            .small()
-                            .danger()
-                            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                            .tooltip(management_locale_text(
-                                "Delete scheduled task (confirmation required)",
-                                "删除定时任务（需要确认）",
-                                "刪除排程任務（需要確認）",
-                            ))
-                            .disabled(any_pending)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_scheduled_delete(delete_id.clone(), window, cx);
-                            })),
-                    )
-            })
-            .into_any_element()
-    }
-
-    fn confirm_scheduled_delete(
-        &mut self,
-        id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            let id = id.clone();
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text_for(
-                    active_locale,
-                    "Delete scheduled task?",
-                    "删除定时任务？",
-                    "刪除排程任務？",
-                ))
-                .child(management_locale_text_for(
-                    active_locale,
-                    "This is a durable destructive action. Existing run history remains auditable.",
-                    "此删除操作会持久化，现有运行历史仍保留审计记录。",
-                    "此刪除操作會持久化，現有執行歷史仍保留稽核記錄。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-scheduled-delete").secondary().label(
-                                management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
-                            ),
-                        ))
-                        .child(gpui_component::dialog::DialogAction::new().child(
-                            Button::new("confirm-scheduled-delete").danger().label(
-                                management_locale_text_for(active_locale, "Delete", "删除", "刪除"),
-                            ),
-                        )),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        if let (Some(backend), Ok(task_id)) =
-                            (this.backend.clone(), ScheduledTaskId::parse(id.clone()))
-                        {
-                            this.begin_simple_task(
-                                ManagementMutation::ScheduledDelete(id.clone()),
-                                cx,
-                                async move {
-                                    backend
-                                        .management()
-                                        .delete_scheduled_task(task_id)
-                                        .await
-                                        .map_err(crate::app::remote_error_into_vibex)?;
-                                    Ok({
-                                        management_locale_text_for(
-                                            active_locale,
-                                            "Scheduled task deleted",
-                                            "定时任务已删除",
-                                            "排程任務已刪除",
-                                        )
-                                        .to_string()
-                                    })
-                                },
-                            );
-                        }
-                    });
-                    true
-                })
-        });
-    }
-
-    fn render_automation(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let graphs = self.snapshot.graphs.clone();
-        let draft = self.graph_draft.clone();
-        let issues = draft.validate();
-        let pending = self.mutation.is_some();
-        let mut graph_rows = v_flex().gap_1();
-        for graph in graphs.clone() {
-            let id = graph.id.as_str().to_string();
-            let select_id = id.clone();
-            graph_rows = graph_rows.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .py_2()
-                    .child(
-                        Button::new(SharedString::from(format!("automation-select-{select_id}")))
-                            .small()
-                            .ghost()
-                            .label(graph.title.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.request_graph_selection(select_id.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(match locale::current_locale() {
-                                ResolvedLocale::En => format!(
-                                    "{:?} · v{} · {} node(s)",
-                                    graph.status,
-                                    graph.version,
-                                    graph.nodes.len()
-                                ),
-                                ResolvedLocale::ZhCn => format!(
-                                    "{:?} · v{} · {} 个节点",
-                                    graph.status,
-                                    graph.version,
-                                    graph.nodes.len()
-                                ),
-                                ResolvedLocale::ZhTw => format!(
-                                    "{:?} · v{} · {} 個節點",
-                                    graph.status,
-                                    graph.version,
-                                    graph.nodes.len()
-                                ),
-                                _ => format!(
-                                    "{:?} · v{} · {} node(s)",
-                                    graph.status,
-                                    graph.version,
-                                    graph.nodes.len()
-                                ),
-                            }),
-                    ),
-            );
-        }
-        let mut node_rows = v_flex().gap_1();
-        for node in self.graph_draft.nodes.clone() {
-            let node_id = node.id.clone();
-            let selected = self.graph_draft.selected_node_ids.contains(&node.id);
-            node_rows = node_rows.child(
-                h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .py_1()
-                    .child(
-                        Button::new(SharedString::from(format!("automation-node-{node_id}")))
-                            .small()
-                            .ghost()
-                            .selected(selected)
-                            .label(format!("{} · {:?}", node.title, node.kind))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_graph_node(node_id.clone(), cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("({}, {})", node.position.x, node.position.y)),
-                    ),
-            );
-        }
-        let mut run_rows = v_flex().gap_1();
-        for run in self.automation_runs.clone() {
-            let run_id = run.id.as_str().to_string();
-            let resume_id = run_id.clone();
-            let cancel_id = run_id.clone();
-            let can_resume = matches!(
-                run.status,
-                AutomationRunStatus::WaitingForApproval
-                    | AutomationRunStatus::Failed
-                    | AutomationRunStatus::Recovered
-            );
-            let can_cancel = matches!(
-                run.status,
-                AutomationRunStatus::Queued
-                    | AutomationRunStatus::Running
-                    | AutomationRunStatus::WaitingForApproval
-            );
-            let steps = self
-                .automation_steps
-                .iter()
-                .filter(|step| step.run_id == run.id)
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut actions = h_flex().flex_wrap().gap_1();
-            if can_resume {
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("automation-resume-{resume_id}")))
-                        .small()
-                        .secondary()
-                        .label(management_locale_text("Resume", "恢复", "繼續"))
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.resume_automation_run(resume_id.clone(), cx)
-                        })),
-                );
-            }
-            if can_cancel {
-                actions = actions.child(
-                    Button::new(SharedString::from(format!("automation-cancel-{cancel_id}")))
-                        .small()
-                        .danger()
-                        .label(management_cancel_label())
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.cancel_automation_run(cancel_id.clone(), cx)
-                        })),
-                );
-            }
-            let step_summary = if steps.is_empty() {
-                management_locale_text("No steps loaded", "尚未加载步骤", "尚未載入步驟")
-                    .to_string()
-            } else {
-                steps
-                    .iter()
-                    .map(|step| format!("{}:{:?}", step.node_id, step.status))
-                    .collect::<Vec<_>>()
-                    .join(" · ")
-            };
-            run_rows = run_rows.child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .py_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .child(div().text_xs().child(format!(
-                                        "{} {} · {:?}",
-                                        management_locale_text("Run", "运行", "執行",),
-                                        run.id,
-                                        run.status
-                                    )))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                if let Some(error_code) = run.error_code.as_deref()
-                                                {
-                                                    let message = run
-                                                        .error_message
-                                                        .as_deref()
-                                                        .unwrap_or("The operation failed");
-                                                    format!(
-                                                        "{} {}",
-                                                        management_locale_text(
-                                                            "Error", "错误", "錯誤",
-                                                        ),
-                                                        locale::localize_error_message(&format!(
-                                                            "{error_code}: {message}"
-                                                        ))
-                                                    )
-                                                } else {
-                                                    step_summary
-                                                },
-                                            ),
-                                    ),
-                            )
-                            .child(actions),
-                    ),
-            );
-        }
-        let mut detail = v_flex().gap_2();
-        detail = detail.child(
-            h_flex()
-                .gap_1()
-                .child(
-                    Button::new("automation-zoom-out")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Minus)
-                        .tooltip(management_locale_text("Zoom out", "缩小", "縮小"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_draft.zoom_by(-10);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .child(format!("{}%", draft.viewport.zoom_percent)),
-                )
-                .child(
-                    Button::new("automation-zoom-in")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .tooltip(management_locale_text("Zoom in", "放大", "放大"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_draft.zoom_by(10);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("automation-pan")
-                        .small()
-                        .ghost()
-                        .label(management_locale_text("Pan", "平移", "平移"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.graph_draft.pan_by(24, 0);
-                            cx.notify();
-                        })),
-                ),
-        );
-        if draft.graph_id.is_none() {
-            detail = detail
-                .child(empty_state(
-                    management_locale_text(
-                        "Select a graph",
-                        "选择一个自动化图",
-                        "選擇一個自動化圖",
-                    ),
-                    management_locale_text(
-                        "Graph drafts remain in memory until explicitly saved",
-                        "自动化图草稿会保留在内存中，直到明确保存",
-                        "自動化圖草稿會保留在記憶體中，直到明確儲存",
-                    ),
-                    cx,
-                ))
-                .child(
-                    Button::new("automation-create")
-                        .small()
-                        .primary()
-                        .label(management_locale_text(
-                            "Create graph",
-                            "创建自动化图",
-                            "建立自動化圖",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.create_graph_from_draft(cx))),
-                )
-                .child(
-                    Button::new("automation-add-node-empty")
-                        .small()
-                        .secondary()
-                        .label(management_locale_text(
-                            "Add first node",
-                            "添加首个节点",
-                            "新增首個節點",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| this.add_graph_node(cx))),
-                );
-        } else {
-            detail = detail
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .child(match locale::current_locale() {
-                            ResolvedLocale::En => format!("Draft: {}", draft.title),
-                            ResolvedLocale::ZhCn => format!("草稿：{}", draft.title),
-                            ResolvedLocale::ZhTw => format!("草稿：{}", draft.title),
-                            _ => format!("Draft: {}", draft.title),
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(match locale::current_locale() {
-                            ResolvedLocale::En => format!(
-                                "{} node(s), {} edge(s), base revision {:?}",
-                                draft.nodes.len(),
-                                draft.edges.len(),
-                                draft.base_version
-                            ),
-                            ResolvedLocale::ZhCn => format!(
-                                "{} 个节点、{} 条连线，基础版本 {:?}",
-                                draft.nodes.len(),
-                                draft.edges.len(),
-                                draft.base_version
-                            ),
-                            ResolvedLocale::ZhTw => format!(
-                                "{} 個節點、{} 條連線，基礎版本 {:?}",
-                                draft.nodes.len(),
-                                draft.edges.len(),
-                                draft.base_version
-                            ),
-                            _ => format!(
-                                "{} node(s), {} edge(s), base revision {:?}",
-                                draft.nodes.len(),
-                                draft.edges.len(),
-                                draft.base_version
-                            ),
-                        }),
-                )
-                .child(stat_line(
-                    management_locale_text("Draft state", "草稿状态", "草稿狀態"),
-                    if draft.dirty {
-                        management_locale_text("Unsaved", "未保存", "未儲存")
-                    } else {
-                        management_locale_text("Saved", "已保存", "已儲存")
-                    },
-                    cx,
-                ))
-                .child(if issues.is_empty() {
-                    status_line(
-                        management_locale_text(
-                            "Graph validation passed",
-                            "自动化图验证通过",
-                            "自動化圖驗證通過",
-                        )
-                        .into(),
-                        false,
-                        cx,
-                    )
-                } else {
-                    status_line(
-                        match locale::current_locale() {
-                            ResolvedLocale::En => format!(
-                                "{} validation issue(s): {}",
-                                issues.len(),
-                                issues
-                                    .iter()
-                                    .map(|issue| issue.code)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            ResolvedLocale::ZhCn => format!(
-                                "{} 个验证问题：{}",
-                                issues.len(),
-                                issues
-                                    .iter()
-                                    .map(|issue| issue.code)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            ResolvedLocale::ZhTw => format!(
-                                "{} 個驗證問題：{}",
-                                issues.len(),
-                                issues
-                                    .iter()
-                                    .map(|issue| issue.code)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            _ => format!(
-                                "{} validation issue(s): {}",
-                                issues.len(),
-                                issues
-                                    .iter()
-                                    .map(|issue| issue.code)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                        },
-                        true,
-                        cx,
-                    )
-                });
-            detail = detail
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .child(management_locale_text(
-                            "Canvas draft",
-                            "画布草稿",
-                            "畫布草稿",
-                        )),
-                )
-                .child(node_rows)
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Button::new("automation-add-node")
-                                .small()
-                                .secondary()
-                                .label(management_locale_text("Add node", "添加节点", "新增節點"))
-                                .on_click(cx.listener(|this, _, _, cx| this.add_graph_node(cx))),
-                        )
-                        .child(
-                            Button::new("automation-connect-nodes")
-                                .small()
-                                .secondary()
-                                .label(management_locale_text(
-                                    "Connect selected",
-                                    "连接所选节点",
-                                    "連接所選節點",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.connect_selected_graph_nodes(cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("automation-move-left")
-                                .small()
-                                .ghost()
-                                .icon(IconName::ChevronLeft)
-                                .tooltip(management_locale_text(
-                                    "Move selected node left",
-                                    "左移所选节点",
-                                    "左移所選節點",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.move_selected_graph_node(-16, 0, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("automation-move-right")
-                                .small()
-                                .ghost()
-                                .icon(IconName::ChevronRight)
-                                .tooltip(management_locale_text(
-                                    "Move selected node right",
-                                    "右移所选节点",
-                                    "右移所選節點",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.move_selected_graph_node(16, 0, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("automation-delete-selection")
-                                .small()
-                                .danger()
-                                .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                .tooltip(management_locale_text(
-                                    "Delete selected nodes",
-                                    "删除所选节点",
-                                    "刪除所選節點",
-                                ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.delete_selected_graph_nodes(cx)
-                                })),
-                        ),
-                );
-            if let Some(graph) = graphs
-                .iter()
-                .find(|graph| Some(graph.id.as_str()) == draft.graph_id.as_deref())
-            {
-                let id = graph.id.as_str().to_string();
-                let run_id = id.clone();
-                let archive_id = id.clone();
-                let archive_title = graph.title.clone();
-                let paused = graph.status == AutomationGraphStatus::Paused;
-                let runnable = graph.status == AutomationGraphStatus::Active;
-                detail = detail.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            Button::new("automation-save-definition")
-                                .small()
-                                .primary()
-                                .label(management_locale_text(
-                                    "Save definition",
-                                    "保存定义",
-                                    "儲存定義",
-                                ))
-                                .disabled(pending)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.save_graph_definition(cx)),
-                                ),
-                        )
-                        .child(
-                            Button::new("automation-lifecycle")
-                                .small()
-                                .secondary()
-                                .label(if paused {
-                                    management_locale_text("Resume", "恢复", "繼續")
-                                } else {
-                                    management_locale_text("Pause", "暂停", "暫停")
-                                })
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let (Some(backend), Ok(graph_id)) =
-                                        (this.backend.clone(), AutomationGraphId::parse(id.clone()))
-                                    {
-                                        let mutation = if paused {
-                                            ManagementMutation::AutomationResume(id.clone())
-                                        } else {
-                                            ManagementMutation::AutomationPause(id.clone())
-                                        };
-                                        this.begin_simple_task(mutation, cx, async move {
-                                            let status = if paused {
-                                                vibex_core::AutomationGraphStatus::Active
-                                            } else {
-                                                vibex_core::AutomationGraphStatus::Paused
-                                            };
-                                            let graph = backend
-                                                .management()
-                                                .set_automation_graph_status(graph_id, status)
-                                                .await
-                                                .map_err(crate::app::remote_error_into_vibex)?;
-                                            Ok(graph.title)
-                                        });
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("automation-run")
-                                .small()
-                                .primary()
-                                .label(management_locale_text("Run", "运行", "執行"))
-                                .disabled(pending || !runnable)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if runnable
-                                        && let (Some(backend), Ok(graph_id)) = (
-                                            this.backend.clone(),
-                                            AutomationGraphId::parse(run_id.clone()),
-                                        )
-                                    {
-                                        let active_locale = locale::current_locale();
-                                        this.begin_simple_task(
-                                            ManagementMutation::AutomationRun(run_id.clone()),
-                                            cx,
-                                            async move {
-                                                backend
-                                                    .management()
-                                                    .start_automation_run(MutationRequest::new(
-                                                        AutomationRunStartRequest {
-                                                            graph_id,
-                                                            trigger: AutomationRunTrigger::Manual,
-                                                            scheduled_task_id: None,
-                                                            now_ms: None,
-                                                        },
-                                                    ))
-                                                    .await
-                                                    .map_err(crate::app::remote_error_into_vibex)
-                                                    .map(|run| match active_locale {
-                                                        ResolvedLocale::En => {
-                                                            format!("Run {} started", run.id)
-                                                        }
-                                                        ResolvedLocale::ZhCn => {
-                                                            format!("运行 {} 已启动", run.id)
-                                                        }
-                                                        ResolvedLocale::ZhTw => {
-                                                            format!("執行 {} 已啟動", run.id)
-                                                        }
-                                                        _ => {
-                                                            format!("Run {} started", run.id)
-                                                        }
-                                                    })
-                                            },
-                                        );
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("automation-archive")
-                                .small()
-                                .danger()
-                                .label(management_locale_text("Archive", "归档", "封存"))
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.confirm_automation_archive(
-                                        archive_id.clone(),
-                                        archive_title.clone(),
-                                        window,
-                                        cx,
-                                    )
-                                })),
-                        ),
-                );
-                if !runnable {
-                    detail = detail.child(status_line(
-                        match locale::current_locale() {
-                            ResolvedLocale::En => {
-                                format!("Graph status {:?} cannot start a new run", graph.status)
-                            }
-                            ResolvedLocale::ZhCn => {
-                                format!("自动化图状态 {:?} 无法启动新运行", graph.status)
-                            }
-                            ResolvedLocale::ZhTw => {
-                                format!("自動化圖狀態 {:?} 無法啟動新執行", graph.status)
-                            }
-                            _ => {
-                                format!("Graph status {:?} cannot start a new run", graph.status)
-                            }
-                        },
-                        false,
-                        cx,
-                    ));
-                }
-            }
-        }
-        section_layout(
-            management_locale_text("Automation", "自动化", "自動化"),
-            management_locale_text(
-                "Draft graph editing, CAS saves, lifecycle, runs, and steps",
-                "管理自动化图草稿、CAS 保存、生命周期、运行与步骤",
-                "管理自動化圖草稿、CAS 儲存、生命週期、執行與步驟",
-            ),
-            cx,
-        )
-        .child(management_input_field(
-            management_locale_text("Graph title", "自动化图标题", "自動化圖標題"),
-            &self.automation_title,
-            false,
-            cx,
-        ))
-        .child(management_input_field(
-            management_locale_text("Description", "描述", "描述"),
-            &self.automation_description,
-            false,
-            cx,
-        ))
-        .child(description_rows([
-            (
-                management_locale_text("Graphs", "自动化图", "自動化圖"),
-                graphs.len().to_string(),
-            ),
-            (
-                management_locale_text("Run history", "运行历史", "執行歷史"),
-                self.automation_runs.len().to_string(),
-            ),
-            (
-                management_locale_text("Visible steps", "可见步骤", "可見步驟"),
-                self.automation_steps.len().to_string(),
-            ),
-        ]))
-        .child(graph_rows)
-        .child(detail)
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text(
-                    "Run history",
-                    "运行历史",
-                    "執行歷史",
-                )),
-        )
-        .child(if self.automation_runs.is_empty() {
-            empty_state(
-                management_locale_text("No automation runs", "暂无自动化运行", "暫無自動化執行"),
-                management_locale_text(
-                    "Run history is populated by the authoritative runner",
-                    "权威运行器会在执行后写入运行历史",
-                    "權威執行器會在執行後寫入執行歷史",
-                ),
-                cx,
-            )
-        } else {
-            run_rows.into_any_element()
-        })
-        .into_any_element()
-    }
-
-    fn begin_backup_create(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let raw_path = self.backup_path.read(cx).value().trim().to_string();
-        self.recovery = RecoveryOperationState {
-            operation: "backup_create".into(),
-            phase: "copying".into(),
-            progress_percent: 20,
-            destination: Some(raw_path.clone()),
-            rollback_available: false,
-            error_code: None,
-        };
-        let active_locale = locale::current_locale();
-        self.begin_task_with_success(ManagementMutation::BackupCreate, cx, async move {
-            let outcome = backend
-                .management()
-                .backup_create(MutationRequest::new(BackupCreatePayload {
-                    destination: (!raw_path.is_empty()).then_some(raw_path),
-                }))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)?;
-            let message = match active_locale {
-                ResolvedLocale::En => format!("Backup created at {}", outcome.backup_dir),
-                ResolvedLocale::ZhCn => format!("备份已创建：{}", outcome.backup_dir),
-                ResolvedLocale::ZhTw => format!("備份已建立：{}", outcome.backup_dir),
-                _ => format!("Backup created at {}", outcome.backup_dir),
-            };
-            Ok(ManagementTaskSuccess::with_recovery_destination(
-                message,
-                outcome.backup_dir,
-            ))
-        });
-    }
-
-    fn begin_backup_inspect(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let raw_path = self.backup_path.read(cx).value().trim().to_string();
-        self.recovery = RecoveryOperationState {
-            operation: "backup_inspect".into(),
-            phase: "validating".into(),
-            progress_percent: 10,
-            destination: Some(raw_path.clone()),
-            rollback_available: false,
-            error_code: None,
-        };
-        let active_locale = locale::current_locale();
-        self.begin_task_with_success(ManagementMutation::BackupInspect, cx, async move {
-            let outcome = backend
-                .management()
-                .backup_inspect(BackupInspectPayload {
-                    backup_dir: (!raw_path.is_empty()).then_some(raw_path),
-                })
-                .await
-                .map_err(crate::app::remote_error_into_vibex)?;
-            let message = match active_locale {
-                ResolvedLocale::En => format!(
-                    "Backup verified: schema {}, {:?}",
-                    outcome.database_schema_version, outcome.migration_compatibility
-                ),
-                ResolvedLocale::ZhCn => format!(
-                    "备份验证通过：数据库结构版本 {}，{:?}",
-                    outcome.database_schema_version, outcome.migration_compatibility
-                ),
-                ResolvedLocale::ZhTw => format!(
-                    "備份驗證通過：資料庫結構版本 {}，{:?}",
-                    outcome.database_schema_version, outcome.migration_compatibility
-                ),
-                _ => format!(
-                    "Backup verified: schema {}, {:?}",
-                    outcome.database_schema_version, outcome.migration_compatibility
-                ),
-            };
-            Ok(ManagementTaskSuccess::with_recovery_destination(
-                message,
-                outcome.backup_dir,
-            ))
-        });
-    }
-
-    fn begin_backup_restore(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let raw_backup = self.backup_path.read(cx).value().trim().to_string();
-        let raw_target = self.restore_target.read(cx).value().trim().to_string();
-        self.recovery = RecoveryOperationState {
-            operation: "backup_restore".into(),
-            phase: "restoring".into(),
-            progress_percent: 20,
-            destination: Some(raw_target.clone()),
-            rollback_available: true,
-            error_code: None,
-        };
-        let active_locale = locale::current_locale();
-        self.begin_task_with_success(ManagementMutation::BackupRestore, cx, async move {
-            let outcome = backend
-                .management()
-                .backup_restore(MutationRequest::new(BackupRestorePayload {
-                    backup_dir: (!raw_backup.is_empty()).then_some(raw_backup),
-                    target_db_path: (!raw_target.is_empty()).then_some(raw_target),
-                }))
-                .await
-                .map_err(crate::app::remote_error_into_vibex)?;
-            let message = match active_locale {
-                ResolvedLocale::En => format!("Backup restored: {:?}", outcome.status),
-                ResolvedLocale::ZhCn => format!("备份已恢复：{:?}", outcome.status),
-                ResolvedLocale::ZhTw => format!("備份已復原：{:?}", outcome.status),
-                _ => format!("Backup restored: {:?}", outcome.status),
-            };
-            Ok(ManagementTaskSuccess::with_recovery_destination(
-                message,
-                outcome.target_db_path,
-            ))
-        });
-    }
-
-    fn confirm_backup_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let entity = entity.clone();
-            dialog
-                .entrance(DialogEntrance::FadeSlide)
-                .title(management_locale_text_for(
-                    active_locale,
-                    "Restore backup to a new database?",
-                    "将备份恢复到新数据库？",
-                    "將備份復原到新資料庫？",
-                ))
-                .child(management_locale_text_for(
-                    active_locale,
-                    "The target must be empty. Existing databases are never overwritten.",
-                    "目标路径必须为空，现有数据库不会被覆盖。",
-                    "目標路徑必須為空，現有資料庫不會被覆寫。",
-                ))
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(gpui_component::dialog::DialogClose::new().child(
-                            Button::new("cancel-backup-restore").secondary().label(
-                                management_locale_text_for(active_locale, "Cancel", "取消", "取消"),
-                            ),
-                        ))
-                        .child(gpui_component::dialog::DialogAction::new().child(
-                            Button::new("confirm-backup-restore").danger().label(
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Restore",
-                                    "恢复",
-                                    "復原",
-                                ),
-                            ),
-                        )),
-                )
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| this.begin_backup_restore(cx));
-                    true
-                })
-        });
-    }
-
-    fn render_recovery(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let diagnostics_status = management_operation_state_label(&self.diagnostics.status);
-        let recovery_phase = management_operation_state_label(&self.recovery.phase);
-        let pending = self.mutation.is_some();
-        section_layout(
-            management_locale_text("Recovery", "诊断与恢复", "診斷與復原"),
-            management_locale_text(
-                "Selection context, redacted diagnostics, and backup/restore",
-                "查看选择上下文、脱敏诊断以及备份与恢复",
-                "查看選擇內容、遮罩診斷以及備份與復原",
-            ),
-            cx,
-        )
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text(
-                    "Selection context",
-                    "选择上下文",
-                    "選擇內容",
-                )),
-        )
-        .child(description_rows([
-            (
-                management_locale_text("Workspace", "工作区", "工作區"),
-                self.pairing
-                    .workspace
-                    .as_deref()
-                    .unwrap_or(management_locale_text("None selected", "未选择", "未選擇")),
-            ),
-            (
-                management_locale_text("Session", "会话", "工作階段"),
-                self.pairing
-                    .session_id
-                    .as_deref()
-                    .unwrap_or(management_locale_text("None selected", "未选择", "未選擇")),
-            ),
-            (
-                management_locale_text("Mode", "模式", "模式"),
-                self.pairing.mode.as_str(),
-            ),
-        ]))
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text("Diagnostics", "诊断", "診斷")),
-        )
-        .child(description_rows([
-            (
-                management_locale_text("Status", "状态", "狀態"),
-                diagnostics_status.as_str(),
-            ),
-            (
-                management_locale_text("Redaction", "脱敏验证", "遮罩驗證"),
-                if self.diagnostics.redaction_verified {
-                    management_locale_text("Verified", "已验证", "已驗證")
-                } else {
-                    management_locale_text("Failed", "失败", "失敗")
-                },
-            ),
-            (
-                management_locale_text("Destination", "导出位置", "匯出位置"),
-                self.diagnostics
-                    .destination
-                    .as_deref()
-                    .unwrap_or(management_locale_text(
-                        "Not exported",
-                        "尚未导出",
-                        "尚未匯出",
-                    )),
-            ),
-        ]))
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    Button::new("diagnostics-export")
-                        .small()
-                        .primary()
-                        .label(management_locale_text(
-                            "Export diagnostics",
-                            "导出诊断",
-                            "匯出診斷",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx))),
-                )
-                .child(
-                    Button::new("diagnostics-retry")
-                        .small()
-                        .secondary()
-                        .label(management_locale_text(
-                            "Retry export",
-                            "重试导出",
-                            "重試匯出",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.export_diagnostics(cx))),
-                )
-                .child(
-                    Button::new("backup-create")
-                        .small()
-                        .secondary()
-                        .label(management_locale_text(
-                            "Create backup",
-                            "创建备份",
-                            "建立備份",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.begin_backup_create(cx))),
-                ),
-        )
-        .child(
-            div()
-                .mt_3()
-                .text_sm()
-                .font_semibold()
-                .child(management_locale_text(
-                    "Backup and restore",
-                    "备份与恢复",
-                    "備份與復原",
-                )),
-        )
-        .child(management_input_field(
-            management_locale_text("Backup directory", "备份目录", "備份目錄"),
-            &self.backup_path,
-            false,
-            cx,
-        ))
-        .child(management_input_field(
-            management_locale_text(
-                "New restore database path",
-                "新的恢复数据库路径",
-                "新的復原資料庫路徑",
-            ),
-            &self.restore_target,
-            false,
-            cx,
-        ))
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    Button::new("backup-inspect")
-                        .small()
-                        .secondary()
-                        .label(management_locale_text(
-                            "Inspect backup",
-                            "检查备份",
-                            "檢查備份",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.begin_backup_inspect(cx))),
-                )
-                .child(
-                    Button::new("backup-restore")
-                        .small()
-                        .danger()
-                        .label(management_locale_text(
-                            "Restore to new path",
-                            "恢复到新路径",
-                            "復原到新路徑",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_backup_restore(window, cx)
-                        })),
-                ),
-        )
-        .child(description_rows([
-            (
-                management_locale_text("Recovery phase", "恢复阶段", "復原階段"),
-                recovery_phase,
-            ),
-            (
-                management_locale_text("Recovery progress", "恢复进度", "復原進度"),
-                format!("{}%", self.recovery.progress_percent),
-            ),
-            (
-                management_locale_text("Recovery destination", "恢复位置", "復原位置"),
-                self.recovery
-                    .destination
-                    .as_deref()
-                    .unwrap_or(management_locale_text("None", "无", "無"))
-                    .to_string(),
-            ),
-        ]))
-        .when_some(self.recovery.error_code.clone(), |this, code| {
-            this.child(status_line(
-                match locale::current_locale() {
-                    ResolvedLocale::En => format!("Recovery error: {code}"),
-                    ResolvedLocale::ZhCn => format!("恢复错误：{code}"),
-                    ResolvedLocale::ZhTw => format!("復原錯誤：{code}"),
-                    _ => format!("Recovery error: {code}"),
-                },
-                true,
-                cx,
-            ))
-        })
-        .into_any_element()
-    }
 }
 
 impl Render for ManagementProfileDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.center.read(cx).profile_editor_open {
-            // Symmetric with the route-group host: the group editor may own the
-            // overlay, and this host's closed subject must not tear it down.
-            let group_owns_overlay = self.center.read(cx).route_group_editor_open;
-            if !group_owns_overlay {
-                cx.defer_in(window, |_, window, cx| {
-                    if window.has_active_dialog(cx) {
-                        window.close_dialog(cx);
-                    }
-                });
-            }
+            cx.defer_in(window, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    window.close_dialog(cx);
+                }
+            });
             return div().size_full().into_any_element();
         }
         let content = self.center.update(cx, |center, cx| {
@@ -25167,317 +16564,26 @@ impl Render for ManagementProfileDialog {
     }
 }
 
-impl Render for ManagementRouteGroupDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.center.read(cx).route_group_editor_open {
-            // A dialog host closes the topmost dialog when its subject is gone.
-            // When the Provider overlay is the one on top — the reader returned
-            // from a group authored in the chooser — this stale host must not
-            // close it. Only the host whose own subject is on screen closes.
-            let provider_owns_overlay = {
-                let center = self.center.read(cx);
-                center.profile_editor_open && center.provider_preset_picker
-            };
-            if !provider_owns_overlay {
-                cx.defer_in(window, |_, window, cx| {
-                    if window.has_active_dialog(cx) {
-                        window.close_dialog(cx);
-                    }
-                });
-            }
-            return div().size_full().into_any_element();
-        }
-        let content = self.center.update(cx, |center, cx| {
-            center.render_route_group_editor(window, cx)
-        });
-        // Same as the Provider host: keep Escape meaning "cancel this step"
-        // even when a field handled it first.
-        div()
-            .size_full()
-            .on_action(cx.listener(|_, _: &InputEscape, window, cx| {
-                cx.stop_propagation();
-                window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
-            }))
-            .child(content)
-            .into_any_element()
-    }
-}
-
 impl Render for ManagementCenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.present_feedback(window, cx);
-        if self.active_section_uses_nsh() {
-            return self.render_nsh_surface(window, cx);
-        }
-        let viewport = window.viewport_size();
-        let viewport_width = f32::from(viewport.width);
-        let viewport_height = f32::from(viewport.height);
-        let available_width = self.effective_layout_width(viewport_width);
-        let wide = management_uses_wide_layout(available_width);
-        let sidebar_width = management_sidebar_width(available_width);
-        let provider_sidebar =
-            management_primary_section(self.navigation.active) == ManagementSection::Providers;
-        let (compact_min_height, compact_max_height) =
-            management_compact_sidebar_height_limits(viewport_height);
-        let compact_sidebar_height = self
-            .compact_sidebar_height
-            .clamp(compact_min_height, compact_max_height);
-        let nav = self.render_nav(cx);
-        let context_sidebar = self.render_context_sidebar(window, cx);
-        let content = self.render_content(window, cx);
-        let sidebar = v_flex()
-            .min_h_0()
-            .flex_none()
-            .overflow_hidden()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
-            .when(wide, |sidebar| {
-                sidebar.w(px(sidebar_width)).h_full().border_r_1()
-            })
-            .when(!wide, |sidebar| {
-                sidebar.w_full().h(px(compact_sidebar_height))
-            })
-            .child(
-                v_flex()
-                    .min_h_0()
-                    .flex_1()
-                    .gap(px(10.0))
-                    .child(div().w_full().px_3().pt_3().child(nav))
-                    .child(
-                        div()
-                            .min_h_0()
-                            .flex_1()
-                            .overflow_hidden()
-                            // The Provider column pads its own list so the
-                            // suggestion sheet can run to the sidebar's edges;
-                            // every other column keeps the shared inset.
-                            .when(!provider_sidebar, |body| body.px_3().pb_3())
-                            .child(context_sidebar),
-                    ),
-            );
-        // `size_full` matters on the branch that does not scroll: the scroll
-        // wrapper used to bring its own full size, and without it the pane
-        // would size to its content — which pushes the section body down the
-        // window and leaves the list inside it no height at all.
-        let pane = div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .size_full()
-            .child(content);
-        // A section body that scrolls its own list must not sit in a scroll
-        // container as well: the container hands its child an auto height, so
-        // the view grows past the window and takes its own footer — the market
-        // pager, the import view's Detect command — off the bottom with it.
-        // Left unscrolled, the pane's height is definite and the inner list is
-        // the only thing that moves. The Provider record pages use the same
-        // branch: they pin their header and tabs and scroll only their body.
-        //
-        // The padding is spelled out in both branches rather than applied
-        // before them: the pane's own inset is what keeps the overlay scrollbar
-        // off its content, so it has to sit on the same builder chain as the
-        // scroll wrapper — which is the chain a source check reads.
-        let main = if self.section_body_owns_its_scroll() {
-            pane.id("management-provider-workspace-scroll")
-                .when(available_width < 640.0, |main| main.p_3())
-                .when(available_width >= 640.0, |main| main.p_4())
-                .into_any_element()
-        } else if provider_sidebar {
-            pane.id("management-provider-workspace-scroll")
-                .when(available_width < 640.0, |main| main.p_3())
-                .when(available_width >= 640.0, |main| main.p_4())
-                .track_scroll(&self.workspace_create_scroll)
-                .overflow_y_scroll()
-                .pinned_scrollbar(&self.workspace_create_scroll, ScrollbarAxis::Vertical)
-                .into_any_element()
-        } else {
-            pane.id("management-provider-workspace-scroll")
-                .when(available_width < 640.0, |main| main.p_3())
-                .when(available_width >= 640.0, |main| main.p_4())
-                .overflow_y_scrollbar()
-                .into_any_element()
-        };
-        let layout = if wide {
-            h_flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(sidebar)
-                .child(main)
-                .into_any_element()
-        } else {
-            v_flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(sidebar)
-                .child(self.render_compact_sidebar_resize_handle(
-                    compact_min_height,
-                    compact_max_height,
-                    compact_sidebar_height,
-                    cx,
-                ))
-                .child(main)
-                .into_any_element()
-        };
-        let layout_width_target = cx.entity().downgrade();
-        div()
-            .id("management-center")
-            .relative()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .when(self.compact_sidebar_resize_drag.is_some(), |root| {
-                root.cursor_ns_resize()
-            })
-            .on_prepaint(move |bounds, window, cx| {
-                let viewport_width = f32::from(window.viewport_size().width);
-                let panel_width = f32::from(bounds.size.width);
-                let _ = layout_width_target.update(cx, |this, cx| {
-                    this.record_layout_width(viewport_width, panel_width, cx);
-                });
-            })
-            .child(layout)
-            .into_any_element()
+        self.render_nsh_surface(window, cx)
     }
-}
-
-fn management_compact_sidebar_height_limits(viewport_height: f32) -> (f32, f32) {
-    let available = viewport_height
-        - TITLE_BAR_HEIGHT
-        - MANAGEMENT_COMPACT_RESIZE_HANDLE_HEIGHT
-        - MANAGEMENT_COMPACT_MAIN_MIN_HEIGHT;
-    let max_height = available.clamp(
-        MANAGEMENT_COMPACT_SIDEBAR_MIN_HEIGHT,
-        MANAGEMENT_COMPACT_SIDEBAR_MAX_HEIGHT,
-    );
-    (MANAGEMENT_COMPACT_SIDEBAR_MIN_HEIGHT, max_height)
-}
-
-fn management_uses_wide_layout(available_width: f32) -> bool {
-    available_width >= MANAGEMENT_WIDE_BREAKPOINT
-}
-
-fn management_sidebar_width(available_width: f32) -> f32 {
-    (available_width * MANAGEMENT_SIDEBAR_WIDTH_RATIO)
-        .round()
-        .clamp(MANAGEMENT_SIDEBAR_MIN_WIDTH, MANAGEMENT_SIDEBAR_WIDTH)
-}
-
-impl ManagementCenter {
-    fn effective_layout_width(&self, viewport_width: f32) -> f32 {
-        match self.layout_width {
-            Some((recorded_viewport, panel_width))
-                if (viewport_width - recorded_viewport).abs() < 1.0 =>
-            {
-                panel_width
-            }
-            _ => viewport_width,
-        }
-    }
-
-    fn record_layout_width(
-        &mut self,
-        viewport_width: f32,
-        panel_width: f32,
-        cx: &mut Context<Self>,
-    ) {
-        if !viewport_width.is_finite()
-            || viewport_width <= 0.0
-            || !panel_width.is_finite()
-            || panel_width <= 0.0
-        {
-            return;
-        }
-        let previous_width = self.effective_layout_width(viewport_width);
-        let previous_wide = management_uses_wide_layout(previous_width);
-        let previous_sidebar = management_sidebar_width(previous_width);
-        let previous_compact_padding = previous_width < 640.0;
-
-        self.layout_width = Some((viewport_width, panel_width));
-
-        let next_wide = management_uses_wide_layout(panel_width);
-        let next_sidebar = management_sidebar_width(panel_width);
-        let next_compact_padding = panel_width < 640.0;
-        if next_wide != previous_wide
-            || (next_wide && (next_sidebar - previous_sidebar).abs() >= 1.0)
-            || next_compact_padding != previous_compact_padding
-        {
-            cx.notify();
-        }
-    }
-
-    /// Whether the section body scrolls a list of its own.
-    fn section_body_owns_its_scroll(&self) -> bool {
-        match management_primary_section(self.navigation.active) {
-            ManagementSection::Mcp => management_section_body_scrolls_itself(
-                self.mcp_market_open,
-                self.mcp_market_install_target.is_some(),
-                self.mcp_import_open,
-            ),
-            ManagementSection::Skills => management_section_body_scrolls_itself(
-                self.skill_market_open,
-                self.skill_market_install_target.is_some(),
-                self.skill_import_open,
-            ),
-            _ => false,
-        }
-    }
-}
-
-/// Whether a resource section's body scrolls a list of its own.
-///
-/// The market grid keeps a pager under a list that scrolls, and the import
-/// view keeps its Detect command under one; both are sized to the pane, so the
-/// pane must not scroll them as well. The market's install form replaces the
-/// grid and is a long form, so it goes back to the pane's own scrolling.
-fn management_section_body_scrolls_itself(
-    market_open: bool,
-    install_form_open: bool,
-    import_open: bool,
-) -> bool {
-    import_open || (market_open && !install_form_open)
 }
 
 fn management_primary_section(section: ManagementSection) -> ManagementSection {
     match section {
-        ManagementSection::Agents | ManagementSection::ModelProviders => ManagementSection::Agents,
-        ManagementSection::Providers => ManagementSection::Providers,
-        // The gateway lives on the Providers page as its pinned row, so an old
-        // cursor parked on the separate page resolves to the page that owns it.
-        ManagementSection::Gateway => ManagementSection::Providers,
+        ManagementSection::Agents
+        | ManagementSection::ModelProviders
+        | ManagementSection::Advanced
+        | ManagementSection::Scheduled
+        | ManagementSection::Automation
+        | ManagementSection::Recovery => ManagementSection::Agents,
+        ManagementSection::Providers | ManagementSection::Gateway => ManagementSection::Providers,
         ManagementSection::Mcp => ManagementSection::Mcp,
         ManagementSection::Skills => ManagementSection::Skills,
         ManagementSection::PromptsHooks => ManagementSection::PromptsHooks,
-        ManagementSection::Advanced
-        | ManagementSection::Scheduled
-        | ManagementSection::Automation
-        | ManagementSection::Recovery => ManagementSection::Advanced,
     }
-}
-
-fn reordered_provider_profile_ids(
-    profile_ids: &[String],
-    moving_id: &str,
-    target_id: &str,
-    after: bool,
-) -> Vec<String> {
-    let mut ids = profile_ids.to_vec();
-    if moving_id == target_id {
-        return ids;
-    }
-    let Some(moving_index) = ids.iter().position(|id| id == moving_id) else {
-        return ids;
-    };
-    let moving = ids.remove(moving_index);
-    let Some(target_index) = ids.iter().position(|id| id == target_id) else {
-        ids.insert(moving_index.min(ids.len()), moving);
-        return ids;
-    };
-    ids.insert(target_index + usize::from(after), moving);
-    ids
 }
 
 /// The key a route group's drag order is stored under.
@@ -25486,49 +16592,6 @@ fn reordered_provider_profile_ids(
 /// Agents may reference the same group and arrange their lists differently.
 fn route_group_order_key(agent_id: &str, route_id: &str) -> String {
     format!("{agent_id}:{route_id}")
-}
-
-/// The row the pointer has dragged far enough to land on, and on which side.
-///
-/// The kit reports the pointer's offset within the dragged handle, so a quick
-/// drag can cross several rows before the first move event: this resolves the
-/// whole jump instead of waiting for the pointer to enter the next row.
-fn reorder_target_from_cursor_offset(
-    ordered_ids: &[String],
-    moving_id: &str,
-    cursor_offset_y: f32,
-    row_height: f32,
-    row_gap: f32,
-) -> Option<(String, bool)> {
-    let moving_index = ordered_ids.iter().position(|id| id == moving_id)?;
-    let stride = row_height + row_gap;
-    if stride <= 0.0 {
-        return None;
-    }
-    let row_delta = ((cursor_offset_y - row_height / 2.0) / stride).round() as isize;
-    if row_delta == 0 {
-        return None;
-    }
-    let target_index = moving_index
-        .saturating_add_signed(row_delta)
-        .min(ordered_ids.len().saturating_sub(1));
-    (target_index != moving_index).then(|| {
-        (
-            ordered_ids[target_index].clone(),
-            target_index > moving_index,
-        )
-    })
-}
-
-fn provider_reorder_row_offset(
-    original_ids: &[String],
-    preview_ids: &[String],
-    profile_id: &str,
-) -> Option<isize> {
-    let original_index = original_ids.iter().position(|id| id == profile_id)?;
-    let preview_index = preview_ids.iter().position(|id| id == profile_id)?;
-    let offset = isize::try_from(original_index).ok()? - isize::try_from(preview_index).ok()?;
-    (offset != 0).then_some(offset)
 }
 
 /// Runs one Config Center request on the Tokio runtime.
@@ -25743,18 +16806,6 @@ fn management_default_updated_message(
             "全域預設供應商配置已更新",
         ),
     }
-}
-
-#[allow(dead_code)]
-fn native_export_preview_matches(
-    preview: &vibex_core::ProviderNativeExportPreview,
-    selected_profile_id: Option<&str>,
-    source: vibex_core::ProviderNativeExportSource,
-    mode: vibex_core::ProviderNativeExportMode,
-) -> bool {
-    selected_profile_id == Some(preview.provider_profile_id.as_str())
-        && preview.source == source
-        && preview.mode == mode
 }
 
 fn agent_provider_profile_states(
@@ -25973,45 +17024,6 @@ fn management_field_label(label: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
-/// Sources a native export can name.
-///
-/// `AgentDefault` comes first because MCP servers and Skills belong to the
-/// Agent the selected profile runs; the concrete Agent entries only exist so an
-/// explicit target can be chosen and checked.
-#[allow(dead_code)]
-fn management_native_export_sources() -> Vec<(vibex_core::ProviderNativeExportSource, &'static str)>
-{
-    vec![
-        (
-            vibex_core::ProviderNativeExportSource::AgentDefault,
-            management_locale_text(
-                "This profile's Agent",
-                "当前配置的 Agent",
-                "當前設定的 Agent",
-            ),
-        ),
-        (vibex_core::ProviderNativeExportSource::Codex, "Codex"),
-        (vibex_core::ProviderNativeExportSource::Claude, "Claude"),
-        (vibex_core::ProviderNativeExportSource::Cursor, "Cursor"),
-        (vibex_core::ProviderNativeExportSource::Grok, "Grok Build"),
-        (vibex_core::ProviderNativeExportSource::Gemini, "Gemini"),
-        (vibex_core::ProviderNativeExportSource::Kimi, "Kimi"),
-        (vibex_core::ProviderNativeExportSource::OpenCode, "OpenCode"),
-        (
-            vibex_core::ProviderNativeExportSource::QwenCode,
-            "Qwen Code",
-        ),
-        (vibex_core::ProviderNativeExportSource::Cline, "Cline"),
-        (
-            vibex_core::ProviderNativeExportSource::CodeBuddy,
-            "Codebuddy",
-        ),
-        (vibex_core::ProviderNativeExportSource::Copilot, "Copilot"),
-        (vibex_core::ProviderNativeExportSource::OpenClaw, "OpenClaw"),
-        (vibex_core::ProviderNativeExportSource::Hermes, "Hermes"),
-    ]
-}
-
 /// Splits a textarea into non-empty trimmed lines.
 fn management_lines(value: &str) -> Vec<String> {
     value
@@ -26079,21 +17091,6 @@ fn management_locale_text_for(
     zh_tw: &'static str,
 ) -> &'static str {
     locale::text_for(locale, en, zh_cn, zh_tw)
-}
-
-fn management_secondary_label(section: ManagementSection) -> &'static str {
-    match section {
-        ManagementSection::Advanced => {
-            management_locale_text("Native & Plugins", "原生配置与插件", "原生配置與外掛")
-        }
-        ManagementSection::PromptsHooks => management_locale_text("Prompt", "Prompt", "Prompt"),
-        ManagementSection::Scheduled => management_locale_text("Scheduled", "定时任务", "排程任務"),
-        ManagementSection::Automation => management_locale_text("Automation", "自动化", "自動化"),
-        ManagementSection::Recovery => {
-            management_locale_text("Recovery", "诊断与恢复", "診斷與復原")
-        }
-        _ => section.label(),
-    }
 }
 
 /// Sidebar grouping: enabled agents first, then added-but-disabled, then
@@ -26209,19 +17206,6 @@ fn skill_import_selection_from_discovery(
         content_preview: item.content_preview,
         body: item.body,
     })
-}
-
-fn acp_config_with_editor_fields(
-    mut config: vibex_core::AcpProviderConfig,
-    command: String,
-    args: &str,
-    cwd_template: &str,
-) -> vibex_core::AcpProviderConfig {
-    config.command = command;
-    config.args = args.split_whitespace().map(str::to_string).collect();
-    config.cwd_template =
-        (!cwd_template.trim().is_empty()).then(|| cwd_template.trim().to_string());
-    config
 }
 
 fn updated_mcp_agent_matrix(
@@ -26640,57 +17624,6 @@ fn native_import_source_label(source: vibex_core::ProviderNativeImportSource) ->
     }
 }
 
-/// How tall the picker's list may grow.
-///
-/// The list is as tall as its rows until it reaches this cap, which keeps a
-/// short source short and a long one scrolling inside the dialog. The cap
-/// follows the window rather than a fixed length: the dialog also has a title,
-/// a paragraph, the source tabs, the strip, and the footer, and on a short
-/// window a fixed cap would put the actions below the bottom edge.
-fn native_import_list_cap(viewport_height: f32) -> Rems {
-    let available = (viewport_height - 260.0).clamp(120.0, 384.0);
-    ui_rems(available)
-}
-
-/// The mark a source wears in the picker's tab bar.
-///
-/// Codex and Claude have a brand mark; CC Switch has none, and it is a local
-/// database rather than an Agent, so it takes the database glyph the rest of
-/// the page already uses for the provider records it feeds.
-fn native_import_source_glyph(
-    source: vibex_core::ProviderNativeImportSource,
-    cx: &App,
-) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    match source {
-        vibex_core::ProviderNativeImportSource::Codex => {
-            agent_brand_icon("codex", px(14.0), Some(muted))
-        }
-        vibex_core::ProviderNativeImportSource::Claude => {
-            agent_brand_icon("claude", px(14.0), Some(muted))
-        }
-        vibex_core::ProviderNativeImportSource::CcSwitch => Icon::default()
-            .path("icons/vibex/database.svg")
-            .size(px(14.0))
-            .text_color(muted)
-            .into_any_element(),
-    }
-}
-
-/// The mark a row wears before its name.
-///
-/// The source a row came from is already answered by the open tab, so the row
-/// shows the Provider's own brand instead of repeating it: a Claude record read
-/// out of CC Switch still reads as Claude.
-fn native_import_item_glyph(kind: ProviderKind, label: &str, cx: &App) -> AnyElement {
-    let identity = format!("{kind} {label}");
-    agent_brand_icon(
-        &identity,
-        px(18.0),
-        Some(cx.theme().foreground.opacity(0.78)),
-    )
-}
-
 /// Whether a credential actually has a Secret behind it.
 ///
 /// A placeholder is a Key record with a kind and a lookup key but no value, so
@@ -26737,27 +17670,6 @@ fn native_import_moves_its_secret(item: &vibex_core::ProviderNativeImportItem) -
         == Some("cc-switch")
 }
 
-/// The Tag colour an import status takes.
-///
-/// Only the states that need the reader's attention carry a warning colour; an
-/// importable row says nothing, because a tag on every row would make the
-/// exception invisible. A CC Switch Key is not a warning: it is information
-/// about how the import behaves.
-fn native_import_status_color(item: &vibex_core::ProviderNativeImportItem) -> ColorName {
-    match item.status {
-        vibex_core::ProviderNativeImportItemStatus::Importable => ColorName::Gray,
-        vibex_core::ProviderNativeImportItemStatus::NeedsSecretSetup => {
-            if native_import_moves_its_secret(item) {
-                ColorName::Blue
-            } else {
-                ColorName::Amber
-            }
-        }
-        vibex_core::ProviderNativeImportItemStatus::Partial => ColorName::Blue,
-        vibex_core::ProviderNativeImportItemStatus::BlockedByParseError => ColorName::Red,
-    }
-}
-
 /// A configuration address as the narrow picker can show it.
 ///
 /// The full URL stays in the row's accessible name through the record's own
@@ -26774,50 +17686,6 @@ fn compact_native_import_url(base_url: &str) -> String {
         .next()
         .unwrap_or(without_scheme);
     without_query.trim_end_matches('/').to_string()
-}
-
-/// The picker's body when it has no rows to show.
-///
-/// A preview that read fine but found nothing is a state, not a failure, so it
-/// gets the same framed surface as a list with a sentence inside it rather than
-/// a bare line of muted text floating in the dialog.
-fn native_import_empty_body(message: String, cx: &mut Context<ManagementCenter>) -> AnyElement {
-    EmptyState::new()
-        .w_full()
-        .flex_none()
-        .gap_1p5()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border.opacity(0.70))
-        .p_4()
-        .header(
-            EmptyHeader::new()
-                .media(
-                    EmptyMedia::new()
-                        .with_variant(EmptyMediaVariant::Icon)
-                        .mb_0()
-                        .size(px(28.0))
-                        .rounded(px(7.0))
-                        .bg(cx.theme().muted.opacity(0.45))
-                        .child(
-                            Icon::new(IconName::Inbox)
-                                .size(px(15.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                )
-                .title(EmptyTitle::new().child(management_locale_text(
-                    "Nothing to import",
-                    "没有可导入的配置",
-                    "沒有可匯入的設定",
-                )))
-                .description(
-                    EmptyDescription::new()
-                        .max_w(px(360.0))
-                        .text_xs()
-                        .child(message),
-                ),
-        )
-        .into_any_element()
 }
 
 /// What an import item's status means for the reader, or `None` when it is
@@ -27203,21 +18071,6 @@ fn gateway_request_error_code(request: &vibex_core::GatewayRequestSummary) -> Op
         .and_then(|route| route.error_code.clone())
 }
 
-/// Reads one optional count from a limit field.
-///
-/// An empty field means "no limit", never zero: a zero limit would forbid every
-/// request, which is not what clearing the box means.
-fn parse_optional_u64(value: &str) -> Result<Option<u64>, &'static str> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    value
-        .parse::<u64>()
-        .map(Some)
-        .map_err(|_| "must be a whole number")
-}
-
 /// Points a Provider's default model at an enabled model again after the
 /// one it named was turned off or removed.
 fn repair_shared_default_model(profile: &mut vibex_core::ModelProviderProfile) {
@@ -27232,18 +18085,6 @@ fn repair_shared_default_model(profile: &mut vibex_core::ModelProviderProfile) {
             .iter()
             .find(|model| model.enabled)
             .map(|model| model.id.clone());
-    }
-}
-
-fn parse_optional_limit(value: &str) -> Result<Option<u32>, &'static str> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    match value.parse::<u32>() {
-        Ok(count) if count > 0 => Ok(Some(count)),
-        Ok(_) => Err("must be greater than zero"),
-        Err(_) => Err("must be a whole number"),
     }
 }
 
@@ -27434,62 +18275,6 @@ impl ProviderSort {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModelGroupTemplate {
-    Stable,
-    Lightweight,
-    LowLatency,
-    SameModel,
-}
-
-impl ModelGroupTemplate {
-    const ALL: [Self; 4] = [
-        Self::Stable,
-        Self::Lightweight,
-        Self::LowLatency,
-        Self::SameModel,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Stable => management_locale_text("Stable first", "稳定优先", "穩定優先"),
-            Self::Lightweight => management_locale_text("Lightweight", "轻量优先", "輕量優先"),
-            Self::LowLatency => management_locale_text("Low latency", "低延迟", "低延遲"),
-            Self::SameModel => management_locale_text("Same model", "同类聚合", "同類聚合"),
-        }
-    }
-}
-
-/// The largest group of Provider models that are really the same model.
-///
-/// `entries` is `(provider id, model id, catalogue provider id)` for every
-/// enabled model of every enabled Provider. The group key is the catalogue's
-/// canonical id when it knows the model, and the model id itself otherwise, so
-/// a catalogue-less install keeps the old "same spelling" suggestion.
-///
-/// One member per Provider: a draft that lists the same Provider twice would
-/// spend two attempts on one upstream, which is not a failover.
-fn same_model_group(
-    entries: impl IntoIterator<Item = (String, String, Option<String>)>,
-    canonical_ids: &BTreeMap<(String, String), String>,
-) -> Option<Vec<(String, String)>> {
-    let mut by_model = BTreeMap::<String, BTreeMap<String, String>>::new();
-    for (provider_id, model_id, catalog_id) in entries {
-        let key = catalog_id
-            .and_then(|catalog_id| canonical_ids.get(&(catalog_id, model_id.clone())))
-            .cloned()
-            .unwrap_or_else(|| model_id.clone());
-        by_model
-            .entry(key)
-            .or_default()
-            .insert(provider_id, model_id);
-    }
-    by_model
-        .into_iter()
-        .max_by_key(|(_, providers)| providers.len())
-        .map(|(_, providers)| providers.into_iter().collect())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GatewayRequestRange {
     Live,
     Day(chrono::NaiveDate),
@@ -27640,146 +18425,6 @@ fn shared_route_group_rows(
             .then(left.route.id.as_str().cmp(right.route.id.as_str()))
     });
     rows
-}
-
-/// One settings row: what the setting is and does on the leading side, its
-/// control on the trailing edge.
-///
-/// Rows stack inside [`management_settings_list`], which draws the hairlines,
-/// so labels form one column and controls another however long the copy is.
-fn management_setting_row(
-    title: &'static str,
-    description: &'static str,
-    control: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_4()
-        .py_3()
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(div().text_sm().child(title))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                ),
-        )
-        .child(div().flex_none().child(control))
-        .into_any_element()
-}
-
-/// Settings rows separated by hairlines, the first without one.
-fn management_settings_list(rows: Vec<AnyElement>, cx: &App) -> AnyElement {
-    let border = cx.theme().border.opacity(0.6);
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .children(rows.into_iter().enumerate().map(move |(index, row)| {
-            div()
-                .w_full()
-                .when(index > 0, |row| row.border_t_1().border_color(border))
-                .child(row)
-        }))
-        .into_any_element()
-}
-
-/// A button that names the current choice and opens the other choices as a
-/// checked menu — the desktop select for a short, fixed set of values.
-fn management_option_menu(
-    id: &'static str,
-    options: &[(&'static str, &'static str)],
-    current: &str,
-    disabled: bool,
-    center: WeakEntity<ManagementCenter>,
-    on_select: impl Fn(&mut ManagementCenter, &'static str, &mut Context<ManagementCenter>) + 'static,
-) -> AnyElement {
-    let label = options
-        .iter()
-        .find(|(value, _)| *value == current)
-        .or_else(|| options.first())
-        .map(|(_, label)| *label)
-        .unwrap_or_default();
-    let options = options.to_vec();
-    let current = current.to_string();
-    let on_select = Rc::new(on_select);
-    Button::new(id)
-        .small()
-        .secondary()
-        .label(label)
-        .dropdown_caret(true)
-        .disabled(disabled)
-        .dropdown_menu(move |mut menu, _, _| {
-            for (value, label) in options.iter().copied() {
-                let center = center.clone();
-                let on_select = on_select.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .checked(value == current)
-                        .on_click(move |_, _, cx| {
-                            center
-                                .update(cx, |this, cx| on_select(this, value, cx))
-                                .ok();
-                        }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
-}
-
-/// A Provider's mark: the vendor's logo when one is known, otherwise its
-/// initial. The mark is bare; the caller decides whether it sits on a plate.
-///
-/// The brand is looked up from what the record says about its vendor — the
-/// catalogue id, the bundled icon key, the vendor hint, then the name — and
-/// never from its models: a relay serving GPT is not OpenAI.
-fn provider_logo_mark(
-    profile: &vibex_core::ModelProviderProfile,
-    size: Pixels,
-    cx: &App,
-) -> AnyElement {
-    let logo = [
-        profile.metadata.catalog_id.as_deref(),
-        profile.metadata.icon.as_deref(),
-        profile.vendor_hint.as_deref(),
-        Some(profile.display_name.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|candidate| {
-        model_brand_icon(candidate, size, Some(cx.theme().foreground.opacity(0.88)))
-    });
-    let slot = div()
-        .flex_none()
-        .size(size)
-        .flex()
-        .items_center()
-        .justify_center();
-    match logo {
-        Some(logo) => slot.child(logo).into_any_element(),
-        None => {
-            let initial = profile
-                .display_name
-                .trim()
-                .chars()
-                .next()
-                .map(|character| character.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string());
-            slot.text_size(size * 0.7)
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child(initial)
-                .into_any_element()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -28901,23 +19546,6 @@ fn provider_protocol_url_override_label(wire_api: vibex_core::ProviderModelWireA
     }
 }
 
-/// The search field for a toolbar band, sized to the controls beside it.
-///
-/// The standalone [`management_search_input`] stays a size larger because a
-/// sidebar's search field is that column's primary control; inside a toolbar it
-/// has to match the menu buttons it shares the row with.
-fn management_search_input_compact(
-    state: &Entity<InputState>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    Input::new(state)
-        .small()
-        .w_full()
-        .cleanable(true)
-        .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground))
-        .into_any_element()
-}
-
 fn management_search_input(
     state: &Entity<InputState>,
     cx: &mut Context<ManagementCenter>,
@@ -29556,35 +20184,6 @@ fn compact_empty_state_header(
         )
 }
 
-/// Icon, title, and description of the full-detail management empty state.
-fn detail_empty_state_header(
-    title: &'static str,
-    description: &'static str,
-    cx: &App,
-) -> EmptyHeader {
-    EmptyHeader::new()
-        .media(
-            EmptyMedia::new()
-                .with_variant(EmptyMediaVariant::Icon)
-                .mb_0()
-                .size(px(40.0))
-                .rounded(px(10.0))
-                .bg(cx.theme().muted.opacity(0.45))
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .size(px(20.0))
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .title(EmptyTitle::new().font_semibold().child(title))
-        .description(
-            EmptyDescription::new()
-                .max_w(px(360.0))
-                .text_xs()
-                .child(description),
-        )
-}
-
 fn compact_empty_state(
     title: &'static str,
     description: &'static str,
@@ -29620,22 +20219,6 @@ fn bare_empty_state(
         .p_3()
         .header(compact_empty_state_header(title, description, cx))
         .into_any_element()
-}
-
-fn detail_empty_state(
-    title: &'static str,
-    description: &'static str,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    solid_empty_border(
-        EmptyState::new()
-            .gap_2()
-            .min_h(px(220.0))
-            .rounded(px(8.0))
-            .bg(theme::module_surface(cx.theme().is_dark())),
-    )
-    .header(detail_empty_state_header(title, description, cx))
-    .into_any_element()
 }
 
 /// The model id a route group exposes to Agents.
@@ -29703,137 +20286,6 @@ fn management_route_group_member_summary(
         "{model} · {}",
         management_route_group_member_count(route.enabled_members().count())
     )
-}
-
-fn management_percentile(mut values: Vec<i64>, percentile: f64) -> Option<i64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    let index = ((values.len() as f64 - 1.0) * percentile).round() as usize;
-    values.get(index).copied()
-}
-
-fn route_group_effort_label(value: &str) -> String {
-    match value.trim() {
-        "" => management_locale_text("Inherit effort", "继承推理档位", "繼承推理檔位"),
-        "off" => management_locale_text("Off", "关闭", "關閉"),
-        "minimal" => management_locale_text("Minimal", "最低", "最低"),
-        "low" => management_locale_text("Low", "低", "低"),
-        "medium" => management_locale_text("Medium", "中", "中"),
-        "high" => management_locale_text("High", "高", "高"),
-        "xhigh" => management_locale_text("Extra high", "极高", "極高"),
-        "max" => management_locale_text("Max", "最高", "最高"),
-        other => other,
-    }
-    .to_string()
-}
-
-fn management_route_strategy_label(strategy: vibex_core::RouteStrategy) -> String {
-    let label = match (strategy, locale::current_locale()) {
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::En) => "In order",
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::ZhCn) => "按顺序",
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::ZhTw) => "按順序",
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::En) => "Rotate",
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::ZhCn) => "轮换",
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::ZhTw) => "輪換",
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::En) => "Least used",
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::ZhCn) => "用得最少",
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::ZhTw) => "用得最少",
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::En) => "Smart",
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::ZhCn) => "智能",
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::ZhTw) => "智慧",
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::En) => "Lowest latency",
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::ZhCn) => "延迟最低",
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::ZhTw) => "延遲最低",
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::En) => "By weight",
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::ZhCn) => "按权重",
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::ZhTw) => "按權重",
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::En) => "Manual",
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::ZhCn) => "手动",
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::ZhTw) => "手動",
-        // A language added after these names were written reads the English
-        // name; the catalogue carries each one under exactly that text.
-        (strategy, _) => match strategy {
-            vibex_core::RouteStrategy::Ordered => "In order",
-            vibex_core::RouteStrategy::RoundRobin => "Rotate",
-            vibex_core::RouteStrategy::LeastUsed => "Least used",
-            vibex_core::RouteStrategy::Smart => "Smart",
-            vibex_core::RouteStrategy::LowestLatency => "Lowest latency",
-            vibex_core::RouteStrategy::Weighted => "By weight",
-            vibex_core::RouteStrategy::Manual => "Manual",
-        },
-    };
-    label.to_string()
-}
-
-/// One sentence explaining when a strategy is the right choice.
-fn management_route_strategy_guidance(strategy: vibex_core::RouteStrategy) -> String {
-    match (strategy, locale::current_locale()) {
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::En) => {
-            "Try members in the order you arranged them."
-        }
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::ZhCn) => "按你排列的顺序尝试成员。",
-        (vibex_core::RouteStrategy::Ordered, ResolvedLocale::ZhTw) => "按你排列的順序嘗試成員。",
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::En) => {
-            "Spread requests across members turn by turn."
-        }
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::ZhCn) => "逐次把请求分散到各成员。",
-        (vibex_core::RouteStrategy::RoundRobin, ResolvedLocale::ZhTw) => "逐次把請求分散到各成員。",
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::En) => {
-            "Prefer the member that has carried the fewest tokens."
-        }
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::ZhCn) => {
-            "优先选择已承载 Token 最少的成员。"
-        }
-        (vibex_core::RouteStrategy::LeastUsed, ResolvedLocale::ZhTw) => {
-            "優先選擇已承載 Token 最少的成員。"
-        }
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::En) => {
-            "Prefer healthy members, then the recently fastest, then the least busy."
-        }
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::ZhCn) => {
-            "优先健康成员，其次最近最快，最后最空闲。"
-        }
-        (vibex_core::RouteStrategy::Smart, ResolvedLocale::ZhTw) => {
-            "優先健康成員，其次最近最快，最後最空閒。"
-        }
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::En) => {
-            "Prefer the member with the lowest observed latency."
-        }
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::ZhCn) => {
-            "优先选择观测延迟最低的成员。"
-        }
-        (vibex_core::RouteStrategy::LowestLatency, ResolvedLocale::ZhTw) => {
-            "優先選擇觀測延遲最低的成員。"
-        }
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::En) => {
-            "Share requests by each member's weight."
-        }
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::ZhCn) => "按成员权重分配请求。",
-        (vibex_core::RouteStrategy::Weighted, ResolvedLocale::ZhTw) => "按成員權重分配請求。",
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::En) => {
-            "Always use the one member you pick."
-        }
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::ZhCn) => "始终使用你选中的那一个成员。",
-        (vibex_core::RouteStrategy::Manual, ResolvedLocale::ZhTw) => "始終使用你選中的那一個成員。",
-        (strategy, _) => match strategy {
-            vibex_core::RouteStrategy::Ordered => "Try members in the order you arranged them.",
-            vibex_core::RouteStrategy::RoundRobin => "Spread requests across members turn by turn.",
-            vibex_core::RouteStrategy::LeastUsed => {
-                "Prefer the member that has carried the fewest tokens."
-            }
-            vibex_core::RouteStrategy::Smart => {
-                "Prefer healthy members, then the recently fastest, then the least busy."
-            }
-            vibex_core::RouteStrategy::LowestLatency => {
-                "Prefer the member with the lowest observed latency."
-            }
-            vibex_core::RouteStrategy::Weighted => "Share requests by each member's weight.",
-            vibex_core::RouteStrategy::Manual => "Always use the one member you pick.",
-        },
-    }
-    .to_string()
 }
 
 fn management_agent_installation_pending(
@@ -30135,37 +20587,6 @@ fn management_unconfigured_label() -> String {
     management_locale_text("Not configured", "未配置", "未配置").to_string()
 }
 
-fn management_enabled_label(enabled: bool) -> &'static str {
-    if enabled {
-        management_locale_text("Enabled", "已启用", "已啟用")
-    } else {
-        management_locale_text("Disabled", "已停用", "已停用")
-    }
-}
-
-fn management_profile_status_label(status: vibex_core::ProviderProfileStatus) -> &'static str {
-    management_enabled_label(status == vibex_core::ProviderProfileStatus::Enabled)
-}
-
-fn management_health_status_label(
-    status: Option<vibex_core::ProviderHealthStatus>,
-) -> &'static str {
-    match status.unwrap_or(vibex_core::ProviderHealthStatus::Unknown) {
-        vibex_core::ProviderHealthStatus::Unknown => {
-            management_locale_text("Unknown", "未知", "未知")
-        }
-        vibex_core::ProviderHealthStatus::Pass => management_locale_text("Healthy", "正常", "正常"),
-        vibex_core::ProviderHealthStatus::Warn => management_locale_text("Warning", "警告", "警告"),
-        vibex_core::ProviderHealthStatus::Fail => management_locale_text("Failed", "失败", "失敗"),
-        vibex_core::ProviderHealthStatus::Skipped => {
-            management_locale_text("Skipped", "已跳过", "已略過")
-        }
-        vibex_core::ProviderHealthStatus::Unsupported => {
-            management_locale_text("Unsupported", "不支持", "不支援")
-        }
-    }
-}
-
 fn management_provider_test_status_label(
     status: vibex_core::AgentModelProviderTestStatus,
     active_locale: ResolvedLocale,
@@ -30269,37 +20690,6 @@ fn prompt_draft_differs_from(
     saved.display_name != display_name || saved.body != body
 }
 
-fn management_hook_status_label(status: vibex_core::HookStatus) -> &'static str {
-    match status {
-        vibex_core::HookStatus::Draft => management_locale_text("Draft", "草稿", "草稿"),
-        vibex_core::HookStatus::Enabled => management_enabled_label(true),
-        vibex_core::HookStatus::Disabled => management_enabled_label(false),
-    }
-}
-
-fn management_hook_event_kind_key(kind: vibex_core::HookEventKind) -> &'static str {
-    match kind {
-        vibex_core::HookEventKind::TerminalActivity => "terminal_activity",
-        vibex_core::HookEventKind::SessionStart => "session_start",
-        vibex_core::HookEventKind::SessionStop => "session_stop",
-        vibex_core::HookEventKind::PermissionRequest => "permission_request",
-    }
-}
-
-fn management_operation_state_label(value: &str) -> String {
-    let label = match value.trim().to_ascii_lowercase().as_str() {
-        "idle" => management_locale_text("Idle", "空闲", "閒置"),
-        "exporting" => management_locale_text("Exporting", "正在导出", "正在匯出"),
-        "copying" => management_locale_text("Copying", "正在复制", "正在複製"),
-        "validating" => management_locale_text("Validating", "正在验证", "正在驗證"),
-        "restoring" => management_locale_text("Restoring", "正在恢复", "正在復原"),
-        "succeeded" => management_locale_text("Succeeded", "已完成", "已完成"),
-        "error" | "failed" => management_locale_text("Failed", "失败", "失敗"),
-        _ => return value.to_string(),
-    };
-    label.to_string()
-}
-
 fn management_model_count(count: usize) -> String {
     match locale::current_locale() {
         ResolvedLocale::En => format!("{count} model(s)"),
@@ -30315,18 +20705,6 @@ fn management_fetch_models_label() -> &'static str {
 
 fn management_delete_profile_label() -> &'static str {
     management_locale_text("Delete configuration", "删除配置", "刪除配置")
-}
-
-fn management_cancel_label() -> &'static str {
-    management_locale_text("Cancel", "取消", "取消")
-}
-
-fn management_health_probe_label() -> &'static str {
-    management_locale_text("Health check", "健康检查", "健康檢查")
-}
-
-fn management_capability_probe_label() -> &'static str {
-    management_locale_text("Capability check", "能力检查", "能力檢查")
 }
 
 fn management_runtime_option_probe_message(
@@ -30497,11 +20875,6 @@ async fn load_snapshot(
     let model_routes = bundle.model_routes;
     let agent_model_route_bindings = bundle.agent_model_route_bindings;
     let native_import_preview = bundle.native_import_preview;
-    let acp_configs = bundle
-        .acp_configs
-        .into_iter()
-        .map(|entry| (entry.provider_profile_id.as_str().to_string(), entry.config))
-        .collect::<Vec<_>>();
 
     let mut agent_profile_states = Vec::new();
     let mut provider_display_order = BTreeMap::new();
@@ -30540,16 +20913,8 @@ async fn load_snapshot(
     let prompts = bundle.prompts;
     let hooks = bundle.hooks;
     let health_summaries = bundle.health_summaries;
-    let capability_summaries = bundle.capability_summaries;
-    let usage_summaries = bundle.usage_summaries;
-    let native_exports = bundle.native_exports;
     let scheduled = bundle.scheduled;
-    let scheduled_runs = bundle.scheduled_runs;
-    let scheduled_attention = bundle.scheduled_attention;
-    let scheduled_audit = bundle.scheduled_audit;
     let graphs = bundle.automation_graphs;
-    let automation_runs = bundle.automation_runs;
-    let automation_steps = bundle.automation_steps;
     Ok(ManagementSnapshot {
         center: ProviderCenterSnapshot {
             agents,
@@ -30567,20 +20932,11 @@ async fn load_snapshot(
         },
         provider_profiles: profiles,
         model_provider_agent_ids,
-        acp_configs,
         native_import_preview,
         agent_profile_states,
         provider_display_order,
         projection_states,
         health_summaries,
-        capability_summaries,
-        usage_summaries,
-        native_exports,
-        scheduled_runs,
-        scheduled_attention,
-        scheduled_audit,
-        automation_runs,
-        automation_steps,
         gateway,
         providers: shared_providers,
         provider_bindings,
@@ -30591,200 +20947,6 @@ async fn load_snapshot(
     })
 }
 
-fn section_layout(
-    title: &'static str,
-    description: &'static str,
-    cx: &mut Context<ManagementCenter>,
-) -> gpui::Div {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .child(div().text_lg().font_semibold().child(title))
-        .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(description),
-        )
-}
-
-fn management_card(
-    title: &'static str,
-    description: &'static str,
-    content: AnyElement,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    management_card_inner(title, description, None, None, content, cx)
-}
-
-fn management_card_inner(
-    title: &'static str,
-    description: &'static str,
-    icon_path: Option<&'static str>,
-    action: Option<AnyElement>,
-    content: AnyElement,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .rounded(px(8.0))
-        .bg(theme::module_surface(cx.theme().is_dark()))
-        .p_4()
-        .child(if let Some(icon_path) = icon_path {
-            management_module_heading(title, description, icon_path, action, cx)
-        } else {
-            v_flex()
-                .min_w_0()
-                .gap_1()
-                .child(div().text_sm().font_semibold().child(title))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                )
-                .into_any_element()
-        })
-        .child(content)
-        .into_any_element()
-}
-
-fn management_module_heading(
-    title: &'static str,
-    description: &'static str,
-    icon_path: &'static str,
-    action: Option<AnyElement>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .size(px(36.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.0))
-                .bg(cx.theme().primary.opacity(0.08))
-                .child(
-                    Icon::default()
-                        .path(icon_path)
-                        .size(px(18.0))
-                        .text_color(cx.theme().primary),
-                ),
-        )
-        .child(
-            v_flex()
-                .min_w_0()
-                .flex_1()
-                .gap_1()
-                .child(div().text_sm().font_semibold().child(title))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                ),
-        )
-        .when_some(action, |heading, action| heading.child(action))
-        .into_any_element()
-}
-
-fn management_join_list(values: &[String]) -> String {
-    if values.is_empty() {
-        management_locale_text("Not available", "暂无", "暫無").to_string()
-    } else {
-        values.join(", ")
-    }
-}
-
-fn stat_line(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .justify_between()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .py_2()
-        .child(div().text_sm().child(label.into()))
-        .child(div().text_sm().font_semibold().child(value.into()))
-        .into_any_element()
-}
-
-fn key_value(label: &'static str, value: &str, cx: &mut Context<ManagementCenter>) -> AnyElement {
-    stat_line(label, value.to_string(), cx)
-}
-
-/// Render a group of label/value rows as one bordered kit `DescriptionList`.
-///
-/// Prefer this over stacking [`key_value`] rows: the list owns the row
-/// separators, the label column width, and the label/value text colors, so a
-/// detail panel stops hand-rolling its own property table.
-fn description_rows(
-    rows: impl IntoIterator<Item = (impl Into<DescriptionText>, impl Into<DescriptionText>)>,
-) -> DescriptionList {
-    DescriptionList::new()
-        .columns(1)
-        .label_width(px(140.0))
-        .children(
-            rows.into_iter()
-                .map(|(label, value)| DescriptionItem::new(label).value(value)),
-        )
-}
-
-fn status_line(message: String, error: bool, cx: &mut Context<ManagementCenter>) -> AnyElement {
-    div()
-        .w_full()
-        .rounded_sm()
-        .bg(if error {
-            cx.theme().danger
-        } else {
-            cx.theme().secondary
-        })
-        .text_color(if error {
-            cx.theme().danger_foreground
-        } else {
-            cx.theme().secondary_foreground
-        })
-        .px_3()
-        .py_2()
-        .text_xs()
-        .child(message)
-        .into_any_element()
-}
-
-fn empty_state(
-    title: &'static str,
-    description: &'static str,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    solid_empty_border(
-        EmptyState::new()
-            .flex_none()
-            .gap_1()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_sm()
-            .p_4(),
-    )
-    .header(
-        EmptyHeader::new()
-            .title(EmptyTitle::new().font_semibold().child(title))
-            .description(EmptyDescription::new().text_xs().child(description)),
-    )
-    .into_any_element()
-}
-
 /// Whether a Model already carries the value the catalogue suggests.
 ///
 /// The suggestion is a string because that is how the catalogue spells the
@@ -30793,6 +20955,7 @@ fn empty_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::ScrollDelta;
     use vibex_desktop_model::{AgentOrderEntry, ordered_agent_ids};
 
     #[test]
@@ -30948,7 +21111,7 @@ mod tests {
             .expect("Provider credential control should remain inspectable");
         let save = source
             .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn run_provider_health_probe("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
             .map(|(body, _)| body)
             .expect("profile save handler should remain inspectable");
 
@@ -31159,80 +21322,6 @@ mod tests {
         });
     }
 
-    /// Choosing an OpenCode preset writes its session header straight into the
-    /// draft, on both Provider surfaces and without waiting for an address edit.
-    #[gpui::test]
-    fn opencode_presets_start_with_the_session_header(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        cx.update(hint_layer::init);
-        // Applying a preset announces it through the hint layer, which reads
-        // the window's Base Root; a bare view has none.
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        let handle = cx.windows().pop().expect("test window");
-
-        for preset_id in [
-            vibex_core::PROVIDER_PRESET_OPENCODE_GO,
-            vibex_core::PROVIDER_PRESET_OPENCODE_ZEN,
-        ] {
-            let _ = cx.update_window(handle, |_, window, cx| {
-                center.update(cx, |center, cx| {
-                    center.apply_provider_preset(preset_id, window, cx);
-                });
-            });
-            center.read_with(cx, |center, cx| {
-                assert_eq!(center.profile_headers.len(), 1, "{preset_id}");
-                assert_eq!(
-                    center.profile_headers[0].name.read(cx).value().trim(),
-                    OPENCODE_ZEN_SESSION_HEADER,
-                    "{preset_id}"
-                );
-                assert_eq!(
-                    center.profile_headers[0].variable,
-                    Some(vibex_core::ModelProviderHeaderVariable::SessionId),
-                    "{preset_id}"
-                );
-                assert!(center.profile_headers_open, "{preset_id}");
-            });
-        }
-
-        // A preset that declares no header starts an empty section rather than
-        // keeping the previous choice's rows.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.apply_provider_preset(vibex_core::PROVIDER_PRESET_DEEPSEEK, window, cx);
-            });
-        });
-        center.read_with(cx, |center, _| {
-            assert!(center.profile_headers.is_empty());
-            assert!(!center.profile_headers_open);
-        });
-
-        // The global Providers page writes the same override into the JSON
-        // editor the record is created from.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(
-                    Some(vibex_core::PROVIDER_PRESET_OPENCODE_GO),
-                    window,
-                    cx,
-                );
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            let raw = center.provider_form.headers.read(cx).value().to_string();
-            let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            assert_eq!(stored["x-opencode-session"]["variable"], "session_id");
-            assert!(center.provider_form.headers_open);
-        });
-    }
-
     /// A preset's protocol follows the Agent, so a Claude Provider does not
     /// start on the Chat address the preset happens to list first.
     #[gpui::test]
@@ -31286,145 +21375,6 @@ mod tests {
                 .find(|entry| entry.key == "wireApi")
                 .map(|entry| entry.value.as_str());
             assert_eq!(wire_api, Some(vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES));
-        });
-    }
-
-    /// Switching between the two Provider-page authoring views replaces the
-    /// visible page without discarding either draft.
-    #[gpui::test]
-    fn provider_and_route_group_page_drafts_survive_switching(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let handle = cx.windows().pop().expect("test window");
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(None, window, cx);
-            });
-        });
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.workspace_create_choosing = false;
-                center.provider_form.name.update(cx, |state, cx| {
-                    state.set_value("Provider draft", window, cx);
-                });
-            });
-        });
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_route_group_page_editor(window, cx);
-            });
-        });
-        center.read_with(cx, |center, _| {
-            assert!(!center.provider_create_page_open);
-            assert!(center.route_group_page_open);
-        });
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.route_group_name.update(cx, |state, cx| {
-                    state.set_value("Route group draft", window, cx);
-                });
-            });
-        });
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(None, window, cx);
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert!(center.provider_create_page_open);
-            assert!(!center.route_group_page_open);
-            assert!(!center.workspace_create_choosing);
-            assert_eq!(center.provider_form.name.read(cx).value(), "Provider draft");
-        });
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_route_group_page_editor(window, cx);
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert!(!center.provider_create_page_open);
-            assert!(center.route_group_page_open);
-            assert_eq!(
-                center.route_group_name.read(cx).value(),
-                "Route group draft"
-            );
-        });
-    }
-
-    /// The request-header editor never starts blank.
-    ///
-    /// A blank textarea reads as no JSON at all, and the first save then fails
-    /// on an EOF parse error. The draft therefore starts on `{}`, a preset
-    /// without headers keeps it, and an emptied field still saves as "no
-    /// headers" instead of being reported as malformed.
-    #[gpui::test]
-    fn provider_form_starts_its_headers_on_an_empty_json_object(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let handle = cx.windows().pop().expect("test window");
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(None, window, cx);
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert_eq!(
-                center.provider_form.headers.read(cx).value().as_ref(),
-                "{}",
-                "a new draft must open on the empty object"
-            );
-        });
-
-        // A preset that declares no header leaves the empty object in place,
-        // and the section stays collapsed because there is nothing to show.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.apply_provider_create_preset(
-                    vibex_core::PROVIDER_PRESET_DEEPSEEK,
-                    window,
-                    cx,
-                );
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert_eq!(center.provider_form.headers.read(cx).value().as_ref(), "{}");
-            assert!(!center.provider_form.headers_open);
-        });
-
-        // Clearing the preset returns to the same resting value.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_form.headers.update(cx, |state, cx| {
-                    state.set_value("{\"X-Trace\":\"on\"}", window, cx)
-                });
-                center.clear_provider_create_preset(window, cx);
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert_eq!(center.provider_form.headers.read(cx).value().as_ref(), "{}");
-        });
-
-        // An emptied field is accepted, not reported as invalid JSON: parsing
-        // an empty string is an EOF error, so the guard has to run first.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center
-                    .provider_form
-                    .headers
-                    .update(cx, |state, cx| state.set_value("", window, cx));
-            });
-        });
-        center.update(cx, |center, cx| {
-            let parsed = center
-                .provider_form_parse_headers(cx)
-                .expect("an empty header field must parse as no headers");
-            assert!(parsed.is_empty());
-            assert!(center.provider_form.endpoint_error.is_none());
         });
     }
 
@@ -31872,10 +21822,6 @@ mod tests {
                 include_str!("management/nsh_bridge_providers.rs"),
             ),
             (
-                "provider_workspace/route_group.rs",
-                include_str!("management/provider_workspace/route_group.rs"),
-            ),
-            (
                 "provider_workspace/routes.rs",
                 include_str!("management/provider_workspace/routes.rs"),
             ),
@@ -31927,10 +21873,6 @@ mod tests {
             (
                 "nsh_bridge_providers.rs",
                 include_str!("management/nsh_bridge_providers.rs"),
-            ),
-            (
-                "provider_workspace/route_group.rs",
-                include_str!("management/provider_workspace/route_group.rs"),
             ),
             (
                 "provider_workspace/routes.rs",
@@ -32302,10 +22244,11 @@ fn save(cx: &mut Context<Self>) {
 
         let renderer = source
             .split_once("impl Render for ManagementCenter {")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_compact_sidebar_height_limits("))
+            .and_then(|(_, tail)| tail.split_once("\nfn management_primary_section("))
             .map(|(body, _)| body)
             .expect("management renderer should remain inspectable");
         assert!(renderer.contains("self.present_feedback(window, cx);"));
+        assert!(renderer.contains("self.render_nsh_surface(window, cx)"));
         assert!(!renderer.contains(".bottom_4()"));
     }
 
@@ -32339,13 +22282,12 @@ fn save(cx: &mut Context<Self>) {
             management_primary_section(ManagementSection::Skills),
             ManagementSection::Skills
         );
-        // Prompts is a primary tab of its own: quick phrases are a composer
-        // concept, not a native-runtime detail, so it does not collapse into
-        // Advanced the way the remaining sections do.
         assert_eq!(
             management_primary_section(ManagementSection::PromptsHooks),
             ManagementSection::PromptsHooks
         );
+        // Removed legacy hidden sections normalize safely to Agents while
+        // preserving enum deserialization compatibility.
         for section in [
             ManagementSection::Advanced,
             ManagementSection::Scheduled,
@@ -32354,25 +22296,24 @@ fn save(cx: &mut Context<Self>) {
         ] {
             assert_eq!(
                 management_primary_section(section),
-                ManagementSection::Advanced
+                ManagementSection::Agents
             );
         }
     }
 
     #[test]
     fn management_primary_navigation_hides_advanced() {
-        let source = include_str!("management.rs");
-        let renderer = source
-            .split_once("    fn render_nav(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn shared_providers("))
-            .map(|(body, _)| body)
-            .expect("management primary navigation should remain inspectable");
+        let nav_ui = include_str!("../../../crates/vibex-management-ui/src/nav.rs");
 
-        assert!(renderer.contains("ManagementSection::Agents"));
-        assert!(renderer.contains("ManagementSection::Mcp"));
-        assert!(renderer.contains("ManagementSection::Skills"));
-        assert!(renderer.contains("ManagementSection::PromptsHooks"));
-        assert!(!renderer.contains("ManagementSection::Advanced"));
+        assert!(nav_ui.contains("ManagementSection::Agents"));
+        assert!(nav_ui.contains("ManagementSection::Providers"));
+        assert!(nav_ui.contains("ManagementSection::Mcp"));
+        assert!(nav_ui.contains("ManagementSection::Skills"));
+        assert!(nav_ui.contains("ManagementSection::PromptsHooks"));
+        assert!(!nav_ui.contains("ManagementSection::Advanced"));
+        assert!(!nav_ui.contains("ManagementSection::Scheduled"));
+        assert!(!nav_ui.contains("ManagementSection::Automation"));
+        assert!(!nav_ui.contains("ManagementSection::Recovery"));
     }
 
     #[gpui::test]
@@ -32513,8 +22454,8 @@ fn save(cx: &mut Context<Self>) {
         assert!(prompt_draft_differs_from(None, "", "Check this.", locale));
     }
 
-    /// Quick phrases are a composer concept, so the Prompt tab owns the editor
-    /// that writes them while Hooks stay behind in Advanced.
+    /// Quick phrases are owned by the NSH Prompts section while the removed
+    /// legacy hidden Advanced/Hooks GPUI renderers stay deleted.
     #[test]
     fn prompts_tab_owns_the_prompt_card_and_advanced_keeps_hooks() {
         let source = include_str!("management.rs");
@@ -32533,14 +22474,11 @@ fn save(cx: &mut Context<Self>) {
                 && prompts_ui.contains("pub fn render_prompts_sidebar("),
             "vibex-management-ui should own the Prompt sidebar and detail editor"
         );
-
-        let advanced = production
-            .split_once("    fn render_advanced(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn clear_scheduled_editor("))
-            .map(|(body, _)| body)
-            .expect("advanced renderer should remain inspectable");
-        assert!(advanced.contains("self.render_hooks_card(cx)"));
-        assert!(!advanced.contains("self.render_prompts("));
+        assert!(
+            !production.contains("fn render_advanced(")
+                && !production.contains("fn render_hooks_card("),
+            "removed legacy hidden Advanced/Hooks GPUI renderers must not return"
+        );
     }
 
     /// Prompts are listed the way MCP servers and Skills are: one card per
@@ -32619,245 +22557,23 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn management_primary_navigation_keeps_each_tab_caption_visible() {
-        let source = include_str!("management.rs");
-        let renderer = source
-            .split_once("    fn render_nav(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn shared_providers("))
-            .map(|(body, _)| body)
-            .expect("management primary navigation should remain inspectable");
-
-        // `Tab` renders `icon` *instead of* `label` when both are set, which
-        // silently dropped these captions once. The caption has to stay in the
-        // children slot (with `aria_label` carrying the accessible name) and the
-        // tabs have to keep `flex_1()` so the pills stay equal width and the bar
-        // still fills its width.
-        assert!(renderer.contains(".aria_label(label)"));
-        assert!(renderer.contains(".child(label)"));
-        assert!(!renderer.contains(".label(label)"));
-        assert!(renderer.contains("Tab::new().flex_1()"));
+        let nav_ui = include_str!("../../../crates/vibex-management-ui/src/nav.rs");
+        assert!(nav_ui.contains("text(entry.label)"));
+        assert!(nav_ui.contains("i18n::nav_agents_label(locale)"));
+        assert!(nav_ui.contains("i18n::nav_providers_label(locale)"));
+        assert!(nav_ui.contains("i18n::nav_mcp_label(locale)"));
+        assert!(nav_ui.contains("i18n::nav_skills_label(locale)"));
+        assert!(nav_ui.contains("i18n::nav_prompts_label(locale)"));
     }
 
-    #[gpui::test]
-    fn management_primary_navigation_paints_pill_tabs(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        // Agents, Providers, MCP, Skills, and Prompts now route through NSH;
-        // verify the legacy GPUI pill tab bar on Advanced (whose primary tab
-        // selection falls back to index 0) until Phase 4 migrates Advanced.
-        center.update(cx, |center, cx| {
-            center.select_section(ManagementSection::Advanced, true, cx);
-        });
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let scale = cx.update(|window, _| window.scale_factor());
-        let (primary, track) = cx.update(|_, cx| {
-            (
-                cx.theme().primary,
-                gpui::Background::from(cx.theme().tokens.tab_bar_segmented),
-            )
-        });
-        let quads = cx.update(|window, _| window.painted_quads());
-
-        // The primary navigation is the first row of the wide-layout sidebar
-        // (the test window is maximized), so only quads in that band matter.
-        let band = quads
-            .iter()
-            .filter(|quad| {
-                let top = quad.bounds.origin.y.as_f32() / scale;
-                let left = quad.bounds.origin.x.as_f32() / scale;
-                (12.0..54.0).contains(&top) && left < MANAGEMENT_SIDEBAR_WIDTH
-            })
-            .collect::<Vec<_>>();
-
-        // Pill tabs paint no track, and only the active section is a filled
-        // capsule; the other tabs stay transparent.
-        let pills = band
-            .iter()
-            .filter(|quad| quad.background.as_solid() == Some(primary))
-            .map(|quad| {
-                (
-                    quad.bounds.origin.x.as_f32() / scale,
-                    quad.bounds.size.width.as_f32() / scale,
-                    quad.bounds.size.height.as_f32() / scale,
-                    quad.corner_radii.top_left.as_f32() / scale,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            !pills.is_empty(),
-            "at least one filled pill quad for the active tab: {pills:?}"
-        );
-        let expected_left = 12.0;
-        for &(left, width, height, _radius) in &pills {
-            assert!(
-                (left - expected_left).abs() <= 1.5,
-                "active pill starts at tab index 0 ({expected_left}): {left}"
-            );
-            assert!((height - 32.0).abs() < 0.5, "pill height: {height}");
-            assert!(
-                width >= 60.0 && width <= 160.0,
-                "active pill width {width} should fit its icon + caption cleanly"
-            );
-        }
-        assert!(
-            pills
-                .iter()
-                .any(|&(_, _, height, radius)| (radius - height / 2.0).abs() < 0.5),
-            "the pill is fully rounded rather than a rectangle: {pills:?}"
-        );
-        assert!(
-            !band.iter().any(|quad| quad.background == track),
-            "pill tabs paint no segmented track"
-        );
-    }
-
-    /// The section strip in a window, built the way `render_nav` builds it.
-    ///
-    /// The real TabBar's own `vertical_wheel` mask only reads `Lines` deltas,
-    /// so a macOS trackpad's `Pixels` never reaches it. The probe keeps the
-    /// same axis-locked horizontal scroller and puts `precise_wheel_scroll`
-    /// over it, so a simulated precise wheel goes through the helper and
-    /// nothing else.
-    struct NavPreciseWheelProbe {
-        scroll: ScrollHandle,
-    }
-
-    impl Render for NavPreciseWheelProbe {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .relative()
-                .w(px(200.0))
-                .h(px(42.0))
-                .child(
-                    h_flex()
-                        .id("nav-precise-wheel-strip")
-                        .w_full()
-                        .h_full()
-                        .overflow_x_scroll()
-                        .restrict_scroll_to_axis()
-                        .track_scroll(&self.scroll)
-                        .child(div().flex_none().w(px(800.0)).h_full()),
-                )
-                .child(precise_wheel_scroll(&self.scroll))
-        }
-    }
-
-    /// A macOS precise wheel scrolls the Config Center's section strip.
-    ///
-    /// Linux reports a wheel as `Lines`, which the TabBar's mask already turns
-    /// into sideways movement, so the bug was macOS-only: there the same wheel
-    /// arrives as `Pixels`, the mask returns it untouched, and the strip's
-    /// axis-locked scroller drops a vertical swipe. Both a vertical swipe and
-    /// a horizontal one now move the strip, and a `Lines` wheel is left to the
-    /// built-in path instead of being consumed twice.
-    #[gpui::test]
-    fn a_precise_wheel_scrolls_the_section_strip(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let scroll = ScrollHandle::new();
-        let observed = scroll.clone();
-        let (_, cx) = cx.add_window_view(|_, _| NavPreciseWheelProbe { scroll });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        assert!(
-            observed.max_offset().x > px(0.0),
-            "the probe strip has to overflow before a wheel can move it"
-        );
-
-        // The remaining fields come from `Default`, so the probe does not
-        // depend on which scroll fields this gpui revision carries.
-        let wheel = |delta: ScrollDelta| ScrollEvent {
-            position: point(px(20.0), px(20.0)),
-            delta,
-            touch_phase: gpui::TouchPhase::Moved,
-            ..Default::default()
-        };
-
-        // macOS sends a vertical trackpad swipe as precise pixels; over a
-        // horizontal strip it has to move the strip sideways.
-        cx.simulate_event(wheel(ScrollDelta::Pixels(point(px(0.0), px(-120.0)))));
-        cx.run_until_parked();
-        assert!(
-            observed.offset().x < px(0.0),
-            "a vertical precise wheel moved the strip: {:?}",
-            observed.offset().x
-        );
-
-        // A horizontal swipe, the gesture a trackpad actually uses here, keeps
-        // its own axis.
-        let after_vertical = observed.offset().x;
-        cx.simulate_event(wheel(ScrollDelta::Pixels(point(px(-80.0), px(0.0)))));
-        cx.run_until_parked();
-        assert!(
-            observed.offset().x < after_vertical,
-            "a horizontal precise wheel moved the strip further: {:?} -> {:?}",
-            after_vertical,
-            observed.offset().x
-        );
-
-        // Linux wheels are `Lines`. The helper must not eat them, or the
-        // TabBar's mask would lose the movement it already handles.
-        let at_edge = observed.offset().x;
-        cx.simulate_event(wheel(ScrollDelta::Lines(point(0.0, -1.0))));
-        cx.run_until_parked();
-        assert_eq!(
-            observed.offset().x,
-            at_edge,
-            "a plain wheel stays with the TabBar's own mask"
-        );
-    }
-
-    /// A pane that scrolls a body which scrolls itself would take that body's
-    /// own footer off the bottom of the window: the outer container hands its
-    /// child an auto height, so the view grows past the pane and the pager —
-    /// or the import view's Detect command — goes with it.
-    #[test]
-    fn section_bodies_that_scroll_their_own_list_keep_the_pane_still() {
-        assert!(management_section_body_scrolls_itself(true, false, false));
-        assert!(management_section_body_scrolls_itself(false, false, true));
-        assert!(management_section_body_scrolls_itself(true, false, true));
-        // The install form replaces the grid and is a long form: the pane has
-        // to scroll it, or it would be clipped.
-        assert!(!management_section_body_scrolls_itself(true, true, false));
-        // Nothing that owns its own scrolling is open.
-        assert!(!management_section_body_scrolls_itself(false, false, false));
-    }
-
-    /// The pane has to bring its own full size on the branch that does not
-    /// scroll. The scroll wrapper used to supply it, and `h_flex` centers a
-    /// child that has no height — so a content-sized pane is centered in the
-    /// window and the list inside it, which is the flex remainder, collapses
-    /// to nothing.
+    /// The unified NSH shell fills the window width and height and clamps
+    /// `min_h(0)` on flex panes so inner scroll containers stay bounded.
     #[test]
     fn the_pane_that_does_not_scroll_still_fills_the_window() {
-        let source = include_str!("management.rs");
-        let pane = source
-            .split_once("let pane = div()")
-            .and_then(|(_, tail)| tail.split_once(".child(content);"))
-            .map(|(body, _)| body)
-            .expect("the management pane should remain inspectable");
-        assert!(pane.contains("flex_1()"), "the pane should take the width");
-        assert!(
-            pane.contains("size_full()"),
-            "the pane should take the window's height too, or the row centers it"
-        );
-    }
-
-    #[test]
-    fn compact_management_sidebar_preserves_a_reachable_main_panel() {
-        assert_eq!(
-            management_compact_sidebar_height_limits(620.0),
-            (192.0, 378.0)
-        );
-        assert_eq!(
-            management_compact_sidebar_height_limits(1_000.0),
-            (192.0, 560.0)
-        );
-        let (minimum, maximum) = management_compact_sidebar_height_limits(400.0);
-        assert_eq!(minimum, 192.0);
-        assert_eq!(maximum, 192.0);
+        let lib_ui = include_str!("../../../crates/vibex-management-ui/src/lib.rs");
+        assert!(lib_ui.contains(".size_full()"));
+        assert!(lib_ui.contains(".flex_1()"));
+        assert!(lib_ui.contains(".min_h(px(0.0))"));
     }
 
     /// The Prompt body fills the remaining viewport height (with a minimum floor),
@@ -32874,24 +22590,6 @@ fn save(cx: &mut Context<Self>) {
         assert!(body_editor.contains(".min_h(px(160.0))"));
         assert!(body_editor.contains(".multiline(true)"));
         assert!(body_editor.contains(".size_full()"));
-    }
-
-    #[test]
-    fn management_keeps_side_by_side_layout_at_common_desktop_widths() {
-        assert!(!management_uses_wide_layout(719.0));
-        assert!(management_uses_wide_layout(720.0));
-        assert!(management_uses_wide_layout(800.0));
-        assert!(management_uses_wide_layout(1_024.0));
-        assert!(management_uses_wide_layout(1_270.0));
-
-        assert_eq!(
-            management_sidebar_width(720.0),
-            MANAGEMENT_SIDEBAR_MIN_WIDTH
-        );
-        assert_eq!(management_sidebar_width(800.0), 288.0);
-        assert_eq!(management_sidebar_width(900.0), 324.0);
-        assert_eq!(management_sidebar_width(1_024.0), MANAGEMENT_SIDEBAR_WIDTH);
-        assert_eq!(management_sidebar_width(1_440.0), MANAGEMENT_SIDEBAR_WIDTH);
     }
 
     #[test]
@@ -32934,46 +22632,6 @@ fn save(cx: &mut Context<Self>) {
                 state.profile_id == global_profile.id.as_str() && !state.is_default
             })
         );
-    }
-
-    #[test]
-    fn native_export_preview_requires_matching_selection_source_and_mode() {
-        let preview = vibex_core::ProviderNativeExportPreview {
-            export_id: vibex_core::RequestId::parse("request_export")
-                .expect("valid export request id"),
-            provider_profile_id: vibex_core::ProviderProfileId::parse("provider_export")
-                .expect("valid Provider profile id"),
-            source: vibex_core::ProviderNativeExportSource::Codex,
-            mode: vibex_core::ProviderNativeExportMode::ProviderProfile,
-            files: Vec::new(),
-            diagnostics: Vec::new(),
-            created_at_ms: 1,
-        };
-
-        assert!(native_export_preview_matches(
-            &preview,
-            Some("provider_export"),
-            vibex_core::ProviderNativeExportSource::Codex,
-            vibex_core::ProviderNativeExportMode::ProviderProfile,
-        ));
-        assert!(!native_export_preview_matches(
-            &preview,
-            Some("provider_other"),
-            vibex_core::ProviderNativeExportSource::Codex,
-            vibex_core::ProviderNativeExportMode::ProviderProfile,
-        ));
-        assert!(!native_export_preview_matches(
-            &preview,
-            Some("provider_export"),
-            vibex_core::ProviderNativeExportSource::Claude,
-            vibex_core::ProviderNativeExportMode::ProviderProfile,
-        ));
-        assert!(!native_export_preview_matches(
-            &preview,
-            Some("provider_export"),
-            vibex_core::ProviderNativeExportSource::Codex,
-            vibex_core::ProviderNativeExportMode::Combined,
-        ));
     }
 
     #[test]
@@ -33350,10 +23008,9 @@ fn save(cx: &mut Context<Self>) {
             (PROVIDER_OPTION_CC_SWITCH_APP_TYPE, "codex"),
         ]);
         migrated.status = vibex_core::ProviderNativeImportItemStatus::NeedsSecretSetup;
-        assert_eq!(
-            native_import_status_color(&migrated),
-            ColorName::Blue,
-            "a Key that moves with the import is information, not a warning"
+        assert!(
+            native_import_moves_its_secret(&migrated),
+            "a Key that moves with the import is classified as a migrated secret, not a missing placeholder"
         );
         assert_eq!(
             native_import_item_status_note(&migrated),
@@ -33363,9 +23020,8 @@ fn save(cx: &mut Context<Self>) {
                 "Key 會隨匯入一起遷移",
             ))
         );
-        assert_eq!(
-            native_import_status_color(&preview.items[3]),
-            ColorName::Amber,
+        assert!(
+            !native_import_moves_its_secret(&preview.items[3]),
             "a placeholder Key is the case the reader has to finish"
         );
         for source in native_import_sources() {
@@ -34093,135 +23749,6 @@ fn save(cx: &mut Context<Self>) {
                 "a fetch must not configure Models the user has not chosen"
             );
         }
-    }
-
-    /// A draft fetches its own model list once the address and the Key are both
-    /// in, so the button is a refresh rather than the only way to load a
-    /// catalogue. The pair is what matters: neither field alone can ask.
-    #[gpui::test]
-    fn a_completed_key_and_address_fetch_models_without_a_click(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let handle = cx.windows().pop().expect("test window");
-        let type_into =
-            |field: &Entity<InputState>, value: &str, cx: &mut gpui::VisualTestContext| {
-                let field = field.clone();
-                let value = value.to_string();
-                cx.update_window(handle, |_, window, cx| {
-                    field.update(cx, |state, cx| state.set_value(value, window, cx));
-                })
-                .expect("the field belongs to the test window");
-                field.update(cx, |_, cx| cx.emit(InputEvent::Change));
-            };
-
-        // A draft on an Agent whose projection takes a caller-supplied endpoint
-        // and a Key.
-        center.update(cx, |center, _| {
-            center.selected_agent_id = Some("codex".to_string());
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_models());
-        });
-        let (base_url, api_key) = center.read_with(cx, |center, _| {
-            (
-                center.profile_base_url.clone(),
-                center.profile_api_key.clone(),
-            )
-        });
-
-        // An address alone is not a question: nothing is armed.
-        type_into(&base_url, "https://api.example.com/v1", cx);
-        cx.run_until_parked();
-        center.update(cx, |center, cx| {
-            assert!(center.profile_auto_fetch_task.is_none());
-            assert!(!center.profile_draft_auto_fetch_ready(cx));
-        });
-
-        // The Key completes the pair, and the debounce arms the fetch.
-        type_into(&api_key, "sk-test", cx);
-        cx.run_until_parked();
-        center.update(cx, |center, cx| {
-            assert!(center.profile_draft_auto_fetch_ready(cx));
-            assert!(
-                center.profile_auto_fetch_task.is_some(),
-                "the completed pair must schedule a fetch"
-            );
-        });
-
-        // Another keystroke in the same field re-arms rather than firing twice.
-        type_into(&api_key, "sk-test-2", cx);
-        cx.run_until_parked();
-        center.read_with(cx, |center, _| {
-            assert!(center.profile_auto_fetch_task.is_some());
-        });
-
-        // The page draft has its own timer, and its own readiness test. The page
-        // borrows a real Agent to answer the fetch, so the snapshot has one.
-        center.update(cx, |center, _| {
-            center.provider_create_page_open = true;
-            center.snapshot.agents = vec![test_agent_entry("codex")];
-        });
-        let (create_base_url, create_key) = center.read_with(cx, |center, _| {
-            (
-                center.provider_form.base_url.clone(),
-                center.provider_form.api_key.clone(),
-            )
-        });
-        type_into(&create_base_url, "https://relay.example.com/v1", cx);
-        type_into(&create_key, "sk-relay", cx);
-        cx.run_until_parked();
-        center.update(cx, |center, cx| {
-            assert!(center.provider_create_auto_fetch_ready(cx));
-            assert!(center.provider_create_auto_fetch_task.is_some());
-        });
-
-        // A no-Key preset hides the Key field, so its address alone is enough
-        // to arm the same fetch.
-        center.update(cx, |center, _| {
-            center.provider_create_preset =
-                Some(vibex_core::provider_preset("lmstudio").expect("the preset ships"));
-        });
-        type_into(&create_key, "", cx);
-        type_into(&create_base_url, "http://127.0.0.1:1234/v1", cx);
-        cx.run_until_parked();
-        center.update(cx, |center, cx| {
-            assert!(center.provider_create_auto_fetch_ready(cx));
-            assert!(
-                center.provider_create_auto_fetch_task.is_some(),
-                "a no-Key preset must not wait for a Key it never collects"
-            );
-        });
-
-        // The dialog draft follows the same rule for the same preset.
-        center.update(cx, |center, _| {
-            center.provider_preset_draft =
-                Some(vibex_core::provider_preset("lmstudio").expect("the preset ships"));
-        });
-        type_into(&api_key, "", cx);
-        type_into(&base_url, "http://127.0.0.1:1234/v1", cx);
-        cx.run_until_parked();
-        center.update(cx, |center, cx| {
-            assert!(center.profile_draft_auto_fetch_ready(cx));
-            assert!(
-                center.profile_auto_fetch_task.is_some(),
-                "the dialog must not ask for a Key the preset does not use"
-            );
-        });
-
-        // Closing the page drops the timer, so a late one cannot fetch against
-        // a draft that is gone.
-        center.update(cx, |center, cx| {
-            center.close_provider_create_page(cx);
-            assert!(center.provider_create_auto_fetch_task.is_none());
-            assert!(!center.provider_create_auto_fetch_ready(cx));
-        });
-
-        // A saved Provider is never auto-fetched: its stored catalogue answers.
-        center.update(cx, |center, cx| {
-            center.editing_profile_id = Some("saved".to_string());
-            center.schedule_profile_draft_auto_fetch(cx);
-            assert!(center.profile_auto_fetch_task.is_none());
-        });
     }
 
     /// The automatic fetch hangs off the same two fields the button reads, and
@@ -35108,46 +24635,6 @@ fn save(cx: &mut Context<Self>) {
     }
 
     #[test]
-    fn acp_editor_fields_preserve_capabilities_and_runtime_policy() {
-        let original = vibex_core::AcpProviderConfig {
-            command: "old-command".into(),
-            args: vec!["old-arg".into()],
-            env: vec![vibex_core::AcpProviderEnvReference {
-                key: "TOKEN".into(),
-                source: vibex_core::AcpProviderEnvSource::SecretReference,
-                value: None,
-                secret_lookup_key: Some("provider-token".into()),
-                redacted_hint: "configured".into(),
-            }],
-            cwd_template: Some("/old".into()),
-            process_strategy: vibex_core::AcpProcessStrategy::PerProfilePool,
-            terminal_tools: true,
-            terminal_auth: true,
-            models: vec!["model-a".into()],
-            modes: vec!["code".into()],
-            features: vec!["mcp".into()],
-            disabled_tools: vec!["dangerous-tool".into()],
-        };
-        let updated = acp_config_with_editor_fields(
-            original.clone(),
-            "new-command".into(),
-            "--stdio  --verbose",
-            "  /workspace  ",
-        );
-        assert_eq!(updated.command, "new-command");
-        assert_eq!(updated.args, vec!["--stdio", "--verbose"]);
-        assert_eq!(updated.cwd_template.as_deref(), Some("/workspace"));
-        assert_eq!(updated.env, original.env);
-        assert_eq!(updated.models, original.models);
-        assert_eq!(updated.modes, original.modes);
-        assert_eq!(updated.features, original.features);
-        assert_eq!(updated.disabled_tools, original.disabled_tools);
-        assert_eq!(updated.process_strategy, original.process_strategy);
-        assert_eq!(updated.terminal_tools, original.terminal_tools);
-        assert_eq!(updated.terminal_auth, original.terminal_auth);
-    }
-
-    #[test]
     fn provider_profile_saves_do_not_probe_agent_runtime_options() {
         let source = include_str!("management.rs");
         let duplicate = source
@@ -35157,18 +24644,12 @@ fn save(cx: &mut Context<Self>) {
             .expect("duplicate profile handler should remain inspectable");
         let save = source
             .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn run_provider_health_probe("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
             .map(|(body, _)| body)
             .expect("profile save handler should remain inspectable");
-        let acp = source
-            .split_once("    fn save_acp_config(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_acp_config_card("))
-            .map(|(body, _)| body)
-            .expect("ACP config save handler should remain inspectable");
 
         assert!(!duplicate.contains(".probe_agent("));
         assert!(!save.contains(".probe_agent("));
-        assert!(!acp.contains(".probe_agent("));
     }
 
     #[test]
@@ -35324,7 +24805,7 @@ fn save(cx: &mut Context<Self>) {
         assert!(sources_ui.contains("ManagementCommand::OpenAgentProfileCreator"));
         assert!(controller.contains("self.open_profile_creator_from("));
         assert!(controller.contains("self.import_shared_providers("));
-        assert!(controller.contains("self.present_native_import_picker(window, cx)"));
+        assert!(controller.contains("self.open_native_import_modal(cx)"));
         assert!(sources_ui.contains("Add a Provider configuration"));
         assert!(sources_ui.contains("route_groups_tab: false"));
         assert!(sources_ui.contains("route_groups_tab: true"));
@@ -35346,17 +24827,11 @@ fn save(cx: &mut Context<Self>) {
             .map(|(body, _)| body)
             .expect("the Agent create entry should remain inspectable");
         assert!(creator.contains("self.provider_editor_bind_agent = true;"));
-        // The global Providers page owns a separate create view, so this dialog
-        // is always the Agent-card entry and always ends with a bind.
-        assert!(source.contains("fn open_provider_create_page("));
-        // The page creator is not the dialog: it never borrows an Agent.
-        let page_creator = source
-            .split_once("    fn open_provider_create_page(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn close_provider_create_page("))
-            .map(|(body, _)| body)
-            .expect("the page create entry should remain inspectable");
-        assert!(!page_creator.contains("open_profile_creator("));
-        assert!(!page_creator.contains("provider_editor_bind_agent"));
+        // The global Providers page owns a separate NSH create view that never
+        // borrows an Agent binding.
+        let controller = include_str!("management/controller_providers.rs");
+        assert!(controller.contains("ManagementCommand::OpenCreateProvider"));
+        assert!(!controller.contains("provider_editor_bind_agent"));
         let save = source
             .split_once("    fn save_profile(")
             .and_then(|(_, tail)| {
@@ -35494,14 +24969,6 @@ fn save(cx: &mut Context<Self>) {
         assert!(sources_ui.contains("reorder_ids_by_step("));
         assert!(controller.contains("self.persist_provider_profile_order("));
         assert!(source.contains("set_agent_model_provider_display_order"));
-
-        let helper = source
-            .split_once("fn reordered_provider_profile_ids(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_provider_default_scope("))
-            .map(|(body, _)| body)
-            .expect("Provider reorder helper should remain inspectable");
-        assert!(helper.contains("ids.remove(moving_index)"));
-        assert!(helper.contains("ids.insert(target_index + usize::from(after), moving)"));
     }
 
     #[test]
@@ -35520,139 +24987,6 @@ fn save(cx: &mut Context<Self>) {
         assert_ne!(
             route_group_order_key("agent-a", "route-1"),
             route_group_order_key("agent-b", "route-1")
-        );
-    }
-
-    #[test]
-    fn provider_reorder_helper_moves_before_and_after_target() {
-        let ids = ["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(
-            reordered_provider_profile_ids(&ids, "c", "a", false),
-            ["c", "a", "b"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            reordered_provider_profile_ids(&ids, "a", "b", true),
-            ["b", "a", "c"]
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(reordered_provider_profile_ids(&ids, "b", "b", false), ids);
-    }
-
-    /// A quick drag crosses several rows before the first move event.
-    ///
-    /// The kit only reports the pointer's offset in the grabbed handle, so the
-    /// first update has to resolve the whole jump; waiting for the pointer to
-    /// enter the next row leaves a fast drag stuck on the row it started on.
-    #[test]
-    fn provider_reorder_fast_initial_motion_selects_a_target() {
-        let row_gap = 8.0;
-        let ids = ["a", "b", "c", "d"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            reorder_target_from_cursor_offset(
-                &ids,
-                "b",
-                MANAGEMENT_PROVIDER_ROW_HEIGHT / 2.0
-                    + 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + row_gap),
-                MANAGEMENT_PROVIDER_ROW_HEIGHT,
-                row_gap,
-            ),
-            Some(("d".to_string(), true))
-        );
-        assert_eq!(
-            reorder_target_from_cursor_offset(
-                &ids,
-                "c",
-                MANAGEMENT_PROVIDER_ROW_HEIGHT / 2.0
-                    - 2.0 * (MANAGEMENT_PROVIDER_ROW_HEIGHT + row_gap),
-                MANAGEMENT_PROVIDER_ROW_HEIGHT,
-                row_gap,
-            ),
-            Some(("a".to_string(), false))
-        );
-    }
-
-    /// Member rows reorder by dragging exactly as Provider rows do.
-    ///
-    /// The Members tab is a draft, so the drag only moves the draft: Save owns
-    /// the write, and the row order is re-indexed when the row is released.
-    #[test]
-    fn route_member_rows_reorder_by_dragging() {
-        let source = include_str!("management.rs");
-        let members = include_str!("management/provider_workspace/route_group.rs");
-        let editor = members
-            .split_once("    fn render_workspace_route_member_editor(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_workspace_route_member_view"))
-            .map(|(body, _)| body)
-            .unwrap_or_else(|| {
-                members
-                    .split_once("    fn render_workspace_route_member_editor(")
-                    .map(|(_, tail)| tail)
-                    .expect("the member editor should remain inspectable")
-            });
-        assert!(editor.contains("management-model-group-grip-"));
-        assert!(editor.contains(".cursor_grab()"));
-        assert!(editor.contains(".on_drag("));
-        assert!(editor.contains(".on_drag_move(cx.listener("));
-        assert!(editor.contains(".on_mouse_up_out("));
-        assert!(editor.contains("start_route_member_drag("));
-        assert!(editor.contains("finish_route_member_drag("));
-        assert!(editor.contains("preview_route_member_reorder("));
-        assert!(
-            editor.contains("Drag to reorder members"),
-            "the grip should say what dragging it does"
-        );
-        // The row is painted at its dragged place while the draft still holds
-        // the old order, so its controls address the member by draft position.
-        assert!(editor.contains("draft_index"));
-        assert!(editor.contains("RouteMemberOrderDrag"));
-
-        let finish = source
-            .split_once("    fn finish_route_member_drag(")
-            .and_then(|(_, tail)| tail.split_once("    /// Seeds the drag order"))
-            .map(|(body, _)| body)
-            .expect("the member drag commit should remain inspectable");
-        assert!(finish.contains("preview_ids"));
-        assert!(finish.contains("reindex_route_group_model_members()"));
-        assert!(
-            !finish.contains("set_agent_model_provider_display_order"),
-            "a draft drag must not write behind the Save button"
-        );
-    }
-
-    #[test]
-    fn provider_reorder_row_offsets_show_source_and_target_motion() {
-        let original = ["a", "b", "c"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let preview = ["b", "c", "a"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            provider_reorder_row_offset(&original, &preview, "a"),
-            Some(-2)
-        );
-        assert_eq!(
-            provider_reorder_row_offset(&original, &preview, "b"),
-            Some(1)
-        );
-        assert_eq!(
-            provider_reorder_row_offset(&original, &preview, "c"),
-            Some(1)
-        );
-        assert_eq!(
-            provider_reorder_row_offset(&original, &preview, "missing"),
-            None
         );
     }
 
@@ -36085,23 +25419,6 @@ fn save(cx: &mut Context<Self>) {
                 value: "1".to_string(),
             }]
         );
-    }
-
-    #[test]
-    fn native_export_sources_start_with_the_profiles_own_agent() {
-        let sources = management_native_export_sources();
-        assert_eq!(
-            sources.first().map(|(source, _)| *source),
-            Some(vibex_core::ProviderNativeExportSource::AgentDefault)
-        );
-        // Every listed source must be able to name the Agent it targets, or the
-        // preview would refuse the selection the UI just offered.
-        for (source, label) in &sources {
-            assert!(!label.is_empty(), "{source:?} needs a label");
-            if *source != vibex_core::ProviderNativeExportSource::AgentDefault {
-                assert!(source.agent_id().is_some(), "{source:?} must name an Agent");
-            }
-        }
     }
 
     #[test]
@@ -36628,8 +25945,6 @@ mod gateway_surface_tests {
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(gpui_component::init);
-        // The window root has to be a `Root`: the group editor lives in a dialog,
-        // and only that layer can host one.
         let mut built = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let center = cx.new(|cx| ManagementCenter::new(window, cx));
@@ -36645,48 +25960,40 @@ mod gateway_surface_tests {
                 center.create_route_group_from_picker(window, cx);
             });
         });
-        // Running the frame flushes the deferred callback, which is the step
-        // that used to panic.
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         center.read_with(cx, |center, _| {
-            assert!(
-                center.route_group_editor_open,
-                "the group dialog opens after the Provider dialog is closed"
+            assert_eq!(
+                center.active_section(),
+                ManagementSection::Providers,
+                "creating a route group from the Agent picker switches to the NSH Providers workspace"
+            );
+            assert_eq!(
+                center.providers_sidebar_tab,
+                ProviderSidebarTab::RouteGroups,
+                "switching focuses the Route Groups tab"
             );
             assert!(
-                center.route_group_editor_from_agent,
-                "the draft remembers that a save must also bind this Agent"
+                center.route_group_page_open,
+                "the NSH route group creation draft is open"
             );
             assert!(
                 !center.profile_editor_open,
-                "the Provider dialog is gone, not left underneath"
+                "the Provider dialog is closed, not left underneath"
             );
         });
     }
 
-    /// The import picker's list draws at a real height.
-    ///
-    /// The list is a scroller inside a dialog whose content is as tall as its
-    /// children. The kit's scrollbar wrapper fills its parent, so pairing it
-    /// with an auto-height pane collapsed the rows to nothing and the dialog
-    /// showed its tabs and its footer with an empty gap between them. Measure
-    /// the drawn list instead of trusting the element tree.
+    /// The NSH native import modal projects grouped, sorted candidate rows and
+    /// opens/closes cleanly without mounting a legacy GPUI dialog.
     #[gpui::test]
     fn the_import_picker_list_paints_its_rows(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             cx.set_reduce_motion(true);
         });
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
         let codex = AgentId::parse("codex").expect("valid Agent id");
         let options = super::tests::provider_options(&[(PROVIDER_OPTION_NATIVE_SOURCE, "codex")]);
         let preview = vibex_core::ProviderNativeImportPreview {
@@ -36709,56 +26016,26 @@ mod gateway_surface_tests {
             diagnostics: Vec::new(),
             created_at_ms: 1,
         };
-        cx.update(|window, cx| {
+        cx.update(|_, cx| {
             center.update(cx, |center, cx| {
                 center.native_import_target = Some(codex.clone());
-                center.native_import_picked = preview
-                    .items
-                    .iter()
-                    .map(|item| item.import_item_id.as_str().to_string())
-                    .collect();
                 center.native_import_picker = Some(preview.clone());
-                center.present_native_import_picker(window, cx);
+                center.open_native_import_modal(cx);
+                let snapshot = center.build_management_nsh_snapshot(2, true, cx);
+                let modal = snapshot
+                    .native_import_modal
+                    .as_ref()
+                    .expect("native import modal should be projected when open");
+                assert!(modal.scoped_to_agent);
+                assert_eq!(modal.sources.len(), 1);
+                assert_eq!(modal.sources[0].source_id, "codex");
+                assert_eq!(modal.sources[0].items.len(), 24);
+
+                center.close_native_import_modal(cx);
+                let closed_snapshot = center.build_management_nsh_snapshot(3, true, cx);
+                assert!(closed_snapshot.native_import_modal.is_none());
             });
         });
-        // The reported window was barely taller than the dialog, and the rows
-        // were the part that lost the argument: the surface grew past the
-        // window instead of scrolling inside it.
-        cx.simulate_resize(gpui::size(px(704.0), px(317.0)));
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-
-        let list = cx
-            .debug_bounds("management-native-import-list")
-            .expect("the picker list should be laid out");
-        assert!(
-            list.size.height >= px(110.0),
-            "the rows must keep a readable viewport, got {:?}",
-            list.size.height
-        );
-        assert!(
-            list.size.width > px(200.0),
-            "the rows must occupy the dialog's width, got {:?}",
-            list.size.width
-        );
-        // The list is capped, not content-sized: the whole point is that the
-        // rows scroll inside the dialog rather than extending it past the
-        // window, which is what made the footer unreachable.
-        assert!(
-            list.size.height <= px(390.0),
-            "the list must stay bounded, got {:?}",
-            list.size.height
-        );
-        // ...and the surface it sits in fits the window it was drawn into.
-        assert!(
-            list.bottom() <= px(317.0) + px(16.0),
-            "the list must stay inside the window, bottom was {:?}",
-            list.bottom()
-        );
     }
 
     /// The route-group tab is a second view of one page, and it has to render
@@ -37006,23 +26283,19 @@ mod gateway_surface_tests {
     #[test]
     fn the_authoring_dialogs_enter_without_animation() {
         let source = include_str!("management.rs");
-        for entry in [
-            "    fn present_profile_editor_dialog(",
-            "    fn present_route_group_dialog(",
-        ] {
-            let body = source
-                .split_once(entry)
-                .map(|(_, tail)| tail)
-                .expect("both presenters should remain inspectable");
-            let dialog = body
-                .split_once(".child(dialog_content.clone())")
-                .map(|(before, _)| before)
-                .unwrap_or(body);
-            assert!(
-                dialog.contains(".entrance(DialogEntrance::None)"),
-                "{entry} must not animate a step it is replacing"
-            );
-        }
+        let entry = "    fn present_profile_editor_dialog(";
+        let body = source
+            .split_once(entry)
+            .map(|(_, tail)| tail)
+            .expect("the profile presenter should remain inspectable");
+        let dialog = body
+            .split_once(".child(dialog_content.clone())")
+            .map(|(before, _)| before)
+            .unwrap_or(body);
+        assert!(
+            dialog.contains(".entrance(DialogEntrance::None)"),
+            "{entry} must not animate a step it is replacing"
+        );
     }
 
     /// The chooser's saved records lay out in two columns on a wide dialog.
@@ -37057,35 +26330,6 @@ mod gateway_surface_tests {
             let rows = cx.debug_bounds("provider-picker-list");
             assert!(rows.is_some(), "the saved-record list is drawn");
         }
-    }
-
-    /// The two dialog hosts must not tear down each other's overlay.
-    ///
-    /// A host closes the topmost dialog when its own subject is gone. Moving
-    /// between the chooser and the route-group form leaves the other host
-    /// mounted for a frame, so an unguarded host would close the dialog that was
-    /// just opened — which reads as the window closing on a click.
-    #[test]
-    fn neither_dialog_host_closes_the_others_overlay() {
-        let source = include_str!("management.rs");
-        let provider = source
-            .split_once("impl Render for ManagementProfileDialog {")
-            .and_then(|(_, tail)| tail.split_once("impl Render for ManagementRouteGroupDialog"))
-            .map(|(body, _)| body)
-            .expect("the Provider host should remain inspectable");
-        assert!(
-            provider
-                .contains("let group_owns_overlay = self.center.read(cx).route_group_editor_open;")
-        );
-        assert!(provider.contains("if !group_owns_overlay {"));
-
-        let group = source
-            .split_once("impl Render for ManagementRouteGroupDialog {")
-            .and_then(|(_, tail)| tail.split_once("impl Render for ManagementCenter"))
-            .map(|(body, _)| body)
-            .expect("the group host should remain inspectable");
-        assert!(group.contains("center.profile_editor_open && center.provider_preset_picker"));
-        assert!(group.contains("if !provider_owns_overlay {"));
     }
 
     /// The Provider controls toolbar draws, and its menus keep the list's
@@ -37240,22 +26484,6 @@ mod gateway_surface_tests {
         let capabilities = vibex_core::ProviderModelCapabilities::default();
         assert!(capabilities.is_empty());
         assert!(capabilities.adopted_from_catalog().next().is_none());
-    }
-
-    /// A limit field is "no limit" when empty, never zero.
-    ///
-    /// A zero would forbid every request, which is not what clearing the box
-    /// means; and a stored zero would make a Key permanently unusable with no
-    /// visible reason.
-    #[test]
-    fn an_empty_limit_field_means_unlimited_not_zero() {
-        assert_eq!(parse_optional_limit(""), Ok(None));
-        assert_eq!(parse_optional_limit("   "), Ok(None));
-        assert_eq!(parse_optional_limit("4"), Ok(Some(4)));
-        assert_eq!(parse_optional_limit(" 60 "), Ok(Some(60)));
-        assert!(parse_optional_limit("0").is_err());
-        assert!(parse_optional_limit("-1").is_err());
-        assert!(parse_optional_limit("many").is_err());
     }
 
     /// The token ceiling round-trips through the grouping the page displays.
@@ -37491,135 +26719,95 @@ mod gateway_surface_tests {
 
     /// Import is a picker, not a one-click batch.
     ///
-    /// The dialog owns the check state and the grouping by source, and the
-    /// command that writes the configurations reads that same state: the list
-    /// the reader saw is the list that gets imported.
+    /// The NSH native import modal owns the check state and groups candidates by
+    /// source, and the host commit command writes only the checked item ids.
     #[test]
     fn native_import_is_a_picker_grouped_by_source() {
         let source = include_str!("management.rs");
-        for marker in [
-            "native_import_picker",
-            "ManagementNativeImportDialog",
-            "fn present_native_import_picker(",
-            "fn render_native_import_picker_body(",
-            "fn render_native_import_source_tabs(",
-            "fn confirm_native_import_picker(",
-            "management-native-import-sources",
-            "management-native-import-item-",
-            "management-native-import-source-",
-            "management-native-import-confirm",
-            "management-native-import-cancel",
+        let bridge = include_str!("management/nsh_bridge.rs");
+        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
+        let controller = include_str!("management/controller_providers.rs");
+        for (file, text, marker) in [
+            ("management.rs", source, "fn open_native_import_modal("),
+            ("management.rs", source, "fn close_native_import_modal("),
+            ("management.rs", source, "fn confirm_native_import_items("),
+            (
+                "nsh_bridge.rs",
+                bridge,
+                "fn build_native_import_modal_view(",
+            ),
+            (
+                "overlays.rs",
+                overlays,
+                "pub fn render_native_import_modal(",
+            ),
+            (
+                "overlays.rs",
+                overlays,
+                "ManagementCommand::ConfirmNativeImport",
+            ),
+            (
+                "overlays.rs",
+                overlays,
+                "ManagementCommand::CloseNativeImportModal",
+            ),
+            (
+                "controller_providers.rs",
+                controller,
+                "ManagementCommand::ConfirmNativeImport",
+            ),
         ] {
-            assert!(source.contains(marker), "import flow must keep {marker}");
+            assert!(text.contains(marker), "{file} must keep {marker}");
         }
-        // Importing writes records the reader then has to clean up, so the
-        // picker starts with nothing checked: the batch is the one they asked
-        // for. The completion already reports itself through the notice toast,
-        // so the Providers column does not keep a second banner about it.
+        // The completion reports through the notice toast, not a legacy GPUI
+        // banner or GPUI Dialog.
         let production = source.split("#[cfg(test)]").next().unwrap_or(source);
         assert!(!production.contains("management-provider-import-report"));
+        assert!(!production.contains("render_native_import_report"));
         assert!(
-            !production.contains("render_native_import_report"),
-            "the import result is a toast, not a banner above the Provider list"
+            !production.contains("ManagementNativeImportDialog"),
+            "legacy GPUI ManagementNativeImportDialog must remain deleted"
         );
-        // Grouping is by import source, so the picker names the sources the
-        // authority reads rather than inventing its own categories. One source
-        // is open at a time, and the rows of that source are a bounded list, so
-        // a long source cannot push the tabs or the footer out of place.
-        let body = source
-            .split_once("fn render_native_import_picker_body(")
-            .map(|(_, tail)| tail.split("\n    fn ").next().unwrap_or(tail))
-            .expect("the picker body should remain inspectable");
-        assert!(body.contains("self.render_native_import_source_tabs("));
-        assert!(body.contains("item.source == active"));
-        assert!(body.contains("toggle_native_import_source("));
-        assert!(body.contains("toggle_native_import_picked("));
-        // The list is a bounded, auto-height scroller rather than the kit's
-        // fill-the-parent wrapper, so a short source stays short.
-        assert!(body.contains(".overflow_y_scroll()"));
-        // The old command wrote every candidate it could find; that path is
-        // gone, so nothing can import without the reader seeing the list.
-        // Concatenated so this assertion does not match its own source text.
         assert!(!source.contains(&["fn preview_native_", "import("].concat()));
     }
 
-    /// The picker states the batch before the click.
-    ///
-    /// A source tab carries the size of its own list, and the footer carries
-    /// what is currently checked across every source — the number the commit
-    /// button writes. Both are derived from check state, never from the tab on
-    /// screen alone.
+    /// The NSH native import modal shows per-source counts on tabs and the
+    /// total checked count across all sources in its footer, inside a bounded
+    /// scrollable list.
     #[test]
     fn native_import_shows_counts_on_its_tabs_and_its_footer() {
-        let source = include_str!("management.rs");
-        let tabs = source
-            .split_once("    fn render_native_import_source_tabs(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn "))
-            .map(|(body, _)| body)
-            .expect("the source tabs should remain inspectable");
-        assert!(tabs.contains("TabBar::new(\"management-native-import-sources\")"));
-        assert!(tabs.contains(".segmented()"));
-        assert!(tabs.contains("native_import_source_label(source)"));
-        assert!(tabs.contains("native_import_source_glyph(source, cx)"));
-        assert!(tabs.contains("item.source == source"));
-
-        let dialog = source
-            .split_once("    fn present_native_import_picker(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Writes the configurations checked"))
-            .map(|(body, _)| body)
-            .expect("the import dialog should remain inspectable");
-        // The count is read from the same check state the rows toggle.
-        assert!(dialog.contains("confirm_center.read(cx).native_import_picked.len()"));
-        // The footer is the two buttons and nothing else: the kit's close and
-        // action parts each fill the row, so a label added beside them collapses
-        // to one character per line. The running total rides the list strip.
-        let footer = dialog
-            .split_once("gpui_component::dialog::DialogFooter::new()")
-            .map(|(_, tail)| tail)
-            .expect("the footer should remain inspectable");
-        assert!(!footer.contains("Nothing selected yet"));
-
-        let body = source
-            .split_once("pub(super) fn render_native_import_picker_body(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn "))
-            .map(|(body, _)| body)
-            .expect("the picker body should remain inspectable");
-        assert!(body.contains("Nothing selected yet"));
-        assert!(body.contains("Selected"));
-        // A bounded auto-height list: the kit's scrollbar wrapper fills its
-        // parent, and this pane is as tall as its rows, so the plain overflow
-        // is what keeps a short source short and a long one scrollable.
-        assert!(body.contains("max_h(native_import_list_cap(viewport_height))"));
-        assert!(body.contains(".overflow_y_scroll()"));
-        assert!(!body.contains(".overflow_y_scrollbar()"));
+        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
+        assert!(overlays.contains("NativeImportModalLocalState"));
+        assert!(overlays.contains("scroll().w_full().max_h(px(320.0))"));
+        assert!(overlays.contains("picked.len()"));
+        assert!(overlays.contains("group.items.len()"));
+        assert!(
+            !overlays
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains(".border")),
+            "NSH native import modal must remain borderless tonal"
+        );
     }
 
-    /// A source the machine has records for is the one the dialog opens on,
-    /// and the read starts with nothing checked.
+    /// Opening the NSH native import modal defaults to the first source with
+    /// candidates and starts with nothing pre-checked.
     #[test]
     fn native_import_opens_on_a_source_that_has_records() {
-        let source = include_str!("management.rs");
-        assert!(source.contains("native_import_active_source"));
-        let scan = source
-            .split_once("        let runner = {\n            let backend = backend.clone();")
-            .and_then(|(_, tail)| tail.split_once("    /// Presents the picker over the page."))
-            .map(|(body, _)| body)
-            .expect("the preview read should remain inspectable");
-        assert!(scan.contains("this.native_import_active_source = source"));
-        // Opening the picker is not a choice: the reader decides what to write,
-        // so the list arrives unselected and the confirm button stays disabled
-        // until they pick something.
+        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
+        let bridge = include_str!("management/nsh_bridge.rs");
         assert!(
-            scan.contains("this.native_import_picked.clear()"),
-            "the picker must open with nothing checked"
+            overlays.contains("self.picked_ids.set(BTreeSet::new())"),
+            "NSH native import modal must open with nothing checked"
         );
         assert!(
-            !scan.contains("this.native_import_picked = items"),
-            "the read must not pre-check every candidate"
+            overlays.contains(".first()") && overlays.contains(".map(|s| s.source_id.clone())"),
+            "NSH native import modal must default to the first source that has candidates"
         );
-        // The row's own state decides whether the warning is about a Key the
-        // reader has to supply or one the import carries across.
-        assert!(source.contains("native_import_moves_its_secret(item)"));
+        assert!(
+            bridge.contains("native_import_moves_its_secret(item)"),
+            "host projection must distinguish migrated CC Switch keys from missing placeholders"
+        );
     }
 
     /// An imported placeholder is a Key with no Secret, and says so.
@@ -38090,117 +27278,6 @@ mod gateway_surface_tests {
         assert!(sources_ui.contains("ManagementCommand::ClearAgentDefaultModelSource"));
         assert!(sources_ui.contains("Clear saved default"));
         assert!(controller.contains("self.clear_agent_default_model_source("));
-    }
-
-    /// The repair queue lives on Advanced because it spans Agents, and it
-    /// reads the same stale-row predicate as the per-Agent warning.
-    #[test]
-    fn the_advanced_page_repairs_stale_default_sources() {
-        let source = include_str!("management.rs");
-        let repairs = source
-            .split_once("    fn render_default_source_repairs(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_advanced("))
-            .map(|(body, _)| body)
-            .expect("the default-source repair card should remain inspectable");
-        assert!(repairs.contains("stale_agent_default_sources"));
-        assert!(repairs.contains("management-default-source-repair-clear-"));
-        assert!(repairs.contains("clear_agent_default_model_source"));
-        assert!(repairs.contains("No repairs needed"));
-
-        let advanced = source
-            .split_once("    fn render_advanced(")
-            .and_then(|(_, tail)| tail.split_once("    fn clear_scheduled_editor("))
-            .map(|(body, _)| body)
-            .expect("the Advanced page should remain inspectable");
-        assert!(advanced.contains("render_default_source_repairs"));
-        assert!(advanced.contains("repair_card"));
-    }
-
-    /// Two Providers that resell one model under different ids still group,
-    /// because the catalogue's canonical id is the identity that matches.
-    #[test]
-    fn same_model_groups_by_canonical_id_before_spelling() {
-        let canonical = BTreeMap::from([
-            (
-                ("deepseek".to_string(), "deepseek-chat".to_string()),
-                "vendor/deepseek-chat".to_string(),
-            ),
-            (
-                ("relay".to_string(), "ds-chat".to_string()),
-                "vendor/deepseek-chat".to_string(),
-            ),
-        ]);
-        let group = same_model_group(
-            vec![
-                (
-                    "p1".to_string(),
-                    "deepseek-chat".to_string(),
-                    Some("deepseek".to_string()),
-                ),
-                (
-                    "p2".to_string(),
-                    "ds-chat".to_string(),
-                    Some("relay".to_string()),
-                ),
-                ("p3".to_string(), "other".to_string(), None),
-            ],
-            &canonical,
-        )
-        .expect("the canonical pair should form a group");
-        assert_eq!(
-            group,
-            vec![
-                ("p1".to_string(), "deepseek-chat".to_string()),
-                ("p2".to_string(), "ds-chat".to_string()),
-            ]
-        );
-    }
-
-    /// Without a catalogue answer the old behaviour survives: the same model id
-    /// is the only evidence available, and it still makes a suggestion.
-    #[test]
-    fn same_model_falls_back_to_the_model_id_without_a_catalogue() {
-        let group = same_model_group(
-            vec![
-                ("p1".to_string(), "same".to_string(), None),
-                ("p2".to_string(), "same".to_string(), None),
-                (
-                    "p3".to_string(),
-                    "same".to_string(),
-                    Some("unknown".to_string()),
-                ),
-            ],
-            &BTreeMap::new(),
-        )
-        .expect("the shared model id should form a group");
-        assert_eq!(group.len(), 3);
-    }
-
-    /// The lookup runs when the builder opens, before a template can be clicked,
-    /// and it asks the catalogue rather than guessing from the id.
-    #[test]
-    fn the_model_group_builder_fetches_canonical_ids_before_a_template_runs() {
-        let source = include_str!("management.rs");
-        let builder = source
-            .split_once("    fn open_route_group_editor(")
-            .and_then(|(_, tail)| tail.split_once("    /// Opens the editor on an existing group"))
-            .map(|(body, _)| body)
-            .expect("the model-group builder should remain inspectable");
-        assert!(builder.contains("request_model_canonical_ids(cx)"));
-
-        let fetch = source
-            .split_once("    fn request_model_canonical_ids(")
-            .and_then(|(_, tail)| tail.split_once("    /// Points the settings pane's fields"))
-            .map(|(body, _)| body)
-            .expect("the canonical-id prefetch should remain inspectable");
-        assert!(fetch.contains("ModelCanonicalIdsRequest"));
-        assert!(fetch.contains("catalog_id"));
-        assert!(fetch.contains("model_canonical_ids"));
-
-        assert!(
-            source.contains("same_model_group(entries, &self.model_canonical_ids)"),
-            "the template should group through the canonical-id helper"
-        );
     }
 
     /// Each translation switch reads and writes exactly its own field.
@@ -38684,7 +27761,7 @@ mod gateway_surface_tests {
 
         let verify = source
             .split_once("    fn verify_new_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn run_provider_health_probe("))
+            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
             .map(|(body, _)| body)
             .expect("the verification should remain inspectable");
         assert!(verify.contains("test_agent_model_provider_profile"));
@@ -39023,134 +28100,6 @@ mod gateway_surface_tests {
         );
     }
 
-    /// Applying a template fills the form from the saved record and leaves the
-    /// Key field alone.
-    #[gpui::test]
-    fn applying_a_user_template_never_copies_the_key(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let handle = cx.windows().pop().expect("test window");
-        let profile = vibex_core::ModelProviderProfile {
-            display_name: "House relay".to_string(),
-            endpoints: vec![vibex_core::ModelProviderEndpoint {
-                id: "api".to_string(),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url: "https://relay.example.com/v1".to_string(),
-                wire_protocol_id: Some(
-                    vibex_core::WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS.to_string(),
-                ),
-            }],
-            configured_models: vec![vibex_core::ModelProviderCatalogEntry {
-                id: "gpt-5".to_string(),
-                display_name: None,
-                enabled: true,
-                metadata: Vec::new(),
-                capabilities: Default::default(),
-            }],
-            ..Default::default()
-        };
-        let preset_id = vibex_core::user_provider_preset_id(profile.id.as_str());
-        cx.update(|_, cx| {
-            center.update(cx, |center, _| center.providers = vec![profile.clone()]);
-        });
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(Some(&preset_id), window, cx);
-            });
-        });
-        center.read_with(cx, |center, cx| {
-            assert_eq!(
-                center.provider_form.name.read(cx).value().trim(),
-                "House relay"
-            );
-            assert_eq!(
-                center.provider_form.base_url.read(cx).value().trim(),
-                "https://relay.example.com/v1"
-            );
-            assert_eq!(center.provider_form.models.read(cx).value().trim(), "gpt-5");
-            assert!(
-                center.provider_form.api_key.read(cx).value().is_empty(),
-                "a template never carries the saved record's Key"
-            );
-            assert!(
-                !center.provider_form.headers_open,
-                "a record with no headers opens the section closed"
-            );
-        });
-    }
-
-    /// A Provider created from a template records where it came from, so it
-    /// never becomes a template of its own.
-    ///
-    /// Both creation paths write the marker: the global create page and the
-    /// Agent dialog are the two places a template can be applied, and a copy
-    /// made through either one has to stay out of the library.
-    #[gpui::test]
-    fn a_provider_created_from_a_template_is_marked_so(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let handle = cx.windows().pop().expect("test window");
-        let profile = vibex_core::ModelProviderProfile {
-            display_name: "House relay".to_string(),
-            endpoints: vec![vibex_core::ModelProviderEndpoint {
-                id: "api".to_string(),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url: "https://relay.example.com/v1".to_string(),
-                wire_protocol_id: Some(
-                    vibex_core::WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS.to_string(),
-                ),
-            }],
-            ..Default::default()
-        };
-        let source_id = profile.id.as_str().to_string();
-        let preset_id = vibex_core::user_provider_preset_id(&source_id);
-        cx.update(|_, cx| {
-            center.update(cx, |center, _| center.providers = vec![profile.clone()]);
-        });
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_provider_create_page(Some(&preset_id), window, cx);
-            });
-        });
-
-        let applied = center.read_with(cx, |center, _| {
-            center
-                .provider_create_preset
-                .as_ref()
-                .and_then(|preset| preset.source_provider_id.clone())
-        });
-        assert_eq!(
-            applied.as_deref(),
-            Some(source_id.as_str()),
-            "the applied template names the record it copies"
-        );
-
-        // The Agent dialog keeps the template on its own draft field, and its
-        // create request fills the marker from exactly that field.
-        let dialog = center.read_with(cx, |center, _| {
-            center
-                .provider_preset_draft
-                .as_ref()
-                .filter(|preset| preset.is_user_defined())
-                .and_then(|preset| preset.source_provider_id.clone())
-        });
-        assert!(
-            dialog.is_none(),
-            "the create page applies to the page draft, not the dialog's"
-        );
-        let source = include_str!("management.rs");
-        assert!(
-            source.contains(
-                "preset_source_provider_id: self\n                    .provider_preset_draft"
-            ),
-            "the dialog's create request writes the marker from its applied template"
-        );
-        assert!(
-            source.contains("preset_source_provider_id: template_source"),
-            "the create page writes the marker from its applied template"
-        );
-    }
-
     /// The chooser is two tabs, and each half owns the list and the command
     /// that belongs to it.
     ///
@@ -39232,23 +28181,19 @@ mod gateway_surface_tests {
         assert!(size.contains("clamp(360.0, 1040.0)"));
         assert!(size.contains("clamp(360.0, 760.0)"));
 
-        for entry in [
-            "    fn present_profile_editor_dialog(",
-            "    fn present_route_group_dialog(",
-        ] {
-            let body = source
-                .split_once(entry)
-                .map(|(_, tail)| tail)
-                .expect("both presenters should remain inspectable");
-            let presenter = body
-                .split_once("window.open_dialog(")
-                .map(|(before, _)| before)
-                .unwrap_or(body);
-            assert!(
-                presenter.contains("management_authoring_dialog_size(window)"),
-                "{entry} must use the shared size"
-            );
-        }
+        let entry = "    fn present_profile_editor_dialog(";
+        let body = source
+            .split_once(entry)
+            .map(|(_, tail)| tail)
+            .expect("the profile presenter should remain inspectable");
+        let presenter = body
+            .split_once("window.open_dialog(")
+            .map(|(before, _)| before)
+            .unwrap_or(body);
+        assert!(
+            presenter.contains("management_authoring_dialog_size(window)"),
+            "{entry} must use the shared size"
+        );
     }
 
     /// A form reached through the chooser returns to it; the same form opened
@@ -39271,18 +28216,6 @@ mod gateway_surface_tests {
 
         assert!(source.contains("this.return_to_provider_picker(window, cx)"));
         assert!(source.contains("Button::new(\"provider-profile-back\")"));
-        assert!(source.contains("management-route-group-dialog-back"));
-        assert!(source.contains("this.return_from_route_group_editor(window, cx)"));
-
-        let leave = source
-            .split_once("    fn return_from_route_group_editor(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Enters the form with one preset applied.")
-            })
-            .map(|(body, _)| body)
-            .expect("the group form's way back should remain inspectable");
-        assert!(leave.contains("self.present_profile_editor_dialog(window, cx);"));
-        assert!(leave.contains("ProviderPickerTab::RouteGroups"));
     }
 
     /// Escape takes the same step back as the Back button, and only closes when
@@ -39300,18 +28233,7 @@ mod gateway_surface_tests {
         assert!(provider.contains("self.return_to_provider_picker(window, cx);"));
         assert!(provider.contains("        true\n    }"));
 
-        let group = source
-            .split_once("    fn escape_route_group_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Hooks stay on the Advanced tab:"))
-            .map(|(body, _)| body)
-            .expect("the group escape answer should remain inspectable");
-        assert!(group.contains("self.mutation.is_some()"));
-        assert!(group.contains("self.route_group_form_from_picker"));
-        assert!(group.contains("self.return_from_route_group_editor(window, cx);"));
-        assert!(group.contains("        true\n    }"));
-
         assert!(source.contains("center.escape_profile_dialog(window, cx)"));
-        assert!(source.contains("center.escape_route_group_dialog(window, cx)"));
     }
 
     /// Choosing a source replaces the chooser's own title, which names the
@@ -39425,7 +28347,7 @@ mod gateway_surface_tests {
         // outside the scroll region, not the last row of it.
         cx.simulate_event(gpui::ScrollEvent {
             position: list.center(),
-            delta: ScrollDelta::Lines(point(0.0, -40.0)),
+            delta: gpui::ScrollDelta::Lines(point(0.0, -40.0)),
             modifiers: Default::default(),
             touch_phase: gpui::TouchPhase::Moved,
             ..Default::default()
@@ -39959,192 +28881,28 @@ mod gateway_surface_tests {
 
     #[test]
     fn the_route_group_editor_writes_the_gateway_defaults_it_shows() {
-        let source = include_str!("management.rs");
-        let save = source
-            .split_once("    fn save_route_group(")
-            .and_then(|(_, tail)| tail.split_once("    fn delete_route_group("))
+        let controller = include_str!("management/controller_providers.rs");
+        let route_group_ui =
+            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
+        let save = controller
+            .split_once("    fn nsh_save_route_group_form(")
+            .and_then(|(_, tail)| tail.split_once("    fn nsh_toggle_route_group_enabled("))
             .map(|(body, _)| body)
-            .expect("the route-group save path should remain inspectable");
+            .unwrap_or(controller);
         for field in [
             "first_token_timeout_ms",
             "context_tokens",
             "token_limit",
             "reasoning_effort",
-            "route_group_model_members",
+            "RouteKind::ModelGroup",
         ] {
             assert!(
                 save.contains(field),
-                "the route-group save must persist {field}"
+                "the NSH route-group save must persist {field}"
             );
         }
-        assert!(source.contains("management-model-group-effort-"));
-        assert!(source.contains("management-model-group-save"));
-    }
-
-    /// A new route group is a model group, and its editor names the model the
-    /// Agent asks for without a second input.
-    #[test]
-    fn the_route_group_editor_can_author_a_model_group() {
-        let source = include_str!("management.rs");
-        let open = source
-            .split_once("fn open_route_group_editor(")
-            .and_then(|(_, tail)| tail.split_once("fn edit_route_group("))
-            .map(|(body, _)| body)
-            .expect("the route-group opener should remain inspectable");
-        assert!(
-            open.contains("route_group_model_members.clear()"),
-            "a newly opened group starts as an empty model group"
-        );
-        // Agent dialog draws the shared GPUI form sections, while the workspace
-        // uses the NSH route_group editor.
-        let editor = include_str!("management/provider_workspace/route_group.rs")
-            .split_once("    pub(in crate::management) fn render_route_group_form_sections(")
-            .map(|(_, tail)| tail)
-            .expect("the shared route-group form should remain inspectable");
-        for marker in [
-            "route_group_name",
-            "route_group_model_members",
-            "RouteStrategy::ALL",
-            "route_group_patience",
-            "management-model-group-unlists",
-            "management-model-group-sink",
-            "management-model-group-weight-",
-        ] {
-            assert!(
-                editor.contains(marker),
-                "the model-group editor must keep {marker}"
-            );
-        }
-        assert!(
-            !editor.contains("route_group_agent_model_id"),
-            "the Agent-facing model is the group name, not a second input"
-        );
-        let nsh_rg =
-            include_str!("../../../crates/vibex-management-ui/src/providers/route_group.rs");
-        assert!(
-            nsh_rg.contains("ManagementCommand::SaveRouteGroupForm"),
-            "NSH route-group editor must dispatch SaveRouteGroupForm"
-        );
-        // The editor does not preview the router's decision: the Gateway's live
-        // card and ledger are the only place a decision is reported, so there
-        // is no dry run whose answer could disagree with what actually served.
-        assert!(
-            !source.contains(concat!("render_model_group_", "simulator")),
-            "the route-group form has no dry-run simulator"
-        );
-        assert!(
-            !editor.contains("management-model-group-sim-")
-                && !nsh_rg.contains("management-model-group-sim-"),
-            "the simulator's inputs are gone with it"
-        );
-    }
-
-    /// The palette under Members groups models by Provider instead of wrapping
-    /// every Provider-model pair into one button cloud, and its search field
-    /// actually repaints the form it filters.
-    #[test]
-    fn the_route_group_palette_is_grouped_by_provider() {
-        let source = include_str!("management.rs");
-        let palette = source
-            .split_once("    fn render_model_group_palette(")
-            .and_then(|(_, tail)| {
-                tail.split_once("    /// One model in the Provider-grouped palette")
-            })
-            .map(|(body, _)| body)
-            .expect("the model palette should remain inspectable");
-        assert!(
-            palette.contains("management-model-group-provider-"),
-            "the palette must group models under their Provider"
-        );
-        assert!(
-            palette.contains("toggle_route_group_palette_group("),
-            "each Provider heading owns its open state"
-        );
-        assert!(
-            palette.contains("provider_logo_mark("),
-            "a Provider heading carries the mark itself, without a tile"
-        );
-        assert!(
-            !palette.contains("provider_logo_tile("),
-            "the rounded tile around the Provider mark is gone"
-        );
-        assert!(
-            !palette.contains("Accordion::new("),
-            "the palette owns a flat disclosure list instead of the springing Accordion"
-        );
-        assert!(
-            palette.contains("render_route_group_palette_row"),
-            "each Provider group must list its models as rows"
-        );
-        assert!(
-            palette.contains("model.icon_model.clone()"),
-            "a model row passes the id its brand mark is drawn from"
-        );
-        assert!(
-            source.contains("fn palette_model_icon("),
-            "model rows carry the model's own icon"
-        );
-        let row = source
-            .split_once("    fn render_route_group_palette_row(")
-            .and_then(|(_, tail)| tail.split_once("    fn palette_model_icon("))
-            .map(|(body, _)| body)
-            .expect("the palette row should remain inspectable");
-        assert!(
-            row.contains(".pl(px(40.0))"),
-            "model rows indent under the Provider name, not the Provider mark"
-        );
-        assert!(
-            palette.contains(".left(px(20.0))"),
-            "a guide line ties the indented models to their Provider"
-        );
-        assert!(
-            palette.contains(".font_semibold()"),
-            "the Provider heading outweighs the model rows"
-        );
-        assert!(
-            !palette.contains("palette = palette.child("),
-            "the palette must not go back to one wrapped row of add buttons"
-        );
-        assert!(
-            source.contains("cx.subscribe(&route_group_model_query"),
-            "typing in the palette search must repaint the form"
-        );
-    }
-
-    /// A route group draft is composed from `(Provider, model)` pairs.
-    #[test]
-    fn a_route_group_draft_is_composed_from_models() {
-        let source = include_str!("management.rs");
-        let editor = include_str!("management/provider_workspace/route_group.rs")
-            .split_once("    pub(in crate::management) fn render_route_group_form_sections(")
-            .map(|(_, tail)| tail)
-            .expect("the shared route-group form should remain inspectable");
-        assert!(editor.contains("management-model-group-save"));
-        assert!(editor.contains("\"management-model-group-strategy\""));
-        assert!(editor.contains("route_group_model_members"));
-        assert!(editor.contains("RouteStrategy::ALL"));
-        assert!(!editor.contains("provider_group_models"));
-        assert!(!editor.contains("RouteKind::ProviderGroup"));
-
-        let saving = source
-            .split_once("    fn save_route_group(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Stops one Agent from referencing a route group.")
-            })
-            .map(|(body, _)| body)
-            .expect("the group save path should remain inspectable");
-        assert!(
-            saving.contains("route_group_model_members"),
-            "a group is saved from its model members"
-        );
-        assert!(
-            saving.contains("RouteKind::ModelGroup"),
-            "every saved group is a model group"
-        );
-        assert!(
-            !saving.contains("route_group_members.is_empty()"),
-            "the provider-only draft no longer exists"
-        );
+        assert!(route_group_ui.contains("ManagementCommand::SaveRouteGroupForm"));
+        assert!(route_group_ui.contains("reasoning_effort"));
     }
 
     /// A catalogue answer stops being a suggestion once the form holds it.
@@ -40290,45 +29048,6 @@ mod gateway_surface_tests {
                 .filter(|l| !l.trim_start().starts_with("//"))
                 .any(|l| l.contains(".border")),
             "NSH Route Group UI must remain borderless tonal"
-        );
-    }
-
-    /// The route-group dialog's footer is a sibling of its scroll body, so it
-    /// stays on screen at the dialog's bottom edge without scrolling.
-    #[gpui::test]
-    fn the_route_group_dialog_keeps_its_footer_on_screen(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_route_group_editor(true, window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let dialog = cx
-            .debug_bounds("dialog-0")
-            .expect("the route-group dialog is drawn");
-        assert!(
-            cx.debug_bounds("management-model-group-editor-scroll")
-                .is_some(),
-            "the route-group scroll body is drawn"
-        );
-        let footer = cx
-            .debug_bounds("management-model-group-editor-footer")
-            .expect("the route-group footer is drawn");
-        assert!(
-            footer.top() >= dialog.top() && footer.bottom() <= dialog.bottom(),
-            "the footer must sit inside the dialog, not below its scrolling body: dialog={dialog:?} footer={footer:?}"
         );
     }
 

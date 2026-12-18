@@ -643,7 +643,7 @@ mod tests {
     }
 
     /// Source files that contain scroll regions.
-    const SCROLL_REGION_SOURCES: [(&str, &str); 13] = [
+    const SCROLL_REGION_SOURCES: [(&str, &str); 12] = [
         ("app.rs", include_str!("../app.rs")),
         ("code_workbench.rs", include_str!("../code_workbench.rs")),
         (
@@ -658,10 +658,6 @@ mod tests {
         (
             "management/provider_workspace/mod.rs",
             include_str!("../management/provider_workspace/mod.rs"),
-        ),
-        (
-            "management/provider_workspace/route_group.rs",
-            include_str!("../management/provider_workspace/route_group.rs"),
         ),
         ("native_content.rs", include_str!("../native_content.rs")),
         ("office_surface.rs", include_str!("../office_surface.rs")),
@@ -782,7 +778,7 @@ mod tests {
     #[test]
     fn scrollbars_are_never_inside_the_node_they_scroll() {
         /// Every file that owns a scroll region.
-        const SOURCES: [(&str, &str); 12] = [
+        const SOURCES: [(&str, &str); 11] = [
             ("app.rs", include_str!("../app.rs")),
             ("code_workbench.rs", include_str!("../code_workbench.rs")),
             (
@@ -797,10 +793,6 @@ mod tests {
             (
                 "management/provider_workspace/mod.rs",
                 include_str!("../management/provider_workspace/mod.rs"),
-            ),
-            (
-                "management/provider_workspace/route_group.rs",
-                include_str!("../management/provider_workspace/route_group.rs"),
             ),
             ("native_content.rs", include_str!("../native_content.rs")),
             ("office_surface.rs", include_str!("../office_surface.rs")),

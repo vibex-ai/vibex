@@ -11,14 +11,15 @@ use std::collections::BTreeMap;
 use gpui::{ClipboardItem, Context, Window};
 use vibex_backend::MutationRequest;
 use vibex_core::{AgentAuthCallbackForwardRequest, AgentId};
+use vibex_desktop_model::ManagementSection;
 use vibex_management_ui::{CustomAgentSubmit, ManagementCommand};
 
 use crate::locale;
 
 use super::{
-    ManagementCenter, ManagementEvent, ManagementMutation, ProviderPickerOrigin, ProviderPickerTab,
-    management_error_text, management_locale_text, management_locale_text_for,
-    route_group_order_key,
+    ManagementCenter, ManagementEvent, ManagementMutation, ProviderDetailTab, ProviderPickerOrigin,
+    ProviderPickerTab, ProviderSidebarTab, RouteGroupDetailTab, management_error_text,
+    management_locale_text, management_locale_text_for, route_group_order_key,
 };
 
 impl ManagementCenter {
@@ -174,7 +175,7 @@ impl ManagementCenter {
                 }
                 let parsed_agent_id = AgentId::parse(agent_id).ok();
                 self.import_shared_providers(Vec::new(), parsed_agent_id, cx);
-                self.present_native_import_picker(window, cx);
+                self.open_native_import_modal(cx);
             }
             ManagementCommand::SelectAgentRouteGroup { route_id } => {
                 self.select_agent_route_group(route_id, cx);
@@ -188,8 +189,20 @@ impl ManagementCenter {
                 }
             }
             ManagementCommand::EditAgentRouteGroup { route_id } => {
-                if let Ok(parsed_route_id) = vibex_core::ModelRouteId::parse(route_id) {
-                    self.edit_route_group(parsed_route_id, true, window, cx);
+                if self
+                    .model_routes
+                    .iter()
+                    .any(|route| route.id.as_str() == route_id)
+                {
+                    self.navigation.active = ManagementSection::Providers;
+                    self.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
+                    self.selected_global_route_id = Some(route_id);
+                    self.selected_global_provider_id = None;
+                    self.route_group_detail_tab = RouteGroupDetailTab::Members;
+                    self.provider_create_page_open = false;
+                    self.route_group_page_open = false;
+                    self.nsh.bump_route_group_form();
+                    cx.notify();
                 }
             }
             ManagementCommand::UnbindAgentRouteGroup { route_id } => {
@@ -213,9 +226,20 @@ impl ManagementCenter {
                 self.set_default_provider_profile(profile_id, agent_id, cx);
             }
             ManagementCommand::EditAgentSharedProvider { shared_provider_id } => {
-                if let Ok(parsed_id) = vibex_core::ModelProviderProfileId::parse(shared_provider_id)
+                if self
+                    .providers
+                    .iter()
+                    .any(|profile| profile.id.as_str() == shared_provider_id)
                 {
-                    self.open_shared_provider_editor_by_id(parsed_id, window, cx);
+                    self.navigation.active = ManagementSection::Providers;
+                    self.providers_sidebar_tab = ProviderSidebarTab::Providers;
+                    self.selected_global_provider_id = Some(shared_provider_id);
+                    self.selected_global_route_id = None;
+                    self.provider_detail_tab = ProviderDetailTab::Advanced;
+                    self.provider_create_page_open = false;
+                    self.route_group_page_open = false;
+                    self.nsh.bump_provider_form();
+                    cx.notify();
                 }
             }
             ManagementCommand::EditAgentProviderProfile { profile_id } => {

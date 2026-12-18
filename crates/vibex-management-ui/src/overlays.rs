@@ -1,13 +1,21 @@
 //! Root-layer borderless confirmation dialogs for destructive resource actions
 //! and unsaved Prompt draft navigation guards.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshLocale, NshTheme, danger_btn, modal_dialog, secondary_btn};
+use vibex_nsh_ui::{
+    NshLocale, NshTheme, danger_btn, ghost_btn, icons, modal_dialog, primary_btn, secondary_btn,
+    status_badge, with_alpha,
+};
 
-use crate::bridge::{ManagementBridge, ManagementCommand};
+use crate::{
+    bridge::{ManagementBridge, ManagementCommand, ManagementSnapshot},
+    providers::{health_tone_color, ws_bare_provider_mark},
+};
 
 /// Active confirmation modal mounted in the root overlay layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,4 +449,405 @@ pub fn render_confirm_modal(
     modal_dialog(title, 420.0, body, footer, theme, move || {
         modal_state.set(None);
     })
+}
+
+/// Local reactive state for the NSH Native Provider Import modal.
+#[derive(Clone, Copy)]
+pub struct NativeImportModalLocalState {
+    pub generation: Signal<u64>,
+    pub active_source_id: Signal<String>,
+    pub picked_ids: Signal<BTreeSet<String>>,
+}
+
+impl NativeImportModalLocalState {
+    pub fn init() -> Self {
+        Self {
+            generation: signal(0),
+            active_source_id: signal(String::new()),
+            picked_ids: signal(BTreeSet::new()),
+        }
+    }
+
+    pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
+        let Some(modal) = snap.native_import_modal.as_ref() else {
+            return;
+        };
+        if self.generation.get_untracked() != modal.generation {
+            self.generation.set(modal.generation);
+            self.picked_ids.set(BTreeSet::new());
+            let first = modal
+                .sources
+                .first()
+                .map(|s| s.source_id.clone())
+                .unwrap_or_default();
+            self.active_source_id.set(first);
+        } else if !modal.sources.is_empty() {
+            let current = self.active_source_id.get_untracked();
+            if !modal.sources.iter().any(|s| s.source_id == current) {
+                self.active_source_id
+                    .set(modal.sources[0].source_id.clone());
+            }
+        }
+    }
+}
+
+/// Render the borderless NSH Native Provider Import modal in the root overlay layer.
+pub fn render_native_import_modal(
+    snap: ManagementSnapshot,
+    local: NativeImportModalLocalState,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let Some(modal) = snap.native_import_modal.clone() else {
+        return view().size(px(0.0)).into_element();
+    };
+    let locale = snap.locale;
+    let title = if modal.scoped_to_agent {
+        locale.tr(
+            "Import configuration for this Agent",
+            "为该 Agent 导入配置",
+            "為該 Agent 匯入設定",
+        )
+    } else {
+        locale.tr(
+            "Import existing configuration",
+            "导入已有配置",
+            "匯入既有設定",
+        )
+    };
+    let picked = local.picked_ids.get();
+    let picked_total = picked.len();
+
+    let mut content = view().w_full().flex_col().gap(px(12.0)).child(
+        text(locale.tr(
+            "Choose what to bring in. Imported records become Providers you can edit or remove later.",
+            "选择要导入的内容。导入后会成为供应商记录，之后可以编辑或删除。",
+            "選擇要匯入的內容。匯入後會成為供應商記錄，之後可以編輯或刪除。",
+        ))
+        .text_size(px(12.0))
+        .line_height(px(18.0))
+        .text_color(theme.fg_muted),
+    );
+
+    if modal.scanning {
+        content = content.child(
+            view()
+                .w_full()
+                .py(px(36.0))
+                .px(px(16.0))
+                .rounded(px(10.0))
+                .bg(theme.nested_tile_bg())
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr(
+                        "Reading configurations on this machine…",
+                        "正在读取这台机器上的配置…",
+                        "正在讀取這台機器上的設定…",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_secondary),
+                ),
+        );
+    } else if modal.sources.is_empty() {
+        let empty_msg = modal.empty_message.clone().unwrap_or_else(|| {
+            locale
+                .tr(
+                    "Everything already on this machine is imported.",
+                    "这台机器上的配置都已导入。",
+                    "這台機器上的設定都已匯入。",
+                )
+                .to_string()
+        });
+        content = content.child(
+            view()
+                .w_full()
+                .py(px(32.0))
+                .px(px(16.0))
+                .rounded(px(10.0))
+                .bg(theme.nested_tile_bg())
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(
+                    text(empty_msg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
+                ),
+        );
+    } else {
+        let active_id = local.active_source_id.get();
+        let active_group = modal
+            .sources
+            .iter()
+            .find(|s| s.source_id == active_id)
+            .unwrap_or(&modal.sources[0]);
+
+        // Segmented source tabs with counts
+        let mut tabs_row = view()
+            .w_full()
+            .p(px(3.0))
+            .rounded(px(10.0))
+            .bg(theme.nested_tile_bg())
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.0));
+        for group in &modal.sources {
+            let is_active = group.source_id == active_group.source_id;
+            let sid = group.source_id.clone();
+            let tab_bg = if is_active {
+                theme.surface_card
+            } else {
+                theme.nested_tile_bg()
+            };
+            tabs_row = tabs_row.child(
+                button()
+                    .on_press(move || local.active_source_id.set(sid.clone()))
+                    .flex_1()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(tab_bg)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(ws_bare_provider_mark(&group.brand_slug, 15.0, theme))
+                    .child(
+                        text(group.label.clone())
+                            .text_size(px(12.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                theme.fg
+                            } else {
+                                theme.fg_secondary
+                            })
+                            .truncate(),
+                    )
+                    .child(
+                        text(group.items.len().to_string())
+                            .text_size(px(11.0))
+                            .tabular_nums()
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+
+        let source_ids: Vec<String> = active_group
+            .items
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect();
+        let source_picked_count = active_group
+            .items
+            .iter()
+            .filter(|item| picked.contains(&item.item_id))
+            .count();
+        let all_in_source_picked =
+            !active_group.items.is_empty() && source_picked_count == active_group.items.len();
+
+        let source_ids_toggle = source_ids.clone();
+        let toolbar = view()
+            .w_full()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(theme.nested_tile_bg())
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ghost_btn(
+                        if all_in_source_picked {
+                            locale.tr("Deselect all", "取消全选", "取消全選")
+                        } else {
+                            locale.tr("Select all", "全选", "全選")
+                        },
+                        None,
+                        false,
+                        false,
+                        24.0,
+                        theme,
+                        move || {
+                            let mut next = local.picked_ids.get_untracked();
+                            if all_in_source_picked {
+                                for id in &source_ids_toggle {
+                                    next.remove(id);
+                                }
+                            } else {
+                                for id in &source_ids_toggle {
+                                    next.insert(id.clone());
+                                }
+                            }
+                            local.picked_ids.set(next);
+                        },
+                    ))
+                    .child(
+                        text(format!(
+                            "{source_picked_count}/{}",
+                            active_group.items.len()
+                        ))
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                text(if picked_total == 0 {
+                    locale
+                        .tr(
+                            "Nothing selected yet",
+                            "尚未选择任何配置",
+                            "尚未選擇任何設定",
+                        )
+                        .to_string()
+                } else {
+                    format!("{} {picked_total}", locale.tr("Selected", "已选", "已選"))
+                })
+                .text_size(px(11.5))
+                .tabular_nums()
+                .text_color(theme.fg_secondary),
+            );
+
+        let mut rows = view().w_full().flex_col().gap(px(4.0));
+        for item in &active_group.items {
+            let is_sel = picked.contains(&item.item_id);
+            let item_id = item.item_id.clone();
+            let row_bg = if is_sel {
+                with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.11 })
+            } else {
+                theme.nested_tile_bg()
+            };
+            let mut row = button()
+                .on_press(move || {
+                    let mut next = local.picked_ids.get_untracked();
+                    if !next.remove(&item_id) {
+                        next.insert(item_id.clone());
+                    }
+                    local.picked_ids.set(next);
+                })
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(row_bg)
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .size(px(16.0))
+                        .rounded(px(4.0))
+                        .bg(if is_sel {
+                            theme.primary
+                        } else {
+                            with_alpha(theme.fg_muted, 0.22)
+                        })
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .children(is_sel.then(|| {
+                            svg(icons::check())
+                                .size(px(11.0))
+                                .text_color(theme.primary_fg)
+                        })),
+                )
+                .child(
+                    view()
+                        .size(px(26.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(ws_bare_provider_mark(&item.brand_slug, 20.0, theme)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            text(item.display_name.clone())
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(item.subtitle.clone())
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                );
+            if let Some(note) = item.status_note.as_ref() {
+                row = row.child(status_badge(
+                    note.clone(),
+                    health_tone_color(item.status_tone, theme),
+                ));
+            }
+            rows = rows.child(row);
+        }
+
+        let scroll_list = scroll().w_full().max_h(px(320.0)).child(rows);
+
+        content = content.child(tabs_row).child(toolbar).child(scroll_list);
+    }
+
+    let b_cancel = bridge.clone();
+    let b_backdrop = bridge.clone();
+    let b_confirm = bridge;
+    let confirm_ids: Vec<String> = picked.into_iter().collect();
+    let confirm_label = if picked_total > 0 {
+        format!("{} ({picked_total})", locale.tr("Import", "导入", "匯入"))
+    } else {
+        locale.tr("Import", "导入", "匯入").to_string()
+    };
+
+    let footer = vec![
+        secondary_btn(
+            locale.tr("Cancel", "取消", "取消"),
+            None,
+            false,
+            false,
+            32.0,
+            theme,
+            move || b_cancel.send(ManagementCommand::CloseNativeImportModal),
+        ),
+        primary_btn(
+            confirm_label,
+            None,
+            picked_total == 0 || modal.scanning,
+            32.0,
+            theme,
+            move || {
+                b_confirm.send(ManagementCommand::ConfirmNativeImport {
+                    item_ids: confirm_ids.clone(),
+                });
+            },
+        ),
+    ];
+
+    modal_dialog(
+        title.to_string(),
+        580.0,
+        content.into_element(),
+        footer,
+        theme,
+        move || b_backdrop.send(ManagementCommand::CloseNativeImportModal),
+    )
 }

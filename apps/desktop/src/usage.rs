@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use futures_util::{StreamExt as _, future::join_all};
 use gpui::{
-    AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Task, Window, div,
+    Context, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    Styled as _, Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -34,6 +34,7 @@ use vibex_usage_ui::{
 };
 
 use crate::locale;
+use crate::nsh_host::{NshHostEnv, current_nsh_appearance, mount_nsh_view};
 
 /// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`).
 pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_double_count;
@@ -41,16 +42,8 @@ pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_dou
 struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<UsageBridge>,
+    env: NshHostEnv,
     _command_task: Task<()>,
-    last_dark: bool,
-    last_theme_overrides: Option<String>,
-    last_ui_scale: f32,
-    last_font_scale: f32,
-    last_nsh_locale: Option<nsh_core::platform::Locale>,
-    last_locale: UsageLocale,
-    last_appearance: UsageAppearance,
-    text_system_font_count: usize,
-    revision: u64,
 }
 
 pub struct UsageView {
@@ -476,35 +469,14 @@ impl UsageView {
     }
 
     fn current_appearance(&self, reduced_motion: bool, cx: &Context<Self>) -> UsageAppearance {
-        let t = cx.theme();
-        let fallback_iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
-        let fallback_mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
-        let iface_px = crate::theme::active_interface_font_size_px(fallback_iface_px);
-        let mono_px = crate::theme::active_code_font_size_px(fallback_mono_px);
-        let window_scale_percent = crate::theme::active_window_scale_percent();
-        let ui_font_family = {
-            let trimmed = t.font_family.as_ref().trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-        let code_font_family = {
-            let trimmed = t.mono_font_family.as_ref().trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
+        let appearance = current_nsh_appearance(reduced_motion, cx);
         UsageAppearance {
-            interface_font_size_px: iface_px,
-            code_font_size_px: mono_px,
-            window_scale_percent,
-            ui_font_family,
-            code_font_family,
-            reduced_motion,
+            interface_font_size_px: appearance.interface_font_size_px,
+            code_font_size_px: appearance.code_font_size_px,
+            window_scale_percent: appearance.window_scale_percent,
+            ui_font_family: appearance.ui_font_family,
+            code_font_family: appearance.code_font_family,
+            reduced_motion: appearance.reduced_motion,
         }
     }
 
@@ -539,60 +511,32 @@ impl UsageView {
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // On Linux, loading a new system font updates GPUI's TextSystem.
         // Recreating the embedded NSH host refreshes its cached font table.
-        let text_system_font_count = cx.text_system().all_font_names().len();
         if self
             .nsh_host
             .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+            .is_some_and(|host| host.env.needs_font_table_reset(cx))
             && let Some(old_host) = self.nsh_host.take()
         {
             old_host.nsh_view.read(cx).stop();
         }
 
-        let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let usage_locale = UsageLocale::from_shared(locale::shared_locale());
         let appearance = self.current_appearance(reduced_motion, cx);
-        let ui_scale = appearance.ui_scale();
-        let font_scale = appearance.font_scale();
-        let nsh_locale = usage_locale_to_nsh_locale(usage_locale);
-        let theme_overrides_json = build_usage_nsh_theme_overrides_json(&appearance, cx);
 
         if self.nsh_host.is_none() {
-            let initial = self.build_snapshot(1, usage_locale, appearance.clone(), cx);
+            let initial = self.build_snapshot(1, usage_locale, appearance, cx);
             let (bridge, mut command_rx) = UsageBridge::new(initial);
             bridge.set_reduced_motion(reduced_motion);
 
-            let nsh_appearance = if is_dark {
-                nsh_platform_gpui::Appearance::Dark
-            } else {
-                nsh_platform_gpui::Appearance::Light
-            };
-
-            let options = nsh_platform_gpui::AppOptions {
-                inline_root: true,
-                transparent: true,
-                app_id: "ai.vibex.usage".to_owned(),
-                appearance: nsh_platform_gpui::Appearance::System,
-                context: nsh_core::element::EngineContext::default().with(bridge.clone()),
-                ..Default::default()
-            };
-            let overrides_init = theme_overrides_json.clone();
-            let nsh_view = cx.new(|cx| {
-                let view = nsh_platform_gpui::AppView::new(options, window, cx);
-                view.set_appearance(nsh_appearance, cx);
-                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
-                let mut root =
-                    nsh_platform_gpui::Root::of::<UsageDashboardRoot>().app_id("ai.vibex.usage");
-                if let Ok(tokens) = nsh_base::tokens_of(None) {
-                    root = root.tokens(tokens);
-                }
-                view.load(nsh_platform_gpui::App::Rust(root));
-                view
-            });
+            let (nsh_view, env) = mount_nsh_view::<UsageDashboardRoot, _, _>(
+                "ai.vibex.usage",
+                bridge.clone(),
+                reduced_motion,
+                false,
+                window,
+                cx,
+            );
 
             let command_task = cx.spawn(async move |this, cx| {
                 while let Some(cmd) = command_rx.next().await {
@@ -609,87 +553,24 @@ impl UsageView {
             self.nsh_host = Some(UsageNshHostState {
                 nsh_view,
                 bridge,
+                env,
                 _command_task: command_task,
-                last_dark: is_dark,
-                last_theme_overrides: Some(theme_overrides_json),
-                last_ui_scale: ui_scale,
-                last_font_scale: font_scale,
-                last_nsh_locale: nsh_locale,
-                last_locale: usage_locale,
-                last_appearance: appearance,
-                text_system_font_count,
-                revision: 1,
             });
         } else {
             let mut env_changed = false;
             if let Some(host) = self.nsh_host.as_mut() {
                 host.bridge.set_reduced_motion(reduced_motion);
-
-                if host.last_dark != is_dark {
-                    host.last_dark = is_dark;
-                    env_changed = true;
-                    let nsh_appearance = if is_dark {
-                        nsh_platform_gpui::Appearance::Dark
-                    } else {
-                        nsh_platform_gpui::Appearance::Light
-                    };
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_appearance(nsh_appearance, cx);
-                    });
-                }
-
-                if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                    host.last_theme_overrides = Some(theme_overrides_json.clone());
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
-                    });
-                }
-
-                if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
-                    host.last_ui_scale = ui_scale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_ui_scale(ui_scale, cx);
-                    });
-                }
-
-                if (host.last_font_scale - font_scale).abs() > 1e-4 {
-                    host.last_font_scale = font_scale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_font_scale(Some(font_scale), cx);
-                    });
-                }
-
-                if host.last_nsh_locale != nsh_locale {
-                    host.last_nsh_locale = nsh_locale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_locale(nsh_locale, cx);
-                    });
-                }
-
-                if host.last_locale != usage_locale {
-                    host.last_locale = usage_locale;
-                    env_changed = true;
-                }
-
-                if host.last_appearance != appearance {
-                    host.last_appearance = appearance.clone();
-                    env_changed = true;
-                }
+                env_changed = host.env.sync(&host.nsh_view, reduced_motion, cx);
             }
 
             if self.snapshot_dirty || env_changed {
                 let next_rev = self
                     .nsh_host
-                    .as_ref()
-                    .map(|h| h.revision.saturating_add(1))
+                    .as_mut()
+                    .map(|h| h.env.next_revision())
                     .unwrap_or(1);
                 let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
                 if let Some(host) = self.nsh_host.as_mut() {
-                    host.revision = next_rev;
                     host.bridge.push_snapshot(next_snapshot);
                 }
                 self.snapshot_dirty = false;
@@ -731,22 +612,6 @@ fn toggle_typed<T: PartialEq>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn usage_locale_to_nsh_locale(locale: UsageLocale) -> Option<nsh_core::platform::Locale> {
-    let tag = match locale {
-        UsageLocale::En => "en-US",
-        UsageLocale::ZhCn => "zh-CN",
-        UsageLocale::ZhTw => "zh-TW",
-        UsageLocale::Ja => "ja-JP",
-        UsageLocale::Ko => "ko-KR",
-        UsageLocale::De => "de-DE",
-        UsageLocale::Fr => "fr-FR",
-        UsageLocale::Es => "es-ES",
-        UsageLocale::PtBr => "pt-BR",
-        UsageLocale::Ru => "ru-RU",
-    };
-    nsh_core::platform::Locale::parse(tag)
-}
-
 fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
     let rgba: gpui::Rgba = color.into();
     let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -754,19 +619,6 @@ fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
     let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
     let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
     ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
-}
-
-fn hsla_to_css_hex(color: Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 254 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
 }
 
 fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
@@ -835,114 +687,6 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
         chart_series,
         chart_categories,
     }
-}
-
-fn build_usage_nsh_theme_overrides_json<T>(
-    appearance: &UsageAppearance,
-    cx: &Context<T>,
-) -> String {
-    let t = cx.theme();
-    let is_dark = t.is_dark();
-    let mut theme = serde_json::Map::new();
-    theme.insert(
-        "background".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.background)),
-    );
-    theme.insert(
-        "foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "card".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(crate::theme::module_surface(is_dark))),
-    );
-    theme.insert(
-        "card-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "popover".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover)),
-    );
-    theme.insert(
-        "popover-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover_foreground)),
-    );
-    theme.insert(
-        "primary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary)),
-    );
-    theme.insert(
-        "primary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary_foreground)),
-    );
-    theme.insert(
-        "secondary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary)),
-    );
-    theme.insert(
-        "secondary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary_foreground)),
-    );
-    theme.insert(
-        "muted".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted)),
-    );
-    theme.insert(
-        "muted-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted_foreground)),
-    );
-    theme.insert(
-        "accent".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent)),
-    );
-    theme.insert(
-        "accent-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent_foreground)),
-    );
-    theme.insert(
-        "destructive".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger)),
-    );
-    theme.insert(
-        "destructive-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger_foreground)),
-    );
-    theme.insert(
-        "border".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.border)),
-    );
-    theme.insert(
-        "input".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.input)),
-    );
-    theme.insert(
-        "ring".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.ring)),
-    );
-
-    let sans = t.font_family.as_ref().trim();
-    if !sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont") {
-        theme.insert(
-            "font-sans".to_string(),
-            serde_json::Value::String(sans.to_string()),
-        );
-    }
-    if let Some(mono) = appearance.code_font_family.as_deref()
-        && !mono.trim().is_empty()
-    {
-        theme.insert(
-            "font-mono".to_string(),
-            serde_json::Value::String(mono.trim().to_string()),
-        );
-    }
-
-    serde_json::json!({
-        "cssVars": {
-            "theme": theme,
-        }
-    })
-    .to_string()
 }
 
 /// Losslessly merges per-instance [`AgentUsageStatistics`] payloads into one
@@ -1355,14 +1099,14 @@ mod tests {
                 "NSH host should initialize on first render"
             );
             assert!(!v.snapshot_dirty, "dirty flag should clear after push");
-            v.nsh_host.as_ref().unwrap().revision
+            v.nsh_host.as_ref().unwrap().env.revision
         });
         assert_eq!(rev_after_first_draw, 1);
 
         // Redrawing with no state or theme changes must not bump snapshot revision.
         draw_window(cx);
         let rev_after_second_draw =
-            view.read_with(cx, |v, _| v.nsh_host.as_ref().unwrap().revision);
+            view.read_with(cx, |v, _| v.nsh_host.as_ref().unwrap().env.revision);
         assert_eq!(
             rev_after_second_draw, 1,
             "unchanged GPUI repaints must not push redundant NSH snapshots"
@@ -1380,7 +1124,7 @@ mod tests {
 
         view.read_with(cx, |this, _| {
             let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 2);
+            assert_eq!(host.env.revision, 2);
             let snap = host.bridge.latest_snapshot();
             assert!(snap.statistics.is_some());
             assert_eq!(snap.error, Some(("err".to_string(), "boom".to_string())));
@@ -1393,7 +1137,7 @@ mod tests {
 
         view.read_with(cx, |this, _| {
             let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 3);
+            assert_eq!(host.env.revision, 3);
             assert!(host.bridge.latest_snapshot().error.is_none());
         });
 
