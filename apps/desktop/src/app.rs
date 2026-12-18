@@ -35898,7 +35898,7 @@ impl VibexWorkbench {
                                         this.bot_shell.nsh_subview = None;
                                         this.bot_shell.nsh_file_preview = None;
                                         this.bot_shell.nsh_idle_review_open = false;
-                                        this.stop_bot_nsh_host(cx);
+                                        this.pause_bot_nsh_host();
                                     }
                                     this.selected_session_id = Some(reveal_sid);
                                     this.new_session_open = false;
@@ -35925,7 +35925,7 @@ impl VibexWorkbench {
                                         this.bot_shell.nsh_subview = None;
                                         this.bot_shell.nsh_file_preview = None;
                                         this.bot_shell.nsh_idle_review_open = false;
-                                        this.stop_bot_nsh_host(cx);
+                                        this.pause_bot_nsh_host();
                                     }
                                     this.selected_session_id = Some(focus_sid);
                                     this.new_session_open = false;
@@ -47081,7 +47081,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         self.dismiss_sidebar_for_navigation();
         let active_id = self.runtime_registry.active_runtime_id().to_string();
@@ -60621,7 +60621,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
         self.cancel_inline_user_message_edit(cx);
@@ -68433,7 +68433,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
             revealed = true;
         }
         let active_id = self.runtime_registry.active_runtime_id().to_string();
@@ -70328,7 +70328,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -70367,7 +70367,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -70432,7 +70432,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -110965,8 +110965,10 @@ impl VibexWorkbench {
             self.exit_bot_mode(cx);
         }
         let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
-        if !bot_mode && self.bot_shell.nsh_host.is_some() {
+        if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.nsh_host.is_some() {
             self.stop_bot_nsh_host(cx);
+        } else if !bot_mode && self.bot_shell.nsh_host.is_some() {
+            self.pause_bot_nsh_host();
         }
         if !self.ui_state.developer.repo_hub_beta && self.ui_state.workbench.active_tab == "forge" {
             self.ui_state.workbench.active_tab = "agent".to_string();
@@ -124623,8 +124625,12 @@ impl FoundationSettings {
     fn set_vibex_bot_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.developer.vibex_bot_beta = enabled;
-            if !enabled && this.bot_shell.bot_mode {
-                this.exit_bot_mode(cx);
+            if !enabled {
+                if this.bot_shell.bot_mode {
+                    this.exit_bot_mode(cx);
+                } else {
+                    this.stop_bot_nsh_host(cx);
+                }
             }
             this.queue_ui_state();
             cx.notify();

@@ -242,6 +242,7 @@ pub(super) struct BotNshHostState {
     pub text_system_font_count: usize,
     pub last_snapshot: Option<BotSpaceSnapshot>,
     pub revision: u64,
+    pub paused: bool,
 }
 
 /// Extracts the latest user-visible preview text and timestamp from a direct
@@ -353,47 +354,51 @@ impl VibexWorkbench {
 
             let sidebar_options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.bot-sidebar".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let sidebar_overrides = theme_overrides_json.clone();
             let sidebar_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(sidebar_options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotSidebarRoot>().app_id("ai.vibex.bot-sidebar");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
             let main_options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.bot-main".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let main_overrides = theme_overrides_json.clone();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&main_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotMainRoot>().app_id("ai.vibex.bot-main");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&main_overrides), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -421,8 +426,10 @@ impl VibexWorkbench {
                 text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
+                paused: false,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            host.paused = false;
             host.bridge.set_animations_paused(animations_paused);
             host.bridge.set_reduced_motion(reduced_motion);
             if host.last_dark != is_dark {
@@ -490,9 +497,27 @@ impl VibexWorkbench {
         }
     }
 
-    /// Stops and tears down the embedded NSH Bot Space views when Bot mode is
-    /// inactive so their engine and canvas threads do not keep ticking at 30fps
-    /// in the background.
+    /// Pauses the embedded NSH Bot Space views when Bot mode is temporarily
+    /// inactive (for example when switching to the Projects tab) without tearing
+    /// down their mounted surfaces, so switching back to Bots paints on frame 1
+    /// with zero flash and preserves scroll/UI state while background animations
+    /// stay completely idle.
+    pub(super) fn pause_bot_nsh_host(&mut self) {
+        if let Some(host) = self.bot_shell.nsh_host.as_mut()
+            && !host.paused
+        {
+            host.paused = true;
+            // Preserve any synchronous draft edits cached in the bridge so
+            // switching away from Bots never drops un-drained keystrokes.
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
+            host.bridge
+                .dismiss_overlays(vibex_bot_ui::OverlayDismissScope::All);
+            host.bridge.set_animations_paused(true);
+        }
+    }
+
+    /// Stops and tears down the embedded NSH Bot Space views (used when
+    /// disabling `vibex_bot_beta` or refreshing system fonts).
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
             // Preserve any synchronous draft edits cached in the bridge before
@@ -527,6 +552,7 @@ impl VibexWorkbench {
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            .bg(cx.theme().sidebar)
             .child(sidebar_view)
             .into_any_element()
     }
@@ -554,6 +580,7 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .bg(cx.theme().background)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
                 let primary_mod = mods.platform || mods.control;

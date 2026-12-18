@@ -1183,6 +1183,7 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
+    animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
@@ -1198,6 +1199,7 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             dismiss_subs: Mutex::new(Vec::new()),
+            animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
             animations_paused: AtomicBool::new(false),
@@ -1206,10 +1208,19 @@ impl BotSpaceBridge {
         (bridge, command_rx)
     }
 
+    fn notify_animation_pause_subs(&self) {
+        let paused = self.animations_paused() || self.reduced_motion();
+        if let Ok(mut subs) = self.animation_pause_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(paused).is_ok());
+        }
+    }
+
     /// Signals whether NSH avatar animation timers should pause (e.g. when the
-    /// host window is inactive or Bot mode is torn down).
+    /// host window is inactive or Bot mode is hidden).
     pub fn set_animations_paused(&self, paused: bool) {
-        self.animations_paused.store(paused, Ordering::Relaxed);
+        if self.animations_paused.swap(paused, Ordering::Relaxed) != paused {
+            self.notify_animation_pause_subs();
+        }
     }
 
     /// Returns whether NSH avatar animation timers are currently paused.
@@ -1219,7 +1230,9 @@ impl BotSpaceBridge {
 
     /// Signals whether the user enabled Reduced Motion in Vibex Appearance settings.
     pub fn set_reduced_motion(&self, reduced: bool) {
-        self.reduced_motion.store(reduced, Ordering::Relaxed);
+        if self.reduced_motion.swap(reduced, Ordering::Relaxed) != reduced {
+            self.notify_animation_pause_subs();
+        }
     }
 
     /// Returns whether Vibex Reduced Motion is currently enabled.
@@ -1227,10 +1240,19 @@ impl BotSpaceBridge {
         self.reduced_motion.load(Ordering::Relaxed)
     }
 
+    /// Subscribes an NSH animation ticker to pause/resume transitions so paused
+    /// Bot views can sleep with zero polling timers until resumed.
+    pub fn subscribe_animation_pause(&self) -> UnboundedReceiver<bool> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.animation_pause_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
     /// Called by the GPUI host whenever Bot Space state changes.
     pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
-        self.reduced_motion
-            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
+        self.set_reduced_motion(snapshot.appearance.reduced_motion);
         if let Ok(mut guard) = self.latest.lock() {
             *guard = snapshot.clone();
         }
@@ -1595,5 +1617,29 @@ mod tests {
         // NeedsInput must also block /reset even when not actively streaming.
         snap.bot_topics.get_mut(&bot_id).unwrap()[1].state = AgentSessionState::NeedsInput;
         assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
+    }
+
+    #[test]
+    fn animation_pause_subscription_notifies_on_state_changes() {
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut pause_rx = bridge.subscribe_animation_pause();
+
+        bridge.set_animations_paused(false);
+        assert!(pause_rx.try_recv().is_err());
+
+        bridge.set_animations_paused(true);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_animations_paused(true);
+        assert!(pause_rx.try_recv().is_err());
+
+        bridge.set_reduced_motion(true);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_animations_paused(false);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_reduced_motion(false);
+        assert_eq!(pause_rx.try_recv().ok(), Some(false));
     }
 }

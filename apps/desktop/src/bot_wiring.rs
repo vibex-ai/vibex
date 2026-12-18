@@ -3595,7 +3595,11 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
-        self.stop_bot_nsh_host(cx);
+        if self.ui_state.developer.vibex_bot_beta {
+            self.pause_bot_nsh_host();
+        } else {
+            self.stop_bot_nsh_host(cx);
+        }
         self.sync_agent_streaming_surface_visibility();
 
         let active_is_bot = self

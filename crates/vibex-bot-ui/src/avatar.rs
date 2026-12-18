@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt as _;
 use nsh_core::{
     canvas::{CanvasGradient, FillRule, LineCap, LineJoin},
     element::{ClaimRequest, ImageSrc, PointerEvents, ResponderEvent, TouchClaim},
@@ -108,17 +109,33 @@ pub fn use_avatar_clock() -> AvatarLiveClock {
     let orbit_bump = signal(0_u64);
     let bridge =
         engine_context::<std::sync::Arc<crate::bridge::BotSpaceBridge>>().map(|ctx| (*ctx).clone());
+    let mut pause_rx = bridge
+        .as_ref()
+        .map(|bridge| bridge.subscribe_animation_pause());
 
     spawn(async move {
         let mut elapsed = 0.0_f32;
         loop {
-            let paused = reduce_motion()
-                || bridge
-                    .as_ref()
-                    .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
-            if paused {
-                timer(Duration::from_millis(250)).await;
+            let bridge_paused = bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.animations_paused() || bridge.reduced_motion());
+            if bridge_paused {
+                if let Some(rx) = pause_rx.as_mut() {
+                    if rx.next().await.is_none() {
+                        break;
+                    }
+                    while rx.try_recv().is_ok() {}
+                } else {
+                    timer(Duration::from_millis(500)).await;
+                }
                 continue;
+            }
+            if reduce_motion() {
+                timer(Duration::from_millis(500)).await;
+                continue;
+            }
+            if let Some(rx) = pause_rx.as_mut() {
+                while rx.try_recv().is_ok() {}
             }
             timer(Duration::from_millis(33)).await;
             let still_paused = reduce_motion()
