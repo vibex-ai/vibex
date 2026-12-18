@@ -163510,7 +163510,7 @@ Intro paragraph.
         assert!(frame.contains(".bg(surface)"));
 
         let shell = source
-            .split_once("        let preview_panel = preview_animation.render_child.then(|| {")
+            .split_once("        let preview_panel =")
             .and_then(|(_, tail)| {
                 tail.split_once("\n        h_flex()\n            .id(\"foundation-shell\")")
             })
@@ -165734,9 +165734,9 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("permission actions should remain inspectable");
         assert!(actions.contains("let resolve_session_id = self.timeline.session_id.clone();"));
-        assert!(
-            actions.contains("this.resolve_permission(\n                            session_id,")
-        );
+        assert!(actions.contains("let Some(session_id) = resolve_session_id.clone() else {"));
+        let compact_actions: String = actions.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_actions.contains("this.resolve_permission(session_id,"));
     }
 
     /// A terminal session in a group pane draws its PTY page.
