@@ -977,14 +977,14 @@ impl WebRemoteBackend {
         Ok(submission)
     }
 
-    async fn rpc<T: Serialize>(
+    async fn rpc_response<T: Serialize>(
         &self,
         operation: RemoteOperationKind,
         payload: T,
         request_id: Option<vibex_core::RequestId>,
         mutation: Option<(&str, Option<&str>, Option<u64>)>,
         timeout_class: vibex_core::RemoteTimeoutClass,
-    ) -> BackendResult<serde_json::Value> {
+    ) -> BackendResult<vibex_core::RemoteRpcResponseV2> {
         let payload = serde_json::to_value(payload).map_err(|_| {
             BackendError::failed(
                 "remote_payload_encode_failed",
@@ -1037,6 +1037,23 @@ impl WebRemoteBackend {
         };
         #[cfg(target_family = "wasm")]
         let response = self.transport.request(request).await?;
+        if let Some(error) = response.error {
+            return Err(BackendError::from(error.error));
+        }
+        Ok(response)
+    }
+
+    async fn rpc<T: Serialize>(
+        &self,
+        operation: RemoteOperationKind,
+        payload: T,
+        request_id: Option<vibex_core::RequestId>,
+        mutation: Option<(&str, Option<&str>, Option<u64>)>,
+        timeout_class: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<serde_json::Value> {
+        let response = self
+            .rpc_response(operation, payload, request_id, mutation, timeout_class)
+            .await?;
         response.payload.ok_or_else(|| {
             BackendError::failed(
                 "remote_payload_missing",
@@ -9857,14 +9874,18 @@ impl WebRemoteBackend {
                 auth: this.auth(),
                 request: action,
             });
-            this.rpc(
-                RemoteOperationKind::AgentSession,
-                payload,
-                None,
-                None,
-                vibex_core::RemoteTimeoutClass::LongRunning,
-            )
-            .await
+            let response = this
+                .rpc_response(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            // Actions returning `()` (e.g. DeleteBotRoom) or `Option::None` serialize
+            // to JSON `null`, which serde decodes back into `RemoteRpcResponseV2::payload = None`.
+            Ok(response.payload.unwrap_or(serde_json::Value::Null))
         })
     }
 
@@ -10504,8 +10525,8 @@ impl WebRemoteBackend {
                 auth: this.auth(),
                 request: action,
             });
-            let value = this
-                .rpc(
+            let response = this
+                .rpc_response(
                     RemoteOperationKind::AgentSession,
                     payload,
                     None,
@@ -10513,7 +10534,9 @@ impl WebRemoteBackend {
                     vibex_core::RemoteTimeoutClass::LongRunning,
                 )
                 .await?;
-            decode::<T>(value)
+            // Actions returning `()` (e.g. SetFileViewed, TeardownPrPreview) or `Option::None`
+            // serialize to JSON `null`, which serde decodes into `RemoteRpcResponseV2::payload = None`.
+            decode::<T>(response.payload.unwrap_or(serde_json::Value::Null))
         })
     }
 }
@@ -13222,5 +13245,81 @@ mod tests {
         assert_eq!(concurrency_retry_delay(2, 0), Duration::from_millis(500));
         assert_eq!(concurrency_retry_delay(10, 0), Duration::from_millis(4_000));
         assert!(concurrency_retry_delay(10, u32::MAX) < Duration::from_millis(12_000));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn bot_and_forge_rpcs_decode_json_roundtripped_null_payloads() {
+        use vibex_backend::{BotBackend as _, ForgeBackend as _};
+
+        fn roundtrip_null_response() -> vibex_core::RemoteRpcResponseV2 {
+            let wire = serde_json::to_string(&rpc_ok(serde_json::Value::Null)).unwrap();
+            let decoded: vibex_core::RemoteRpcResponseV2 = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                decoded.payload, None,
+                "JSON null payload decodes into Option::None on RemoteRpcResponseV2"
+            );
+            decoded
+        }
+
+        let error_response = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::validation("bot_room_delete_denied", "cannot delete room"),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        let transport = Arc::new(MockTransport::with_responses([
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            error_response,
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        backend
+            .delete_bot_room("room-1".to_string())
+            .await
+            .expect("delete_bot_room should succeed with a wire-null payload");
+
+        let released = backend
+            .release_managed_session(vibex_core::BotId::new(), vibex_core::VibexSessionId::new())
+            .await
+            .expect("release_managed_session should decode a wire-null payload as None");
+        assert!(released.is_none());
+
+        backend
+            .set_file_viewed(
+                "owner/repo".to_string(),
+                1,
+                "abc123".to_string(),
+                "src/lib.rs".to_string(),
+                true,
+            )
+            .await
+            .expect("set_file_viewed should succeed with a wire-null payload");
+
+        let decode_err = backend
+            .list_bot_rooms()
+            .await
+            .expect_err("non-nullable bot_rpc return types must still fail on null payloads");
+        assert_eq!(decode_err.code, "remote_payload_decode_failed");
+
+        let protocol_err = backend
+            .delete_bot_room("room-2".to_string())
+            .await
+            .expect_err("protocol errors must not be treated as a null success payload");
+        assert_eq!(protocol_err.code, "bot_room_delete_denied");
     }
 }
