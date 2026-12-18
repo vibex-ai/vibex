@@ -379,10 +379,11 @@ pub use provider_projection::*;
 pub use recovery::*;
 pub use relay::{
     OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE, RELAY_ADDRESS_BANNED_MESSAGE,
-    RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE, RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
-    RELAY_NETWORK_BLOCKED_CODE, RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE, RelayBridgeMessage,
-    RelayControlMessage, RelayDeepLink, RelayEncryptedFrame, RelayError, RelayErrorCode,
-    RelayFrameKind, RelayHandshakeHello, RelayHandshakeReady, RelayHeartbeat, RelayHeartbeatAck,
+    RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE, RELAY_CAPABILITY_SENDER_FEEDBACK_V1,
+    RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE, RELAY_NETWORK_BLOCKED_CODE,
+    RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE, RelayBridgeMessage, RelayControlMessage,
+    RelayDeepLink, RelayEncryptedFrame, RelayError, RelayErrorCode, RelayFrameKind,
+    RelayHandshakeHello, RelayHandshakeReady, RelayHeartbeat, RelayHeartbeatAck,
     RelayNotificationProviderKind, RelayOpaqueNotification, RelayPeerMessage, RelayPeerRole,
     RelayPlaintextEnvelope, RelayProtocolVersion, RelayPushDispatchResult, RelayPushRegistration,
     RelayRefusal, RelayRemoteHandshakeContext, RelayTrafficLimitMode, RelayTrafficQuotaStatus,

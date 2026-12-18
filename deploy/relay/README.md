@@ -191,9 +191,21 @@ VIBEX_RELAY_IP_BAN_MAX_MS=86400000
 ```
 
 When an IP hits `VIBEX_RELAY_IP_PENALTY_THRESHOLD` violations (rate limits,
-bandwidth/daily limits, queue limits, or malformed frames) within the penalty
-window, the relay logs `relay client ip temporarily banned` with `client_ip` and
-rejects that address with HTTP `429` before touching rooms or global quota.
+bandwidth limits, its own per-IP daily limit, queue limits, or malformed
+frames) within the penalty window, the relay logs `relay client ip temporarily
+banned` with `client_ip` and rejects that address with HTTP `429` before
+touching rooms or global quota. The `429` carries `Retry-After` and
+`retryAfterMs` / `bannedUntilMs` in its JSON body.
+
+- A WebSocket connection counts at most one violation per second, however
+  many of its frames were refused in that second.
+- A room running out of its daily allowance is not a violation by anyone's
+  address; the refusal (HTTP `429` or a WebSocket `Error` frame) names the
+  00:00 UTC reset in `Retry-After` / `retryAfterMs`.
+- A frame refused because the receiver's queue is full is charged to the
+  sender's connection, never to the receiver's address. PCs that advertise
+  `sender_feedback_v1` are told, at most once per second, with a
+  `queue_limit` / `bandwidth_limit` error carrying `retryAfterMs`.
 
 ### Per-client-address admission
 

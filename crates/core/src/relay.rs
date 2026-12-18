@@ -88,8 +88,8 @@ pub const OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE: &str =
     "official_relay_traffic_limit_exceeded";
 
 /// What a Relay sends when it has temporarily banned the caller's address
-/// after repeated limit violations. The Relay carries no structured ban hint,
-/// so clients recognise the ban by this exact message.
+/// after repeated limit violations. Clients recognise the ban by this exact
+/// message; newer Relays also send `banned_until_ms` / `retry_after_ms`.
 pub const RELAY_ADDRESS_BANNED_MESSAGE: &str =
     "client address is temporarily banned due to repeated limit violations";
 /// What a Relay sends when a room has used up its daily traffic allowance.
@@ -98,6 +98,14 @@ pub const RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE: &str =
 /// What a Relay sends when an address has used up its daily traffic allowance.
 pub const RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE: &str =
     "relay daily traffic limit for this address is exhausted";
+
+/// Capability a PC advertises in its registration `Hello` to be told, as a
+/// peer `Error` frame from the recipient device, when the Relay refuses one of
+/// its frames at a queue or bandwidth limit. Relays send the notice only to
+/// PCs that advertise it: desktops before 0.1.14 answered any peer `Error`
+/// with an `InvalidFrame` error to that device, which ends the device's
+/// session.
+pub const RELAY_CAPABILITY_SENDER_FEEDBACK_V1: &str = "sender_feedback_v1";
 
 /// Error code Vibex reports when the Relay has temporarily blocked this
 /// network (address ban). Retrying before the ban lifts cannot succeed.
@@ -112,8 +120,8 @@ pub enum RelayRefusal {
     /// The caller's address is temporarily banned: wait for the ban window.
     NetworkBlocked,
     /// A daily traffic allowance is used up: wait for the 00:00 UTC reset.
-    /// Every early retry against a room's allowance also counts as a
-    /// violation towards an address ban.
+    /// Older Relays also count every early retry against a room's allowance
+    /// as a violation towards an address ban.
     DailyAllowanceExhausted,
     /// Another rate, bandwidth, queue or connection limit: retry, but slowly.
     Limited,
@@ -429,6 +437,14 @@ pub struct RelayError {
     pub correlation_id: Option<CorrelationId>,
     pub retryable: bool,
     pub created_at_ms: i64,
+    /// How long the caller should wait before trying again, when the Relay
+    /// knows. Relays before this field never send it; clients that predate
+    /// it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    /// When an address ban lifts (Unix ms, Relay clock). Only on bans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banned_until_ms: Option<i64>,
 }
 
 impl RelayError {
@@ -439,7 +455,37 @@ impl RelayError {
             correlation_id: None,
             retryable: false,
             created_at_ms: unix_timestamp_ms(),
+            retry_after_ms: None,
+            banned_until_ms: None,
         }
+    }
+
+    pub const fn with_retry_after_ms(mut self, retry_after_ms: Option<u64>) -> Self {
+        self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    pub const fn with_banned_until_ms(mut self, banned_until_ms: Option<i64>) -> Self {
+        self.banned_until_ms = banned_until_ms;
+        self
+    }
+
+    /// The wait this error asks for: a non-zero `retry_after_ms` when sent
+    /// (relative, so immune to clock skew), otherwise the time left until
+    /// `banned_until_ms` by `now_ms`. `None` when the Relay gave no usable
+    /// hint: none at all, `retry_after_ms: 0`, or a `banned_until_ms` that is
+    /// not in the future by this clock (the two clocks may disagree), so a
+    /// caller falls back to `Retry-After` or its own default instead of
+    /// retrying at once.
+    pub fn retry_after(&self, now_ms: i64) -> Option<std::time::Duration> {
+        if let Some(ms) = self.retry_after_ms.filter(|ms| *ms > 0) {
+            return Some(std::time::Duration::from_millis(ms));
+        }
+        let left = self.banned_until_ms?.checked_sub(now_ms)?;
+        u64::try_from(left)
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
     }
 
     pub fn with_correlation_id(mut self, correlation_id: CorrelationId) -> Self {
@@ -640,6 +686,59 @@ mod tests {
         assert_eq!(
             refusal(RelayErrorCode::TrafficLimitExceeded, "quota"),
             RelayRefusal::Other
+        );
+    }
+
+    #[test]
+    fn relay_error_retry_hints_round_trip_and_stay_optional() {
+        // A Relay that predates the hints sends neither field.
+        let legacy = RelayError::new(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE);
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("retryAfterMs").is_none());
+        assert!(legacy_json.get("bannedUntilMs").is_none());
+        assert_eq!(legacy.retry_after(1_000), None);
+        let parsed: RelayError = serde_json::from_str(
+            r#"{"code":"rate_limit","message":"m","correlationId":null,"retryable":false,"createdAtMs":1}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.retry_after_ms, None);
+        assert_eq!(parsed.banned_until_ms, None);
+
+        let banned = RelayError::new(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE)
+            .with_retry_after_ms(Some(600_000))
+            .with_banned_until_ms(Some(1_600_000));
+        let json = serde_json::to_value(&banned).unwrap();
+        assert_eq!(json["retryAfterMs"], 600_000);
+        assert_eq!(json["bannedUntilMs"], 1_600_000);
+        let back: RelayError = serde_json::from_value(json).unwrap();
+        assert_eq!(back, banned);
+        // The relative hint wins over the absolute one.
+        assert_eq!(
+            banned.retry_after(1_500_000),
+            Some(std::time::Duration::from_secs(600))
+        );
+
+        let only_until = RelayError::new(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE)
+            .with_banned_until_ms(Some(10_000));
+        assert_eq!(
+            only_until.retry_after(4_000),
+            Some(std::time::Duration::from_secs(6))
+        );
+        assert_eq!(
+            only_until.retry_after(20_000),
+            None,
+            "a ban that already lifted by this clock is no hint"
+        );
+        assert_eq!(only_until.retry_after(10_000), None);
+
+        // A zero relative hint is no hint: fall back to the ban time, or to
+        // nothing at all.
+        let zero = RelayError::new(RelayErrorCode::RateLimit, RELAY_ADDRESS_BANNED_MESSAGE)
+            .with_retry_after_ms(Some(0));
+        assert_eq!(zero.retry_after(1_000), None);
+        assert_eq!(
+            zero.with_banned_until_ms(Some(4_000)).retry_after(1_000),
+            Some(std::time::Duration::from_secs(3))
         );
     }
 
