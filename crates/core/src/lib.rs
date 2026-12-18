@@ -726,8 +726,8 @@ pub use timeline::{
     TurnExecutionAttributionView, UserMessageDelivery, UserMessagePayload, WebSearchPayload,
     host_local_image_attachment_mime, infer_image_mime_from_path, inline_attachment_index,
     is_agent_initiated_turn_notice, is_runtime_startup_message,
-    latest_timeline_turn_ended_normally, turn_startup_notice, user_message_display_text,
-    utf16_offset_to_byte,
+    latest_timeline_turn_ended_normally, latest_timeline_turn_was_explicitly_cancelled,
+    turn_startup_notice, user_message_display_text, utf16_offset_to_byte,
 };
 pub use ui_surface::*;
 pub use usage::{

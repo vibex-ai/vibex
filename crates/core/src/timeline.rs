@@ -1725,9 +1725,7 @@ impl TimelinePayload {
     }
 }
 
-/// Returns whether the latest conversational turn has an explicit final Agent
-/// message. `None` means the timeline has no conversational turn to continue.
-pub fn latest_timeline_turn_ended_normally(items: &[TimelineItem]) -> Option<bool> {
+fn latest_timeline_turn_slice(items: &[TimelineItem]) -> Option<&[TimelineItem]> {
     let latest_boundary = items.iter().rposition(|item| {
         item.kind == TimelineItemKind::UserMessage
             || is_agent_initiated_turn_notice(item)
@@ -1741,9 +1739,38 @@ pub fn latest_timeline_turn_ended_normally(items: &[TimelineItem]) -> Option<boo
                 TimelineSource::Agent | TimelineSource::Provider
             ) && item.kind != TimelineItemKind::SystemNotice
         });
-    if !has_turn_content {
-        return None;
+    has_turn_content.then_some(turn_items)
+}
+
+fn is_explicit_turn_cancellation_item(item: &TimelineItem) -> bool {
+    match &item.payload {
+        TimelinePayload::SystemNotice(notice) => notice
+            .message
+            .trim()
+            .strip_prefix("ACP turn stopped:")
+            .map(str::trim)
+            .is_some_and(|reason| {
+                matches!(
+                    reason.to_ascii_lowercase().as_str(),
+                    "cancelled" | "canceled" | "interrupted"
+                )
+            }),
+        TimelinePayload::Error(error) => matches!(
+            error.code.trim().to_ascii_lowercase().as_str(),
+            "agent_turn_interrupted"
+                | "acp_turn_cancelled"
+                | "acp_turn_canceled"
+                | "turn_cancelled"
+                | "turn_interrupted"
+        ),
+        _ => false,
     }
+}
+
+/// Returns whether the latest conversational turn has an explicit final Agent
+/// message. `None` means the timeline has no conversational turn to continue.
+pub fn latest_timeline_turn_ended_normally(items: &[TimelineItem]) -> Option<bool> {
+    let turn_items = latest_timeline_turn_slice(items)?;
 
     // An exhausted automatic retry is a terminal failure for the current
     // conversational turn, even if a late provider snapshot also carries a
@@ -1773,6 +1800,38 @@ pub fn latest_timeline_turn_ended_normally(items: &[TimelineItem]) -> Option<boo
             TimelinePayload::AgentMessage(message) if message.is_final
         )
     }))
+}
+
+/// Returns whether the latest unfinished conversational turn was explicitly
+/// cancelled or interrupted rather than failing abnormally.
+///
+/// Manual continuation still consults [`latest_timeline_turn_ended_normally`]
+/// so users can explicitly resume a cancelled turn, while automatic
+/// continuation suppresses retries when this returns `true`.
+pub fn latest_timeline_turn_was_explicitly_cancelled(items: &[TimelineItem]) -> bool {
+    if latest_timeline_turn_ended_normally(items) == Some(true) {
+        return false;
+    }
+    let Some(turn_items) = latest_timeline_turn_slice(items) else {
+        return false;
+    };
+    let Some(cancelled_index) = turn_items
+        .iter()
+        .rposition(is_explicit_turn_cancellation_item)
+    else {
+        return false;
+    };
+    !turn_items[cancelled_index + 1..].iter().any(|item| {
+        (item.kind != TimelineItemKind::SystemNotice
+            && matches!(
+                item.source,
+                TimelineSource::Agent | TimelineSource::Provider | TimelineSource::User
+            ))
+            || matches!(
+                item.payload,
+                TimelinePayload::Error(_) | TimelinePayload::Retry(_)
+            )
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2542,6 +2601,128 @@ mod tests {
             ]),
             Some(false)
         );
+    }
+
+    #[test]
+    fn latest_timeline_turn_was_explicitly_cancelled_distinguishes_cancel_from_abnormal_stop() {
+        let session_id = VibexSessionId::new();
+        let user = completion_item(
+            &session_id,
+            1,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "investigate race".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+        let partial = completion_item(
+            &session_id,
+            2,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "working on it".into(),
+                is_final: false,
+            }),
+        );
+        let cancelled_notice = completion_item(
+            &session_id,
+            3,
+            TimelineSource::Provider,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: "ACP turn stopped: cancelled".into(),
+            }),
+        );
+
+        let cancelled_turn = [user.clone(), partial.clone(), cancelled_notice.clone()];
+        assert_eq!(
+            latest_timeline_turn_ended_normally(&cancelled_turn),
+            Some(false)
+        );
+        assert!(latest_timeline_turn_was_explicitly_cancelled(
+            &cancelled_turn
+        ));
+
+        let canceled_variant = completion_item(
+            &session_id,
+            3,
+            TimelineSource::Provider,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Info,
+                message: "ACP turn stopped: Canceled".into(),
+            }),
+        );
+        assert!(latest_timeline_turn_was_explicitly_cancelled(&[
+            user.clone(),
+            canceled_variant,
+        ]));
+
+        let interrupted_error = completion_item(
+            &session_id,
+            3,
+            TimelineSource::System,
+            TimelinePayload::Error(TimelineErrorPayload {
+                code: "agent_turn_interrupted".into(),
+                message: "turn interrupted".into(),
+                recoverable: true,
+            }),
+        );
+        assert!(latest_timeline_turn_was_explicitly_cancelled(&[
+            user.clone(),
+            interrupted_error,
+        ]));
+
+        let max_tokens_notice = completion_item(
+            &session_id,
+            3,
+            TimelineSource::Provider,
+            TimelinePayload::SystemNotice(SystemNoticePayload {
+                level: SystemNoticeLevel::Warning,
+                message: "ACP turn stopped: max_tokens".into(),
+            }),
+        );
+        assert!(!latest_timeline_turn_was_explicitly_cancelled(&[
+            user.clone(),
+            partial.clone(),
+            max_tokens_notice,
+        ]));
+
+        // If a user manually continues after cancellation and the resumed attempt
+        // later fails abnormally, auto-continue should be allowed again.
+        let resumed_error = completion_item(
+            &session_id,
+            4,
+            TimelineSource::Provider,
+            TimelinePayload::Error(TimelineErrorPayload {
+                code: "provider_disconnected".into(),
+                message: "connection reset".into(),
+                recoverable: true,
+            }),
+        );
+        assert!(!latest_timeline_turn_was_explicitly_cancelled(&[
+            user.clone(),
+            partial.clone(),
+            cancelled_notice.clone(),
+            resumed_error,
+        ]));
+
+        // A completed turn is not considered cancelled even if an earlier notice existed.
+        let final_message = completion_item(
+            &session_id,
+            5,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(AgentMessagePayload {
+                text: "all done".into(),
+                is_final: true,
+            }),
+        );
+        assert!(!latest_timeline_turn_was_explicitly_cancelled(&[
+            user,
+            partial,
+            cancelled_notice,
+            final_message,
+        ]));
     }
 
     #[test]

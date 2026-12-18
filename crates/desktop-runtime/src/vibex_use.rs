@@ -5065,7 +5065,13 @@ impl VibexUseService {
             Some(coordinator) => Some(coordinator.pause_session_dispatch(&session_id).await?),
             None => None,
         };
-        let selected = (|| -> VibexResult<Option<VibexExecutionId>> {
+        enum InterruptTarget {
+            Execution(VibexExecutionId),
+            ActiveSessionTurn,
+            Noop,
+        }
+
+        let selected = (|| -> VibexResult<InterruptTarget> {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| {
@@ -5086,9 +5092,14 @@ impl VibexUseService {
             let selected = if let Some(saved) =
                 current_operation.checkpoint.get("interrupt_execution_id")
             {
-                Some(VibexExecutionId::parse(saved)?)
+                InterruptTarget::Execution(VibexExecutionId::parse(saved)?)
+            } else if current_operation
+                .checkpoint
+                .contains_key("interrupt_session_turn")
+            {
+                InterruptTarget::ActiveSessionTurn
             } else if current_operation.checkpoint.contains_key("interrupt_noop") {
-                None
+                InterruptTarget::Noop
             } else {
                 self.require_writable(&tx, actor, &session_id)?;
                 let expected_revision = optional_u64(arguments, "expectedRevision");
@@ -5171,15 +5182,38 @@ impl VibexUseService {
                         "interrupt_execution_id",
                         execution.id.as_str(),
                     )?;
-                    Some(execution.id)
+                    InterruptTarget::Execution(execution.id)
                 } else {
-                    VibexUseOperationRepository::set_checkpoint_once(
-                        &tx,
-                        &operation.id,
-                        "interrupt_noop",
-                        "true",
-                    )?;
-                    None
+                    let session_active = self.manager.session_turn_in_flight(&session_id)
+                        || SessionRepository::get(&tx, &session_id)?.is_some_and(|session| {
+                            matches!(
+                                session.state,
+                                AgentSessionState::Running | AgentSessionState::NeedsInput
+                            )
+                        });
+                    if session_active {
+                        self.record_operation_resource(
+                            &tx,
+                            &operation,
+                            "session",
+                            session_ref.clone(),
+                        )?;
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "interrupt_session_turn",
+                            "true",
+                        )?;
+                        InterruptTarget::ActiveSessionTurn
+                    } else {
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "interrupt_noop",
+                            "true",
+                        )?;
+                        InterruptTarget::Noop
+                    }
                 }
             };
             tx.commit().map_err(|_| {
@@ -5205,24 +5239,38 @@ impl VibexUseService {
                 return Err(error);
             }
         };
-        let result = match selected.as_ref() {
-            Some(id) => self.manager.interrupt_execution(id).await,
-            None => Ok(()),
+        let result = match &selected {
+            InterruptTarget::Execution(id) => self.manager.interrupt_execution(id).await,
+            InterruptTarget::ActiveSessionTurn => {
+                self.manager
+                    .interrupt_active_session_turn(&session_id)
+                    .await
+            }
+            InterruptTarget::Noop => Ok(()),
         };
         match result {
             Ok(()) => {
                 self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
                 self.notify_progress();
+                let execution_ref = match &selected {
+                    InterruptTarget::Execution(id) => Some(VibexUseRef::execution(id).as_uri()),
+                    InterruptTarget::ActiveSessionTurn | InterruptTarget::Noop => None,
+                };
+                let message = match &selected {
+                    InterruptTarget::Execution(_) => {
+                        "interrupt requested for the selected execution; the task keeps its phase"
+                    }
+                    InterruptTarget::ActiveSessionTurn => {
+                        "interrupt requested for the active session turn"
+                    }
+                    InterruptTarget::Noop => "there is no active execution to interrupt",
+                };
                 Ok(serde_json::json!({
                     "status": "accepted",
                     "sessionRef": session_ref.as_uri(),
-                    "executionRef": selected.as_ref().map(|id| VibexUseRef::execution(id).as_uri()),
+                    "executionRef": execution_ref,
                     "operationRef": operation.operation_ref.as_uri(),
-                    "message": if selected.is_some() {
-                        "interrupt requested for the selected execution; the task keeps its phase"
-                    } else {
-                        "there is no active execution to interrupt"
-                    },
+                    "message": message,
                 }))
             }
             Err(error) => {

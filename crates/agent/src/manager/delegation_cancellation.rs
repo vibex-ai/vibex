@@ -211,6 +211,8 @@ impl AgentManager {
                 binding,
                 capabilities,
             })
-            .await
+            .await?;
+        let _ = self.session_interrupts.send(session_id.clone());
+        Ok(())
     }
 }

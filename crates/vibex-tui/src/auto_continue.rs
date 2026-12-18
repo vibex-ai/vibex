@@ -40,6 +40,9 @@ pub struct TurnStatus {
     pub updated_at_ms: i64,
     /// `None` when the timeline had produced nothing to judge yet.
     pub ended_normally: Option<bool>,
+    /// Whether the latest unfinished turn was explicitly cancelled or
+    /// interrupted rather than failing abnormally.
+    pub explicitly_cancelled: bool,
 }
 
 /// A continuation waiting out its countdown.
@@ -258,6 +261,18 @@ impl AutoContinue {
         updated_at_ms: i64,
         ended_normally: Option<bool>,
     ) {
+        self.note_status_with_cancellation(session_id, updated_at_ms, ended_normally, false);
+    }
+
+    /// Remember what a probe answered, including whether the latest unfinished
+    /// turn was explicitly cancelled or interrupted.
+    pub fn note_status_with_cancellation(
+        &mut self,
+        session_id: &VibexSessionId,
+        updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
+    ) {
         let key = session_id.as_str().to_string();
         self.probes.remove(&key);
         self.statuses.insert(
@@ -265,6 +280,7 @@ impl AutoContinue {
             TurnStatus {
                 updated_at_ms,
                 ended_normally,
+                explicitly_cancelled,
             },
         );
     }
@@ -355,6 +371,7 @@ impl AutoContinue {
                     session.state,
                     status.and_then(|status| status.ended_normally),
                 )
+                && !status.is_some_and(|status| status.explicitly_cancelled)
                 && !turn_pending(&session.id)
                 && !self.paused_turns.contains(&key)
                 && self.handled_turns.get(&key) != Some(&session.updated_at_ms)
@@ -407,15 +424,18 @@ impl AutoContinue {
                 changed = true;
                 continue;
             };
+            let current_status = self
+                .statuses
+                .get(&key)
+                .filter(|status| status.updated_at_ms == updated_at_ms)
+                .copied();
             let still_wanted = self.enabled.contains(&key)
                 && session.updated_at_ms == updated_at_ms
                 && agent_session_turn_requires_continuation(
                     session.state,
-                    self.statuses
-                        .get(&key)
-                        .filter(|status| status.updated_at_ms == updated_at_ms)
-                        .and_then(|status| status.ended_normally),
+                    current_status.and_then(|status| status.ended_normally),
                 )
+                && !current_status.is_some_and(|status| status.explicitly_cancelled)
                 && !self.paused_turns.contains(&key)
                 && self.handled_turns.get(&key) != Some(&updated_at_ms)
                 && !self.is_paused(session_id_of(session));
@@ -797,5 +817,43 @@ mod tests {
         let actions = machine.sync(&settled, 1_100, |_| false);
         assert!(actions.is_empty());
         assert!(!machine.is_counting_down(&session_id("session_a")));
+    }
+
+    #[test]
+    fn explicitly_cancelled_turn_does_not_auto_continue() {
+        let cancelled = vec![session("session_a", "p", AgentSessionState::Idle, 10)];
+        let mut machine = machine();
+        let probes = machine.sync(&cancelled, 1_000, |_| false);
+        assert_eq!(
+            probes,
+            vec![AutoContinueAction::Probe {
+                session_id: session_id("session_a"),
+                updated_at_ms: 10,
+            }]
+        );
+
+        // Even without a live pause_next event, a timeline ending in explicit
+        // cancellation must not start an auto-continue countdown.
+        machine.note_status_with_cancellation(&session_id("session_a"), 10, Some(false), true);
+        let actions = machine.sync(&cancelled, 1_010, |_| false);
+        assert!(actions.is_empty());
+        assert!(!machine.is_counting_down(&session_id("session_a")));
+        let (tick_actions, _) = machine.tick(&cancelled, 1_010 + COUNTDOWN_MS, |_| false);
+        assert!(tick_actions.is_empty());
+
+        // A later turn that stops abnormally (not explicitly cancelled) still auto-continues.
+        let abnormal = vec![session("session_a", "p", AgentSessionState::Idle, 20)];
+        machine.note_status_with_cancellation(&session_id("session_a"), 20, Some(false), false);
+        let actions = machine.sync(&abnormal, 2_000, |_| false);
+        assert!(actions.is_empty());
+        assert!(machine.is_counting_down(&session_id("session_a")));
+        let (tick_actions, _) = machine.tick(&abnormal, 2_000 + COUNTDOWN_MS, |_| false);
+        assert_eq!(
+            tick_actions,
+            vec![AutoContinueAction::Continue {
+                session_id: session_id("session_a"),
+                updated_at_ms: 20,
+            }]
+        );
     }
 }

@@ -1265,6 +1265,7 @@ fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut 
             AutoContinueTurnStatus {
                 session_updated_at_ms: 1,
                 ended_normally: Some(true),
+                explicitly_cancelled: false,
             },
         );
         let mut worker = session(1);
@@ -1438,6 +1439,7 @@ async fn auto_continue_does_not_settle_a_revision_without_a_verdict(cx: &mut Tes
             AutoContinueTurnStatus {
                 session_updated_at_ms: unfinished.updated_at_ms,
                 ended_normally: None,
+                explicitly_cancelled: false,
             },
         );
         workbench.sync_auto_continue_for_session(&unfinished.id, cx);
@@ -3749,6 +3751,7 @@ fn an_authoritative_overview_read_wakes_a_waiting_auto_send(cx: &mut TestAppCont
                 AutoContinueTurnStatus {
                     session_updated_at_ms: session(0).updated_at_ms,
                     ended_normally: Some(false),
+                    explicitly_cancelled: false,
                 },
             );
             workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
@@ -4274,6 +4277,150 @@ fn a_stopped_turn_stays_stopped_across_a_relaunch(cx: &mut TestAppContext) {
                 "the lift reaches the file too, or the next launch restores a stop whose turn is over"
             );
             let _ = window;
+        });
+    });
+}
+
+#[gpui::test]
+fn auto_continue_skips_explicitly_cancelled_turns_while_preserving_manual_continue(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+
+    cx.update(|_window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_auto_continue_enabled(session_id.clone(), true, cx);
+
+            let mut cancelled_idle = session(0);
+            cancelled_idle.state = AgentSessionState::Idle;
+            cancelled_idle.updated_at_ms = 70;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(cancelled_idle), cx);
+
+            // Simulate an external interrupt whose timeline ended with
+            // `ACP turn stopped: cancelled` without any local UI Stop click.
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                70,
+                Some(false),
+                true,
+                cx,
+            );
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&session_id),
+                None,
+                "explicitly cancelled turns must never start an auto-continue countdown"
+            );
+            let cached = workbench
+                .cached_auto_continue_turn_status(&session_id, 70)
+                .expect("turn status should be cached");
+            assert!(
+                agent_session_turn_requires_continuation(
+                    AgentSessionState::Idle,
+                    cached.ended_normally
+                ),
+                "manual Continue must remain available for an explicitly cancelled turn"
+            );
+
+            // A subsequent turn that stops abnormally (not explicitly cancelled)
+            // still starts auto-continue normally.
+            let mut abnormal_idle = session(0);
+            abnormal_idle.state = AgentSessionState::Idle;
+            abnormal_idle.updated_at_ms = 90;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(abnormal_idle), cx);
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                90,
+                Some(false),
+                false,
+                cx,
+            );
+            workbench.sync_auto_continue_for_session(&session_id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&session_id),
+                Some(AUTO_CONTINUE_COUNTDOWN_SECONDS),
+                "abnormal stops on later turns should still auto-continue"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn auto_continue_does_not_inherit_project_default_or_run_for_delegated_child_sessions(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 2);
+    let root = session(0);
+    let child = session(1);
+
+    cx.update(|_window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.delegated_tree.insert(
+                child.id.to_string(),
+                vibex_core::SessionTreeNode {
+                    session_ref: vibex_core::VibexUseRef::session(&child.id),
+                    parent_session_ref: Some(vibex_core::VibexUseRef::session(&root.id)),
+                    title: child.title.clone(),
+                    agent_id: None,
+                    agent_label: None,
+                    task_ref: None,
+                    task_title: None,
+                    task_phase: Some(vibex_core::DelegationTaskPhase::Active),
+                    completion_policy: None,
+                    child_count: 0,
+                    has_more_children: false,
+                    blocked_on: None,
+                    active_descendants: 0,
+                    blocked_descendants: 0,
+                    current_task_ref: None,
+                    updated_at_ms: child.updated_at_ms,
+                },
+            );
+
+            workbench.set_project_auto_continue_enabled(root.project_id.clone(), true, cx);
+            assert!(
+                workbench.auto_continue_enabled(&root.id),
+                "root sessions should inherit project auto-continue defaults"
+            );
+            assert!(
+                !workbench.auto_continue_enabled(&child.id),
+                "delegated child sessions must not inherit project auto-continue defaults"
+            );
+
+            // Snapshot updates for a delegated child must not re-enable it via project default.
+            let mut child_idle = child.clone();
+            child_idle.state = AgentSessionState::Idle;
+            child_idle.updated_at_ms = 80;
+            workbench.apply_desktop_event(DesktopEvent::SessionUpdated(child_idle.clone()), cx);
+            assert!(!workbench.auto_continue_enabled(&child.id));
+
+            // Even if the child id were present in auto_continue_session_ids without an
+            // explicit per-session override, the delegation guard blocks auto-continue.
+            workbench
+                .auto_continue_session_ids
+                .insert(child.id.as_str().to_string());
+            workbench.cache_auto_continue_turn_status(&child.id, 80, Some(false), cx);
+            workbench.sync_auto_continue_for_session(&child.id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&child.id),
+                None,
+                "delegated child sessions without explicit override must not auto-continue"
+            );
+
+            // Even with an explicit per-session override, a cancelled delegated task
+            // must never auto-continue.
+            workbench.set_auto_continue_enabled(child.id.clone(), true, cx);
+            if let Some(node) = workbench.delegated_tree.get_mut(child.id.as_str()) {
+                node.task_phase = Some(vibex_core::DelegationTaskPhase::Cancelled);
+            }
+            workbench.sync_auto_continue_for_session(&child.id, cx);
+            assert_eq!(
+                workbench.auto_continue_remaining_seconds(&child.id),
+                None,
+                "cancelled delegated child sessions must never auto-continue"
+            );
         });
     });
 }

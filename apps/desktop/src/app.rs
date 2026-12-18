@@ -191,7 +191,8 @@ use vibex_core::{
     VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, VibexUseMention,
     VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceMode, WorkspaceRecord,
     agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
-    managed_worktree_name_slug, normalize_agent_session_title, unix_timestamp_ms,
+    latest_timeline_turn_was_explicitly_cancelled, managed_worktree_name_slug,
+    normalize_agent_session_title, unix_timestamp_ms,
 };
 use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
@@ -2089,6 +2090,7 @@ fn pending_agent_turn_settled_by_snapshot(
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
     ended_normally: Option<bool>,
+    explicitly_cancelled: bool,
 }
 
 struct AutoContinueProbeTask {
@@ -36059,14 +36061,16 @@ impl VibexWorkbench {
                                 .iter()
                                 .chain(this.delegated_sessions.values())
                                 .filter(|session| {
+                                    let delegated =
+                                        this.is_delegated_child_session(session.id.as_str());
+                                    let project_default =
+                                        this.project_auto_continue_enabled(&session.project_id);
                                     this.ui_state
                                         .session
                                         .auto_continue_session_overrides
                                         .get(session.id.as_str())
                                         .copied()
-                                        .unwrap_or_else(|| {
-                                            this.project_auto_continue_enabled(&session.project_id)
-                                        })
+                                        .unwrap_or(!delegated && project_default)
                                 })
                                 .map(|session| session.id.as_str().to_string())
                                 .chain(unresolved_auto_continue)
@@ -37233,13 +37237,14 @@ impl VibexWorkbench {
         let sidebar_changed = session_snapshot_sidebar_changed(previous_session, &session);
         let previous_revision =
             previous_session.map(|existing| (existing.state, existing.updated_at_ms));
+        let project_default = self.project_auto_continue_enabled(&session.project_id);
         let auto_continue_enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session.id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&session.project_id));
+            .unwrap_or(!delegated && project_default);
         if let Some((existing_state, existing_updated_at_ms)) = previous_revision
             && (existing_state != session.state || existing_updated_at_ms != session.updated_at_ms)
         {
@@ -37546,13 +37551,14 @@ impl VibexWorkbench {
         else {
             return;
         };
+        let delegated = self.is_delegated_child_session(session_id.as_str());
         let enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session_id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&project_id));
+            .unwrap_or_else(|| !delegated && self.project_auto_continue_enabled(&project_id));
         self.apply_auto_continue_enabled(session_id, enabled, cx);
     }
 
@@ -37605,6 +37611,47 @@ impl VibexWorkbench {
         self.auto_continue_session_ids.contains(session_id)
     }
 
+    fn is_delegated_child_session(&self, session_id: &str) -> bool {
+        (self.delegated_sessions.contains_key(session_id)
+            && !self
+                .sessions
+                .iter()
+                .any(|root| root.id.as_str() == session_id))
+            || self
+                .delegated_tree
+                .get(session_id)
+                .is_some_and(|node| node.parent_session_ref.is_some())
+    }
+
+    /// Delegated child sessions in the ownership tree are coordinated by their
+    /// parent session rather than local project/global auto-continue defaults.
+    /// A cancelling or cancelled delegated task never auto-continues, and other
+    /// delegated children stay opted out unless the user explicitly enabled a
+    /// per-session override.
+    fn auto_continue_blocked_by_delegation(&self, session_id: &VibexSessionId) -> bool {
+        let key = session_id.as_str();
+        let Some(node) = self.delegated_tree.get(key) else {
+            return false;
+        };
+        if node.parent_session_ref.is_none() {
+            return false;
+        }
+        if matches!(
+            node.task_phase,
+            Some(
+                vibex_core::DelegationTaskPhase::Cancelling
+                    | vibex_core::DelegationTaskPhase::Cancelled
+            )
+        ) {
+            return true;
+        }
+        self.ui_state
+            .session
+            .auto_continue_session_overrides
+            .get(key)
+            != Some(&true)
+    }
+
     fn auto_continue_remaining_seconds(&self, session_id: &VibexSessionId) -> Option<u8> {
         self.auto_continue_countdowns
             .get(session_id.as_str())
@@ -37633,6 +37680,23 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         session_updated_at_ms: i64,
         ended_normally: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cache_auto_continue_turn_status_with_cancellation(
+            session_id,
+            session_updated_at_ms,
+            ended_normally,
+            false,
+            cx,
+        )
+    }
+
+    fn cache_auto_continue_turn_status_with_cancellation(
+        &mut self,
+        session_id: &VibexSessionId,
+        session_updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.registered_session(session_id.as_str()) else {
@@ -37675,11 +37739,13 @@ impl VibexWorkbench {
                     AutoContinueTurnStatus {
                         session_updated_at_ms,
                         ended_normally,
+                        explicitly_cancelled,
                     },
                 )
                 .is_none_or(|previous| {
                     previous.session_updated_at_ms != session_updated_at_ms
                         || previous.ended_normally != ended_normally
+                        || previous.explicitly_cancelled != explicitly_cancelled
                 })
         };
         if judged_revision
@@ -37875,10 +37941,11 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let ended_normally = match outcome {
-                            Ok(Ok(page)) if page.session_id == probe_session_id => {
-                                Some(latest_timeline_turn_ended_normally(&page.items))
-                            }
+                        let (ended_normally, explicitly_cancelled) = match outcome {
+                            Ok(Ok(page)) if page.session_id == probe_session_id => (
+                                latest_timeline_turn_ended_normally(&page.items),
+                                latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                            ),
                             _ => this
                                 .timeline
                                 .session_id
@@ -37886,13 +37953,21 @@ impl VibexWorkbench {
                                 .filter(|timeline_session_id| {
                                     *timeline_session_id == &probe_session_id
                                 })
-                                .map(|_| latest_timeline_turn_ended_normally(&this.timeline.items)),
-                        }
-                        .flatten();
-                        let changed = this.cache_auto_continue_turn_status(
+                                .map(|_| {
+                                    (
+                                        latest_timeline_turn_ended_normally(&this.timeline.items),
+                                        latest_timeline_turn_was_explicitly_cancelled(
+                                            &this.timeline.items,
+                                        ),
+                                    )
+                                })
+                                .unwrap_or((None, false)),
+                        };
+                        let changed = this.cache_auto_continue_turn_status_with_cancellation(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
+                            explicitly_cancelled,
                             cx,
                         );
                         this.schedule_composer_queue_flush(cx);
@@ -37980,6 +38055,7 @@ impl VibexWorkbench {
     /// revision rather than being probed for a revision that no longer exists.
     fn auto_continue_probe_retry_allowed(&self, session_id: &VibexSessionId) -> bool {
         self.auto_continue_enabled(session_id)
+            && !self.auto_continue_blocked_by_delegation(session_id)
             && self
                 .registered_session(session_id.as_str())
                 .is_some_and(|session| {
@@ -38126,7 +38202,10 @@ impl VibexWorkbench {
         let steering_dispatch_pending = self
             .composer_queue_steering_dispatches
             .contains_key(session_id.as_str());
+        let blocked_by_delegation = self.auto_continue_blocked_by_delegation(session_id);
+        let explicitly_cancelled = cached_status.is_some_and(|status| status.explicitly_cancelled);
         if self.auto_continue_enabled(session_id)
+            && !blocked_by_delegation
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
@@ -38150,6 +38229,8 @@ impl VibexWorkbench {
             self.auto_continue_handled_turns.remove(session_id.as_str());
         }
         let should_start = !steering_dispatch_pending
+            && !blocked_by_delegation
+            && !explicitly_cancelled
             && auto_continue_should_start(
                 self.auto_continue_enabled(session_id),
                 session_state,
@@ -38378,20 +38459,23 @@ impl VibexWorkbench {
         let countdown_is_current = current_session.is_some_and(|session| {
             let cached_status =
                 self.cached_auto_continue_turn_status(session_id, session.updated_at_ms);
-            auto_continue_should_start(
-                self.auto_continue_enabled(session_id),
-                session.state,
-                cached_status.and_then(|status| status.ended_normally),
-                self.session_turn_pending(session_id),
-                self.auto_continue_paused_turn_session_ids
-                    .contains(session_id.as_str()),
-                self.auto_continue_handled_turns
-                    .get(session_id.as_str())
-                    .copied(),
-                session.updated_at_ms,
-                self.auto_continue_paused_session_ids
-                    .contains(session_id.as_str()),
-            ) && cached_status.is_some()
+            !self.auto_continue_blocked_by_delegation(session_id)
+                && !cached_status.is_some_and(|status| status.explicitly_cancelled)
+                && auto_continue_should_start(
+                    self.auto_continue_enabled(session_id),
+                    session.state,
+                    cached_status.and_then(|status| status.ended_normally),
+                    self.session_turn_pending(session_id),
+                    self.auto_continue_paused_turn_session_ids
+                        .contains(session_id.as_str()),
+                    self.auto_continue_handled_turns
+                        .get(session_id.as_str())
+                        .copied(),
+                    session.updated_at_ms,
+                    self.auto_continue_paused_session_ids
+                        .contains(session_id.as_str()),
+                )
+                && cached_status.is_some()
                 && session.updated_at_ms == countdown.session_updated_at_ms
         });
         if !countdown_is_current {
