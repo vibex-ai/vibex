@@ -7674,20 +7674,6 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             command: command_path.to_string_lossy().into_owned(),
             args: Vec::new(),
         };
-        config_service
-            .update_agent_config(AgentUpdateConfigRequest {
-                agent_id: agent_id.clone(),
-                added: Some(true),
-                enabled: Some(true),
-                label_override: None,
-                description_override: None,
-                order_index: None,
-                command: Some(command.clone()),
-                env: None,
-                params: None,
-                program_preference: None,
-            })
-            .unwrap();
         service
             .write_record(&AgentManagedInstallationRecord {
                 agent_id: agent_id.clone(),
@@ -7702,9 +7688,23 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                     last_error_message: None,
                     updated_at_ms: Some(1),
                 },
-                command: Some(command),
+                command: Some(command.clone()),
                 install_root: Some(install_root.to_string_lossy().into_owned()),
                 updated_at_ms: 1,
+            })
+            .unwrap();
+        config_service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(command),
+                env: None,
+                params: None,
+                program_preference: None,
             })
             .unwrap();
         let mut conn = open_database(&db_path).unwrap();

@@ -728,6 +728,22 @@ fn infer_mime_type_from_uri(uri: &str) -> Option<String> {
     Some(mime.to_string())
 }
 
+fn strip_file_uri_prefix(uri: &str) -> Option<&str> {
+    let prefix = uri.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    if rest
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("localhost/"))
+    {
+        Some(&rest[10..])
+    } else {
+        Some(rest)
+    }
+}
+
 /// Resolves an image [`MessageAttachment`] to an NSH [`ImageSrc`] suitable for
 /// thumbnail painting. Normalizes `file://` URIs into plain local paths so
 /// filenames containing `#`, `?`, spaces, or CJK characters load reliably.
@@ -742,20 +758,25 @@ pub fn attachment_preview_image_src(attachment: &MessageAttachment) -> Option<Im
     if uri.to_ascii_lowercase().starts_with("data:image/") {
         return Some(ImageSrc::from(uri.to_string()));
     }
-    let local = if let Some(rest) = uri
-        .strip_prefix("file://localhost/")
-        .or_else(|| uri.strip_prefix("file://"))
-    {
+    let local = if let Some(rest) = strip_file_uri_prefix(uri) {
         let decoded = decode_percent_escapes(rest);
-        if cfg!(windows) {
-            decoded.trim_start_matches('/').to_string()
+        if decoded.is_empty() {
+            return None;
+        }
+        if vibex_ui::markdown::is_windows_drive_path(&decoded) {
+            decoded.strip_prefix('/').unwrap_or(&decoded).to_string()
         } else if decoded.starts_with('/') {
             decoded
         } else {
             format!("/{decoded}")
         }
     } else if uri.starts_with('/') || vibex_ui::markdown::is_windows_drive_path(uri) {
-        decode_percent_escapes(uri)
+        let decoded = decode_percent_escapes(uri);
+        if vibex_ui::markdown::is_windows_drive_path(&decoded) {
+            decoded.strip_prefix('/').unwrap_or(&decoded).to_string()
+        } else {
+            decoded
+        }
     } else {
         return None;
     };
@@ -1882,6 +1903,48 @@ mod tests {
         let att = img_att("shot #1.png", "file:///home/u/my%20shot%20#1.png", None);
         let src = attachment_preview_image_src(&att).expect("should resolve image src");
         assert_eq!(src, ImageSrc::from("/home/u/my shot #1.png"));
+
+        let encoded_hash = img_att("shot #1.png", "file:///home/u/my%20shot%20%231.png", None);
+        assert_eq!(
+            attachment_preview_image_src(&encoded_hash),
+            Some(ImageSrc::from("/home/u/my shot #1.png"))
+        );
+
+        let localhost_posix = img_att(
+            "shot #1.png",
+            "file://localhost/home/u/my%20shot%20%231.png",
+            None,
+        );
+        assert_eq!(
+            attachment_preview_image_src(&localhost_posix),
+            Some(ImageSrc::from("/home/u/my shot #1.png"))
+        );
+
+        let win_uri = img_att(
+            "shot #1.png",
+            "file:///C:/Users/Alice/my%20shot%20%231.png",
+            None,
+        );
+        assert_eq!(
+            attachment_preview_image_src(&win_uri),
+            Some(ImageSrc::from("C:/Users/Alice/my shot #1.png"))
+        );
+
+        let win_localhost = img_att(
+            "shot.png",
+            "file://localhost/C:/Users/Alice/my%20shot.png",
+            None,
+        );
+        assert_eq!(
+            attachment_preview_image_src(&win_localhost),
+            Some(ImageSrc::from("C:/Users/Alice/my shot.png"))
+        );
+
+        let win_two_slash = img_att("shot.png", "file://C:/Users/Alice/my%20shot.png", None);
+        assert_eq!(
+            attachment_preview_image_src(&win_two_slash),
+            Some(ImageSrc::from("C:/Users/Alice/my shot.png"))
+        );
 
         let data_att = img_att("inline.png", "data:image/png;base64,AAAA", None);
         let data_src = attachment_preview_image_src(&data_att).expect("should resolve data src");

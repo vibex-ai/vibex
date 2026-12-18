@@ -581,6 +581,14 @@ impl ProviderConfigService {
         &self,
         request: AgentUpdateConfigRequest,
     ) -> VibexResult<AgentSnapshotEntry> {
+        self.update_agent_config_inner(request, true)
+    }
+
+    fn update_agent_config_inner(
+        &self,
+        request: AgentUpdateConfigRequest,
+        reconcile_profiles: bool,
+    ) -> VibexResult<AgentSnapshotEntry> {
         if let Some(label) = request.label_override.as_deref() {
             validate_agent_label(label)?;
         }
@@ -691,7 +699,8 @@ impl ProviderConfigService {
             self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
         }
         let mut reconciled_profiles = Vec::new();
-        if added
+        if reconcile_profiles
+            && added
             && definition.runtime_kind == AgentRuntimeKind::Acp
             && (request.program_preference.is_some() || program_preference != previous_preference)
         {
@@ -788,18 +797,21 @@ impl ProviderConfigService {
         drop(conn);
 
         if should_persist_command {
-            self.update_agent_config(AgentUpdateConfigRequest {
-                agent_id: agent_id.clone(),
-                added: None,
-                enabled: None,
-                label_override: None,
-                description_override: None,
-                order_index: None,
-                command: Some(effective_command.clone()),
-                env: None,
-                params: None,
-                program_preference: Some(preference),
-            })?;
+            self.update_agent_config_inner(
+                AgentUpdateConfigRequest {
+                    agent_id: agent_id.clone(),
+                    added: None,
+                    enabled: None,
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: Some(effective_command.clone()),
+                    env: None,
+                    params: None,
+                    program_preference: Some(preference),
+                },
+                false,
+            )?;
         }
 
         let conn = self.open_connection()?;
@@ -13393,6 +13405,7 @@ mod tests {
 
     #[test]
     fn mcp_discovery_import_is_read_only_and_enables_source_agent() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let codex_home = dir.path().join("codex-home");
         fs::create_dir_all(&codex_home).unwrap();
@@ -14284,6 +14297,7 @@ Authorization = "Bearer should-not-be-stored"
 
     #[test]
     fn skill_discovery_import_is_read_only_and_enables_source_agent() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let agents_home = dir.path().join("agents-home");
         let skill_dir = agents_home.join("skills").join("rust-quality");
@@ -14403,6 +14417,7 @@ Authorization = "Bearer should-not-be-stored"
 
     #[test]
     fn model_provider_views_hide_internal_profiles_and_keep_user_profiles() {
+        let _env_lock = env_mutex().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let service = ProviderConfigService::new(dir.path().join("vibex.db"));
         let agent_id = AgentId::parse("opencode").unwrap();

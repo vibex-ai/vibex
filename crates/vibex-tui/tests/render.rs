@@ -268,19 +268,27 @@ fn the_client_opens_on_the_page_a_session_is_written_on() {
     // directory the client was started in is the workspace that message is
     // sent for: it is the answer the reader already gave.
     let cwd = std::env::current_dir().expect("a working directory");
+    let cwd_text = cwd.display().to_string();
+    let expected_compact = vibex_tui::view::compact_path(&cwd_text, 80);
     let mut app = app(120, 40);
     assert_eq!(app.page, Page::NewSession);
     assert_eq!(app.focus, Focus::Composer);
     assert_eq!(
         app.new_session_workspace(),
-        cwd.display().to_string(),
+        cwd_text,
         "the page did not name the directory the client was started in"
     );
 
     let screen = text(&render(&mut app, 120, 40));
     assert!(screen.contains(COMPOSING_PAGE), "{screen}");
+    let workspace_line = screen
+        .lines()
+        .find(|line| line.contains("Workspace"))
+        .unwrap_or_else(|| {
+            panic!("the page does not name where the session would work:\n{screen}")
+        });
     assert!(
-        screen.contains("Workspace") && screen.contains(&cwd.display().to_string()),
+        workspace_line.contains(&cwd_text) || workspace_line.contains(&expected_compact),
         "the page does not name where the session would work:\n{screen}"
     );
 }

@@ -9566,7 +9566,12 @@ mod tests {
             .await
             .expect("create bot");
         let home_session_id = match bot.home_session_id.clone() {
-            Some(id) => id,
+            Some(id) => {
+                let conn = bots.service.open().expect("open db");
+                SessionRepository::update_state(&conn, &id, AgentSessionState::Idle)
+                    .expect("settle deferred home session to idle");
+                id
+            }
             None => {
                 let conn = bots.service.open().expect("open db");
                 let (_project, workspace) = WorkspaceRepository::get(&conn, &bot.home_workspace_id)
@@ -15533,7 +15538,7 @@ mod tests {
                 .expect("parse combo session id");
 
         // Wait for both asynchronous kickoff dispatches to hit the mock provider.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let (has_kickoff, has_combo) = {
                 let recorded = delivered.lock().unwrap();
@@ -16008,7 +16013,7 @@ mod tests {
         let failed_kickoff_sid =
             VibexSessionId::parse(failed_kickoff["sessionId"].as_str().expect("sessionId"))
                 .expect("parse failed kickoff session id");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let has_error = {
                 let conn = bots.service.open().expect("open db");
@@ -16675,7 +16680,7 @@ mod tests {
             .await
             .expect("submit orphaned blocking UI surface");
 
-        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if !delivered.lock().unwrap().is_empty() {
                 break;

@@ -20766,14 +20766,23 @@ mod tests {
             terminal: None,
         };
         SessionRepository::insert(&conn, &session).unwrap();
-        let auth_context = AgentAuthContextRepository::ensure_default(&conn, &agent_id).unwrap();
+        let auth_context_id = vibex_core::AgentAuthContextId::new();
+        conn.execute(
+            "INSERT INTO agent_auth_contexts (
+                auth_context_id, agent_id, status, account_hint_redacted,
+                authenticated_via_method, revision, last_verified_at_ms,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 'unverified', NULL, NULL, 1, NULL, ?3, ?3)",
+            params![auth_context_id.as_str(), agent_id.as_str(), now],
+        )
+        .unwrap();
 
         for (stream_id, binding_id, source_kind, source_id, profile_id, model_id) in [
             (
                 "stream_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),
@@ -20813,7 +20822,7 @@ mod tests {
                 "execution_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),

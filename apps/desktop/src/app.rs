@@ -117361,6 +117361,15 @@ fn vibex_message_composer_insertion_in(
     Some((insertion, inline_attachments, serial))
 }
 
+fn strip_leading_slash_before_windows_drive(path: String) -> String {
+    if is_windows_drive_path(&path)
+        && let Some(stripped) = path.strip_prefix('/')
+    {
+        return stripped.to_string();
+    }
+    path
+}
+
 fn attachment_local_path(uri: &str) -> Option<String> {
     let uri = uri.trim();
     if uri.is_empty() {
@@ -117368,12 +117377,29 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     }
     if let Ok(url) = url::Url::parse(uri)
         && url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
     {
-        return Some(path.to_string_lossy().into_owned());
+        return file_url_to_path(&url).map(|path| {
+            strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
+        });
     }
-    if let Some(path) = uri.strip_prefix("file://") {
-        return Some(path.to_string());
+    if let Some(rest) = uri
+        .strip_prefix("file://localhost/")
+        .or_else(|| uri.strip_prefix("file://"))
+    {
+        let decoded = percent_encoding::percent_decode_str(rest)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded.is_empty() {
+            return None;
+        }
+        let normalized = if is_windows_drive_path(&decoded) {
+            strip_leading_slash_before_windows_drive(decoded)
+        } else if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        };
+        return Some(normalized);
     }
     (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
@@ -163555,7 +163581,7 @@ Intro paragraph.
         assert!(frame.contains(".bg(surface)"));
 
         let shell = source
-            .split_once("        let preview_panel = preview_animation.render_child.then(|| {")
+            .split_once("        let preview_panel =")
             .and_then(|(_, tail)| {
                 tail.split_once("\n        h_flex()\n            .id(\"foundation-shell\")")
             })
@@ -165779,9 +165805,9 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("permission actions should remain inspectable");
         assert!(actions.contains("let resolve_session_id = self.timeline.session_id.clone();"));
-        assert!(
-            actions.contains("this.resolve_permission(\n                            session_id,")
-        );
+        assert!(actions.contains("let Some(session_id) = resolve_session_id.clone() else {"));
+        let compact_actions: String = actions.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_actions.contains("this.resolve_permission(session_id,"));
     }
 
     /// A terminal session in a group pane draws its PTY page.

@@ -2317,7 +2317,8 @@ impl VibexWorkbench {
         let Some(uri) = att.uri.as_deref() else {
             return;
         };
-        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+        let decoded_path = super::attachment_local_path(uri);
+        let path_str = decoded_path.as_deref().unwrap_or(uri);
         if let Some(bot_id) = self.active_direct_bot_id()
             && let Some(home_dir) = self
                 .bot_shell
@@ -6215,5 +6216,80 @@ mod tests {
             }
             _ => panic!("expected BotSpaceCommand::PreviewAttachment"),
         }
+
+        let posix_hash = MessageAttachment {
+            label: "shot #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///home/u/my%20shot%20%231.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(&posix_hash, "posix-hash".to_string())
+                .path
+                .as_deref(),
+            Some("/home/u/my shot #1.png")
+        );
+
+        let posix_localhost = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file://localhost/Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(
+                &posix_localhost,
+                "posix-localhost".to_string()
+            )
+            .path
+            .as_deref(),
+            Some("/Users/demo/my shots/diagram.png")
+        );
+
+        let expected_win_hash = if cfg!(windows) {
+            r"C:\Users\demo\my shots\diagram #1.png"
+        } else {
+            "C:/Users/demo/my shots/diagram #1.png"
+        };
+        let win_attachment = MessageAttachment {
+            label: "diagram #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///C:/Users/demo/my%20shots/diagram%20%231.png".to_string()),
+            inline_text_offset: None,
+        };
+        let win_composer = super::super::composer_attachment_from_message(
+            &win_attachment,
+            "win-preview".to_string(),
+        );
+        assert!(win_composer.is_image());
+        assert_eq!(win_composer.path.as_deref(), Some(expected_win_hash));
+        assert_eq!(
+            attachment_preview_image_format(
+                Path::new(win_composer.path.as_deref().unwrap()),
+                win_composer.mime_type.as_deref(),
+            ),
+            Some(gpui::ImageFormat::Png)
+        );
+
+        let expected_win_localhost = if cfg!(windows) {
+            r"C:\Users\demo\my shots\diagram.png"
+        } else {
+            "C:/Users/demo/my shots/diagram.png"
+        };
+        let win_localhost = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file://localhost/C:/Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(
+                &win_localhost,
+                "win-localhost".to_string()
+            )
+            .path
+            .as_deref(),
+            Some(expected_win_localhost)
+        );
     }
 }

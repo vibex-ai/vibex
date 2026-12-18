@@ -623,6 +623,10 @@ impl DesktopRuntimeConfig {
         }
     }
 
+    pub(crate) fn is_isolated_test(&self) -> bool {
+        self.application_id == "dev.vibex.desktop.test"
+    }
+
     pub fn validate(&self) -> VibexResult<()> {
         if self.application_id.trim().is_empty() || self.event_capacity == 0 {
             return Err(VibexError::validation(
@@ -3408,7 +3412,9 @@ impl DesktopRuntime {
             Ok(None) => {}
             Err(error) => eprintln!("vibex-network-proxy: ignored forwarded route: {error}"),
         }
-        shell_env::ensure_host_shell_search_paths_captured_async(false);
+        if !config.is_isolated_test() {
+            shell_env::ensure_host_shell_search_paths_captured_async(false);
+        }
         vibex_config_switch::secrets::configure_provider_secret_store(
             provider_secret_store_config(&config),
         );
@@ -4224,7 +4230,7 @@ impl DesktopRuntime {
             runtime.spawn_native_config_watch()
         })?;
         startup_stage("prepared_sessions_sweep", || {
-            if !cfg!(test) {
+            if !cfg!(test) && !runtime.config.is_isolated_test() {
                 let ledger =
                     vibex_agent_acp::prepared_sessions::PreparedSessionLedger::beside_database(
                         runtime.providers.service().database_path(),
@@ -4354,7 +4360,7 @@ impl DesktopRuntime {
     }
 
     fn spawn_native_config_watch(self: &Arc<Self>) -> VibexResult<()> {
-        if cfg!(test) {
+        if cfg!(test) || self.config.is_isolated_test() {
             return Ok(());
         }
         let mut tasks = self.tasks.lock().map_err(|_| {
@@ -4373,7 +4379,7 @@ impl DesktopRuntime {
     /// sessions (or whose tightest quota window just crossed its reset boundary).
     /// Performs zero network or subprocess work when no sessions are active.
     fn spawn_agent_quota_refresh_loop(self: &Arc<Self>) -> VibexResult<()> {
-        if cfg!(test) {
+        if cfg!(test) || self.config.is_isolated_test() {
             return Ok(());
         }
         let mut tasks = self.tasks.lock().map_err(|_| {
@@ -4811,8 +4817,9 @@ impl DesktopRuntime {
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         let agent_quota = self.agent_quota.clone();
+        let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
-            if !cfg!(test)
+            if !skip_host_discovery
                 && let Err(error) = first_start::run_first_start_agent_discovery(
                     db_path,
                     ui_state_path,
@@ -4907,7 +4914,7 @@ impl DesktopRuntime {
                                 continue;
                             }
                         };
-                        let context = if !cfg!(test) {
+                        let context = if !skip_host_discovery {
                             auth_contexts
                                 .apply_tier0_local_discovery(&agent.id, &host_env)
                                 .ok()
@@ -5014,7 +5021,7 @@ impl DesktopRuntime {
                     );
                 }
             }
-            if !cfg!(test) {
+            if !skip_host_discovery {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
                 let eligible = collect_eligible_background_quota_agents(
                     &provider_config,

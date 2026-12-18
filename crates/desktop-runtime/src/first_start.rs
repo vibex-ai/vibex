@@ -414,22 +414,24 @@ mod tests {
         }
 
         // Verify persisted Agent configs have PreferUser and added=true.
+        // Use cached listing with `include_disabled: true` so the assertion
+        // inspects persisted SQLite config without requiring synthetic
+        // candidates to be installed on the host test runner.
         let listed = provider_config
-            .list_agents(AgentListRequest {
-                include_disabled: false,
+            .list_agents_cached(AgentListRequest {
+                include_disabled: true,
             })
             .unwrap();
-        let codex_entry = listed
-            .agents
-            .iter()
-            .find(|a| a.id.as_str() == "codex")
-            .unwrap();
-        assert!(codex_entry.added);
-        assert!(codex_entry.enabled);
-        assert_eq!(
-            codex_entry.program_preference,
-            AgentProgramPreference::PreferUser
-        );
+        for expected_id in ["claude", "codex"] {
+            let entry = listed
+                .agents
+                .iter()
+                .find(|a| a.id.as_str() == expected_id)
+                .unwrap_or_else(|| panic!("expected persisted agent config for {expected_id}"));
+            assert!(entry.added);
+            assert!(entry.enabled);
+            assert_eq!(entry.program_preference, AgentProgramPreference::PreferUser);
+        }
 
         // Verify Codex auth context was fast-path promoted with provisional AgentDefaultOnly catalog.
         let conn = open_database(&db_path).unwrap();

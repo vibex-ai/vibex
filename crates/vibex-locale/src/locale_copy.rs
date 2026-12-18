@@ -47464,6 +47464,16 @@ pub static COPY_ROWS: &[CopyRow] = &[
         ru: "Центр репозиториев (Beta)",
     },
     CopyRow {
+        en: "Repo Steward",
+        ja: "リポジトリ管理者",
+        ko: "저장소 관리자",
+        de: "Repo-Verwalter",
+        fr: "Intendant du dépôt",
+        es: "Encargado del repositorio",
+        pt_br: "Gestor do repositório",
+        ru: "Управляющий репозиторием",
+    },
+    CopyRow {
         en: "Report bugs, request features, or browse open issues on GitHub.",
         ja: "バグ報告、機能リクエスト、または GitHub の未解決 Issue の閲覧ができます。",
         ko: "GitHub에서 버그를 신고하고 기능을 요청하거나 열린 이슈를 살펴보세요.",
