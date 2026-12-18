@@ -151,7 +151,8 @@ fn metadata_differs(
     detection: &crate::agent_local_account::LocalAgentAccountDetection,
 ) -> bool {
     let update = detection.to_metadata_update();
-    (update.account_kind.is_some() && update.account_kind != existing.account_kind)
+    (update.account_hint.is_some() && update.account_hint != existing.account_hint)
+        || (update.account_kind.is_some() && update.account_kind != existing.account_kind)
         || (update.plan_label.is_some() && update.plan_label != existing.plan_label)
         || (update.plan_tier.is_some() && update.plan_tier != existing.plan_tier)
         || (update.account_email.is_some() && update.account_email != existing.account_email)
@@ -299,5 +300,96 @@ mod tests {
             .find(|ctx| ctx.agent_id == claude)
             .expect("claude context");
         assert_eq!(ctx.status, AgentAuthContextStatus::AuthenticationRequired);
+    }
+
+    #[test]
+    fn refreshes_metadata_when_account_hint_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        let codex_dir = home.join(".codex");
+        fs::create_dir_all(&codex_dir).expect("codex dir");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let codex = AgentId::parse("codex").expect("codex");
+        provider_config
+            .auto_register_discovered_builtin_agent(&codex)
+            .expect("register codex");
+        let env = test_host_env();
+
+        fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+model_provider = "magpie"
+[model_providers.magpie]
+base_url = "http://127.0.0.1:4000/v1"
+experimental_bearer_token = "tok-1"
+"#,
+        )
+        .expect("write initial config");
+
+        let promoted = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("promote codex");
+        assert_eq!(promoted.promoted_agents, vec![codex.clone()]);
+
+        // Change gateway host while keeping plan_label ("magpie") and account_kind identical.
+        fs::write(
+            codex_dir.join("config.toml"),
+            r#"
+model_provider = "magpie"
+[model_providers.magpie]
+base_url = "https://magpie.corp.internal/v1"
+experimental_bearer_token = "tok-1"
+"#,
+        )
+        .expect("write updated config");
+
+        let refreshed = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_001_000,
+        )
+        .expect("refresh codex hint");
+        assert_eq!(refreshed.metadata_updated_agents, vec![codex.clone()]);
+        let ctx = auth_contexts
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|ctx| ctx.agent_id == codex)
+            .expect("codex context");
+        assert_eq!(
+            ctx.account_hint.as_deref(),
+            Some("magpie (magpie.corp.internal)")
+        );
     }
 }

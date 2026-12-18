@@ -13913,20 +13913,27 @@ impl AcpRuntimeClient {
             .into_iter()
             .map(|capability| (capability.model.clone(), capability))
             .collect::<BTreeMap<_, _>>();
-        let runtime_options_complete = !supplemental_probe_failed
-            && probe_batch
-                .model_results
-                .iter()
-                .all(|(_, result)| result.is_ok());
         // The names the Agent published, read before the batch's per-Model
         // results are consumed. An Agent that named its Models is the only
         // source that says which account each one belongs to.
         let model_labels = &probe_batch.initial.model_labels;
-        let models = probe_batch
+        let initial_models = &probe_batch.initial.models;
+        let initial_current_model = probe_batch.initial.current_model.as_deref();
+        let mut all_kept_probes_ok = true;
+        let mut models = probe_batch
             .model_results
             .into_iter()
             .filter_map(|(model_id, result)| {
                 let model_id = validate_model_value(&model_id).ok()?;
+                if result.is_err()
+                    && !initial_models.is_empty()
+                    && !initial_models.contains(&model_id)
+                {
+                    return None;
+                }
+                if result.is_err() {
+                    all_kept_probes_ok = false;
+                }
                 let capability = capabilities_by_model.remove(&model_id);
                 let probe = result.ok();
                 let reasoning_efforts = capability
@@ -13968,6 +13975,16 @@ impl AcpRuntimeClient {
                 })
             })
             .collect::<Vec<_>>();
+        let runtime_options_complete = !supplemental_probe_failed && all_kept_probes_ok;
+        if let Some(current_model) = initial_current_model
+            && let Some(position) = models
+                .iter()
+                .position(|descriptor| descriptor.model_id == current_model)
+            && position > 0
+        {
+            let active = models.remove(position);
+            models.insert(0, active);
+        }
         let has_direct_catalog = !target_models.is_empty();
         let default_reasoning_efforts = if models.is_empty() {
             reasoning_config_values(&probe_batch.initial.reasoning_efforts)
@@ -14098,7 +14115,9 @@ impl AcpRuntimeClient {
                 .await?;
 
             let mut cursor = None;
-            let mut capabilities = BTreeMap::new();
+            let mut capabilities = Vec::new();
+            let mut positions: BTreeMap<String, usize> = BTreeMap::new();
+            let mut default_model_id: Option<String> = None;
             for _ in 0..16 {
                 let response = process
                     .request(
@@ -14108,11 +14127,29 @@ impl AcpRuntimeClient {
                     )
                     .await?;
                 let (page, next_cursor) = parse_codex_model_capabilities_page(&response)?;
-                for capability in page {
-                    capabilities.insert(capability.model.clone(), capability);
+                for entry in page {
+                    if entry.is_default && default_model_id.is_none() {
+                        default_model_id = Some(entry.capabilities.model.clone());
+                    }
+                    if let Some(&existing_index) = positions.get(&entry.capabilities.model) {
+                        capabilities[existing_index] = entry.capabilities;
+                    } else {
+                        let index = capabilities.len();
+                        positions.insert(entry.capabilities.model.clone(), index);
+                        capabilities.push(entry.capabilities);
+                    }
                 }
                 let Some(next_cursor) = next_cursor else {
-                    return Ok(capabilities.into_values().collect::<Vec<_>>());
+                    if let Some(default_id) = default_model_id.as_deref()
+                        && let Some(position) = capabilities
+                            .iter()
+                            .position(|capability| capability.model == default_id)
+                        && position > 0
+                    {
+                        let default_capability = capabilities.remove(position);
+                        capabilities.insert(0, default_capability);
+                    }
+                    return Ok(capabilities);
                 };
                 cursor = Some(next_cursor);
             }
@@ -15480,6 +15517,12 @@ impl AcpRuntimeClient {
             "__vibex_terminal_auth".to_string(),
             (terminal_host_available && config.terminal_auth).to_string(),
         );
+        if let Some(native_config_fingerprint) = native_agent_config_fingerprint(agent_id) {
+            non_secret_env.insert(
+                "__vibex_native_config_fingerprint".to_string(),
+                native_config_fingerprint,
+            );
+        }
         Ok(ProcessSpawnConfigSnapshot {
             agent_id: agent_id.clone(),
             adapter_id: route_key.adapter_id,
@@ -16230,6 +16273,29 @@ impl AcpRuntimeClient {
         for key in env_unsets {
             command.env_remove(key);
         }
+        // Propagate sanitized login-shell environment variables (such as
+        // `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, gateway base URLs, API keys, and
+        // proxy variables) that GUI launches otherwise omit. Explicit process
+        // environment, `env_unsets`, `PARENT_SESSION_ENV_KEYS`,
+        // `required_launch_env`, `runtime_resources.env`, and `env_overlays`
+        // all take precedence.
+        for (key, value) in vibex_config_switch::host_shell_env_vars() {
+            if value.is_empty()
+                || key.eq_ignore_ascii_case("PATH")
+                || key.eq_ignore_ascii_case("NO_PROXY")
+                || key.eq_ignore_ascii_case("NODE_OPTIONS")
+                || std::env::var_os(&key).is_some()
+                || PARENT_SESSION_ENV_KEYS
+                    .iter()
+                    .any(|blocked| blocked.eq_ignore_ascii_case(&key))
+                || env_unsets
+                    .iter()
+                    .any(|unset| unset.eq_ignore_ascii_case(&key))
+            {
+                continue;
+            }
+            command.env(key, value);
+        }
         // Adapter- and dialect-required environment. An explicit overlay value
         // wins, so a profile can still opt out of a compatibility default.
         let required_launch_env = self
@@ -16254,6 +16320,7 @@ impl AcpRuntimeClient {
         if agent_id.as_str() == crate::registry::ZCODE_AGENT_ID
             && !env_overlays.iter().any(|(key, _)| key == "ZCODE_BIN")
             && std::env::var_os("ZCODE_BIN").is_none()
+            && vibex_config_switch::host_shell_env_var("ZCODE_BIN").is_none()
             && let Some(zcode_bin) = discover_zcode_cli_bundle()
         {
             // ZCode Desktop does not add its bundled CLI to PATH. Without
@@ -16299,7 +16366,11 @@ impl AcpRuntimeClient {
             &runtime_resources.env,
             &required_launch_env,
             env_unsets,
-            |key| std::env::var(key).ok(),
+            |key| {
+                std::env::var(key)
+                    .ok()
+                    .or_else(|| vibex_config_switch::host_shell_env_var(key))
+            },
         );
         command.env("NO_PROXY", &effective_no_proxy);
         command.env("no_proxy", &effective_no_proxy);
@@ -16312,7 +16383,11 @@ impl AcpRuntimeClient {
                     &required_launch_env,
                     env_unsets,
                     &hook_path,
-                    |key| std::env::var(key).ok(),
+                    |key| {
+                        std::env::var(key)
+                            .ok()
+                            .or_else(|| vibex_config_switch::host_shell_env_var(key))
+                    },
                 )
         {
             command.env("NODE_OPTIONS", effective_node_options);
@@ -20831,15 +20906,203 @@ fn adapter_and_bridged_binary_identity(
         "{compatibility_identity};binary={}",
         binary_identity(command)
     );
-    if let Some(bridged_cli) = non_secret_env
-        .get("CLAUDE_CODE_EXECUTABLE")
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    {
-        identity.push_str(";cli=");
-        identity.push_str(&binary_identity(bridged_cli));
+    for env_key in ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"] {
+        if let Some(bridged_cli) = non_secret_env
+            .get(env_key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            identity.push_str(";cli=");
+            identity.push_str(&binary_identity(bridged_cli));
+        }
     }
     identity
+}
+
+const NATIVE_CONFIG_FINGERPRINT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Computes a one-way, non-secret SHA-256 digest of the local native CLI
+/// configuration files that affect an Agent's model catalog or endpoint
+/// routing (for example `~/.codex/config.toml` plus any referenced
+/// `model_catalog_json`, or `~/.claude/settings.json`).
+///
+/// Ephemeral OAuth token files (such as `auth.json` or `.credentials.json`)
+/// are intentionally excluded so routine token refreshes do not invalidate the
+/// cached model catalog.
+fn native_agent_config_fingerprint(agent_id: &AgentId) -> Option<String> {
+    let env_lookup = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                vibex_config_switch::host_shell_env_var(key)
+                    .filter(|value| !value.trim().is_empty())
+            })
+    };
+    let home = env_lookup("HOME")
+        .or_else(|| env_lookup("USERPROFILE"))
+        .map(PathBuf::from)?;
+    native_agent_config_fingerprint_with_home(agent_id.as_str(), &home, &env_lookup)
+}
+
+fn native_agent_config_fingerprint_with_home<F>(
+    agent_id: &str,
+    home: &Path,
+    env_lookup: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_dir = |key: &str| {
+        env_lookup(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let mut paths: Vec<PathBuf> = match agent_id {
+        "codex" => {
+            let codex_dir = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+            let config_path = codex_dir.join("config.toml");
+            let mut candidates = vec![config_path.clone()];
+            if let Ok(raw) = fs::read_to_string(&config_path)
+                && let Some(catalog_path) =
+                    extract_codex_model_catalog_json_path(&raw, &codex_dir, home)
+            {
+                candidates.push(catalog_path);
+            }
+            candidates
+        }
+        "claude" => {
+            let claude_dir = env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+            vec![
+                claude_dir.join("settings.json"),
+                claude_dir.join("settings.local.json"),
+            ]
+        }
+        "opencode" => vec![
+            xdg_config.join("opencode").join("opencode.json"),
+            home.join(".config").join("opencode").join("opencode.json"),
+            home.join(".opencode").join("opencode.json"),
+        ],
+        "gemini" => vec![home.join(".gemini").join("settings.json")],
+        "antigravity" => vec![
+            home.join(".gemini")
+                .join("antigravity-acp")
+                .join("settings.json"),
+        ],
+        "hermes" => {
+            let hermes_dir = env_dir("HERMES_HOME").unwrap_or_else(|| home.join(".hermes"));
+            vec![
+                hermes_dir.join("config.yaml"),
+                hermes_dir.join("settings.json"),
+            ]
+        }
+        "pi" => {
+            let pi_dir =
+                env_dir("PI_CODING_AGENT_DIR").unwrap_or_else(|| home.join(".pi").join("agent"));
+            vec![pi_dir.join("settings.json")]
+        }
+        "cursor" => vec![home.join(".cursor").join("cli-config.json")],
+        "cline" => vec![home.join(".cline").join("data").join("globalState.json")],
+        "codebuddy-code" => vec![home.join(".codebuddy").join("settings.json")],
+        "kimi" => {
+            let kimi_dir = env_dir("KIMI_CODE_HOME")
+                .or_else(|| env_dir("KIMI_HOME"))
+                .unwrap_or_else(|| home.join(".kimi"));
+            vec![kimi_dir.join("config.toml")]
+        }
+        "deepseek-harness" => {
+            let dsh_dir = env_dir("DSH_HOME").unwrap_or_else(|| home.join(".dsh"));
+            vec![
+                dsh_dir.join("settings.yaml"),
+                dsh_dir.join("acp-standalone-model.json"),
+            ]
+        }
+        "grok" => vec![
+            home.join(".grok").join("user-settings.json"),
+            home.join(".grok").join("config.json"),
+        ],
+        "devin" => vec![
+            home.join(".devin").join("config.json"),
+            xdg_config.join("devin").join("config.json"),
+        ],
+        "zcode" => vec![home.join(".zcode").join("v2").join("config.json")],
+        _ => return None,
+    };
+
+    let mut seen = BTreeSet::new();
+    paths.retain(|path| seen.insert(path.clone()));
+
+    let mut hasher = Sha256::new();
+    hash_component(&mut hasher, b"vibex/acp/native-config-fingerprint/v1");
+    hash_component(&mut hasher, agent_id.as_bytes());
+    let mut hashed_any = false;
+    for path in paths {
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        hash_component(&mut hasher, path.to_string_lossy().as_bytes());
+        if metadata.len() <= NATIVE_CONFIG_FINGERPRINT_MAX_BYTES
+            && let Ok(bytes) = fs::read(&path)
+        {
+            hash_component(&mut hasher, &bytes);
+        } else {
+            hash_component(&mut hasher, &metadata.len().to_le_bytes());
+            if let Ok(modified) = metadata.modified()
+                && let Ok(duration) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hash_component(&mut hasher, &duration.as_nanos().to_le_bytes());
+            }
+        }
+        hashed_any = true;
+    }
+    hashed_any.then(|| format!("sha256:{}", hex_digest(hasher.finalize().as_slice())))
+}
+
+fn extract_codex_model_catalog_json_path(
+    config_toml: &str,
+    codex_dir: &Path,
+    home: &Path,
+) -> Option<PathBuf> {
+    for raw_line in config_toml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != "model_catalog_json" {
+            continue;
+        }
+        let value = rhs.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value)
+            .trim();
+        if unquoted.is_empty() {
+            continue;
+        }
+        if let Some(rest) = unquoted
+            .strip_prefix("~/")
+            .or_else(|| unquoted.strip_prefix("~\\"))
+        {
+            return Some(home.join(rest));
+        }
+        let path = PathBuf::from(unquoted);
+        return Some(if path.is_absolute() {
+            path
+        } else {
+            codex_dir.join(path)
+        });
+    }
+    None
 }
 
 fn binary_identity(command: &str) -> String {
@@ -21366,7 +21629,9 @@ fn agent_probe_env_overlays(config: &AcpProviderConfig) -> Vec<(String, String)>
             }
             let value = match reference.source {
                 AcpProviderEnvSource::Literal => reference.value.clone(),
-                AcpProviderEnvSource::ProcessEnvironment => std::env::var(key).ok(),
+                AcpProviderEnvSource::ProcessEnvironment => std::env::var(key)
+                    .ok()
+                    .or_else(|| vibex_config_switch::host_shell_env_var(key)),
                 // Agent-level probes never resolve Provider secrets. A
                 // SecretReference here belongs to a Provider Profile and is
                 // intentionally ignored on this path.
@@ -21552,7 +21817,8 @@ fn resolve_acp_spawn_path(
     runtime_env: &[(String, String)],
     env_unsets: &[String],
 ) -> Option<std::ffi::OsString> {
-    let fallback_dirs = macos_gui_fallback_path_dirs();
+    let mut fallback_dirs = vibex_config_switch::host_shell_search_paths();
+    fallback_dirs.extend(macos_gui_fallback_path_dirs());
     build_acp_spawn_path(
         effective_program,
         env_overlays,
@@ -22362,8 +22628,8 @@ async fn runtime_session_probe_from_response(
     }
     // A probe for one explicit Model only confirms that target; the Model list
     // and the names beside it come from the stateless response.
-    let (models, model_labels) = match target_model {
-        Some(model) => (vec![model.to_string()], BTreeMap::new()),
+    let (models, model_labels, current_model) = match target_model {
+        Some(model) => (vec![model.to_string()], BTreeMap::new(), None),
         None => {
             let advertised = {
                 let advertised = extract_advertised_models(session);
@@ -22373,6 +22639,9 @@ async fn runtime_session_probe_from_response(
                     advertised
                 }
             };
+            let current_model = extract_current_model_id(session)
+                .or_else(|| extract_current_model_id(initialize))
+                .map(|model| process.product_model_id(&model));
             let mut product_models = Vec::with_capacity(advertised.len());
             let mut product_labels = BTreeMap::new();
             for (model, label) in advertised {
@@ -22384,12 +22653,13 @@ async fn runtime_session_probe_from_response(
                     product_models.push(model);
                 }
             }
-            (product_models, product_labels)
+            (product_models, product_labels, current_model)
         }
     };
     Ok(AcpRuntimeSessionProbe {
         models,
         model_labels,
+        current_model,
         modes,
         reasoning_efforts,
         options,
@@ -23917,9 +24187,14 @@ impl AcpClient for AcpRuntimeClient {
     }
 }
 
+struct CodexModelCapabilityEntry {
+    capabilities: AgentModelCapabilities,
+    is_default: bool,
+}
+
 fn parse_codex_model_capabilities_page(
     response: &Value,
-) -> VibexResult<(Vec<AgentModelCapabilities>, Option<String>)> {
+) -> VibexResult<(Vec<CodexModelCapabilityEntry>, Option<String>)> {
     let data = response
         .get("data")
         .and_then(Value::as_array)
@@ -23939,6 +24214,10 @@ fn parse_codex_model_capabilities_page(
         else {
             continue;
         };
+        let is_default = model
+            .get("isDefault")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut reasoning_efforts = Vec::new();
         if let Some(efforts) = model
             .get("supportedReasoningEfforts")
@@ -23969,15 +24248,18 @@ fn parse_codex_model_capabilities_page(
                 });
             }
         }
-        capabilities.push(AgentModelCapabilities {
-            model: model_id.to_string(),
-            default_reasoning_effort: model
-                .get("defaultReasoningEffort")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string),
-            reasoning_efforts,
+        capabilities.push(CodexModelCapabilityEntry {
+            capabilities: AgentModelCapabilities {
+                model: model_id.to_string(),
+                default_reasoning_effort: model
+                    .get("defaultReasoningEffort")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToString::to_string),
+                reasoning_efforts,
+            },
+            is_default,
         });
     }
     let next_cursor = response
@@ -49865,5 +50147,154 @@ for line in sys.stdin:
             "aborted auth probe must terminate and reap child pid {pid}"
         );
         fixture.cleanup();
+    }
+
+    #[test]
+    fn adapter_and_bridged_binary_identity_tracks_codex_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = dir.path().join("codex-acp");
+        let codex_v1 = dir.path().join("codex-v1");
+        let codex_v2 = dir.path().join("codex-v2");
+        std::fs::write(&adapter, b"adapter").unwrap();
+        std::fs::write(&codex_v1, b"codex-1").unwrap();
+        std::fs::write(&codex_v2, b"codex-22").unwrap();
+
+        let empty_env = BTreeMap::new();
+        let mut env_v1 = BTreeMap::new();
+        env_v1.insert(
+            "CODEX_PATH".to_string(),
+            codex_v1.to_string_lossy().into_owned(),
+        );
+        let mut env_v2 = BTreeMap::new();
+        env_v2.insert(
+            "CODEX_PATH".to_string(),
+            codex_v2.to_string_lossy().into_owned(),
+        );
+
+        let id_without =
+            adapter_and_bridged_binary_identity("codex:1", &adapter.to_string_lossy(), &empty_env);
+        let id_v1 =
+            adapter_and_bridged_binary_identity("codex:1", &adapter.to_string_lossy(), &env_v1);
+        let id_v2 =
+            adapter_and_bridged_binary_identity("codex:1", &adapter.to_string_lossy(), &env_v2);
+
+        assert_ne!(id_without, id_v1);
+        assert_ne!(id_v1, id_v2);
+    }
+
+    #[test]
+    fn native_agent_config_fingerprint_tracks_codex_config_and_catalog_ignoring_auth() {
+        let home = tempfile::tempdir().unwrap();
+        let codex_dir = home.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let config_path = codex_dir.join("config.toml");
+        let catalog_path = codex_dir.join("magpie-models.json");
+        let auth_path = codex_dir.join("auth.json");
+        let no_env = |_: &str| -> Option<String> { None };
+
+        assert!(native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).is_none());
+
+        std::fs::write(
+            &config_path,
+            "model_provider = \"magpie\"\nmodel_catalog_json = \"magpie-models.json\"\n",
+        )
+        .unwrap();
+        std::fs::write(&catalog_path, r#"{"models":[{"id":"auto/deepseek-v4.1"}]}"#).unwrap();
+
+        let fp1 = native_agent_config_fingerprint_with_home("codex", home.path(), &no_env)
+            .expect("codex fingerprint should exist");
+
+        // Volatile auth.json writes must not perturb the catalog fingerprint.
+        std::fs::write(&auth_path, r#"{"tokens":{"access_token":"tok-1"}}"#).unwrap();
+        let fp_after_auth =
+            native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).unwrap();
+        assert_eq!(fp1, fp_after_auth);
+
+        // Editing the referenced model_catalog_json must change the fingerprint.
+        std::fs::write(
+            &catalog_path,
+            r#"{"models":[{"id":"auto/deepseek-v4.1"},{"id":"group/never-stuck"}]}"#,
+        )
+        .unwrap();
+        let fp_after_catalog =
+            native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).unwrap();
+        assert_ne!(fp1, fp_after_catalog);
+
+        // Editing config.toml must change the fingerprint.
+        std::fs::write(&config_path, "model_provider = \"openai\"\n").unwrap();
+        let fp_after_config =
+            native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).unwrap();
+        assert_ne!(fp_after_catalog, fp_after_config);
+    }
+
+    #[test]
+    fn native_agent_config_fingerprint_tracks_claude_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let claude_dir = home.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        let no_env = |_: &str| -> Option<String> { None };
+
+        std::fs::write(
+            &settings_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://a"}}"#,
+        )
+        .unwrap();
+        let fp1 = native_agent_config_fingerprint_with_home("claude", home.path(), &no_env)
+            .expect("claude fingerprint should exist");
+
+        std::fs::write(
+            &settings_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://b"}}"#,
+        )
+        .unwrap();
+        let fp2 = native_agent_config_fingerprint_with_home("claude", home.path(), &no_env)
+            .expect("claude fingerprint should exist");
+        assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn parse_codex_model_capabilities_page_preserves_order_and_is_default() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "group/never-stuck",
+                    "isDefault": false,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "medium", "description": "Balanced" }
+                    ]
+                },
+                {
+                    "id": "auto/deepseek-v4.1-flash",
+                    "isDefault": true,
+                    "defaultReasoningEffort": "high",
+                    "supportedReasoningEfforts": [
+                        { "reasoningEffort": "high", "description": "Deep" }
+                    ]
+                },
+                {
+                    "id": "gpt-5.5",
+                    "isDefault": false
+                }
+            ],
+            "nextCursor": "cursor-2"
+        });
+
+        let (page, next_cursor) =
+            parse_codex_model_capabilities_page(&payload).expect("valid codex model page");
+        assert_eq!(next_cursor.as_deref(), Some("cursor-2"));
+        let ids: Vec<(&str, bool)> = page
+            .iter()
+            .map(|entry| (entry.capabilities.model.as_str(), entry.is_default))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("group/never-stuck", false),
+                ("auto/deepseek-v4.1-flash", true),
+                ("gpt-5.5", false),
+            ]
+        );
     }
 }

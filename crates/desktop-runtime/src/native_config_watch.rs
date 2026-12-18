@@ -46,11 +46,18 @@ pub(crate) struct NativeConfigWatchEnvOverrides {
 }
 
 impl NativeConfigWatchEnvOverrides {
-    fn from_process_env() -> Self {
+    fn from_host_env(host_env: &crate::shell_env::HostShellEnvSnapshot) -> Self {
         let env_path = |key: &str| {
-            std::env::var_os(key)
+            host_env
+                .get(key)
+                .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os(key)
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                })
         };
         Self {
             claude_config_dir: env_path("CLAUDE_CONFIG_DIR"),
@@ -286,10 +293,14 @@ pub(crate) fn spawn_native_config_watcher(
     weak_runtime: Weak<DesktopRuntime>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let Some(home_dir) = user_home_dir() else {
+        let host_env =
+            crate::shell_env::wait_for_host_shell_env_snapshot(Duration::from_secs(3)).await;
+        let Some(home_dir) =
+            crate::agent_local_account::resolve_user_home(&host_env).or_else(user_home_dir)
+        else {
             return;
         };
-        let overrides = NativeConfigWatchEnvOverrides::from_process_env();
+        let overrides = NativeConfigWatchEnvOverrides::from_host_env(&host_env);
         let targets = native_config_watch_targets_with_overrides(&home_dir, &overrides);
         let targets_for_cb = targets.clone();
 

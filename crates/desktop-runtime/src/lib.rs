@@ -6057,6 +6057,33 @@ impl DesktopRuntime {
             }
         }
 
+        if !cfg!(test) && !self.shutting_down.load(Ordering::Acquire) {
+            let auth_contexts = self.agent.auth_contexts();
+            let events = self.events.clone();
+            let gateway = self.remote.gateway();
+            tokio::spawn(async move {
+                match auth_contexts.refresh_incomplete_model_catalogs().await {
+                    Ok(refreshed) if refreshed > 0 => {
+                        let _ = events.send(DesktopEvent::ProviderConfigChanged(
+                            ProviderConfigChangedEvent {
+                                provider_profile_ids: Vec::new(),
+                                phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+                            },
+                        ));
+                        let _ = gateway.publish_provider_invalidation();
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_desktop",
+                            error_code = %error.code,
+                            "Agent account model catalog refresh after readiness check failed"
+                        );
+                    }
+                }
+            });
+        }
+
         Ok(report)
     }
 
