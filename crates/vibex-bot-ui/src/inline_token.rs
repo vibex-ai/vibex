@@ -33,7 +33,7 @@ use crate::{
 pub const INLINE_TOKEN_CUSTOM_NODE: &str = "vibex-inline-token";
 
 /// Precomputed Bot mascot visual metadata for inline `@Bot` token rendering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BotTokenVisual {
     pub id: String,
     pub name: String,
