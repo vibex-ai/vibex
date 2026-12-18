@@ -542,7 +542,19 @@ impl<'a> ScheduledTaskRunner<'a> {
                 }
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
-                let mut scheduled_runtime = self.resolve_task_fallback_runtime(&task)?;
+                let mut scheduled_runtime = match self.resolve_task_fallback_runtime(&task) {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        let completed = self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Failed,
+                            now_ms,
+                            &err,
+                        )?;
+                        return Ok(outcome_from_run(completed));
+                    }
+                };
                 vibex_core::clamp_runtime_selection_for_ceiling(
                     &mut scheduled_runtime,
                     vibex_core::effective_mode_ceiling(
@@ -2006,6 +2018,81 @@ mod tests {
         assert_eq!(state.desired, *resolved);
         assert_eq!(state.effective, *resolved);
         assert_eq!(state.selection_revision, 1);
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn fresh_workspace_session_records_failed_run_when_fallback_runtime_resolution_fails() {
+        let db_path = temp_db_path("fresh-workspace-fallback-failure");
+        let codex_provider = Arc::new(RecordingAgentProvider::default());
+        // Install no default provider profile for `codex` so fallback resolution fails.
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("codex").unwrap(),
+                codex_provider.clone(),
+            )],
+        );
+        let task = insert_task(
+            &db_path,
+            "Fresh workspace missing profile",
+            "run scheduled check",
+            ScheduledTaskSchedule::OneShot(ScheduledTaskOneShotSchedule { run_at_ms: 1_000 }),
+            Some(1_000),
+        );
+
+        let result = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(result.checked, 1);
+        assert_eq!(result.claimed, 1);
+        assert_eq!(result.succeeded, 0);
+        assert_eq!(result.failed, 1);
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(result.outcomes[0].task_id, task.id);
+        assert_eq!(result.outcomes[0].status, ScheduledTaskRunStatus::Failed);
+        assert!(result.outcomes[0].session_id.is_none());
+        let outcome_error_code = result.outcomes[0]
+            .error_code
+            .as_deref()
+            .expect("failed run outcome must carry an error code");
+        assert!(!outcome_error_code.is_empty());
+        assert!(codex_provider.recorded_turns().is_empty());
+
+        let conn = open_database(&db_path).unwrap();
+        let runs = ScheduledTaskRepository::list_runs(
+            &conn,
+            vibex_core::ScheduledTaskRunListRequest {
+                task_id: Some(task.id.clone()),
+                session_id: None,
+                status: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, ScheduledTaskRunStatus::Failed);
+        assert_eq!(runs[0].ended_at_ms, Some(1_000));
+        assert_eq!(runs[0].error_code.as_deref(), Some(outcome_error_code));
+        assert!(
+            runs[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|message| !message.is_empty())
+        );
+        assert!(
+            ScheduledTaskRepository::list_stale_running_runs(&conn, i64::MAX, Some(10))
+                .unwrap()
+                .is_empty()
+        );
+        let stored = ScheduledTaskRepository::get(&conn, &task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ScheduledTaskStatus::Paused);
+        assert_eq!(stored.next_run_at_ms, None);
 
         cleanup_db(db_path);
     }
