@@ -868,7 +868,13 @@ mod unix {
         );
         let receipt = view.receipt.unwrap();
         assert_eq!(receipt.reason, ComputeWipeReason::LimitExceeded);
-        assert!(receipt.removed_bytes >= 3_000_000);
+        // The sampler may stop `head` part-way through the 3 MB, so the wipe
+        // only promises to have removed more than the quota that tripped it.
+        assert!(
+            receipt.removed_bytes > 1024 * 1024,
+            "removed {} bytes",
+            receipt.removed_bytes
+        );
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(home);
     }
