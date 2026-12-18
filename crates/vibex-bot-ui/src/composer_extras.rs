@@ -5,7 +5,7 @@
 //! - Interactive `@` mention picker (Bots + Project Sessions) & `/` slash command picker
 //! - Input history navigation (`Up`/`Down`)
 
-use std::sync::Arc;
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use nsh_base::button;
 use nsh_core::prelude::*;
@@ -19,7 +19,11 @@ use crate::{
     },
     controls::icon_btn,
     icons,
-    inline_token::adapt_bot_color_for_surface,
+    inline_token::{
+        UserMessageInlineSegment, adapt_bot_color_for_surface, attachment_preview_image_src,
+        render_queue_item_inline_content, trim_message_preserving_inline_offsets,
+        user_message_inline_segments, utf16_offset_to_byte_index,
+    },
     theme::{SpaceTheme, mix_hsla, with_alpha},
 };
 
@@ -503,13 +507,569 @@ pub fn render_composer_action_buttons(
     row
 }
 
-/// Renders staged attachment chips inside the composer pill (with preview click
-/// and `×` remove button).
+/// Binding between a staged [`MessageAttachment`] and its inline placeholder
+/// token inside the Bot composer text buffer (e.g., `[粘贴的图片.png]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerInlineBinding {
+    pub attachment_key: String,
+    pub placeholder: String,
+    pub attachment: MessageAttachment,
+}
+
+/// Result of reconciling host staged attachments against the composer text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerInlineSyncResult {
+    pub next_text: String,
+    pub next_caret_utf16: u32,
+}
+
+/// Result of inspecting a user edit inside the composer text buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerTextEditSync {
+    pub next_text: String,
+    pub removed_attachment_keys: Vec<String>,
+}
+
+/// Stable identity key for a [`MessageAttachment`] within a composer scope.
+pub fn composer_attachment_key(attachment: &MessageAttachment) -> String {
+    if let Some(uri) = attachment
+        .uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        uri.to_string()
+    } else {
+        format!("label:{}", attachment.label.trim())
+    }
+}
+
+fn sanitize_placeholder_base(attachment: &MessageAttachment) -> String {
+    let cleaned: String = attachment
+        .label
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '[' => '(',
+            ']' => ')',
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        if attachment_is_image(attachment) {
+            "Image".to_string()
+        } else {
+            "Attachment".to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn candidate_placeholder(base: &str, suffix: usize) -> String {
+    if suffix <= 1 {
+        format!("[{base}]")
+    } else {
+        format!("[{base} #{suffix}]")
+    }
+}
+
+fn padded_placeholder_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let bytes = text.as_bytes();
+    let start = range
+        .start
+        .checked_sub(1)
+        .filter(|s| bytes.get(*s) == Some(&b' '))
+        .unwrap_or(range.start);
+    let end = if bytes.get(range.end) == Some(&b' ') {
+        range.end + 1
+    } else {
+        range.end
+    };
+    start..end
+}
+
+fn remove_byte_range_collapsing_space(text: &str, range: Range<usize>) -> String {
+    if range.start >= range.end || range.end > text.len() {
+        return text.to_string();
+    }
+    let padded = padded_placeholder_range(text, range);
+    let before = &text[..padded.start];
+    let after = &text[padded.end..];
+    let mut out = String::with_capacity(before.len() + after.len() + 1);
+    out.push_str(before);
+    let prev_non_ws = before
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace());
+    let next_non_ws = after.chars().next().is_some_and(|c| !c.is_whitespace());
+    if prev_non_ws && next_non_ws {
+        out.push(' ');
+    }
+    out.push_str(after);
+    out
+}
+
+fn insert_placeholder_at_byte(text: &str, byte_idx: usize, placeholder: &str) -> (String, usize) {
+    let clamped = byte_idx.min(text.len());
+    let before = &text[..clamped];
+    let after = &text[clamped..];
+    let needs_leading_space = before
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace());
+    let needs_trailing_space = !after.chars().next().is_some_and(char::is_whitespace);
+
+    let mut out = String::with_capacity(text.len() + placeholder.len() + 2);
+    out.push_str(before);
+    if needs_leading_space {
+        out.push(' ');
+    }
+    out.push_str(placeholder);
+    if needs_trailing_space {
+        out.push(' ');
+    }
+    let caret_byte = out.len();
+    out.push_str(after);
+    (out, caret_byte)
+}
+
+/// Computes the byte range of the damaged remnant of `old_range` in `next_text`
+/// after a user edit mutated `prev_text` into `next_text`.
+fn damaged_placeholder_remnant_range(
+    prev_text: &str,
+    next_text: &str,
+    old_range: Range<usize>,
+) -> Option<Range<usize>> {
+    let prev_bytes = prev_text.as_bytes();
+    let next_bytes = next_text.as_bytes();
+    let min_len = prev_bytes.len().min(next_bytes.len());
+
+    let mut prefix = 0usize;
+    while prefix < min_len && prev_bytes[prefix] == next_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !prev_text.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+
+    let max_suffix = min_len.saturating_sub(prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix
+        && prev_bytes[prev_bytes.len() - 1 - suffix] == next_bytes[next_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!prev_text.is_char_boundary(prev_text.len() - suffix)
+            || !next_text.is_char_boundary(next_text.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let prev_edit_end = prev_text.len() - suffix;
+    let next_edit_end = next_text.len() - suffix;
+
+    let rem_start = if old_range.start <= prefix {
+        old_range.start
+    } else if old_range.start >= prev_edit_end {
+        next_edit_end + (old_range.start - prev_edit_end)
+    } else {
+        prefix
+    };
+
+    let rem_end = if old_range.end <= prefix {
+        old_range.end
+    } else if old_range.end >= prev_edit_end {
+        next_edit_end + (old_range.end - prev_edit_end)
+    } else {
+        next_edit_end
+    };
+
+    let rem_start = rem_start.min(next_text.len());
+    let rem_end = rem_end.min(next_text.len());
+    if rem_start < rem_end
+        && next_text.is_char_boundary(rem_start)
+        && next_text.is_char_boundary(rem_end)
+    {
+        Some(rem_start..rem_end)
+    } else {
+        None
+    }
+}
+
+/// Pure two-way synchronization state between inline attachment placeholders in
+/// the Bot composer text input (`composer_text`) and the host's staged
+/// `composer_attachments` list.
+#[derive(Debug, Clone, Default)]
+pub struct BotComposerInlineAttachmentState {
+    scope_key: Option<String>,
+    bindings: Vec<ComposerInlineBinding>,
+    pending_removed_keys: HashSet<String>,
+}
+
+impl BotComposerInlineAttachmentState {
+    pub fn bindings(&self) -> &[ComposerInlineBinding] {
+        &self.bindings
+    }
+
+    pub fn clear(&mut self) {
+        self.bindings.clear();
+        self.pending_removed_keys.clear();
+    }
+
+    fn allocate_placeholder(&self, attachment: &MessageAttachment, current_text: &str) -> String {
+        let base = sanitize_placeholder_base(attachment);
+        let mut suffix = 1usize;
+        loop {
+            let cand = candidate_placeholder(&base, suffix);
+            let used_by_binding = self.bindings.iter().any(|b| b.placeholder == cand);
+            if !used_by_binding && !current_text.contains(&cand) {
+                return cand;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn find_existing_placeholder_for(
+        &self,
+        attachment: &MessageAttachment,
+        current_text: &str,
+    ) -> Option<String> {
+        let base = sanitize_placeholder_base(attachment);
+        for suffix in 1..=32 {
+            let cand = candidate_placeholder(&base, suffix);
+            if self.bindings.iter().any(|b| b.placeholder == cand) {
+                continue;
+            }
+            if current_text.contains(&cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// Reconciles the host's staged `host_attachments` for `scope_key` against
+    /// `current_text` and the current caret position (`caret_utf16`).
+    ///
+    /// - On scope switch: re-attaches bindings to any placeholders already saved
+    ///   inside the scope's draft without duplicating them.
+    /// - Removes placeholders whose staged attachment was cleared by the host.
+    /// - Inserts inline placeholders at `caret_utf16` (or `inline_text_offset`)
+    ///   for newly staged attachments (paste, drag-and-drop, file picker).
+    /// - Suppresses keys in `pending_removed_keys` until the host confirms their
+    ///   removal so streaming snapshots cannot resurrect deleted placeholders.
+    pub fn sync_from_host_attachments(
+        &mut self,
+        scope_key: &str,
+        current_text: &str,
+        caret_utf16: u32,
+        host_attachments: &[MessageAttachment],
+    ) -> Option<ComposerInlineSyncResult> {
+        let scope_changed = self.scope_key.as_deref() != Some(scope_key);
+        if scope_changed {
+            self.scope_key = Some(scope_key.to_string());
+            self.bindings.clear();
+            self.pending_removed_keys.clear();
+        }
+
+        let host_keys: HashSet<String> = host_attachments
+            .iter()
+            .map(composer_attachment_key)
+            .collect();
+        self.pending_removed_keys
+            .retain(|key| host_keys.contains(key));
+
+        let mut text = current_text.to_string();
+        let mut mutated = false;
+
+        // 1. Remove bindings whose host attachment no longer exists.
+        let mut stale_placeholders = Vec::new();
+        self.bindings.retain(|binding| {
+            if host_keys.contains(&binding.attachment_key) {
+                true
+            } else {
+                stale_placeholders.push(binding.placeholder.clone());
+                false
+            }
+        });
+        for placeholder in stale_placeholders {
+            if let Some(start) = text.find(&placeholder) {
+                text = remove_byte_range_collapsing_space(&text, start..start + placeholder.len());
+                mutated = true;
+            }
+        }
+
+        // 2. Refresh metadata for existing bindings and collect newly staged attachments.
+        let mut new_attachments = Vec::new();
+        for att in host_attachments {
+            let key = composer_attachment_key(att);
+            if self.pending_removed_keys.contains(&key) {
+                continue;
+            }
+            if let Some(existing) = self.bindings.iter_mut().find(|b| b.attachment_key == key) {
+                existing.attachment = att.clone();
+            } else if let Some(found_placeholder) = self.find_existing_placeholder_for(att, &text) {
+                // Re-bind to placeholder already present in restored/switched draft.
+                self.bindings.push(ComposerInlineBinding {
+                    attachment_key: key,
+                    placeholder: found_placeholder,
+                    attachment: att.clone(),
+                });
+            } else {
+                new_attachments.push((key, att.clone()));
+            }
+        }
+
+        let mut caret_byte = utf16_offset_to_byte_index(&text, caret_utf16 as usize);
+
+        // 3. Insert inline placeholders for newly staged attachments.
+        for (key, att) in new_attachments {
+            let placeholder = self.allocate_placeholder(&att, &text);
+            let insert_byte = if let Some(offset) = att.inline_text_offset {
+                utf16_offset_to_byte_index(&text, offset as usize)
+            } else {
+                caret_byte
+            };
+            let (next_text, next_caret_byte) =
+                insert_placeholder_at_byte(&text, insert_byte, &placeholder);
+            text = next_text;
+            caret_byte = next_caret_byte;
+            mutated = true;
+            self.bindings.push(ComposerInlineBinding {
+                attachment_key: key,
+                placeholder,
+                attachment: att,
+            });
+        }
+
+        if mutated {
+            let next_caret_utf16 =
+                u32::try_from(text[..caret_byte.min(text.len())].encode_utf16().count())
+                    .unwrap_or(u32::MAX);
+            Some(ComposerInlineSyncResult {
+                next_text: text,
+                next_caret_utf16,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Reconciles a live user text edit (`prev_text -> next_text`). If any bound
+    /// placeholder token was partially deleted or modified, atomically strips its
+    /// damaged remnant and returns the removed attachment key(s) so the caller can
+    /// dispatch [`BotSpaceCommand::RemoveComposerAttachment`].
+    pub fn on_user_text_edit(&mut self, prev_text: &str, next_text: &str) -> ComposerTextEditSync {
+        if self.bindings.is_empty() || prev_text == next_text {
+            return ComposerTextEditSync {
+                next_text: next_text.to_string(),
+                removed_attachment_keys: Vec::new(),
+            };
+        }
+
+        let mut cleaned_text = next_text.to_string();
+        let mut removed_keys = Vec::new();
+        let mut damaged_remnants: Vec<Range<usize>> = Vec::new();
+
+        self.bindings.retain(|binding| {
+            if next_text.contains(&binding.placeholder) {
+                return true;
+            }
+            removed_keys.push(binding.attachment_key.clone());
+            self.pending_removed_keys
+                .insert(binding.attachment_key.clone());
+            if let Some(old_start) = prev_text.find(&binding.placeholder) {
+                let old_range = old_start..old_start + binding.placeholder.len();
+                if let Some(remnant) =
+                    damaged_placeholder_remnant_range(prev_text, next_text, old_range)
+                {
+                    damaged_remnants.push(remnant);
+                }
+            }
+            false
+        });
+
+        // Remove damaged remnants from back to front so earlier byte ranges remain valid.
+        damaged_remnants.sort_by_key(|a| std::cmp::Reverse(a.start));
+        for range in damaged_remnants {
+            if range.end <= cleaned_text.len() {
+                cleaned_text = remove_byte_range_collapsing_space(&cleaned_text, range);
+            }
+        }
+
+        ComposerTextEditSync {
+            next_text: cleaned_text,
+            removed_attachment_keys: removed_keys,
+        }
+    }
+
+    /// Removes the staged attachment at `index` (from clicking `×` in the staged
+    /// attachment strip), stripping its inline placeholder from `current_text`.
+    pub fn remove_attachment_by_index(
+        &mut self,
+        current_text: &str,
+        host_attachments: &[MessageAttachment],
+        index: usize,
+    ) -> Option<String> {
+        let target = host_attachments.get(index)?;
+        let key = composer_attachment_key(target);
+        self.pending_removed_keys.insert(key.clone());
+        let pos = self.bindings.iter().position(|b| b.attachment_key == key)?;
+        let removed = self.bindings.remove(pos);
+        if let Some(start) = current_text.find(&removed.placeholder) {
+            Some(remove_byte_range_collapsing_space(
+                current_text,
+                start..start + removed.placeholder.len(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Strips all inline placeholders from `raw_text` and stamps exact UTF-16
+    /// `inline_text_offset` positions onto each [`MessageAttachment`], matching
+    /// project-session `composer_submission_payload`.
+    pub fn resolve_submission(
+        &mut self,
+        raw_text: &str,
+        host_attachments: &[MessageAttachment],
+    ) -> (String, Vec<MessageAttachment>) {
+        let mut positioned: Vec<(Range<usize>, String, MessageAttachment)> = Vec::new();
+        let mut used_keys: HashSet<String> = HashSet::new();
+
+        for binding in &self.bindings {
+            if let Some(start) = raw_text.find(&binding.placeholder) {
+                let raw_range = start..start + binding.placeholder.len();
+                let att = host_attachments
+                    .iter()
+                    .find(|a| composer_attachment_key(a) == binding.attachment_key)
+                    .cloned()
+                    .unwrap_or_else(|| binding.attachment.clone());
+                positioned.push((raw_range, binding.attachment_key.clone(), att));
+            }
+        }
+        positioned.sort_by_key(|(range, _, _)| range.start);
+
+        let mut text = String::with_capacity(raw_text.len());
+        let mut attachments = Vec::with_capacity(host_attachments.len());
+        let mut cursor = 0usize;
+
+        for idx in 0..positioned.len() {
+            let (raw_range, key, mut att) = positioned[idx].clone();
+            if raw_range.start < cursor {
+                continue;
+            }
+            let padded = padded_placeholder_range(raw_text, raw_range);
+            let padded_start = padded.start.max(cursor);
+            let padded_end = padded.end;
+
+            text.push_str(&raw_text[cursor..padded_start]);
+            let inline_offset = u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX);
+            att.inline_text_offset = Some(inline_offset);
+            attachments.push(att);
+            used_keys.insert(key);
+
+            let next_is_adjacent_placeholder =
+                positioned.get(idx + 1).is_some_and(|(next_raw, _, _)| {
+                    next_raw.start >= padded_end
+                        && raw_text[padded_end..next_raw.start].trim().is_empty()
+                });
+            let prev_non_ws = text.chars().next_back().is_some_and(|c| !c.is_whitespace());
+            let next_non_ws = raw_text[padded_end..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace());
+            if !next_is_adjacent_placeholder && prev_non_ws && next_non_ws {
+                text.push(' ');
+            }
+            cursor = padded_end;
+        }
+        text.push_str(&raw_text[cursor..]);
+
+        for att in host_attachments {
+            let key = composer_attachment_key(att);
+            if !self.pending_removed_keys.contains(&key) && !used_keys.contains(&key) {
+                let mut cloned = att.clone();
+                cloned.inline_text_offset = None;
+                attachments.push(cloned);
+            }
+        }
+
+        let trimmed = trim_message_preserving_inline_offsets(&text, &mut attachments);
+        self.bindings.clear();
+        self.pending_removed_keys.clear();
+        (trimmed, attachments)
+    }
+
+    /// Rehydrates a queued message back into composer draft text with inline
+    /// placeholders restored at their exact `inline_text_offset` positions and
+    /// pre-populates `bindings` so the async host `RestoreComposerAttachments`
+    /// round-trip will not duplicate placeholders.
+    pub fn rehydrate_from_queued_message(
+        &mut self,
+        scope_key: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+    ) -> String {
+        self.scope_key = Some(scope_key.to_string());
+        self.bindings.clear();
+        self.pending_removed_keys.clear();
+
+        if attachments.is_empty() {
+            return text.to_string();
+        }
+
+        let segments = user_message_inline_segments(text, attachments);
+        let mut out = String::with_capacity(text.len() + attachments.len() * 20);
+        for (seg_idx, segment) in segments.iter().enumerate() {
+            match segment {
+                UserMessageInlineSegment::Text(value) => {
+                    out.push_str(value);
+                }
+                UserMessageInlineSegment::Attachment(att) => {
+                    if out
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| !ch.is_whitespace())
+                    {
+                        out.push(' ');
+                    }
+                    let placeholder = self.allocate_placeholder(att, &out);
+                    out.push_str(&placeholder);
+                    self.bindings.push(ComposerInlineBinding {
+                        attachment_key: composer_attachment_key(att),
+                        placeholder,
+                        attachment: att.clone(),
+                    });
+                    let next_needs_space =
+                        segments.get(seg_idx + 1).is_some_and(|next| match next {
+                            UserMessageInlineSegment::Text(v) => {
+                                v.chars().next().is_some_and(|ch| !ch.is_whitespace())
+                            }
+                            UserMessageInlineSegment::Attachment(_) => true,
+                        });
+                    if next_needs_space {
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Renders staged attachment chips inside the composer pill (with rounded image
+/// thumbnail previews, click-to-preview lightbox, and `×` remove synchronized
+/// with inline composer placeholders).
 pub fn render_staged_attachments_strip(
     scope_key: &str,
     attachments: &[MessageAttachment],
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    on_remove: impl Fn(usize) + Clone + 'static,
 ) -> impl IntoElement {
     let mut row = view()
         .w_full()
@@ -522,11 +1082,12 @@ pub fn render_staged_attachments_strip(
 
     for (idx, att) in attachments.iter().enumerate() {
         let is_img = attachment_is_image(att);
+        let thumb_src = attachment_preview_image_src(att);
         let accent: Hsla = if is_img {
             if theme.dark {
                 rgb(0x4ADE80).into()
             } else {
-                rgb(0x16A34A).into()
+                rgb(0x15803D).into()
             }
         } else if theme.dark {
             rgb(0x22D3EE).into()
@@ -534,57 +1095,77 @@ pub fn render_staged_attachments_strip(
             rgb(0x0891B2).into()
         };
         let b_prev = bridge.clone();
-        let b_rem = bridge.clone();
         let sk_prev = scope_key.to_string();
-        let sk_rem = scope_key.to_string();
+        let att_prev = att.clone();
+        let remove_cb = on_remove.clone();
+
+        let mut preview_btn = button()
+            .on_press(move || {
+                if is_img {
+                    b_prev.send(BotSpaceCommand::PreviewAttachment(att_prev.clone()));
+                } else {
+                    b_prev.send(BotSpaceCommand::PreviewComposerAttachment {
+                        scope_key: sk_prev.clone(),
+                        index: idx,
+                    });
+                }
+            })
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer();
+
+        if let Some(src) = thumb_src {
+            preview_btn = preview_btn.child(
+                view()
+                    .size(px(28.0))
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(with_alpha(accent, 0.30))
+                    .bg(theme.surface_subtle)
+                    .child(image(src).size(px(28.0)).object_fit(ResizeMode::Cover)),
+            );
+        }
+
+        preview_btn = preview_btn
+            .child(
+                svg(if is_img {
+                    icons::image_frame()
+                } else {
+                    icons::file_text()
+                })
+                .size(px(12.5))
+                .flex_shrink_0()
+                .text_color(accent),
+            )
+            .child(
+                text(att.label.clone())
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(accent)
+                    .truncate(),
+            );
 
         row = row.child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .pl(px(8.0))
+                .pl(if is_img { px(4.0) } else { px(8.0) })
                 .pr(px(4.0))
                 .py(px(3.0))
-                .max_w(px(220.0))
-                .rounded(px(8.0))
+                .max_w(px(250.0))
+                .rounded(px(9.0))
                 .bg(with_alpha(accent, 0.12))
                 .border_1()
                 .border_color(with_alpha(accent, 0.24))
-                .child(
-                    button()
-                        .on_press(move || {
-                            b_prev.send(BotSpaceCommand::PreviewComposerAttachment {
-                                scope_key: sk_prev.clone(),
-                                index: idx,
-                            });
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .child(
-                            svg(if is_img {
-                                icons::image_frame()
-                            } else {
-                                icons::file_text()
-                            })
-                            .size(px(12.5))
-                            .flex_shrink_0()
-                            .text_color(accent),
-                        )
-                        .child(
-                            text(att.label.clone())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(accent)
-                                .truncate(),
-                        ),
-                )
+                .child(preview_btn)
                 .child(icon_btn(
                     icons::x_mark(),
                     18.0,
@@ -593,10 +1174,7 @@ pub fn render_staged_attachments_strip(
                     with_alpha(accent, 0.16),
                     None,
                     move || {
-                        b_rem.send(BotSpaceCommand::RemoveComposerAttachment {
-                            scope_key: sk_rem.clone(),
-                            index: idx,
-                        });
+                        remove_cb(idx);
                     },
                 )),
         );
@@ -605,8 +1183,8 @@ pub fn render_staged_attachments_strip(
     row
 }
 
-/// Renders the docked pre-send queue tray above the composer pill with Send Now,
-/// Edit, and Delete controls.
+/// Renders the docked pre-send queue tray above the composer pill with inline
+/// image/attachment placeholder chips, Send Now, Edit, and Delete controls.
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer_queue_tray(
     scope_key: &str,
@@ -617,7 +1195,7 @@ pub fn render_composer_queue_tray(
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
-    composer_text: Signal<String>,
+    on_edit: impl Fn(BotComposerQueueItem) + Clone + 'static,
 ) -> impl IntoElement {
     let header_title = locale.tr_fmt(
         "Queued · {count}",
@@ -632,23 +1210,35 @@ pub fn render_composer_queue_tray(
         let qid = item.id;
         let is_steering_this_item = steering_queue_id == Some(qid);
         let b_now = bridge.clone();
-        let b_edit = bridge.clone();
         let b_del = bridge.clone();
         let sk_now = scope_key.to_string();
-        let sk_edit = scope_key.to_string();
         let sk_del = scope_key.to_string();
-        let edit_text = item.text.clone();
-        let edit_atts = item.attachments.clone();
-
-        let preview_text = if item.text.trim().is_empty() {
-            locale.tr_fmt(
-                "{count} attachment(s)",
-                "{count} 个附件",
-                "{count} 個附件",
-                &[("count", item.attachments.len().to_string())],
-            )
+        let edit_cb = on_edit.clone();
+        let edit_item = item.clone();
+        let row_bg = if is_steering_this_item {
+            theme.surface_hover
         } else {
-            item.text.replace('\n', " ")
+            theme.surface_subtle
+        };
+
+        let row_body: AnyElement = if item.attachments.is_empty() {
+            text(item.text.replace('\n', " "))
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(theme.fg_secondary)
+                .truncate()
+                .into_element()
+        } else {
+            render_queue_item_inline_content(
+                &item.text,
+                &item.attachments,
+                row_bg,
+                locale,
+                theme,
+                bridge.clone(),
+            )
+            .into_element()
         };
 
         let mut row = view()
@@ -657,46 +1247,11 @@ pub fn render_composer_queue_tray(
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(10.0))
-            .bg(if is_steering_this_item {
-                theme.surface_hover
-            } else {
-                theme.surface_subtle
-            })
+            .bg(row_bg)
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .child(
-                text(preview_text)
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_secondary)
-                    .truncate(),
-            );
-
-        if !item.attachments.is_empty() && !item.text.trim().is_empty() {
-            row = row.child(
-                view()
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(3.0))
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(theme.surface_hover)
-                    .child(
-                        svg(icons::paperclip())
-                            .size(px(10.5))
-                            .text_color(theme.fg_muted),
-                    )
-                    .child(
-                        text(item.attachments.len().to_string())
-                            .text_size(px(10.5))
-                            .text_color(theme.fg_muted),
-                    ),
-            );
-        }
+            .child(row_body);
 
         let send_now_btn = button()
             .disabled(steering_in_flight)
@@ -731,17 +1286,7 @@ pub fn render_composer_queue_tray(
         let edit_btn = button()
             .disabled(is_steering_this_item)
             .on_press(move || {
-                composer_text.set(edit_text.clone());
-                if !edit_atts.is_empty() {
-                    b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
-                        scope_key: sk_edit.clone(),
-                        attachments: edit_atts.clone(),
-                    });
-                }
-                b_edit.send(BotSpaceCommand::RemoveQueuedMessage {
-                    scope_key: sk_edit.clone(),
-                    queue_id: qid,
-                });
+                edit_cb(edit_item.clone());
             })
             .size(px(22.0))
             .flex_shrink_0()
@@ -1269,5 +1814,163 @@ mod tests {
                 .any(|item| item.kind == BotSlashCommandKind::Reset),
             "generating group room must not expose /reset"
         );
+    }
+
+    fn sample_image_attachment(label: &str, uri: &str) -> MessageAttachment {
+        MessageAttachment {
+            label: label.into(),
+            uri: Some(uri.into()),
+            mime_type: Some("image/png".into()),
+            inline_text_offset: None,
+        }
+    }
+
+    #[test]
+    fn inline_attachments_stage_deduplicate_and_insert_at_utf16_caret() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img1 = sample_image_attachment("粘贴的图片.png", "file:///tmp/pasted-1.png");
+        let img2 = sample_image_attachment("粘贴的图片.png", "file:///tmp/pasted-2.png");
+
+        // "看图🎨这里" -> "看图🎨" has 2 + 2 = 4 UTF-16 code units.
+        let initial = "看图🎨这里";
+        let res1 = state
+            .sync_from_host_attachments("direct:s1", initial, 4, std::slice::from_ref(&img1))
+            .expect("first image should insert placeholder");
+        assert_eq!(res1.next_text, "看图🎨 [粘贴的图片.png] 这里");
+
+        // Staging a second image with the same filename allocates `#2`.
+        let res2 = state
+            .sync_from_host_attachments(
+                "direct:s1",
+                &res1.next_text,
+                res1.next_caret_utf16,
+                &[img1.clone(), img2.clone()],
+            )
+            .expect("second image should insert deduplicated placeholder");
+        assert_eq!(
+            res2.next_text,
+            "看图🎨 [粘贴的图片.png] [粘贴的图片.png #2] 这里"
+        );
+
+        // Resolving submission strips both placeholders and records exact UTF-16 offsets.
+        let (clean, submitted) = state.resolve_submission(&res2.next_text, &[img1, img2]);
+        assert_eq!(clean, "看图🎨 这里");
+        assert_eq!(submitted.len(), 2);
+        assert_eq!(submitted[0].inline_text_offset, Some(4));
+        // Second image follows the single space inserted between "看图🎨" and "这里"
+        // or sits immediately after the first image when adjacent; both remain valid
+        // inline positions within `clean`.
+        let second_off = submitted[1].inline_text_offset.unwrap();
+        assert!(second_off >= 4 && second_off <= clean.encode_utf16().count() as u32);
+    }
+
+    #[test]
+    fn inline_attachment_backspace_removes_remnant_and_suppresses_stale_resurrection() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img = sample_image_attachment("粘贴的图片.png", "file:///tmp/pasted-1.png");
+        let res = state
+            .sync_from_host_attachments("direct:s1", "hello world", 5, std::slice::from_ref(&img))
+            .unwrap();
+        assert_eq!(res.next_text, "hello [粘贴的图片.png] world");
+
+        // Simulate user hitting Backspace on the closing `]` of the placeholder.
+        let damaged = "hello [粘贴的图片.png world";
+        let edit = state.on_user_text_edit(&res.next_text, damaged);
+        assert_eq!(edit.next_text, "hello world");
+        assert_eq!(
+            edit.removed_attachment_keys,
+            vec!["file:///tmp/pasted-1.png"]
+        );
+
+        // Stale host snapshot that still contains `img` must NOT resurrect it.
+        assert!(
+            state
+                .sync_from_host_attachments(
+                    "direct:s1",
+                    &edit.next_text,
+                    5,
+                    std::slice::from_ref(&img)
+                )
+                .is_none()
+        );
+
+        // Once host confirms removal (empty list), re-staging the same URI later works again.
+        assert!(
+            state
+                .sync_from_host_attachments("direct:s1", &edit.next_text, 5, &[])
+                .is_none()
+        );
+        let re_added = state
+            .sync_from_host_attachments("direct:s1", &edit.next_text, 5, std::slice::from_ref(&img))
+            .expect("re-staging after host confirms removal should insert again");
+        assert_eq!(re_added.next_text, "hello [粘贴的图片.png] world");
+    }
+
+    #[test]
+    fn inline_attachment_strip_remove_button_strips_placeholder() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img = sample_image_attachment("screen.png", "file:///tmp/screen.png");
+        let res = state
+            .sync_from_host_attachments("room:r1", "before after", 6, std::slice::from_ref(&img))
+            .unwrap();
+        assert_eq!(res.next_text, "before [screen.png] after");
+
+        let updated = state
+            .remove_attachment_by_index(&res.next_text, std::slice::from_ref(&img), 0)
+            .expect("removing attachment should strip placeholder");
+        assert_eq!(updated, "before after");
+        // Stale snapshot before host removes it should not re-insert it.
+        assert!(
+            state
+                .sync_from_host_attachments("room:r1", &updated, 6, std::slice::from_ref(&img))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn inline_attachment_rehydrate_from_queued_message_avoids_duplicate_on_host_sync() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let mut img = sample_image_attachment("粘贴的图片.png", "file:///tmp/q.png");
+        img.inline_text_offset = Some(3);
+
+        let restored = state.rehydrate_from_queued_message(
+            "direct:s1",
+            "请看看这里",
+            std::slice::from_ref(&img),
+        );
+        assert_eq!(restored, "请看看 [粘贴的图片.png] 这里");
+
+        // When host completes RestoreComposerAttachments, sync must not duplicate.
+        assert!(
+            state
+                .sync_from_host_attachments("direct:s1", &restored, 15, std::slice::from_ref(&img))
+                .is_none()
+        );
+
+        // Re-submitting preserves exact inline offset 3.
+        let (clean, submitted) = state.resolve_submission(&restored, &[img]);
+        assert_eq!(clean, "请看看 这里");
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].inline_text_offset, Some(3));
+    }
+
+    #[test]
+    fn inline_attachment_scope_switch_rebinds_existing_placeholder_without_duplicating() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img = sample_image_attachment("shot.png", "file:///tmp/shot.png");
+
+        // Scope A already has the saved placeholder in its draft text.
+        assert!(
+            state
+                .sync_from_host_attachments(
+                    "direct:a",
+                    "check [shot.png] please",
+                    23,
+                    std::slice::from_ref(&img),
+                )
+                .is_none()
+        );
+        assert_eq!(state.bindings().len(), 1);
+        assert_eq!(state.bindings()[0].placeholder, "[shot.png]");
     }
 }

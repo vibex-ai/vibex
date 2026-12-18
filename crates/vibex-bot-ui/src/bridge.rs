@@ -980,6 +980,7 @@ pub enum BotSpaceCommand {
         scope_key: String,
         index: usize,
     },
+    PreviewAttachment(MessageAttachment),
     RestoreComposerAttachments {
         scope_key: String,
         attachments: Vec<MessageAttachment>,
