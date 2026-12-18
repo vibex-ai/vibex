@@ -2121,3 +2121,362 @@ async fn archive_and_unarchive_reject_initializing_and_closed_children() {
         AgentSessionState::Closed
     );
 }
+
+#[tokio::test]
+async fn blocking_ui_surface_cancel_falls_back_and_live_waiter_does_not_duplicate() {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use vibex_core::{
+        AcpAdapterId, AgentSessionRuntimeSelectionState, BindingState, NativeStateHomeId,
+        ProviderKind, ProviderProfileId, RuntimeBinding, RuntimeBindingId,
+        SessionRuntimeConfigState, SessionRuntimeSelectionStatus,
+        SetDesiredAgentSessionRuntimeRequest, SubmitUiSurfaceRequest,
+        SwitchAgentSessionRuntimeResponse, TransportKind, UserMessagePayload,
+    };
+    use vibex_db::UiSurfaceRepository;
+
+    struct StaticSelection {
+        selection: SessionRuntimeSelection,
+        binding_id: RuntimeBindingId,
+    }
+
+    #[async_trait]
+    impl vibex_agent::MessageRuntimeSelection for StaticSelection {
+        fn get_selection_state(
+            &self,
+            _session_id: &VibexSessionId,
+        ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+            Ok(AgentSessionRuntimeSelectionState {
+                desired: self.selection.clone(),
+                effective: self.selection.clone(),
+                status: SessionRuntimeSelectionStatus::Ready,
+                session_revision: 0,
+                selection_revision: 0,
+                current_binding_id: Some(self.binding_id.clone()),
+                activation_generation: 0,
+                pending_switch_id: None,
+                actionable_error: None,
+            })
+        }
+
+        async fn resolve_desired_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            desired: &SessionRuntimeSelection,
+        ) -> VibexResult<SessionRuntimeSelection> {
+            Ok(desired.clone())
+        }
+
+        async fn set_desired_runtime(
+            &self,
+            _request: SetDesiredAgentSessionRuntimeRequest,
+        ) -> VibexResult<AgentSessionRuntimeSelectionState> {
+            unreachable!("runtime already ready")
+        }
+
+        async fn force_fresh_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            _idempotency_key: String,
+            _target: SessionRuntimeSelection,
+        ) -> VibexResult<SwitchAgentSessionRuntimeResponse> {
+            unreachable!("runtime already ready")
+        }
+
+        async fn initialize_session_runtime(
+            &self,
+            _session_id: &VibexSessionId,
+            _desired: SessionRuntimeSelection,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+    }
+
+    struct CapturingDispatcher {
+        db_path: std::path::PathBuf,
+        dispatched: Arc<Mutex<Vec<SendAgentMessageRequest>>>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl vibex_agent::MessageDispatchExecutor for CapturingDispatcher {
+        async fn dispatch_message(
+            &self,
+            _submission_id: MessageSubmissionId,
+            request: SendAgentMessageRequest,
+        ) -> VibexResult<Vec<TimelineItem>> {
+            let mut conn = open_database(&self.db_path)?;
+            let user = TimelineRepository::append(
+                &mut conn,
+                &request.session_id,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: request.text.clone(),
+                    attachments: request.attachments.clone(),
+                    mentions: request.mentions.clone(),
+                    delivery: request.delivery,
+                    provenance: request.provenance.clone(),
+                }),
+                request.correlation_id.as_ref(),
+                None,
+                TimelineRedactionState::None,
+            )?;
+            self.dispatched.lock().unwrap().push(request);
+            self.notify.notify_waiters();
+            Ok(vec![user])
+        }
+    }
+
+    let fixture = Fixture::new();
+    let session = fixture.session("Bot Confirmation Session");
+    let actor = fixture.actor(&session);
+    let db_path = fixture.directory.path().join("runtime.db");
+
+    let provider_profile_id =
+        ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string()).unwrap();
+    let selection = SessionRuntimeSelection::provider(
+        session.agent_id.clone(),
+        provider_profile_id,
+        "fixture-model",
+    );
+    let mut runtime_config = SessionRuntimeConfigState {
+        preferred_model: selection.model_id().map(str::to_string),
+        effective_model: selection.model_id().map(str::to_string),
+        ..SessionRuntimeConfigState::default()
+    };
+    runtime_config.mark_generation_if_converged(0);
+    let now = unix_timestamp_ms();
+    let binding = RuntimeBinding {
+        binding_id: RuntimeBindingId::new(),
+        session_id: session.id.clone(),
+        agent_id: session.agent_id.clone(),
+        transport_kind: TransportKind::Acp,
+        auth_source: selection.auth_source.clone(),
+        auth_source_revision: 1,
+        adapter_id: AcpAdapterId::parse("codex-acp").unwrap(),
+        adapter_version: "1.0.0".to_string(),
+        adapter_compatibility_identity: "codex-acp@1".to_string(),
+        native_session_id: Some("native-ui-surface-test".to_string()),
+        native_state_home_id: NativeStateHomeId::new(),
+        provider_resume_identity: None,
+        process_spawn_fingerprint: "ui-surface-integration-test".to_string(),
+        session_runtime_config_state: runtime_config,
+        capability_snapshot: None,
+        restore_compatibility_key: None,
+        last_context_sequence: 0,
+        last_summary_sequence: 0,
+        context_bridge_version: 0,
+        activation_generation: 0,
+        binding_state: BindingState::Current,
+        created_by_switch_id: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    {
+        let mut conn = fixture.service.open().unwrap();
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+    }
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let dispatcher: Arc<dyn vibex_agent::MessageDispatchExecutor> = Arc::new(CapturingDispatcher {
+        db_path: db_path.clone(),
+        dispatched: dispatched.clone(),
+        notify: notify.clone(),
+    });
+    let coordinator = Arc::new(
+        vibex_agent::MessageSubmissionCoordinator::new(
+            &db_path,
+            Arc::new(StaticSelection {
+                selection,
+                binding_id: binding.binding_id,
+            }),
+            Arc::downgrade(&dispatcher),
+            vibex_agent::MessageSubmissionCoordinatorConfig {
+                poll_interval: Duration::from_millis(5),
+                fallback_poll_interval: Duration::from_millis(5),
+            },
+        )
+        .unwrap(),
+    );
+    fixture
+        .service
+        .manager
+        .install_message_submission_coordinator(&coordinator)
+        .unwrap();
+
+    let spec = json!({
+        "version": 1,
+        "root": {
+            "id": "root",
+            "type": "stack",
+            "children": [
+                { "id": "f1", "type": "text_input", "state_key": "env", "label": "Env", "required": true },
+                { "id": "f2", "type": "text_input", "state_key": "region", "label": "Region", "required": true },
+                { "id": "f3", "type": "text_input", "state_key": "tier", "label": "Tier", "required": true },
+                { "id": "f4", "type": "text_input", "state_key": "owner", "label": "Owner", "required": true },
+                { "id": "go", "type": "button", "action_id": "approve", "label": "Approve", "kind": "primary", "submit": true }
+            ]
+        }
+    });
+
+    // 1. Simulate MCP client cancelling a blocking `vibex_render_ui` call early.
+    let cancel_service = fixture.service.clone();
+    let cancel_actor = actor.clone();
+    let cancel_spec = spec.clone();
+    let cancel_call = tokio::spawn(async move {
+        cancel_service
+            .call(
+                cancel_actor,
+                VibexUseTool::RenderUi,
+                json!({
+                    "title": "Confirm Rollout",
+                    "interaction": "blocking",
+                    "timeoutMs": 60_000,
+                    "spec": cancel_spec,
+                }),
+            )
+            .await
+    });
+
+    let wait_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let cancelled_surface = loop {
+        let waiting = {
+            let conn = fixture.service.open().unwrap();
+            UiSurfaceRepository::list_waiting_surfaces(&conn, &session.id).unwrap()
+        };
+        if let Some(surface) = waiting.into_iter().next() {
+            break surface;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "timed out waiting for blocking UI surface to persist"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    cancel_call.abort();
+    let join_err = cancel_call
+        .await
+        .expect_err("aborted blocking render_ui task should cancel");
+    assert!(join_err.is_cancelled());
+
+    let mut values = BTreeMap::new();
+    values.insert("env".to_string(), json!("prod"));
+    values.insert("region".to_string(), json!("eu-west-1"));
+    values.insert("tier".to_string(), json!("gold"));
+    values.insert("owner".to_string(), json!("release-team"));
+
+    fixture
+        .service
+        .manager
+        .submit_ui_surface(SubmitUiSurfaceRequest {
+            session_id: session.id.clone(),
+            surface_id: cancelled_surface.id.clone(),
+            revision: cancelled_surface.revision,
+            action_id: Some("approve".to_string()),
+            label: Some("Approve".to_string()),
+            values: values.clone(),
+            actor_device_id: None,
+        })
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        if !dispatched.lock().unwrap().is_empty() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "expected fallback background submission"
+        );
+        let _ = tokio::time::timeout(remaining, notify.notified()).await;
+    }
+    {
+        let messages = dispatched.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].provenance, MessageProvenance::HumanInput);
+        let values_line = messages[0]
+            .text
+            .lines()
+            .find_map(|line| line.strip_prefix("values: "))
+            .expect("fallback message should carry full values JSON");
+        let parsed: BTreeMap<String, Value> = serde_json::from_str(values_line).unwrap();
+        assert_eq!(parsed, values);
+    }
+
+    // 2. When the blocking `vibex_render_ui` waiter stays alive, submitting delivers
+    //    directly to the tool call without enqueuing a duplicate background message.
+    let service = fixture.service.clone();
+    let live_actor = actor.clone();
+    let live_spec = spec.clone();
+    let live_call = tokio::spawn(async move {
+        service
+            .call(
+                live_actor,
+                VibexUseTool::RenderUi,
+                json!({
+                    "title": "Live Confirmation",
+                    "interaction": "blocking",
+                    "timeoutMs": 60_000,
+                    "spec": live_spec,
+                }),
+            )
+            .await
+            .unwrap()
+    });
+
+    let live_deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let live_surface = loop {
+        let waiting = {
+            let conn = fixture.service.open().unwrap();
+            UiSurfaceRepository::list_waiting_surfaces(&conn, &session.id).unwrap()
+        };
+        if let Some(surface) = waiting.into_iter().next() {
+            break surface;
+        }
+        assert!(
+            tokio::time::Instant::now() < live_deadline,
+            "timed out waiting for live blocking UI surface to persist"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    fixture
+        .service
+        .manager
+        .submit_ui_surface(SubmitUiSurfaceRequest {
+            session_id: session.id.clone(),
+            surface_id: live_surface.id.clone(),
+            revision: live_surface.revision,
+            action_id: Some("approve".to_string()),
+            label: Some("Approve".to_string()),
+            values: values.clone(),
+            actor_device_id: None,
+        })
+        .await
+        .unwrap();
+
+    let tool_result = tokio::time::timeout(TEST_TIMEOUT, live_call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool_result["status"], "submitted");
+    assert_eq!(
+        tool_result["values"],
+        serde_json::to_value(&values).unwrap()
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        dispatched.lock().unwrap().len(),
+        1,
+        "live blocking waiter must not enqueue a second background message"
+    );
+}
