@@ -1022,8 +1022,12 @@ git staging repos in `<home>/snapshot-staging/git/`. A ready transfer writes
 serves it again. The lease is activity-based as in §A.3: every status or chunk
 read refreshes it (written to disk at most every 30 s), idle TTL 15 min,
 absolute cap 24 h; expired transfers and orphaned directories are swept on
-every export start. At most 2 open exports per device and 4 per runtime
-(`project_port_export_busy`).
+every export start. The sweep decides about each directory under the lock an
+export start holds while it creates and registers its directory, so it never
+deletes a concurrent start's transfer, and it adopts an unexpired
+`transfer.json` it does not know yet. At most 2 open exports per device and 4
+per runtime (`project_port_export_busy`), counting the transfers a restarted
+source finds on disk.
 
 **Chunks.** 512 KiB raw (§A.3), each with its own SHA-256; a chunk response is
 ~0.7 MiB of base64 + envelope, under 1 MiB. The receiver keeps at most **3**
@@ -1063,7 +1067,12 @@ records every step in `job.json` next to the staging (`port_jobs` of §C.3):
 `preparing` (export + manifest, stops at the preview) → `downloading` →
 `restoring` (`restore_workspace_snapshot`, then the primary root is registered
 as a `CurrentCheckout` workspace) → `sessions` → `completed`, after which the
-source transfer is released and local staging deleted. The dialog: pick a paired
+source transfer is released and local staging deleted. A restore cannot be
+cancelled, so it runs on a blocking thread that records the restored layout in
+`job.json` itself and holds a process-wide claim on the import until then:
+closing the dialog mid-restore lets it finish, and resume or discard are refused
+(`project_port_import_busy`) while it runs. Discarding releases the transfer
+`job.json` names, which a resumed run may have renewed. The dialog: pick a paired
 machine (or open it from a remote project's context menu) → pick a project
 (hidden with an explanation when the machine lacks `project_port.v1`) → preview
 (files and bytes, download size, branches, stashes, worktrees, sessions,
