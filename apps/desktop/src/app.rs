@@ -33190,14 +33190,21 @@ impl VibexWorkbench {
         }
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
-            self.settings_view.update(cx, |settings, cx| {
-                settings.operator_access.reset_loaded();
-                settings.im_channels.reset_loaded();
-                if settings.active_section == SettingsSection::OperatorAccess {
-                    OperatorAccessController::reload(settings, cx);
-                } else if settings.active_section == SettingsSection::Channels {
-                    ImChannelsController::reload(settings, cx);
-                }
+            // `sync_config_target_views` can run while `FoundationSettings` is
+            // already leased on the call stack (e.g. navigating from Settings
+            // to Management Center), so defer the settings refresh until the
+            // outer entity update releases its lease.
+            let settings_view = self.settings_view.clone();
+            cx.defer(move |cx| {
+                settings_view.update(cx, |settings, cx| {
+                    settings.operator_access.reset_loaded();
+                    settings.im_channels.reset_loaded();
+                    if settings.active_section == SettingsSection::OperatorAccess {
+                        OperatorAccessController::reload(settings, cx);
+                    } else if settings.active_section == SettingsSection::Channels {
+                        ImChannelsController::reload(settings, cx);
+                    }
+                });
             });
         }
     }
@@ -125539,8 +125546,10 @@ impl FoundationSettings {
             self.connections_wsl_check_generation.wrapping_add(1);
         let generation = self.connections_wsl_check_generation;
         let workbench = self.workbench.clone();
-        let _ = workbench.update(cx, |workbench, cx| {
-            workbench.check_wsl_runtime_port(distro, port, generation, cx)
+        cx.defer(move |cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.check_wsl_runtime_port(distro, port, generation, cx)
+            });
         });
         cx.notify();
     }
@@ -125593,8 +125602,10 @@ impl FoundationSettings {
         self.connections_pairing_busy = true;
         self.connections_pairing_error = None;
         let workbench = self.workbench.clone();
-        let _ = workbench.update(cx, |workbench, cx| {
-            workbench.begin_pairing_entry_connect(entry, server_url, cx)
+        cx.defer(move |cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.begin_pairing_entry_connect(entry, server_url, cx)
+            });
         });
         cx.notify();
     }
@@ -127567,8 +127578,11 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenOnboarding => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| {
-                    wb.open_onboarding_reentry(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_onboarding_reentry(window, cx);
+                    });
                 });
             }
             SettingsCommand::SetNetworkProxyMode(mode) => {
@@ -127845,7 +127859,10 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenAgentManagement => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_management(cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_management(cx));
+                });
             }
 
             // Archived
@@ -128230,11 +128247,10 @@ impl FoundationSettings {
                 ConnectionTransport::Ssh => self.remove_ssh_connection(&id, cx),
                 ConnectionTransport::Wsl => self.remove_wsl_connection(&id, cx),
                 ConnectionTransport::Direct => {
-                    let _ = self
-                        .workbench
-                        .update(cx, |wb, cx| wb.remove_runtime(id, cx));
-                    self.reload_connections_profiles();
-                    cx.notify();
+                    let workbench = self.workbench.clone();
+                    cx.defer(move |cx| {
+                        let _ = workbench.update(cx, |wb, cx| wb.remove_runtime(id, cx));
+                    });
                 }
             },
             SettingsCommand::ConnectionsResumeSshProvisioning(profile_id)
@@ -128473,11 +128489,17 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenUsageStatistics => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_usage(None, cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_usage(None, cx));
+                });
             }
             SettingsCommand::OpenDiagnosticsManagement => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_management(cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_management(cx));
+                });
             }
 
             // Developer
