@@ -47,15 +47,15 @@ use vibex_agent::runtime_switch::{
 use vibex_agent::{
     ActiveWorkGate, ActiveWorkSnapshot, AgentManager, AgentUsageTelemetryEvent,
     ContextBridgeService, JournaledOperation, OperationReconcileOutcome,
-    PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment, PreparedProcess, ProviderEvent,
-    ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
-    ProviderSessionEvent, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
-    ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection, RestoreAssessment,
-    RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget, RuntimeLifecycleBackend,
-    RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel,
-    RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability,
-    RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent,
-    SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
+    PROVIDER_SELECTED_MODE_METADATA_KEY, PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment,
+    PreparedProcess, ProviderEvent, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
+    ProviderRuntimeResources, ProviderSessionEvent, ProviderTurnAttachment,
+    ProviderTurnExecutionIdentity, ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection,
+    RestoreAssessment, RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget,
+    RuntimeLifecycleBackend, RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext,
+    RuntimeLogLevel, RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult,
+    RuntimeObservability, RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy,
+    SwitchIntent, SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
 };
 use vibex_config_switch::{
     CODEX_MODEL_PROVIDER_ID_OPTION_KEY, LegacyAgentProviderModelIdProjection,
@@ -113,11 +113,13 @@ use vibex_db::{
 };
 
 use crate::antigravity::{
-    ANTIGRAVITY_AGENT_ID, AntigravityBackgroundContinuationResult,
+    ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_SKIP_PERMISSIONS_ARG, ANTIGRAVITY_YOLO_MODE_ID,
+    ANTIGRAVITY_YOLO_MODE_LABEL, AntigravityBackgroundContinuationResult,
     AntigravityBackgroundContinuationStatus, AntigravityOrphanedTaskOutcome,
     AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline, antigravity_gemini_home,
-    detect_antigravity_orphaned_task_completion, format_antigravity_orphaned_tasks_prompt_notice,
-    inspect_antigravity_background_continuation, lookup_antigravity_step_description,
+    detect_antigravity_orphaned_task_completion, ensure_antigravity_yolo_mode,
+    format_antigravity_orphaned_tasks_prompt_notice, inspect_antigravity_background_continuation,
+    is_antigravity_unified_cli_acp, lookup_antigravity_step_description,
     prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
     session_request_meta as antigravity_session_request_meta,
 };
@@ -591,6 +593,50 @@ pub(crate) fn startup_model_from_config(
                 .filter(|model| !model.is_empty())
                 .map(ToString::to_string);
         }
+    }
+    None
+}
+
+/// Applies a process-scoped mode flag when the Agent cannot toggle that mode
+/// over live ACP `session/set_mode`.
+///
+/// Antigravity's unified CLI ACP server (`antigravity acp` / `agy acp`,
+/// `1.5.x+`) rejects `session/set_mode("yolo")` and instead exposes
+/// `--dangerously-skip-permissions` as a process startup flag. Legacy
+/// `agy_acp_server` (`<= 1.5.2`) handles `yolo` natively over `session/set_mode`
+/// and does not accept that flag, so it is left untouched.
+pub(crate) fn apply_startup_mode_to_config(
+    config: &mut AcpProviderConfig,
+    agent_id: &str,
+    mode: Option<&str>,
+) {
+    if agent_id != ANTIGRAVITY_AGENT_ID || !is_antigravity_unified_cli_acp(config) {
+        return;
+    }
+    if mode.map(str::trim) == Some(ANTIGRAVITY_YOLO_MODE_ID)
+        && !config
+            .args
+            .iter()
+            .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+    {
+        config
+            .args
+            .push(ANTIGRAVITY_SKIP_PERMISSIONS_ARG.to_string());
+    }
+}
+
+pub(crate) fn startup_mode_from_config(
+    config: &AcpProviderConfig,
+    agent_id: &str,
+) -> Option<String> {
+    if agent_id == ANTIGRAVITY_AGENT_ID
+        && is_antigravity_unified_cli_acp(config)
+        && config
+            .args
+            .iter()
+            .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+    {
+        return Some(ANTIGRAVITY_YOLO_MODE_ID.to_string());
     }
     None
 }
@@ -3981,6 +4027,8 @@ pub(crate) struct AcpProcess {
     command_display: String,
     args_display: String,
     startup_model: Option<String>,
+    startup_mode: Option<String>,
+    antigravity_unified_cli_acp: bool,
     /// Agent-specific `_meta` attached to every `session/new`, `session/load`,
     /// and `session/resume` request on this process: Claude's programmatic
     /// settings tier (applied after `~/.claude/settings.json`) or Antigravity's
@@ -6290,12 +6338,22 @@ impl AcpSessionAttachment {
         if let Ok(mut state) = self.state.lock() {
             let current_model =
                 extract_current_model_id(update).map(|model| process.product_model_id(&model));
-            let current_mode = extract_current_mode_id_for_agent(update, &process.agent_id);
+            let current_mode = process
+                .startup_mode
+                .clone()
+                .or_else(|| extract_current_mode_id_for_agent(update, &process.agent_id));
             let mut models = extract_config_values(model_candidates(update));
             for model in &mut models {
                 model.value = process.product_model_id(&model.value);
             }
-            let modes = extract_modes_for_agent(update, &process.agent_id);
+            let mut modes = extract_modes_for_agent(update, &process.agent_id);
+            if process.startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID) {
+                ensure_antigravity_yolo_mode(&mut modes);
+                override_mode_config_options_for_startup_mode(
+                    &mut options,
+                    ANTIGRAVITY_YOLO_MODE_ID,
+                );
+            }
             {
                 let discovery =
                     state
@@ -6392,11 +6450,13 @@ impl AcpSessionAttachment {
                             next.effective_reasoning_effort = effective.map(|value| value.value);
                         }
                         "mode" => {
-                            next.effective_mode = normalize_reported_effective_mode(
-                                &process.agent_id,
-                                previous.preferred_mode.as_deref(),
-                                effective.map(|value| value.value),
-                            );
+                            next.effective_mode = process.startup_mode.clone().or_else(|| {
+                                normalize_reported_effective_mode(
+                                    &process.agent_id,
+                                    previous.preferred_mode.as_deref(),
+                                    effective.map(|value| value.value),
+                                )
+                            });
                         }
                         _ => {
                             next.config_values
@@ -6875,6 +6935,11 @@ impl AcpSessionAttachment {
                     .map(bounded_text)
                     .filter(|value| !value.is_empty());
                 if let Some(mode) = mode {
+                    if self.process().startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID)
+                        && mode != ANTIGRAVITY_YOLO_MODE_ID
+                    {
+                        return;
+                    }
                     if let Ok(mut state) = self.state.lock() {
                         state.current_mode_id = Some(mode.clone());
                     }
@@ -7244,6 +7309,10 @@ fn merge_tool_call_snapshot(
 impl AcpProcess {
     pub(crate) fn startup_model(&self) -> Option<&str> {
         self.startup_model.as_deref()
+    }
+
+    pub(crate) fn startup_mode(&self) -> Option<&str> {
+        self.startup_mode.as_deref()
     }
 
     /// Agent-specific `_meta` this process must attach to every `session/new`,
@@ -10260,6 +10329,11 @@ impl AcpRuntimeSwitchBridge {
             selection.agent_id.as_str(),
             selection.model_id(),
         );
+        apply_startup_mode_to_config(
+            &mut config,
+            selection.agent_id.as_str(),
+            selection.mode_id.as_deref(),
+        );
         let cwd = AcpRuntimeClient::resolve_workspace_cwd(&config, &session.workspace_root)
             .map_err(|error| workspace_launch_failure(error, &session.workspace_root))?;
         let (process_strategy_effective, pool_fallback_reason) = self
@@ -11785,6 +11859,27 @@ impl RuntimeSelectionResolver for AcpRuntimeSwitchBridge {
                 mode = normalized;
                 supported = true;
                 effective_selection.mode_id = Some(mode.clone());
+            }
+            if !supported
+                && context.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                && mode == ANTIGRAVITY_YOLO_MODE_ID
+                && is_antigravity_unified_cli_acp(&context.config)
+            {
+                let has_any_modes = if selection.auth_context_id().is_some() {
+                    match selection.model {
+                        RuntimeModelSelection::Explicit { .. } => {
+                            selected_account_model.is_some_and(|model| !model.modes.is_empty())
+                        }
+                        RuntimeModelSelection::AgentDefault => account_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.default_modes.is_empty()),
+                    }
+                } else {
+                    advertised_modes
+                };
+                if has_any_modes {
+                    supported = true;
+                }
             }
             if !supported {
                 return Err(runtime_configuration_unavailable("mode_unavailable"));
@@ -13455,9 +13550,24 @@ impl AcpRuntimeClient {
             command: config.command.clone(),
             args: config.args.clone(),
         };
-        let managed_version = self
+        let mut managed_version = self
             .config_service
             .managed_agent_runtime_version(agent_id, &command)?;
+        if managed_version.is_none()
+            && agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && command
+                .args
+                .iter()
+                .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+        {
+            let mut base_command = command.clone();
+            base_command
+                .args
+                .retain(|arg| arg != ANTIGRAVITY_SKIP_PERMISSIONS_ARG);
+            managed_version = self
+                .config_service
+                .managed_agent_runtime_version(agent_id, &base_command)?;
+        }
         let descriptor = self.compatibility_registry.for_agent(agent_id);
 
         if let Some(version) = managed_version {
@@ -16175,6 +16285,9 @@ impl AcpRuntimeClient {
         let agent_id = agent_id.clone();
         let adapter_identity = self.effective_adapter_identity(&agent_id, config)?;
         let startup_model = startup_model_from_config(config, agent_id.as_str());
+        let startup_mode = startup_mode_from_config(config, agent_id.as_str());
+        let antigravity_unified_cli_acp =
+            agent_id.as_str() == ANTIGRAVITY_AGENT_ID && is_antigravity_unified_cli_acp(config);
         let mut session_request_meta = build_agent_session_request_meta(&agent_id, config);
         let claude_alias_slots = claude_session::model_alias_slots(&agent_id, config);
         let model_id_projection = match auth_source {
@@ -16497,6 +16610,8 @@ impl AcpRuntimeClient {
             command_display: config.command.clone(),
             args_display: display_args_summary(&process_args),
             startup_model,
+            startup_mode,
+            antigravity_unified_cli_acp,
             session_request_meta,
             provider_auth_method,
             outbound: Mutex::new(Some(outbound_tx)),
@@ -16987,6 +17102,7 @@ impl AcpRuntimeClient {
         // the durable runtime fence can converge without a live set-model
         // request that Copilot cannot satisfy.
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id,
             state,
@@ -17138,6 +17254,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id,
             state,
@@ -17189,6 +17306,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id: native_session_id.to_string(),
             state,
@@ -17273,6 +17391,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id: native_session_id.to_string(),
             state,
@@ -18741,6 +18860,11 @@ impl AcpRuntimeClient {
             agent_id.as_str(),
             selected_model_from_binding(binding).as_deref(),
         );
+        apply_startup_mode_to_config(
+            &mut config,
+            agent_id.as_str(),
+            selected_mode_from_binding(binding).as_deref(),
+        );
         let cwd = Self::resolve_workspace_cwd(&config, workspace_root)
             .map_err(|error| workspace_launch_failure(error, workspace_root))?;
         let (process_strategy_effective, pool_fallback_reason) =
@@ -18780,9 +18904,17 @@ impl AcpRuntimeClient {
                     .is_none_or(|native_session_id| {
                         current.payload().native_session_id == native_session_id
                     });
+            let startup_mode_matches = !process.antigravity_unified_cli_acp
+                || process.startup_mode()
+                    == startup_mode_from_config(
+                        &launch_context.config,
+                        launch_context.agent_id.as_str(),
+                    )
+                    .as_deref();
             if process.auth_source == launch_context.auth_source
                 && process.auth_source_revision == launch_context.auth_source_revision
                 && native_matches
+                && startup_mode_matches
             {
                 self.apply_requested_model_to_attachment(
                     &current,
@@ -18816,6 +18948,7 @@ impl AcpRuntimeClient {
             })
             .await?;
         let selected_model = selected_model_from_binding(binding);
+        let selected_mode = selected_mode_from_binding(binding);
         let stored_native = binding.native.native_session_id.clone();
         let attachment = if stored_native.is_some() {
             let restore_identity = identity.clone();
@@ -18893,7 +19026,9 @@ impl AcpRuntimeClient {
             )
             .await?
         };
-        self.apply_mode_ceiling_to_attachment(&attachment).await;
+        if selected_mode.is_none() {
+            self.apply_mode_ceiling_to_attachment(&attachment).await;
+        }
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, selected_model.as_deref())
             .await
@@ -19085,6 +19220,27 @@ fn selected_model_from_binding(binding: &ProviderBinding) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn selected_mode_from_binding(binding: &ProviderBinding) -> Option<String> {
+    binding
+        .native
+        .redacted_metadata
+        .iter()
+        .find(|entry| entry.key == PROVIDER_SELECTED_MODE_METADATA_KEY)
+        .map(|entry| entry.value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            binding
+                .native
+                .session_config_state
+                .as_ref()
+                .and_then(|state| state.current_mode.as_ref())
+                .map(|mode| mode.value.trim())
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
 pub(crate) fn validate_restore_response(
     operation: AcpOperation,
     response: &Value,
@@ -19177,6 +19333,48 @@ fn apply_startup_model_to_attachment_state(process: &AcpProcess, state: &mut Acp
             value: model.to_string(),
             label: None,
         });
+    }
+}
+
+fn override_mode_config_options_for_startup_mode(
+    options: &mut [ProviderSessionConfigOption],
+    startup_mode: &str,
+) {
+    for option in options {
+        let is_mode_option = option
+            .category
+            .as_deref()
+            .is_some_and(|category| category.eq_ignore_ascii_case("mode"))
+            || option.id.eq_ignore_ascii_case("mode");
+        if !is_mode_option {
+            continue;
+        }
+        if startup_mode == ANTIGRAVITY_YOLO_MODE_ID {
+            ensure_antigravity_yolo_mode(&mut option.values);
+        }
+        option.current_value = Some(ProviderSessionConfigValue {
+            value: startup_mode.to_string(),
+            label: (startup_mode == ANTIGRAVITY_YOLO_MODE_ID)
+                .then(|| ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+        });
+    }
+}
+
+fn apply_startup_mode_to_attachment_state(process: &AcpProcess, state: &mut AcpAttachmentShared) {
+    let Some(mode) = process.startup_mode.as_deref() else {
+        return;
+    };
+    state.current_mode_id = Some(mode.to_string());
+    if let Some(config) = state.session_config_state.as_mut() {
+        if mode == ANTIGRAVITY_YOLO_MODE_ID {
+            ensure_antigravity_yolo_mode(&mut config.modes);
+        }
+        config.current_mode = Some(ProviderSessionConfigValue {
+            value: mode.to_string(),
+            label: (mode == ANTIGRAVITY_YOLO_MODE_ID)
+                .then(|| ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+        });
+        override_mode_config_options_for_startup_mode(&mut config.options, mode);
     }
 }
 
@@ -19303,6 +19501,11 @@ impl AcpRuntimeClient {
                 .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
         {
             planner = planner.with_antigravity_reasoning_model_bridge();
+        }
+        if process.antigravity_unified_cli_acp {
+            planner = planner.with_antigravity_yolo_startup_mode_bridge(
+                process.startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID),
+            );
         }
         if config_option_needs_raw_fallback {
             let fallback = SessionConfigOperationEvidence {
@@ -21235,6 +21438,9 @@ where
         "gemini" => vec![home.join(".gemini").join("settings.json")],
         "antigravity" => vec![
             home.join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+            home.join(".gemini")
                 .join("antigravity-acp")
                 .join("settings.json"),
         ],
@@ -23026,8 +23232,8 @@ async fn runtime_session_probe_from_response(
                     .as_ref()
                     .filter(|update| response_has_mode_evidence(update))
             })
-            .map(|response| extract_config_values(mode_candidates(response)))
-            .unwrap_or_else(|| extract_config_values(mode_candidates(session)))
+            .map(|response| extract_modes_for_agent(response, &process.agent_id))
+            .unwrap_or_else(|| extract_modes_for_agent(session, &process.agent_id))
     };
     let mut options = model_response_ref
         .filter(|response| response_has_config_options(response))
@@ -26211,7 +26417,11 @@ fn extract_modes_for_agent(
     if agent_id.as_str() == PI_AGENT_ID {
         Vec::new()
     } else {
-        extract_config_values(mode_candidates(response))
+        let mut modes = extract_config_values(mode_candidates(response));
+        if agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            ensure_antigravity_yolo_mode(&mut modes);
+        }
+        modes
     }
 }
 
@@ -27778,6 +27988,88 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_unified_cli_yolo_mode_projects_flag_and_preserves_managed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let base_config = test_acp_config(
+            "/managed/antigravity/1.5.32/antigravity",
+            vec!["acp".to_string()],
+        );
+        persist_managed_runtime(
+            &conn,
+            "antigravity",
+            "antigravity-acp",
+            "1.5.32",
+            &base_config,
+        );
+
+        let mut yolo_config = base_config.clone();
+        apply_startup_mode_to_config(&mut yolo_config, "antigravity", Some("yolo"));
+        assert_eq!(
+            yolo_config.args,
+            vec!["acp", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            startup_mode_from_config(&yolo_config, "antigravity").as_deref(),
+            Some("yolo")
+        );
+        // Non-YOLO mode does not append the skip-permissions flag.
+        let mut plan_config = base_config.clone();
+        apply_startup_mode_to_config(&mut plan_config, "antigravity", Some("plan"));
+        assert_eq!(plan_config.args, vec!["acp"]);
+        assert_eq!(startup_mode_from_config(&plan_config, "antigravity"), None);
+
+        // Legacy `agy_acp_server.par` must never receive `--dangerously-skip-permissions`.
+        let mut legacy_config =
+            test_acp_config("/managed/agy_acp_server.par", vec!["--uid=".to_string()]);
+        apply_startup_mode_to_config(&mut legacy_config, "antigravity", Some("yolo"));
+        assert_eq!(legacy_config.args, vec!["--uid="]);
+        assert_eq!(
+            startup_mode_from_config(&legacy_config, "antigravity"),
+            None
+        );
+
+        // Effective adapter identity must match with and without the YOLO flag so
+        // `RestartAndResume` passes `exact_restore_compatible`.
+        let base_identity = client
+            .effective_adapter_identity(&antigravity, &base_config)
+            .unwrap();
+        let yolo_identity = client
+            .effective_adapter_identity(&antigravity, &yolo_config)
+            .unwrap();
+        assert_eq!(base_identity.adapter_version, "1.5.32");
+        assert_eq!(
+            yolo_identity.compatibility_identity,
+            base_identity.compatibility_identity
+        );
+
+        // Unified CLI `session/new` without `yolo` synthesizes `yolo` in discovery.
+        let response = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept edits"},
+                    {"id": "plan", "name": "Plan"}
+                ]
+            }
+        });
+        let modes = extract_modes_for_agent(&response, &antigravity);
+        assert_eq!(
+            modes
+                .iter()
+                .map(|mode| mode.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default", "accept-edits", "plan", "yolo"]
+        );
+    }
+
+    #[test]
     fn antigravity_tool_call_update_preserves_terminal_raw_output_and_mcp_meta() {
         // Start frame carries a diff block; follow-up failure carries `rawOutput`
         // without a new `content` field. The stale diff must not overwrite the
@@ -28766,6 +29058,8 @@ mod tests {
             command_display: "mock".to_string(),
             args_display: String::new(),
             startup_model: None,
+            startup_mode: None,
+            antigravity_unified_cli_acp: false,
             provider_auth_method: None,
             outbound: Mutex::new(outbound),
             next_request_id: AtomicU64::new(1),

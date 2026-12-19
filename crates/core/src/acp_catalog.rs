@@ -75,17 +75,15 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "antigravity",
         "Google Antigravity",
         "Google's AI coding agent connected through its first-party ACP server",
-        // Google publishes no changelog for the ACP server, so this pin rests on
-        // the ACP Registry's daily protocol probes: 1.0.0, 1.1.1 and 1.2.1 report
-        // the same protocolVersion, auth methods, capabilities and method
-        // results, and launch the same `agy_acp_server.par --uid=`. Only the
-        // release archive changed its name at 1.2.0, which does not reach Vibex
-        // because the archive URL comes from the Registry rather than a template.
-        // 1.5.2 is still launched as `agy_acp_server.par --uid=` from a Registry
-        // archive, so the launch shape and the floor are unchanged.
-        "1.5.2",
+        // 1.5.0+ moved the ACP server into the unified Antigravity CLI
+        // (`antigravity acp` / `agy acp`), and the ACP Registry 1.5.32 archive
+        // now ships the unified `antigravity` binary instead of the standalone
+        // `agy_acp_server.par`. Keeping the compatibility floor at 1.0.0 lets
+        // existing 1.0.0–1.5.2 `agy_acp_server` installs continue projecting
+        // without version-mismatch errors.
+        "1.5.32",
         "https://antigravity.google/docs/ide/extensions",
-        &["agy_acp_server"],
+        &["agy", "acp"],
     )
     .with_compatible_version("1.0.0"),
     AcpAgentCatalogEntry::new(
@@ -756,8 +754,8 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "antigravity")
             .unwrap();
-        assert_eq!(antigravity.version, "1.5.2");
-        assert_eq!(antigravity.command, &["agy_acp_server"]);
+        assert_eq!(antigravity.version, "1.5.32");
+        assert_eq!(antigravity.command, &["agy", "acp"]);
         assert_eq!(antigravity.compatible_version, Some("1.0.0"));
         assert_eq!(
             entries
@@ -807,7 +805,7 @@ mod tests {
     #[test]
     fn moved_pins_keep_their_compatibility_floor() {
         for (agent_id, pin, floor) in [
-            ("antigravity", "1.5.2", "1.0.0"),
+            ("antigravity", "1.5.32", "1.0.0"),
             ("cline", "3.0.75", "3.0.29"),
             ("codebuddy-code", "2.187.0", "2.109.0"),
             ("copilot", "1.0.115", "1.0.78"),

@@ -5540,7 +5540,7 @@ fn resolve_agent_cli_binary(
     let native_commands: &[&str] = match snapshot.id.as_str() {
         "claude" => &["claude"],
         "codex" => &["codex"],
-        "antigravity" => &["agy"],
+        "antigravity" => &["agy", "antigravity"],
         _ => &[],
     };
     native_commands
@@ -12647,7 +12647,37 @@ mod tests {
             })
             .unwrap();
 
-        for agent_id in ["claude", "codex", "antigravity"] {
+        // Antigravity 1.5.x's unified `agy` CLI natively serves `agy acp`.
+        let agy_refreshed = service
+            .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                cwd_scope: None,
+            })
+            .unwrap();
+        assert_eq!(
+            agy_refreshed.agent.install_status,
+            AgentInstallStatus::Installed
+        );
+        assert_eq!(
+            agy_refreshed.agent.runtime_status,
+            AgentRuntimeStatus::Ready
+        );
+        assert!(
+            agy_refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "binaryPath")
+        );
+        assert!(
+            !agy_refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.value == "acp_runtime_command_missing")
+        );
+
+        for agent_id in ["claude", "codex"] {
             let refreshed = service
                 .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
                     agent_id: AgentId::parse(agent_id).unwrap(),
@@ -12679,27 +12709,24 @@ mod tests {
         }
 
         write_fake_executable(&bin_dir, "codex-acp");
-        write_fake_executable(&bin_dir, "agy_acp_server");
-        for agent_id in ["codex", "antigravity"] {
-            let refreshed = service
-                .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
-                    agent_id: AgentId::parse(agent_id).unwrap(),
-                    cwd_scope: None,
-                })
-                .unwrap();
-            assert_eq!(
-                refreshed.agent.install_status,
-                AgentInstallStatus::Installed
-            );
-            assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
-            assert!(
-                refreshed
-                    .agent
-                    .diagnostics
-                    .iter()
-                    .any(|entry| entry.key == "runtimeBinaryPath")
-            );
-        }
+        let refreshed = service
+            .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
+                agent_id: AgentId::parse("codex").unwrap(),
+                cwd_scope: None,
+            })
+            .unwrap();
+        assert_eq!(
+            refreshed.agent.install_status,
+            AgentInstallStatus::Installed
+        );
+        assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
+        assert!(
+            refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "runtimeBinaryPath")
+        );
     }
 
     #[test]

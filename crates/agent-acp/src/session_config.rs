@@ -275,6 +275,8 @@ pub struct SessionConfigPlanner {
     options: Vec<ProviderSessionConfigOption>,
     reasoning_effort_mode_bridge: bool,
     antigravity_reasoning_model_bridge: bool,
+    antigravity_yolo_startup_mode_bridge: bool,
+    antigravity_startup_yolo_active: bool,
     extensions: BTreeMap<String, SessionConfigExtension>,
     startup_projections: BTreeSet<String>,
 }
@@ -309,6 +311,8 @@ impl SessionConfigPlanner {
             options,
             reasoning_effort_mode_bridge: false,
             antigravity_reasoning_model_bridge: false,
+            antigravity_yolo_startup_mode_bridge: false,
+            antigravity_startup_yolo_active: false,
             extensions: BTreeMap::new(),
             startup_projections: BTreeSet::new(),
         }
@@ -371,6 +375,16 @@ impl SessionConfigPlanner {
     /// separate ACP config option.
     pub fn with_antigravity_reasoning_model_bridge(mut self) -> Self {
         self.antigravity_reasoning_model_bridge = true;
+        self
+    }
+
+    /// Enables Antigravity 1.5.x's process-scoped YOLO bridge. The unified CLI
+    /// ACP server (`antigravity acp` / `agy acp`) rejects `session/set_mode("yolo")`
+    /// and instead requires `--dangerously-skip-permissions` at process spawn,
+    /// so toggling `yolo` on or off must restart and resume the session.
+    pub fn with_antigravity_yolo_startup_mode_bridge(mut self, startup_yolo_active: bool) -> Self {
+        self.antigravity_yolo_startup_mode_bridge = true;
+        self.antigravity_startup_yolo_active = startup_yolo_active;
         self
     }
 
@@ -549,7 +563,7 @@ impl SessionConfigPlanner {
             SessionConfigFieldKind::Model => {
                 self.plan_model(&field.key, config_option, config_evidence)
             }
-            SessionConfigFieldKind::Mode => self.plan_mode(&field.key),
+            SessionConfigFieldKind::Mode => self.plan_mode(&field.key, &field.value),
             SessionConfigFieldKind::ReasoningEffort
                 if self.antigravity_reasoning_model_bridge
                     && matches!(
@@ -665,7 +679,13 @@ impl SessionConfigPlanner {
             .unwrap_or_else(|| self.restart_or_unavailable(key))
     }
 
-    fn plan_mode(&self, key: &CanonicalSessionConfigKey) -> SessionConfigPlan {
+    fn plan_mode(&self, key: &CanonicalSessionConfigKey, value: &str) -> SessionConfigPlan {
+        if self.antigravity_yolo_startup_mode_bridge {
+            let requesting_yolo = value == crate::antigravity::ANTIGRAVITY_YOLO_MODE_ID;
+            if requesting_yolo != self.antigravity_startup_yolo_active {
+                return SessionConfigPlan::RestartAndResume;
+            }
+        }
         for evidence in self.supported_operation_candidates(&AcpOperation::SessionSetMode) {
             if matches!(
                 evidence.encoding,
@@ -1323,7 +1343,7 @@ pub fn build_runtime_option_catalog(
             let model_modes = model_evidence
                 .filter(|model| !model.modes.is_empty())
                 .map(|model| catalog_mode_values(model.modes.iter()));
-            let modes = if is_gateway_route {
+            let mut modes = if is_gateway_route {
                 // A complete but empty probe for a synthetic model is not
                 // evidence that the Agent lost its modes. A non-empty answer
                 // for the model still wins.
@@ -1340,6 +1360,7 @@ pub fn build_runtime_option_catalog(
                         }
                     })
             };
+            augment_catalog_modes_for_agent(&agent.id, &mut modes);
             let model_features = model_evidence
                 .filter(|model| !model.options.is_empty())
                 .map(|model| runtime_features_from_options(&model.options));
@@ -1540,10 +1561,11 @@ pub fn append_direct_route_runtime_options(
                 _ if !declared_efforts.is_empty() => declared_efforts,
                 _ => Vec::new(),
             };
-            let modes = model_evidence
+            let mut modes = model_evidence
                 .filter(|model| model.runtime_options_complete || !model.modes.is_empty())
                 .map(|model| catalog_mode_values(model.modes.iter()))
                 .unwrap_or_default();
+            augment_catalog_modes_for_agent(&agent.id, &mut modes);
             let features = model_evidence
                 .filter(|model| model.runtime_options_complete || !model.options.is_empty())
                 .map(|model| runtime_features_from_options(&model.options))
@@ -1625,7 +1647,8 @@ pub fn append_agent_account_runtime_options(
                     continue;
                 };
                 let reasoning_efforts = model.reasoning_efforts.clone();
-                let modes = model.modes.clone();
+                let mut modes = model.modes.clone();
+                augment_catalog_modes_for_agent(&agent.id, &mut modes);
                 let features = model.features.clone();
                 let mut selection =
                     SessionRuntimeSelection::agent_default(agent.id.clone(), context.id.clone());
@@ -1650,13 +1673,15 @@ pub fn append_agent_account_runtime_options(
             let mut selection =
                 SessionRuntimeSelection::agent_default(agent.id.clone(), context.id.clone());
             selection.config_values = default_feature_values(&snapshot.default_features);
+            let mut default_modes = snapshot.default_modes.clone();
+            augment_catalog_modes_for_agent(&agent.id, &mut default_modes);
             catalog.options.push(SessionRuntimeOption {
                 selection,
                 agent_label: bounded_catalog_label(&agent.label),
                 auth_source_label: vibex_core::AGENT_ACCOUNT_LABEL.to_string(),
                 model_label: "Selected automatically by Agent".to_string(),
                 reasoning_efforts: snapshot.default_reasoning_efforts.clone(),
-                modes: snapshot.default_modes.clone(),
+                modes: default_modes,
                 features: snapshot.default_features.clone(),
                 availability: RuntimeOptionAvailability::Available,
                 member_count: 1,
@@ -1817,6 +1842,21 @@ fn catalog_availability(
         RuntimeOptionAvailability::TemporarilyUnavailable
     } else {
         RuntimeOptionAvailability::Available
+    }
+}
+
+fn augment_catalog_modes_for_agent(agent_id: &AgentId, modes: &mut Vec<SessionConfigValue>) {
+    if agent_id.as_str() != crate::antigravity::ANTIGRAVITY_AGENT_ID || modes.is_empty() {
+        return;
+    }
+    if !modes
+        .iter()
+        .any(|mode| mode.value == crate::antigravity::ANTIGRAVITY_YOLO_MODE_ID)
+    {
+        modes.push(SessionConfigValue {
+            value: crate::antigravity::ANTIGRAVITY_YOLO_MODE_ID.to_string(),
+            label: Some(crate::antigravity::ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+        });
     }
 }
 
@@ -4780,5 +4820,82 @@ mod direct_route_option_tests {
             ));
         }
         assert!(!planner.reasoning_effort_value_is_advertised("unsupported"));
+    }
+
+    #[test]
+    fn antigravity_yolo_startup_mode_bridge_requires_restart_when_toggling_yolo() {
+        let mut operations = BTreeMap::new();
+        operations.insert(
+            AcpOperation::SessionSetMode,
+            SessionConfigOperationEvidence {
+                support: CapabilitySupport::Supported,
+                source: CapabilitySource::NegotiatedRuntime,
+                encoding: AcpWireEncoding::Typed,
+                stability: AcpOperationStability::CapabilityGated,
+                compatibility_identity: "antigravity".to_string(),
+                activation_generation: 1,
+            },
+        );
+        let non_yolo_planner = SessionConfigPlanner::new(
+            "antigravity",
+            1,
+            BTreeMap::new(),
+            operations.clone(),
+            Vec::new(),
+        )
+        .with_antigravity_yolo_startup_mode_bridge(false);
+        let yolo_planner =
+            SessionConfigPlanner::new("antigravity", 1, BTreeMap::new(), operations, Vec::new())
+                .with_antigravity_yolo_startup_mode_bridge(true);
+
+        let mode_request = |value: &str| SessionConfigFieldRequest {
+            key: CanonicalSessionConfigKey::parse("mode").unwrap(),
+            kind: SessionConfigFieldKind::Mode,
+            value: value.to_string(),
+        };
+
+        assert!(matches!(
+            non_yolo_planner
+                .plan(&mode_request("accept-edits"))
+                .unwrap(),
+            SessionConfigPlan::Live {
+                operation: AcpOperation::SessionSetMode,
+                ..
+            }
+        ));
+        assert_eq!(
+            non_yolo_planner.plan(&mode_request("yolo")).unwrap(),
+            SessionConfigPlan::RestartAndResume
+        );
+        assert_eq!(
+            yolo_planner.plan(&mode_request("default")).unwrap(),
+            SessionConfigPlan::RestartAndResume
+        );
+        assert_eq!(
+            yolo_planner.plan(&mode_request("")).unwrap(),
+            SessionConfigPlan::RestartAndResume
+        );
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let mut cached_modes = vec![
+            SessionConfigValue {
+                value: "default".to_string(),
+                label: Some("Default".to_string()),
+            },
+            SessionConfigValue {
+                value: "accept-edits".to_string(),
+                label: Some("Accept edits".to_string()),
+            },
+        ];
+        augment_catalog_modes_for_agent(&antigravity, &mut cached_modes);
+        assert!(
+            cached_modes
+                .iter()
+                .any(|mode| mode.value == "yolo" && mode.label.as_deref() == Some("YOLO"))
+        );
+        // Does not duplicate when already present.
+        let count_before = cached_modes.len();
+        augment_catalog_modes_for_agent(&antigravity, &mut cached_modes);
+        assert_eq!(cached_modes.len(), count_before);
     }
 }

@@ -267,6 +267,17 @@ pub(crate) fn native_config_watch_targets_with_overrides(
         ),
         // Antigravity ACP server & CLI
         watch_target(
+            home_dir.join(".gemini").join("antigravity-cli"),
+            &["settings.json"],
+        ),
+        watch_target(
+            home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("cache"),
+            &["onboarding.json", "acp-auth-state.json"],
+        ),
+        watch_target(
             home_dir.join(".gemini").join("antigravity-acp"),
             &["acp_token.json", "acp_business_token.json", "settings.json"],
         ),

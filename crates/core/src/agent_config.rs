@@ -857,7 +857,7 @@ impl AgentSnapshotEntry {
 pub fn builtin_agent_launch_class(agent_id: &AgentId) -> AgentLaunchClass {
     match agent_id.as_str() {
         "claude" | "codex" => AgentLaunchClass::AdapterBridgedCli,
-        "antigravity" | "zcode" | "pi" | "deepseek-harness" => AgentLaunchClass::CompanionAcpServer,
+        "zcode" | "pi" | "deepseek-harness" => AgentLaunchClass::CompanionAcpServer,
         _ => AgentLaunchClass::NativeAcp,
     }
 }
@@ -868,7 +868,7 @@ pub fn builtin_agent_launch_class(agent_id: &AgentId) -> AgentLaunchClass {
 /// existing CLI (`claude`, `codex`), and launching native terminal sessions.
 pub fn builtin_agent_user_native_cli_names(agent_id: &AgentId) -> &'static [&'static str] {
     match agent_id.as_str() {
-        "antigravity" => &["agy"],
+        "antigravity" => &["agy", "antigravity"],
         "claude" => &["claude"],
         "cline" => &["cline"],
         "codebuddy-code" => &["codebuddy"],
@@ -905,7 +905,12 @@ pub fn builtin_agent_user_acp_command_candidates(
         args: args.iter().map(|arg| (*arg).to_string()).collect(),
     };
     match definition.id.as_str() {
-        "antigravity" => vec![cmd("agy_acp_server", &[]), cmd("agy_acp_server.par", &[])],
+        "antigravity" => vec![
+            cmd("agy", &["acp"]),
+            cmd("antigravity", &["acp"]),
+            cmd("agy_acp_server", &[]),
+            cmd("agy_acp_server.par", &[]),
+        ],
         "claude" => vec![cmd("claude-agent-acp", &[])],
         "cline" => vec![cmd("cline", &["--acp"])],
         "codebuddy-code" => vec![cmd("codebuddy", &["--acp"])],

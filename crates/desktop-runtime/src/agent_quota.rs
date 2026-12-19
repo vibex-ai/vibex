@@ -1594,12 +1594,21 @@ async fn collect_antigravity(
     let acp_business_token =
         read_json_file(&home.join(".gemini/antigravity-acp/acp_business_token.json"));
     let acp_settings = read_json_file(&home.join(".gemini/antigravity-acp/settings.json"));
+    let cli_acp_auth_state =
+        read_json_file(&home.join(".gemini/antigravity-cli/cache/acp-auth-state.json"));
     let acp_auth_type = non_empty_str(
         acp_settings
             .as_ref()
             .and_then(|v| v.get("auth"))
             .and_then(|v| v.get("type")),
-    );
+    )
+    .or_else(|| {
+        non_empty_str(
+            cli_acp_auth_state
+                .as_ref()
+                .and_then(|v| v.get("methodId").or_else(|| v.get("authMethod"))),
+        )
+    });
     let onboarding = read_json_file(&home.join(".gemini/antigravity-cli/cache/onboarding.json"));
     let google_accounts = read_json_file(&home.join(".gemini/google_accounts.json"));
     let google_active_email = non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active")));
@@ -1621,6 +1630,7 @@ async fn collect_antigravity(
             Some("oauth-personal" | "oauth-business")
         );
     let has_cli_login = has_cli_credential_scope
+        || cli_acp_auth_state.is_some()
         || onboarding
             .as_ref()
             .and_then(|v| v.get("onboardingComplete"))
@@ -1639,12 +1649,10 @@ async fn collect_antigravity(
         push_detail(&mut snapshot.details, "Project", pid);
     }
 
-    // 1. Prefer Vibex's managed Antigravity ACP server (`agy_acp_server`) via
-    //    standard ACP JSON-RPC (`/usage`). Vibex authenticates and runs
-    //    Antigravity through its managed ACP runtime (`~/.gemini/antigravity-acp`),
-    //    whose credentials are independent from an externally installed `agy` CLI.
+    // 1. Prefer Vibex's managed Antigravity ACP server (`antigravity acp` or
+    //    legacy `agy_acp_server`) via standard ACP JSON-RPC (`/usage`).
     let mut ran_acp_server = false;
-    if has_acp_oauth_login
+    if (has_acp_oauth_login || has_cli_login)
         && let Some(command) =
             managed_installs.and_then(|installs| installs.managed_acp_command(agent_id))
     {
@@ -1694,7 +1702,12 @@ async fn collect_antigravity(
     }
 
     let mut ran_official_cli = false;
-    for candidate in cli_launch_candidates(Some(agent_id), &["agy"], home, managed_installs) {
+    for candidate in cli_launch_candidates(
+        Some(agent_id),
+        &["agy", "antigravity"],
+        home,
+        managed_installs,
+    ) {
         let Some((success, raw, _)) = run_cli_spec_output(
             &candidate,
             &[
@@ -1938,11 +1951,13 @@ fn cleanup_antigravity_acp_probe_conversation(home: &Path, session_id: &str) {
     {
         return;
     }
-    let dir = home.join(".gemini/antigravity-acp/conversations");
-    for suffix in ["db", "db-shm", "db-wal", "meta"] {
-        let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
+    for subdir in [".gemini/antigravity-cli", ".gemini/antigravity-acp"] {
+        let dir = home.join(subdir).join("conversations");
+        for suffix in ["db", "db-shm", "db-wal", "meta"] {
+            let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
+        }
+        let _ = std::fs::remove_dir_all(home.join(subdir).join("brain").join(trimmed));
     }
-    let _ = std::fs::remove_dir_all(home.join(".gemini/antigravity-acp/brain").join(trimmed));
 }
 
 fn parse_antigravity_acp_reset_time(raw: &str) -> Option<i64> {
@@ -3683,17 +3698,26 @@ mod tests {
 
         let conv_dir = temp.path().join(".gemini/antigravity-acp/conversations");
         let brain_dir = temp.path().join(".gemini/antigravity-acp/brain/probe-123");
+        let cli_conv_dir = temp.path().join(".gemini/antigravity-cli/conversations");
+        let cli_brain_dir = temp.path().join(".gemini/antigravity-cli/brain/probe-123");
         std::fs::create_dir_all(&conv_dir).unwrap();
         std::fs::create_dir_all(&brain_dir).unwrap();
+        std::fs::create_dir_all(&cli_conv_dir).unwrap();
+        std::fs::create_dir_all(&cli_brain_dir).unwrap();
         let db_file = conv_dir.join("probe-123.db");
         let meta_file = conv_dir.join("probe-123.meta");
+        let cli_db_file = cli_conv_dir.join("probe-123.db");
         std::fs::write(&db_file, b"").unwrap();
         std::fs::write(&meta_file, b"{}").unwrap();
         std::fs::write(brain_dir.join("artifact.txt"), b"probe").unwrap();
+        std::fs::write(&cli_db_file, b"").unwrap();
+        std::fs::write(cli_brain_dir.join("artifact.txt"), b"probe").unwrap();
         cleanup_antigravity_acp_probe_conversation(temp.path(), "probe-123");
         assert!(!db_file.exists());
         assert!(!meta_file.exists());
         assert!(!brain_dir.exists());
+        assert!(!cli_db_file.exists());
+        assert!(!cli_brain_dir.exists());
 
         // Path traversal ids must be ignored.
         let outside = temp.path().join("outside.db");

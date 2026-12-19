@@ -4954,39 +4954,70 @@ fn parse_cursor_timeline(database: &Path) -> VibexResult<Vec<LocalHistoryTimelin
 // Google Antigravity
 // ---------------------------------------------------------------------------
 
+fn antigravity_conversation_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let (Some(name), Some(parent)) = (
+        root.file_name().and_then(|name| name.to_str()),
+        root.parent(),
+    ) {
+        if name == "antigravity-acp" {
+            // Antigravity 1.5.x unified CLI (`antigravity acp` / `agy acp`)
+            // stores conversations under `antigravity-cli/conversations`, while
+            // legacy `agy_acp_server` (`<= 1.5.2`) stored them under
+            // `antigravity-acp/conversations`. Prefer `antigravity-cli` first
+            // so newer trajectories take precedence on id collision.
+            dirs.push(root_child(&parent.join("antigravity-cli"), "conversations"));
+            dirs.push(root_child(root, "conversations"));
+            return dirs;
+        }
+        if name == "antigravity-cli" {
+            dirs.push(root_child(root, "conversations"));
+            dirs.push(root_child(&parent.join("antigravity-acp"), "conversations"));
+            return dirs;
+        }
+    }
+    dirs.push(root_child(root, "conversations"));
+    dirs
+}
+
 fn scan_antigravity(root: &LocalHistorySourceRoot) -> ScanBatch {
     let mut batch = ScanBatch::default();
-    let conversations = root_child(&root.root, "conversations");
-    for path in direct_files(&conversations) {
-        if path.extension().and_then(|extension| extension.to_str()) != Some("db") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        let metadata = path.with_extension("meta");
-        let metadata_path = metadata.is_file().then_some(metadata.clone());
-        match parse_antigravity_summary(&path, metadata_path.clone(), &id) {
-            Ok(Some(summary)) => batch.found.push(FoundSession {
-                summary,
-                locator: LocalHistoryLocator::Antigravity {
-                    database: path,
-                    metadata: metadata_path,
-                },
-            }),
-            Ok(None) => {}
-            Err(_) => batch.diagnostics.push(diagnostic(
-                LocalHistorySource::Antigravity,
-                "local_history_database_unreadable",
-                "A local history database could not be opened or queried",
-            )),
-        }
-        if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
-            break;
+    let mut seen_ids = std::collections::HashSet::new();
+    for conversations in antigravity_conversation_dirs(&root.root) {
+        for path in direct_files(&conversations) {
+            if path.extension().and_then(|extension| extension.to_str()) != Some("db") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let metadata = path.with_extension("meta");
+            let metadata_path = metadata.is_file().then_some(metadata.clone());
+            match parse_antigravity_summary(&path, metadata_path.clone(), &id) {
+                Ok(Some(summary)) => batch.found.push(FoundSession {
+                    summary,
+                    locator: LocalHistoryLocator::Antigravity {
+                        database: path,
+                        metadata: metadata_path,
+                    },
+                }),
+                Ok(None) => {}
+                Err(_) => batch.diagnostics.push(diagnostic(
+                    LocalHistorySource::Antigravity,
+                    "local_history_database_unreadable",
+                    "A local history database could not be opened or queried",
+                )),
+            }
+            if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+                return batch;
+            }
         }
     }
     batch

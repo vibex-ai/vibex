@@ -45,7 +45,7 @@ pub use local_history::{
 };
 pub use manager::{
     AgentDelegationToolConfig, AgentManager, AgentSessionTitleOutcome, BrowserMcpToolConfig,
-    ComputerMcpToolConfig, DEFAULT_USER_INPUT_EXPIRY_INTERVAL,
+    ComputerMcpToolConfig, DEFAULT_USER_INPUT_EXPIRY_INTERVAL, PROVIDER_SELECTED_MODE_METADATA_KEY,
     PROVIDER_SELECTED_MODEL_METADATA_KEY, PROVIDER_SELECTED_REASONING_EFFORT_METADATA_KEY,
     PhoneMcpToolConfig,
 };

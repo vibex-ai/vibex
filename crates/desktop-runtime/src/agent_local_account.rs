@@ -1001,16 +1001,14 @@ fn detect_antigravity(home: &Path, host_env: &HostShellEnvSnapshot) -> LocalAgen
             .join("antigravity")
             .join("credential-user-scope")
             .is_file();
-    let onboarding_complete = read_json_file(
-        &home
-            .join(".gemini")
-            .join("antigravity-cli")
-            .join("cache")
-            .join("onboarding.json"),
-    )
-    .and_then(|v| v.get("onboardingComplete").and_then(Value::as_bool))
-    .unwrap_or(false);
-    if has_cli_scope || onboarding_complete {
+    let cli_cache_dir = home.join(".gemini").join("antigravity-cli").join("cache");
+    let onboarding_complete = read_json_file(&cli_cache_dir.join("onboarding.json"))
+        .and_then(|v| v.get("onboardingComplete").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let has_cli_acp_auth_state = read_json_file(&cli_cache_dir.join("acp-auth-state.json"))
+        .and_then(|v| v.as_object().map(|obj| !obj.is_empty()))
+        .unwrap_or(false);
+    if has_cli_scope || onboarding_complete || has_cli_acp_auth_state {
         return LocalAgentAccountDetection {
             authenticated: true,
             account_kind: Some(AgentAccountKind::Subscription),

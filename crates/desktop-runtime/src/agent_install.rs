@@ -267,16 +267,20 @@ impl AgentInstallService {
                 if !program.is_file() {
                     return None;
                 }
-                // Antigravity's managed ACP package ships `agy_acp_server`
-                // (a headless stdio ACP server), not the interactive `agy`
-                // CLI. Only launch the managed binary when it is `agy` itself;
-                // otherwise fall back to `agy` on `PATH`.
+                // Legacy Antigravity managed ACP packages (`<= 1.5.2`) shipped
+                // `agy_acp_server` (a headless stdio ACP server), not an
+                // interactive CLI. Unified `1.5.x` releases ship the full CLI
+                // binary named `antigravity` (or `agy`), which supports both
+                // interactive terminal sessions and `antigravity acp`.
                 if agent_id.as_str() == "antigravity"
                     && !program
                         .file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| {
-                            name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+                            name.eq_ignore_ascii_case("agy")
+                                || name.eq_ignore_ascii_case("agy.exe")
+                                || name.eq_ignore_ascii_case("antigravity")
+                                || name.eq_ignore_ascii_case("antigravity.exe")
                         })
                 {
                     return None;
@@ -8274,6 +8278,30 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             .native_cli_launch(&antigravity)
             .expect("a managed agy binary should launch directly");
         assert_eq!(launch.program, cli_binary.to_string_lossy());
+        assert!(launch.arguments.is_empty());
+
+        let unified_binary = install_root.join("antigravity");
+        fs::write(&unified_binary, b"fixture").unwrap();
+        write_json_private(
+            &install_root.join("vibex-install.json"),
+            &InstallManifest {
+                registry_agent_id: "antigravity-acp".to_string(),
+                version: "1.5.32".to_string(),
+                fingerprint: "fixture".to_string(),
+                runtime_version: None,
+                runtime_dependencies: BTreeMap::new(),
+                distribution_kind: AgentManagedDistributionKind::Binary,
+                launch: ManifestLaunch::Binary {
+                    command: "antigravity".to_string(),
+                    args: vec!["acp".to_string()],
+                },
+            },
+        )
+        .unwrap();
+        let launch = service
+            .native_cli_launch(&antigravity)
+            .expect("a managed antigravity 1.5.32 unified CLI binary should launch directly");
+        assert_eq!(launch.program, unified_binary.to_string_lossy());
         assert!(launch.arguments.is_empty());
     }
 
