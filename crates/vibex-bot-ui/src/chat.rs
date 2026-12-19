@@ -59,10 +59,10 @@ use crate::{
     },
     icons,
     inline_token::{
-        BotTokenVisual, build_bot_token_visuals, build_known_inline_entities,
-        extract_room_user_message_attachments, render_bot_markdown_with_tokens,
-        render_user_message_thumbnail_strip, render_user_message_with_tokens_and_attachments,
-        shift_inline_attachment_offsets, trim_message_preserving_inline_offsets,
+        BotTokenVisual, build_referenced_inline_context, extract_room_user_message_attachments,
+        render_bot_markdown_with_tokens, render_user_message_thumbnail_strip,
+        render_user_message_with_tokens_and_attachments, shift_inline_attachment_offsets,
+        trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
         BotRuntimePickerSignals, BotRuntimeSummary, render_brand_icon, render_runtime_popover_card,
@@ -2446,7 +2446,7 @@ impl AutoScrollState {
                 self.programmatic_target_y = None;
                 self.pinned_to_bottom = true;
             }
-        } else {
+        } else if offset_y > prev_offset_y + 0.5 || !near_bottom {
             self.pinned_to_bottom = near_bottom;
         }
 
@@ -3270,41 +3270,27 @@ struct DirectEmptyHeroMemo {
 }
 
 #[derive(Clone, PartialEq)]
-struct DirectStreamMemo {
+struct DirectBannersMemo {
     bot_id: BotId,
-    bot_name: String,
     tile_color: BotAvatarColor,
-    active_session_id: Option<VibexSessionId>,
     fresh_chat_undo: Option<(VibexSessionId, usize)>,
     paused: bool,
     has_soul_drift: bool,
     active_worker_links: Vec<(VibexSessionId, String)>,
-    entries: Vec<DirectStreamEntry>,
-    optimistic_messages: Vec<OptimisticUserMessage>,
-    needs_you: Vec<DirectNeedsYouCardMemo>,
-    btw: Option<BotBtwResponse>,
-    show_pending_reset_divider: bool,
-    can_undo_pending_reset: bool,
-    show_typing: bool,
-    show_proactive_greeting_chips: bool,
-    empty_hero: Option<DirectEmptyHeroMemo>,
-    known_entities: Vec<KnownInlineEntity>,
-    bot_visuals: Vec<BotTokenVisual>,
-    appearance: BotSpaceAppearance,
+    is_initial_empty: bool,
+    content_max_w: Length,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
 
-fn direct_stream_memo(
+fn direct_banners_memo(
     snap: &BotSpaceSnapshot,
     bot_id: &BotId,
-    pending: &PendingOutgoingState,
+    is_initial_empty: bool,
     theme: SpaceTheme,
-) -> Option<DirectStreamMemo> {
+) -> Option<DirectBannersMemo> {
     let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
     let bot = &status.bot;
-    let active_session_id = snap.active_session_id_for(bot_id);
-    let is_working = snap.is_direct_session_generating(bot_id, active_session_id.as_ref(), status);
     let has_soul_drift = snap
         .direct_memory
         .as_ref()
@@ -3334,6 +3320,104 @@ fn direct_stream_memo(
                 .map(|sid| (sid, worker.title.clone()))
         })
         .collect();
+
+    Some(DirectBannersMemo {
+        bot_id: bot.id.clone(),
+        tile_color: bot.avatar.tile_color,
+        fresh_chat_undo,
+        paused: bot.paused,
+        has_soul_drift,
+        active_worker_links,
+        is_initial_empty,
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectNeedsYouMemo {
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    needs_you: Vec<DirectNeedsYouCardMemo>,
+    content_max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+fn direct_needs_you_memo(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    theme: SpaceTheme,
+) -> Option<DirectNeedsYouMemo> {
+    let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
+    let bot = &status.bot;
+    let active_session_id = snap.active_session_id_for(bot_id);
+    let topics_for_bot = if status.needs_you.is_empty() {
+        &[][..]
+    } else {
+        snap.topics_for_bot(&bot.id)
+    };
+    let needs_you: Vec<DirectNeedsYouCardMemo> = status
+        .needs_you
+        .iter()
+        .map(|entry| {
+            let is_other_topic = active_session_id
+                .as_ref()
+                .is_some_and(|cur| cur != &entry.session_id)
+                && topics_for_bot
+                    .iter()
+                    .any(|t| t.session_id == entry.session_id);
+            DirectNeedsYouCardMemo {
+                entry: entry.clone(),
+                is_other_topic,
+            }
+        })
+        .collect();
+
+    Some(DirectNeedsYouMemo {
+        bot_id: bot.id.clone(),
+        bot_name: bot.name.clone(),
+        tile_color: bot.avatar.tile_color,
+        needs_you,
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectStreamMemo {
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    active_session_id: Option<VibexSessionId>,
+    entries: Vec<DirectStreamEntry>,
+    optimistic_messages: Vec<OptimisticUserMessage>,
+    btw: Option<BotBtwResponse>,
+    show_pending_reset_divider: bool,
+    can_undo_pending_reset: bool,
+    show_typing: bool,
+    show_proactive_greeting_chips: bool,
+    empty_hero: Option<DirectEmptyHeroMemo>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+fn direct_stream_memo(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<DirectStreamMemo> {
+    let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
+    let bot = &status.bot;
+    let active_session_id = snap.active_session_id_for(bot_id);
+    let is_working = snap.is_direct_session_generating(bot_id, active_session_id.as_ref(), status);
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
@@ -3471,28 +3555,6 @@ fn direct_stream_memo(
         }
     }
 
-    let topics_for_bot = if status.needs_you.is_empty() {
-        &[][..]
-    } else {
-        snap.topics_for_bot(&bot.id)
-    };
-    let needs_you: Vec<DirectNeedsYouCardMemo> = status
-        .needs_you
-        .iter()
-        .map(|entry| {
-            let is_other_topic = active_session_id
-                .as_ref()
-                .is_some_and(|cur| cur != &entry.session_id)
-                && topics_for_bot
-                    .iter()
-                    .any(|t| t.session_id == entry.session_id);
-            DirectNeedsYouCardMemo {
-                entry: entry.clone(),
-                is_other_topic,
-            }
-        })
-        .collect();
-
     let btw = snap
         .direct_btw
         .as_ref()
@@ -3527,12 +3589,17 @@ fn direct_stream_memo(
         && !effective_pending.awaiting_reply
         && active_session_id.is_some();
 
-    let has_pending_approval = needs_you.iter().any(|card| {
-        card.entry.approval_request_id.is_some()
+    let is_direct_topic_needs_you = |entry: &BotNeedsYouEntry| -> bool {
+        entry.worker_session_id.is_none()
             && active_session_id
                 .as_ref()
-                .is_none_or(|sid| &card.entry.session_id == sid)
-    });
+                .is_none_or(|sid| &entry.session_id == sid)
+    };
+    let has_direct_topic_needs_you = status.needs_you.iter().any(is_direct_topic_needs_you);
+    let has_pending_approval = status
+        .needs_you
+        .iter()
+        .any(|entry| entry.approval_request_id.is_some() && is_direct_topic_needs_you(entry));
     let show_typing = (is_working || effective_pending.awaiting_reply)
         && !has_active_streaming
         && !has_pending_approval
@@ -3543,12 +3610,12 @@ fn direct_stream_memo(
         && effective_pending.optimistic_messages.is_empty()
         && !has_active_streaming
         && !show_typing
-        && needs_you.is_empty()
+        && !has_direct_topic_needs_you
         && !has_blocking_form;
 
     let is_initial_empty = entries.is_empty()
         && effective_pending.optimistic_messages.is_empty()
-        && needs_you.is_empty()
+        && !has_direct_topic_needs_you
         && !show_typing
         && !show_pending_reset_divider;
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
@@ -3557,36 +3624,32 @@ fn direct_stream_memo(
         description: bot.description.clone(),
     });
 
-    let has_token_text_entries = entries.iter().any(|entry| {
-        matches!(
-            entry,
-            DirectStreamEntry::UserMessage { .. }
-                | DirectStreamEntry::AgentMessage { .. }
-                | DirectStreamEntry::BotBubble { .. }
-                | DirectStreamEntry::StreamingBot { .. }
-        )
-    });
-    let (known_entities, bot_visuals) = if has_token_text_entries {
-        (
-            build_known_inline_entities(snap),
-            build_bot_token_visuals(&snap.statuses),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DirectStreamEntry::UserMessage { text, .. }
+                | DirectStreamEntry::AgentMessage { text, .. }
+                | DirectStreamEntry::BotBubble { text, .. }
+                | DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .chain(
+                effective_pending
+                    .optimistic_messages
+                    .iter()
+                    .map(|msg| msg.text.as_str()),
+            ),
+    );
 
     Some(DirectStreamMemo {
         bot_id: bot.id.clone(),
         bot_name: bot.name.clone(),
         tile_color: bot.avatar.tile_color,
         active_session_id,
-        fresh_chat_undo,
-        paused: bot.paused,
-        has_soul_drift,
-        active_worker_links,
         entries,
         optimistic_messages: effective_pending.optimistic_messages,
-        needs_you,
         btw,
         show_pending_reset_divider,
         can_undo_pending_reset,
@@ -3835,16 +3898,20 @@ fn room_stream_memo(
         }
     }
 
-    let has_token_text =
-        !snap.room_messages.is_empty() || streaming.iter().any(|r| !r.text.trim().is_empty());
-    let (known_entities, bot_visuals) = if has_token_text {
-        (
-            build_known_inline_entities(snap),
-            build_bot_token_visuals(&snap.statuses),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        snap.room_messages
+            .iter()
+            .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
+            .map(|msg| msg.text.as_str())
+            .chain(
+                effective_pending
+                    .optimistic_messages
+                    .iter()
+                    .map(|msg| msg.text.as_str()),
+            )
+            .chain(streaming.iter().map(|reply| reply.text.as_str())),
+    );
 
     Some(RoomStreamMemo {
         messages: snap.room_messages.clone(),
@@ -5297,9 +5364,9 @@ pub fn render_direct_chat_stage(
     };
 
     // 2. Scrollable conversation stream (kept inside a permanently mounted `scroll()`).
-    //    Isolated behind a fine-grained PartialEq memo so updates to unrelated Bots,
-    //    background routines, sibling topics, or current-turn tool calls never rebuild
-    //    the active conversation DOM.
+    //    Isolated behind fine-grained PartialEq memos so updates to unrelated Bots,
+    //    background routines, background workers, sibling topics, or current-turn
+    //    tool calls never rebuild the active conversation DOM.
     let direct_stream_memo_sig = {
         let bot_id = bot_id.clone();
         computed(move || {
@@ -5308,20 +5375,30 @@ pub fn render_direct_chat_stage(
             snapshot.with(|snap| direct_stream_memo(snap, &bot_id, &pending, theme))
         })
     };
-    let stream_view = {
+
+    // 2a. Top clearance & optional banners (Fresh-chat Undo / Paused / SOUL drift /
+    //     Active workers) isolated above `stream_view` so worker start/rename/finish
+    //     updates never unmount historical message bubbles or clear text selection.
+    let direct_banners_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let is_initial_empty = direct_stream_memo_sig
+                .with(|memo| memo.as_ref().is_some_and(|m| m.empty_hero.is_some()));
+            snapshot.with(|snap| direct_banners_memo(snap, &bot_id, is_initial_empty, theme))
+        })
+    };
+    let direct_banners_view = {
         let bridge = bridge.clone();
-        let dispatch_starter = dispatch_direct_send.clone();
         dynamic(move || {
-            let Some(memo) = direct_stream_memo_sig.get() else {
+            let Some(memo) = direct_banners_memo_sig.get() else {
                 return view().into_element();
             };
 
             let theme = memo.theme;
             let locale = memo.locale;
             let pal = bot_palette(memo.tile_color, theme.dark);
-            let active_session_id = &memo.active_session_id;
 
-            // Optional banners (Fresh-chat Undo / Paused / SOUL drift / Active workers)
             let mut banners = view().w_full().min_w(px(0.0)).gap(px(6.0));
             let mut has_banners = false;
 
@@ -5588,30 +5665,46 @@ pub fn render_direct_chat_stage(
                 banners = banners.child(strip);
             }
 
+            let top_pad = if memo.is_initial_empty {
+                if has_banners { px(56.0) } else { px(48.0) }
+            } else {
+                px(108.0)
+            };
+            let mut wrap = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .px(px(24.0))
+                .pt(top_pad);
+            if has_banners {
+                wrap = wrap.pb(px(10.0)).child(banners);
+            }
+            wrap.into_element()
+        })
+    };
+
+    let stream_view = {
+        let bridge = bridge.clone();
+        let dispatch_starter = dispatch_direct_send.clone();
+        dynamic(move || {
+            let Some(memo) = direct_stream_memo_sig.get() else {
+                return view().into_element();
+            };
+
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let active_session_id = &memo.active_session_id;
+
             let content_max_w = content_max_w_length(&memo.appearance);
             let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
             let user_max_w = user_bubble_max_w_length(&memo.appearance);
 
-            let is_initial_empty = memo.empty_hero.is_some();
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
                 .max_w(content_max_w)
-                .px(px(24.0))
-                .pt(if is_initial_empty {
-                    if has_banners { px(56.0) } else { px(48.0) }
-                } else {
-                    px(108.0)
-                })
-                .pb(if is_initial_empty {
-                    px(18.0)
-                } else {
-                    px(DIRECT_STREAM_BOTTOM_PADDING_PX)
-                });
-
-            if has_banners {
-                stream = stream.child(view().w_full().min_w(px(0.0)).pb(px(10.0)).child(banners));
-            }
+                .px(px(24.0));
 
             let rendered_count = memo.entries.len();
             let known_entities = &memo.known_entities;
@@ -6295,12 +6388,392 @@ pub fn render_direct_chat_stage(
                 ));
             }
 
-            // Inline Needs-You cards (both Bot inbox items and pending tool approvals)
-            let expanded_tech = if memo.needs_you.is_empty() {
-                HashSet::new()
-            } else {
-                expanded_approval_tech.get()
+            // Inline Needs-You cards and Offer cards are rendered outside `stream_view`
+            // in `direct_needs_you_view` and `direct_offers_view` (backed by isolated
+            // memos) so cross-topic/worker approvals and streaming updates never
+            // rebuild historical message bubbles or drop button clicks mid-stream.
+
+            // Ephemeral zero-pollution `/btw` side question response card
+            if let Some(btw) = memo.btw.as_ref() {
+                let b_close = bridge.clone();
+                let bid_close = memo.bot_id.clone();
+                let sid_close = Some(btw.session_id.clone());
+                let b_fork = bridge.clone();
+                let bid_fork = memo.bot_id.clone();
+                let sid_fork = btw.session_id.clone();
+                let q_fork = btw.question.clone();
+                let a_fork = btw.answer.clone();
+                stream = stream.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .pt(px(12.0))
+                        .flex_row()
+                        .justify_start()
+                        .child(
+                            view()
+                                .flex_shrink(1.0)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_w(px(560.0))
+                                .p(px(14.0))
+                                .rounded(px(16.0))
+                                .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(badge_pill(
+                                                    "/btw",
+                                                    with_alpha(theme.primary, 0.14),
+                                                    theme.primary,
+                                                ))
+                                                .child(
+                                                    text(btw.question.clone())
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.fg)
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .child(icon_btn(
+                                            icons::x_mark(),
+                                            22.0,
+                                            12.0,
+                                            theme.fg_muted,
+                                            theme.surface_hover,
+                                            None,
+                                            move || {
+                                                b_close.send(BotSpaceCommand::ClearBtw {
+                                                    bot_id: Some(bid_close.clone()),
+                                                    session_id: sid_close.clone(),
+                                                })
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    text(btw.answer.clone())
+                                        .text_size(px(12.5))
+                                        .text_color(theme.fg_secondary),
+                                )
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(locale.tr(
+                                                "Side answer (not added to chat history)",
+                                                "旁路回答（未写入主会话历史）",
+                                                "旁路回答（未寫入主會話歷史）",
+                                            ))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted),
+                                        )
+                                        .child(pill_button(
+                                            locale.tr("Fork to thread", "转成新话题", "轉成新話題"),
+                                            Some(icons::directions()),
+                                            pal.soft_tint,
+                                            theme.surface_hover,
+                                            pal.accent,
+                                            None,
+                                            move || {
+                                                b_fork.send(BotSpaceCommand::ForkBtwToTopic {
+                                                    bot_id: bid_fork.clone(),
+                                                    source_session_id: sid_fork.clone(),
+                                                    question: q_fork.clone(),
+                                                    answer: a_fork.clone(),
+                                                });
+                                            },
+                                        )),
+                                ),
+                        ),
+                );
+            }
+
+            // Immediate 3-dot generating indicator (appears immediately on send
+            // and stays visible until the first streamed token, a blocking approval/form
+            // prompt, or final reply arrives)
+            if memo.show_typing {
+                stream = stream.child(render_typing_indicator(theme, avatar_clock));
+            }
+
+            // Proactive greeting quick-reply chips: right after a newly created Bot
+            // sends its opening hello and before the user has typed their first turn,
+            // offer lightweight one-tap replies directly under the greeting bubble.
+            if memo.show_proactive_greeting_chips {
+                let quick_replies = [
+                    (
+                        icons::laptop(),
+                        locale.tr(
+                            "Check my workspaces & active tasks",
+                            "看看我当前的工作区和项目",
+                            "看看我目前的工作區和專案",
+                        ),
+                    ),
+                    (
+                        icons::clock(),
+                        locale.tr(
+                            "Set up a daily morning briefing",
+                            "帮我建一个每天早上的简报任务",
+                            "幫我建一個每天早上的簡報任務",
+                        ),
+                    ),
+                    (
+                        icons::sparkles(),
+                        locale.tr(
+                            "Remember my working preferences",
+                            "先记一下我的工作偏好",
+                            "先記一下我的工作偏好",
+                        ),
+                    ),
+                    (
+                        icons::users(),
+                        locale.tr(
+                            "What can you delegate for me?",
+                            "聊聊你能帮我分担哪些事",
+                            "聊聊你能幫我分擔哪些事",
+                        ),
+                    ),
+                ];
+
+                let mut chips_row = view()
+                    .w_full()
+                    .max_w(bot_max_w)
+                    .pt(px(10.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(7.0));
+                for (ic, prompt_str) in quick_replies {
+                    let dispatch = dispatch_starter.clone();
+                    let txt = prompt_str.to_string();
+                    chips_row = chips_row.child(
+                        button()
+                            .on_press(move || dispatch(&txt, false))
+                            .px(px(11.5))
+                            .py(px(6.5))
+                            .rounded_full()
+                            .bg(theme.surface_subtle)
+                            .border(px(1.0))
+                            .border_color(theme.border_subtle)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .ease_out()
+                            .hover(move |s| {
+                                s.bg(pal.soft_tint)
+                                    .border_color(with_alpha(pal.accent, 0.35))
+                            })
+                            .active(|s| s.scale(0.97))
+                            .child(svg(ic).size(px(12.0)).text_color(pal.accent))
+                            .child(
+                                text(prompt_str)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_secondary),
+                            ),
+                    );
+                }
+                stream = stream.child(chips_row);
+            }
+
+            // Empty state hero with live pettable floating character + conversational starters
+            if let Some(hero) = memo.empty_hero.as_ref() {
+                let starters = [
+                    (
+                        icons::clock(),
+                        locale.tr(
+                            "Set up a daily morning briefing routine for me",
+                            "帮我创建一个每天早上的例行简报任务",
+                            "幫我建立一個每天早上的例行簡報任務",
+                        ),
+                    ),
+                    (
+                        icons::sparkles(),
+                        locale.tr(
+                            "Create a specialist research Bot to collaborate with you",
+                            "帮我创建一个专门做调研的协作 Bot",
+                            "幫我建立一個專門做調研的協作 Bot",
+                        ),
+                    ),
+                    (
+                        icons::book_open(),
+                        locale.tr(
+                            "Review your current memory and suggest what we should remember",
+                            "梳理一下你目前的长期记忆，看看有哪些值得沉淀",
+                            "梳理一下你目前的長期記憶，看看有哪些值得沉澱",
+                        ),
+                    ),
+                    (
+                        icons::laptop(),
+                        locale.tr(
+                            "What projects and workspace files can you access right now?",
+                            "你目前可以访问哪些项目和工作区文件？",
+                            "你目前可以存取哪些專案和工作區檔案？",
+                        ),
+                    ),
+                ];
+
+                let mut starter_col = view().w_full().max_w(px(472.0)).gap(px(7.0));
+                for (ic, prompt_str) in starters {
+                    let dispatch = dispatch_starter.clone();
+                    let txt = prompt_str.to_string();
+                    starter_col = starter_col.child(
+                        button()
+                            .on_press(move || dispatch(&txt, false))
+                            .w_full()
+                            .px(px(13.0))
+                            .py(px(10.0))
+                            .rounded(px(14.0))
+                            .bg(theme.surface_subtle)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(140.0)
+                            .ease_out()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .active(|s| s.scale(0.985))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(svg(ic).size(px(14.0)).text_color(pal.accent))
+                                    .child(
+                                        text(prompt_str)
+                                            .text_size(px(12.5))
+                                            .text_color(theme.fg_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                svg(icons::chevron_right())
+                                    .size(px(13.0))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    );
+                }
+
+                stream = stream.child(
+                    view()
+                        .w_full()
+                        .pt(px(44.0))
+                        .pb(px(14.0))
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let next = !inspector_open.get();
+                                    if next {
+                                        avatar_clock.trigger_happy();
+                                    }
+                                    inspector_open.set(next);
+                                })
+                                .p(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .transition_all()
+                                .duration(150.0)
+                                .ease_out()
+                                .hover(|s| s.scale(1.06))
+                                .active(|s| s.scale(0.96))
+                                .child(bot_avatar_live_passive(
+                                    memo.bot_id.as_str(),
+                                    &hero.avatar,
+                                    hero.expression,
+                                    96.0,
+                                    theme.dark,
+                                    false,
+                                    avatar_clock,
+                                )),
+                        )
+                        .child(
+                            text(memo.bot_name.clone())
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(
+                                if hero.description.trim().is_empty() {
+                                    locale.tr(
+                                        "Say hi, delegate a task, or ask me to create routines and fellow Bots.",
+                                        "打个招呼、交办任务，或让我为你创建例行任务与协作 Bot。",
+                                        "打個招呼、交辦任務，或讓我為你建立例行任務與協作 Bot。",
+                                    )
+                                } else {
+                                    hero.description.as_str()
+                                }
+                                .to_string(),
+                            )
+                            .text_size(px(13.0))
+                            .text_color(theme.fg_muted),
+                        )
+                        .child(view().w_full().pt(px(8.0)).items_center().child(starter_col)),
+                );
+            }
+
+            stream.into_element()
+        })
+    };
+
+    // 2a. Isolated inline Needs-You cards (bot inbox items, worker approvals, and
+    //     cross-topic permission prompts) mounted directly below `stream_view`.
+    //     Decoupled from `DirectStreamMemo` so worker/cross-topic approval churn and
+    //     toggling tool details never unmount historical chat bubbles or clear selection.
+    let direct_needs_you_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| direct_needs_you_memo(snap, &bot_id, theme))
+        })
+    };
+
+    let direct_needs_you_view = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_needs_you_memo_sig.get() else {
+                return view().into_element();
             };
+            if memo.needs_you.is_empty() {
+                return view().into_element();
+            }
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let expanded_tech = expanded_approval_tech.get();
+            let mut col = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .px(px(24.0));
+
             for card_memo in &memo.needs_you {
                 let entry = &card_memo.entry;
                 let item_id = entry.item_id.clone();
@@ -6646,7 +7119,7 @@ pub fn render_direct_chat_stage(
                     card = card.child(action_bar);
                 }
 
-                stream = stream.child(
+                col = col.child(
                     view()
                         .w_full()
                         .min_w(px(0.0))
@@ -6657,359 +7130,11 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Inline Offer cards are rendered outside `stream_view` in `direct_offers_view`
-            // (backed by a streaming-isolated memo) so accept/dismiss clicks never drop mid-stream.
-
-            // Ephemeral zero-pollution `/btw` side question response card
-            if let Some(btw) = memo.btw.as_ref() {
-                let b_close = bridge.clone();
-                let bid_close = memo.bot_id.clone();
-                let sid_close = Some(btw.session_id.clone());
-                let b_fork = bridge.clone();
-                let bid_fork = memo.bot_id.clone();
-                let sid_fork = btw.session_id.clone();
-                let q_fork = btw.question.clone();
-                let a_fork = btw.answer.clone();
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(12.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(
-                            view()
-                                .flex_shrink(1.0)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .max_w(px(560.0))
-                                .p(px(14.0))
-                                .rounded(px(16.0))
-                                .bg(theme.surface_card)
-                                .border_1()
-                                .border_color(theme.border_subtle)
-                                .gap(px(8.0))
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            view()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(badge_pill(
-                                                    "/btw",
-                                                    with_alpha(theme.primary, 0.14),
-                                                    theme.primary,
-                                                ))
-                                                .child(
-                                                    text(btw.question.clone())
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .text_size(px(12.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme.fg)
-                                                        .truncate(),
-                                                ),
-                                        )
-                                        .child(icon_btn(
-                                            icons::x_mark(),
-                                            22.0,
-                                            12.0,
-                                            theme.fg_muted,
-                                            theme.surface_hover,
-                                            None,
-                                            move || {
-                                                b_close.send(BotSpaceCommand::ClearBtw {
-                                                    bot_id: Some(bid_close.clone()),
-                                                    session_id: sid_close.clone(),
-                                                })
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    text(btw.answer.clone())
-                                        .text_size(px(12.5))
-                                        .text_color(theme.fg_secondary),
-                                )
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            text(locale.tr(
-                                                "Side answer (not added to chat history)",
-                                                "旁路回答（未写入主会话历史）",
-                                                "旁路回答（未寫入主會話歷史）",
-                                            ))
-                                            .text_size(px(10.5))
-                                            .text_color(theme.fg_muted),
-                                        )
-                                        .child(pill_button(
-                                            locale.tr("Fork to thread", "转成新话题", "轉成新話題"),
-                                            Some(icons::directions()),
-                                            pal.soft_tint,
-                                            theme.surface_hover,
-                                            pal.accent,
-                                            None,
-                                            move || {
-                                                b_fork.send(BotSpaceCommand::ForkBtwToTopic {
-                                                    bot_id: bid_fork.clone(),
-                                                    source_session_id: sid_fork.clone(),
-                                                    question: q_fork.clone(),
-                                                    answer: a_fork.clone(),
-                                                });
-                                            },
-                                        )),
-                                ),
-                        ),
-                );
-            }
-
-            // Immediate 3-dot generating indicator (appears immediately on send
-            // and stays visible until the first streamed token, a blocking approval/form
-            // prompt, or final reply arrives)
-            if memo.show_typing {
-                stream = stream.child(render_typing_indicator(theme, avatar_clock));
-            }
-
-            // Proactive greeting quick-reply chips: right after a newly created Bot
-            // sends its opening hello and before the user has typed their first turn,
-            // offer lightweight one-tap replies directly under the greeting bubble.
-            if memo.show_proactive_greeting_chips {
-                let quick_replies = [
-                    (
-                        icons::laptop(),
-                        locale.tr(
-                            "Check my workspaces & active tasks",
-                            "看看我当前的工作区和项目",
-                            "看看我目前的工作區和專案",
-                        ),
-                    ),
-                    (
-                        icons::clock(),
-                        locale.tr(
-                            "Set up a daily morning briefing",
-                            "帮我建一个每天早上的简报任务",
-                            "幫我建一個每天早上的簡報任務",
-                        ),
-                    ),
-                    (
-                        icons::sparkles(),
-                        locale.tr(
-                            "Remember my working preferences",
-                            "先记一下我的工作偏好",
-                            "先記一下我的工作偏好",
-                        ),
-                    ),
-                    (
-                        icons::users(),
-                        locale.tr(
-                            "What can you delegate for me?",
-                            "聊聊你能帮我分担哪些事",
-                            "聊聊你能幫我分擔哪些事",
-                        ),
-                    ),
-                ];
-
-                let mut chips_row = view()
-                    .w_full()
-                    .max_w(bot_max_w)
-                    .pt(px(10.0))
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(7.0));
-                for (ic, prompt_str) in quick_replies {
-                    let dispatch = dispatch_starter.clone();
-                    let txt = prompt_str.to_string();
-                    chips_row = chips_row.child(
-                        button()
-                            .on_press(move || dispatch(&txt, false))
-                            .px(px(11.5))
-                            .py(px(6.5))
-                            .rounded_full()
-                            .bg(theme.surface_subtle)
-                            .border(px(1.0))
-                            .border_color(theme.border_subtle)
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .transition_all()
-                            .duration(130.0)
-                            .ease_out()
-                            .hover(move |s| {
-                                s.bg(pal.soft_tint)
-                                    .border_color(with_alpha(pal.accent, 0.35))
-                            })
-                            .active(|s| s.scale(0.97))
-                            .child(svg(ic).size(px(12.0)).text_color(pal.accent))
-                            .child(
-                                text(prompt_str)
-                                    .text_size(px(12.0))
-                                    .text_color(theme.fg_secondary),
-                            ),
-                    );
-                }
-                stream = stream.child(chips_row);
-            }
-
-            // Empty state hero with live pettable floating character + conversational starters
-            if let Some(hero) = memo.empty_hero.as_ref() {
-                let starters = [
-                    (
-                        icons::clock(),
-                        locale.tr(
-                            "Set up a daily morning briefing routine for me",
-                            "帮我创建一个每天早上的例行简报任务",
-                            "幫我建立一個每天早上的例行簡報任務",
-                        ),
-                    ),
-                    (
-                        icons::sparkles(),
-                        locale.tr(
-                            "Create a specialist research Bot to collaborate with you",
-                            "帮我创建一个专门做调研的协作 Bot",
-                            "幫我建立一個專門做調研的協作 Bot",
-                        ),
-                    ),
-                    (
-                        icons::book_open(),
-                        locale.tr(
-                            "Review your current memory and suggest what we should remember",
-                            "梳理一下你目前的长期记忆，看看有哪些值得沉淀",
-                            "梳理一下你目前的長期記憶，看看有哪些值得沉澱",
-                        ),
-                    ),
-                    (
-                        icons::laptop(),
-                        locale.tr(
-                            "What projects and workspace files can you access right now?",
-                            "你目前可以访问哪些项目和工作区文件？",
-                            "你目前可以存取哪些專案和工作區檔案？",
-                        ),
-                    ),
-                ];
-
-                let mut starter_col = view().w_full().max_w(px(472.0)).gap(px(7.0));
-                for (ic, prompt_str) in starters {
-                    let dispatch = dispatch_starter.clone();
-                    let txt = prompt_str.to_string();
-                    starter_col = starter_col.child(
-                        button()
-                            .on_press(move || dispatch(&txt, false))
-                            .w_full()
-                            .px(px(13.0))
-                            .py(px(10.0))
-                            .rounded(px(14.0))
-                            .bg(theme.surface_subtle)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .transition_all()
-                            .duration(140.0)
-                            .ease_out()
-                            .hover(move |s| s.bg(theme.surface_hover))
-                            .active(|s| s.scale(0.985))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(9.0))
-                                    .child(svg(ic).size(px(14.0)).text_color(pal.accent))
-                                    .child(
-                                        text(prompt_str)
-                                            .text_size(px(12.5))
-                                            .text_color(theme.fg_secondary)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                svg(icons::chevron_right())
-                                    .size(px(13.0))
-                                    .text_color(theme.fg_muted),
-                            ),
-                    );
-                }
-
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .py(px(44.0))
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    let next = !inspector_open.get();
-                                    if next {
-                                        avatar_clock.trigger_happy();
-                                    }
-                                    inspector_open.set(next);
-                                })
-                                .p(px(4.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .transition_all()
-                                .duration(150.0)
-                                .ease_out()
-                                .hover(|s| s.scale(1.06))
-                                .active(|s| s.scale(0.96))
-                                .child(bot_avatar_live_passive(
-                                    memo.bot_id.as_str(),
-                                    &hero.avatar,
-                                    hero.expression,
-                                    96.0,
-                                    theme.dark,
-                                    false,
-                                    avatar_clock,
-                                )),
-                        )
-                        .child(
-                            text(memo.bot_name.clone())
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(
-                            text(
-                                if hero.description.trim().is_empty() {
-                                    locale.tr(
-                                        "Say hi, delegate a task, or ask me to create routines and fellow Bots.",
-                                        "打个招呼、交办任务，或让我为你创建例行任务与协作 Bot。",
-                                        "打個招呼、交辦任務，或讓我為你建立例行任務與協作 Bot。",
-                                    )
-                                } else {
-                                    hero.description.as_str()
-                                }
-                                .to_string(),
-                            )
-                            .text_size(px(13.0))
-                            .text_color(theme.fg_muted),
-                        )
-                        .child(view().w_full().pt(px(8.0)).items_center().child(starter_col)),
-                );
-            }
-
-            stream.into_element()
+            col.into_element()
         })
     };
 
-    // 2b. Streaming-isolated inline offer cards mounted directly below `stream_view`
+    // 2b. Streaming-isolated inline offer cards mounted directly below `direct_needs_you_view`
     //     inside the scroll container. Keyed on a memo that omits streaming text deltas
     //     so accept & close/dismiss buttons never unmount between MouseDown and MouseUp.
     let direct_offers_memo = {
@@ -7054,7 +7179,7 @@ pub fn render_direct_chat_stage(
                 .min_w(px(0.0))
                 .max_w(memo.content_max_w)
                 .px(px(24.0))
-                .pb(px(18.0))
+                .pt(px(12.0))
                 .gap(px(10.0));
 
             for offer in memo.offers {
@@ -9029,7 +9154,10 @@ pub fn render_direct_chat_stage(
                         .w_full()
                         .min_w(px(0.0))
                         .items_center()
+                        .pb(px(DIRECT_STREAM_BOTTOM_PADDING_PX))
+                        .child(direct_banners_view)
                         .child(stream_view)
+                        .child(direct_needs_you_view)
                         .child(direct_offers_view),
                 ),
         )
@@ -18296,7 +18424,10 @@ mod tests {
             .expect("direct stream memo after reply");
         assert!(after_reply != after_unrelated);
 
-        // 4. Adding a needs_you entry on the active Bot MUST invalidate the stream memo.
+        // 4. Adding a needs_you entry on the active Bot updates the isolated
+        //    DirectNeedsYouMemo without rebuilding historical messages in DirectStreamMemo.
+        let needs_you_before =
+            super::direct_needs_you_memo(&snap, &bot_a, theme).expect("needs_you memo before");
         snap.statuses[0].needs_you.push(BotNeedsYouEntry {
             id: "ny-alpha".into(),
             bot_id: bot_a.clone(),
@@ -18315,7 +18446,13 @@ mod tests {
         });
         let after_needs_you = super::direct_stream_memo(&snap, &bot_a, &pending, theme)
             .expect("direct stream memo after needs_you");
-        assert!(after_needs_you != after_reply);
+        assert!(
+            after_needs_you == after_reply,
+            "adding needs_you on idle chat must not rebuild DirectStreamMemo"
+        );
+        let needs_you_after =
+            super::direct_needs_you_memo(&snap, &bot_a, theme).expect("needs_you memo after");
+        assert!(needs_you_after != needs_you_before);
 
         // 5. Switching active topic MUST invalidate the stream memo.
         snap.selected_session_by_bot
@@ -20017,5 +20154,1134 @@ mod tests {
                 "closing activity drawer via Escape must not stop the active bot turn"
             );
         }
+    }
+
+    #[test]
+    fn stream_memos_isolate_mentions_workers_and_needs_you_and_track_refs() {
+        use vibex_core::{
+            AgentDelegationId, AgentId, AgentMessagePayload, AgentSessionSafety, AgentSessionState,
+            BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy, BotExpressionState,
+            BotId, BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotRecord,
+            BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
+            BotStatusSnapshot, BotWorkerSummary, RuntimeAgentSummary, SessionRuntimeOptionCatalog,
+            SessionToolSettings, TimelinePayload, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+        use vibex_ui::inline_token::InlineTokenKind;
+
+        use crate::{
+            bridge::{BotMentionSessionChoice, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        fn make_bot_status(
+            id: BotId,
+            name: &str,
+            color: BotAvatarColor,
+            home_sid: VibexSessionId,
+        ) -> BotStatusSnapshot {
+            BotStatusSnapshot {
+                bot: BotRecord {
+                    id,
+                    slug: name.to_lowercase(),
+                    name: name.to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: BotAvatar {
+                        tile_color: color,
+                        ..Default::default()
+                    },
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: Some(home_sid),
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            }
+        }
+
+        let bot_main = BotId::parse("bot_main").unwrap();
+        let bot_ref = BotId::parse("bot_reviewer").unwrap();
+        let bot_other = BotId::parse("bot_other").unwrap();
+        let sid_main = VibexSessionId::parse("session_main").unwrap();
+        let sid_side = VibexSessionId::parse("session_side").unwrap();
+        let sid_ref = VibexSessionId::parse("session_ref_doc").unwrap();
+        let sid_worker_1 = VibexSessionId::parse("session_worker_1").unwrap();
+        let sid_worker_2 = VibexSessionId::parse("session_worker_2").unwrap();
+        let sid_worker_3 = VibexSessionId::parse("session_worker_3").unwrap();
+        let sid_ref_bot = VibexSessionId::parse("session_bot_ref").unwrap();
+        let sid_other_bot = VibexSessionId::parse("session_bot_other").unwrap();
+        let claude_id = AgentId::parse("claude").unwrap();
+        let codex_id = AgentId::parse("codex").unwrap();
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![
+                make_bot_status(
+                    bot_main.clone(),
+                    "Alpha",
+                    BotAvatarColor::Sky,
+                    sid_main.clone(),
+                ),
+                make_bot_status(
+                    bot_ref.clone(),
+                    "Reviewer",
+                    BotAvatarColor::Emerald,
+                    sid_ref_bot,
+                ),
+                make_bot_status(
+                    bot_other.clone(),
+                    "UnrelatedBot",
+                    BotAvatarColor::Coral,
+                    sid_other_bot,
+                ),
+            ],
+            ..Default::default()
+        };
+        snap.selected_session_by_bot
+            .insert(bot_main.clone(), sid_main.clone());
+        snap.direct_session_running = Some(true);
+        snap.mention_sessions = vec![
+            BotMentionSessionChoice {
+                id: sid_worker_1.clone(),
+                title: "Worker One".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 5_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_ref.clone(),
+                title: "Release Checklist".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Idle,
+                updated_at_ms: 4_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_worker_2.clone(),
+                title: "Worker Two".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 3_000,
+            },
+        ];
+        snap.runtime_catalog = Some(SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: vec![
+                RuntimeAgentSummary {
+                    agent_id: claude_id.clone(),
+                    label: "Claude Code".into(),
+                },
+                RuntimeAgentSummary {
+                    agent_id: codex_id.clone(),
+                    label: "Codex".into(),
+                },
+            ],
+            auth_sources: Vec::new(),
+            options: Vec::new(),
+        });
+
+        let msg_with_tokens = "Check vibex://session/session_ref_doc with @Reviewer and @Codex";
+        snap.direct_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: msg_with_tokens.into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_500,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "Working on it.".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        snap.rooms.push(BotRoomRecord {
+            id: "room_1".into(),
+            group_id: None,
+            title: "Eng Room".into(),
+            member_bot_ids: vec![bot_main.clone(), bot_ref.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: bot_main.clone(),
+            reply_mode: BotRoomReplyMode::default(),
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        snap.room_messages.push(BotRoomMessage {
+            id: "rm_1".into(),
+            room_id: "room_1".into(),
+            sender_kind: BotRoomSenderKind::User,
+            sender_bot_id: None,
+            sender_instance_id: None,
+            sender_label: "You".into(),
+            text: msg_with_tokens.into(),
+            routed_bot_ids: vec![bot_main.clone()],
+            created_at_ms: 1_200,
+        });
+
+        let pending = super::PendingOutgoingState::default();
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let direct_base =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_base =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        let needs_you_base =
+            super::direct_needs_you_memo(&snap, &bot_main, theme).expect("needs_you memo");
+        let room_base =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+
+        // Verify referenced tokens were captured accurately.
+        assert!(direct_base.known_entities.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref_doc"
+                && e.name == "Release Checklist"
+        }));
+        assert!(
+            direct_base
+                .known_entities
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Bot && e.target == "vibex://bot/bot_reviewer")
+        );
+        assert!(
+            direct_base
+                .known_entities
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Agent && e.target == "vibex://agent/codex")
+        );
+        assert_eq!(direct_base.known_entities, room_base.known_entities);
+        assert_eq!(direct_base.bot_visuals, room_base.bot_visuals);
+
+        // 1. Reordering, adding, removing, and renaming unreferenced mention_sessions,
+        //    plus editing unreferenced Bot & Agent metadata must NOT invalidate either stream memo.
+        snap.mention_sessions.swap(0, 2);
+        snap.mention_sessions[0].title = "Worker Two Updated".into();
+        snap.mention_sessions[0].updated_at_ms = 6_000;
+        snap.mention_sessions.remove(2); // remove unreferenced worker_1
+        snap.mention_sessions.push(BotMentionSessionChoice {
+            id: sid_worker_3,
+            title: "Working on it.".into(), // matches message prose, not referenced by vibex:// URI
+            project_name: "vibex".into(),
+            state: AgentSessionState::Running,
+            updated_at_ms: 7_000,
+        });
+        snap.statuses[2].bot.name = "UnrelatedBotRenamed".into();
+        snap.statuses[2].bot.avatar.tile_color = BotAvatarColor::Amber;
+        snap.runtime_catalog.as_mut().unwrap().agents[0].label = "Claude Code v2".into();
+
+        let direct_after_mentions =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_mentions =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(
+            direct_after_mentions == direct_base,
+            "unreferenced mention_sessions churn must not invalidate DirectStreamMemo"
+        );
+        assert!(
+            room_after_mentions == room_base,
+            "unreferenced mention_sessions churn must not invalidate RoomStreamMemo"
+        );
+
+        // 2. Starting, renaming, and finishing active_workers updates DirectBannersMemo
+        //    without invalidating DirectStreamMemo.
+        let worker_deleg_1 = AgentDelegationId::new();
+        snap.statuses[0].active_workers.push(BotWorkerSummary {
+            delegation_id: worker_deleg_1,
+            bot_id: bot_main.clone(),
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(sid_worker_1.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Build crate".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 8_000,
+        });
+        let direct_after_worker_start =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_start =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_start == direct_base);
+        assert!(banners_after_worker_start != banners_base);
+
+        snap.statuses[0].active_workers[0].title = "Build & test crate".into();
+        let direct_after_worker_rename =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_rename =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_rename == direct_base);
+        assert!(banners_after_worker_rename != banners_after_worker_start);
+
+        snap.statuses[0].active_workers.clear();
+        let direct_after_worker_finish =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_finish =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_finish == direct_base);
+        assert!(banners_after_worker_finish == banners_base);
+
+        // 3. Cross-topic and worker-scoped needs_you updates (even while direct session
+        //    is running!) update DirectNeedsYouMemo without invalidating DirectStreamMemo.
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-worker".into(),
+            bot_id: bot_main.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: sid_main.clone(),
+            worker_session_id: Some(sid_worker_1),
+            title: "Worker wants shell access".into(),
+            detail: "cargo test".into(),
+            approval_request_id: Some("req-worker-1".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 8_500,
+        });
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-other-topic".into(),
+            bot_id: bot_main.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: sid_side,
+            worker_session_id: None,
+            title: "Side topic check".into(),
+            detail: "Please review".into(),
+            approval_request_id: Some("req-side-1".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 8_600,
+        });
+        let direct_after_needs_you =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let needs_you_after =
+            super::direct_needs_you_memo(&snap, &bot_main, theme).expect("needs_you memo");
+        assert!(
+            direct_after_needs_you == direct_base,
+            "worker and cross-topic needs_you updates must not invalidate DirectStreamMemo"
+        );
+        assert!(needs_you_after != needs_you_base);
+        assert_eq!(needs_you_after.needs_you.len(), 2);
+
+        // 4. Updating a referenced session title, referenced Bot, or referenced Agent
+        //    MUST invalidate and refresh both DirectStreamMemo and RoomStreamMemo.
+        snap.mention_sessions
+            .iter_mut()
+            .find(|s| s.id == sid_ref)
+            .unwrap()
+            .title = "Release Checklist v2".into();
+        let direct_after_ref_rename =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_ref_rename =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(direct_after_ref_rename != direct_base);
+        assert!(room_after_ref_rename != room_base);
+        assert!(direct_after_ref_rename.known_entities.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref_doc"
+                && e.name == "Release Checklist v2"
+        }));
+
+        snap.statuses[1].bot.avatar.tile_color = BotAvatarColor::Rose;
+        let direct_after_bot_edit =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_bot_edit =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(direct_after_bot_edit != direct_after_ref_rename);
+        assert!(room_after_bot_edit != room_after_ref_rename);
+    }
+
+    #[test]
+    fn autoscroll_stays_stable_when_top_banner_or_needs_you_changes_height() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        let mut st = AutoScrollState::new();
+        // Mount at bottom: viewport=500, content=1200 (overflow=700).
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 1. Pinned user: top worker banner appears (+40px) -> smoothly tracks bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1240.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(740.0, 500.0, 1240.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 2. Pinned user: top worker banner disappears (-40px) with deferred clamp -> stays pinned.
+        assert_eq!(
+            st.on_geometry_or_scroll(740.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 3. Unpinned user reading slightly above bottom (offset=660, overflow=700):
+        //    must stay unpinned when a banner/needs_you card shrinks content and clamps offset,
+        //    even if a stationary scroll event arrives afterwards near the new bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(660.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+
+        // Banner/card shrinks by 50px -> overflow drops to 650, platform clamps offset 660 -> 650.
+        assert_eq!(
+            st.on_geometry_or_scroll(660.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+
+        // Stationary follow-up event at offset=650 must NOT spuriously re-pin.
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            !st.pinned_to_bottom,
+            "stationary scroll event after banner/card shrink must not re-pin an unpinned user"
+        );
+
+        // Next banner growth (+40px) while unpinned must NOT snap user to bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1190.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+    }
+
+    #[test]
+    fn direct_chat_preserves_bubble_node_ids_across_worker_and_mention_session_churn() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentDelegationId, AgentMessagePayload, AgentSessionSafety, AgentSessionState,
+            BotAutonomyPreset, BotAvatar, BotExecutionPolicy, BotExpressionState, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotRecord, BotReplyStyle,
+            BotStatusSnapshot, BotWorkerSummary, SessionToolSettings, TimelinePayload,
+            UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{
+                BotMentionSessionChoice, BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget,
+            },
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_stable").unwrap();
+        let sid_main = VibexSessionId::parse("session_stable_main").unwrap();
+        let sid_side = VibexSessionId::parse("session_stable_side").unwrap();
+        let sid_ref = VibexSessionId::parse("session_stable_ref").unwrap();
+        let sid_w1 = VibexSessionId::parse("session_worker_alpha").unwrap();
+        let sid_w2 = VibexSessionId::parse("session_worker_beta").unwrap();
+        let sid_w3 = VibexSessionId::parse("session_worker_gamma").unwrap();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "stable-bot".into(),
+                name: "StableBot".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+        snap.mention_sessions = vec![
+            BotMentionSessionChoice {
+                id: sid_w1.clone(),
+                title: "Worker Alpha".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 5_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_ref.clone(),
+                title: "RefSessionV1".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Idle,
+                updated_at_ms: 4_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_w2.clone(),
+                title: "Worker Beta".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 3_000,
+            },
+        ];
+        snap.direct_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "USER_HISTORY_SENTINEL inspect vibex://session/session_stable_ref".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_200,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "BOT_HISTORY_SENTINEL all set".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        type StabilitySetup = (
+            BotId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+        );
+        thread_local! {
+            static STABILITY_SETUP: RefCell<Option<StabilitySetup>> = const { RefCell::new(None) };
+        }
+        STABILITY_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((
+                bot_id.clone(),
+                sid_main,
+                sid_side,
+                sid_ref,
+                sid_w1,
+                sid_w2,
+                sid_w3,
+                snap,
+                bridge,
+            ));
+        });
+
+        #[component]
+        fn StreamStabilityStage() -> impl IntoElement {
+            let (bot_id, sid_main, sid_side, sid_ref, sid_w1, sid_w2, sid_w3, snap, bridge) =
+                STABILITY_SETUP
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("stability setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+
+            let sid_w3_btn = sid_w3.clone();
+            let bot_id_w = bot_id.clone();
+            let sid_w1_w = sid_w1.clone();
+            let sid_w2_w = sid_w2.clone();
+            let bot_id_ny = bot_id.clone();
+            let sid_main_ny = sid_main.clone();
+            let sid_side_ny = sid_side.clone();
+            let sid_w1_ny = sid_w1.clone();
+            let sid_ref_rename = sid_ref.clone();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.mention_sessions.swap(0, 2);
+                                        s.mention_sessions[0].title = "Worker Beta Ticked".into();
+                                        s.mention_sessions[0].updated_at_ms += 100;
+                                        s.mention_sessions.push(BotMentionSessionChoice {
+                                            id: sid_w3_btn.clone(),
+                                            title: "Worker Gamma".into(),
+                                            project_name: "vibex".into(),
+                                            state: AgentSessionState::Running,
+                                            updated_at_ms: 9_000,
+                                        });
+                                    });
+                                })
+                                .child(text("__churn_mentions__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].active_workers = vec![
+                                            BotWorkerSummary {
+                                                delegation_id: AgentDelegationId::new(),
+                                                bot_id: bot_id_w.clone(),
+                                                item_id: None,
+                                                item_number: None,
+                                                child_session_id: Some(sid_w1_w.clone()),
+                                                project_id: None,
+                                                workspace_id: None,
+                                                title: "WORKER_PILL_V1".into(),
+                                                status: "running".into(),
+                                                needs_attention: false,
+                                                human_controlled: false,
+                                                updated_at_ms: 6_000,
+                                            },
+                                            BotWorkerSummary {
+                                                delegation_id: AgentDelegationId::new(),
+                                                bot_id: bot_id_w.clone(),
+                                                item_id: None,
+                                                item_number: None,
+                                                child_session_id: Some(sid_w2_w.clone()),
+                                                project_id: None,
+                                                workspace_id: None,
+                                                title: "WORKER_PILL_TWO".into(),
+                                                status: "running".into(),
+                                                needs_attention: false,
+                                                human_controlled: false,
+                                                updated_at_ms: 6_100,
+                                            },
+                                        ];
+                                    });
+                                })
+                                .child(text("__start_workers__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        if let Some(first) =
+                                            s.statuses[0].active_workers.first_mut()
+                                        {
+                                            first.title = "WORKER_PILL_V2".into();
+                                        }
+                                    });
+                                })
+                                .child(text("__rename_worker__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].active_workers.clear();
+                                    });
+                                })
+                                .child(text("__finish_workers__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].needs_you = vec![
+                                            BotNeedsYouEntry {
+                                                id: "ny-worker-mounted".into(),
+                                                bot_id: bot_id_ny.clone(),
+                                                bot_name: "StableBot".into(),
+                                                item_id: None,
+                                                item_number: None,
+                                                session_id: sid_main_ny.clone(),
+                                                worker_session_id: Some(sid_w1_ny.clone()),
+                                                title: "Approve worker tool".into(),
+                                                detail: "Run tests in worktree".into(),
+                                                approval_request_id: Some("req-mounted-1".into()),
+                                                source_instance_id: None,
+                                                source_instance_label: None,
+                                                unread: true,
+                                                created_at_ms: 7_000,
+                                            },
+                                            BotNeedsYouEntry {
+                                                id: "ny-side-mounted".into(),
+                                                bot_id: bot_id_ny.clone(),
+                                                bot_name: "StableBot".into(),
+                                                item_id: None,
+                                                item_number: None,
+                                                session_id: sid_side_ny.clone(),
+                                                worker_session_id: None,
+                                                title: "CROSS_TOPIC_NEEDS_YOU".into(),
+                                                detail: "Waiting in another topic".into(),
+                                                approval_request_id: None,
+                                                source_instance_id: None,
+                                                source_instance_label: None,
+                                                unread: true,
+                                                created_at_ms: 7_100,
+                                            },
+                                        ];
+                                    });
+                                })
+                                .child(text("__add_needs_you__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].needs_you.clear();
+                                    });
+                                })
+                                .child(text("__clear_needs_you__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        if let Some(entry) = s
+                                            .mention_sessions
+                                            .iter_mut()
+                                            .find(|m| m.id == sid_ref_rename)
+                                        {
+                                            entry.title = "RefSessionV2".into();
+                                        }
+                                    });
+                                })
+                                .child(text("__rename_ref_session__")),
+                        ),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[derive(Default)]
+        struct MountedTree {
+            root: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            children: HashMap<NodeId, Vec<NodeId>>,
+            kinds: HashMap<NodeId, ViewKind>,
+            frame_heights: HashMap<NodeId, f32>,
+            texts: HashMap<NodeId, String>,
+            pressable: HashSet<NodeId>,
+        }
+
+        impl MountedTree {
+            fn pump(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let mut events = Vec::new();
+                    core.take_events(&mut events);
+                    let mut had_layout = false;
+                    for ev in events {
+                        if let JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } = ev
+                        {
+                            core.component_layout(host, id, &listener, frame);
+                            had_layout = true;
+                        }
+                    }
+                    let Some(batch) = core.commit() else {
+                        if !had_layout {
+                            break;
+                        }
+                        continue;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create { id, kind } => {
+                                self.kinds.insert(id, kind);
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                if (self.root.is_none() && !self.parents.contains_key(&parent))
+                                    || self.root == Some(child)
+                                {
+                                    self.root = Some(parent);
+                                }
+                                if let Some(prev_parent) = self.parents.insert(child, parent)
+                                    && let Some(siblings) = self.children.get_mut(&prev_parent)
+                                {
+                                    siblings.retain(|&id| id != child);
+                                }
+                                let siblings = self.children.entry(parent).or_default();
+                                if !siblings.contains(&child) {
+                                    siblings.push(child);
+                                }
+                            }
+                            MountItem::Remove { id } => {
+                                if let Some(parent) = self.parents.remove(&id)
+                                    && let Some(siblings) = self.children.get_mut(&parent)
+                                {
+                                    siblings.retain(|&child| child != id);
+                                }
+                            }
+                            MountItem::Delete { id } => {
+                                if let Some(parent) = self.parents.remove(&id)
+                                    && let Some(siblings) = self.children.get_mut(&parent)
+                                {
+                                    siblings.retain(|&child| child != id);
+                                }
+                                self.children.remove(&id);
+                                self.kinds.remove(&id);
+                                self.frame_heights.remove(&id);
+                                self.texts.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Frame { id, frame } => {
+                                self.frame_heights.insert(id, frame.size.height.0);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn is_mounted(&self, id: NodeId) -> bool {
+                let Some(root) = self.root else {
+                    return false;
+                };
+                let mut cur = id;
+                for _ in 0..128 {
+                    if cur == root {
+                        return true;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        return false;
+                    };
+                    cur = parent;
+                }
+                false
+            }
+
+            fn text_node(&self, needle: &str) -> Option<NodeId> {
+                self.texts
+                    .iter()
+                    .find(|&(&id, txt)| self.is_mounted(id) && txt.contains(needle))
+                    .map(|(&id, _)| id)
+            }
+
+            fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let mut cur = self.text_node(needle)?;
+                for _ in 0..32 {
+                    if self.pressable.contains(&cur) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn scroll_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let mut cur = self.text_node(needle)?;
+                for _ in 0..64 {
+                    if self.kinds.get(&cur) == Some(&ViewKind::Scroll) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn ancestor_chain_to_scroll(&self, start: NodeId, scroll_id: NodeId) -> Vec<NodeId> {
+                let mut chain = vec![start];
+                let mut cur = start;
+                for _ in 0..64 {
+                    if cur == scroll_id {
+                        break;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        break;
+                    };
+                    chain.push(parent);
+                    cur = parent;
+                }
+                chain
+            }
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<StreamStabilityStage>(|| ());
+        core.mount_root(&root);
+        let mut tree = MountedTree::default();
+        tree.pump(&mut core);
+
+        let main_scroll = tree
+            .scroll_ancestor_of_text("BOT_HISTORY_SENTINEL")
+            .expect("main scroll container");
+        let baseline_scroll_h = *tree
+            .frame_heights
+            .get(&main_scroll)
+            .expect("baseline scroll height");
+        let user_node = tree
+            .text_node("USER_HISTORY_SENTINEL")
+            .expect("user message bubble mounted");
+        let bot_node = tree
+            .text_node("BOT_HISTORY_SENTINEL")
+            .expect("bot message bubble mounted");
+        let ref_token_v1 = tree
+            .text_node("RefSessionV1")
+            .expect("referenced session token mounted");
+        let baseline_user_chain = tree.ancestor_chain_to_scroll(user_node, main_scroll);
+        let baseline_bot_chain = tree.ancestor_chain_to_scroll(bot_node, main_scroll);
+        let baseline_ref_chain = tree.ancestor_chain_to_scroll(ref_token_v1, main_scroll);
+
+        let assert_bubbles_preserved = |tree: &MountedTree, phase: &str| {
+            assert_eq!(
+                tree.text_node("USER_HISTORY_SENTINEL"),
+                Some(user_node),
+                "user bubble text NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.text_node("BOT_HISTORY_SENTINEL"),
+                Some(bot_node),
+                "bot bubble text NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.text_node("RefSessionV1"),
+                Some(ref_token_v1),
+                "referenced session token NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(user_node, main_scroll),
+                baseline_user_chain,
+                "user bubble ancestor chain (including selectable view) changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(bot_node, main_scroll),
+                baseline_bot_chain,
+                "bot bubble ancestor chain (including selectable view) changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(ref_token_v1, main_scroll),
+                baseline_ref_chain,
+                "referenced session token ancestor chain changed during {phase}"
+            );
+            let current_h = *tree.frame_heights.get(&main_scroll).expect("scroll height");
+            assert!(
+                (current_h - baseline_scroll_h).abs() < 0.5,
+                "scroll viewport height shifted during {phase}: {baseline_scroll_h} -> {current_h}"
+            );
+        };
+
+        let churn_mentions_btn = tree
+            .pressable_ancestor_of_text("__churn_mentions__")
+            .expect("churn mentions button");
+        let start_workers_btn = tree
+            .pressable_ancestor_of_text("__start_workers__")
+            .expect("start workers button");
+        let rename_worker_btn = tree
+            .pressable_ancestor_of_text("__rename_worker__")
+            .expect("rename worker button");
+        let finish_workers_btn = tree
+            .pressable_ancestor_of_text("__finish_workers__")
+            .expect("finish workers button");
+        let add_needs_you_btn = tree
+            .pressable_ancestor_of_text("__add_needs_you__")
+            .expect("add needs_you button");
+        let clear_needs_you_btn = tree
+            .pressable_ancestor_of_text("__clear_needs_you__")
+            .expect("clear needs_you button");
+        let rename_ref_session_btn = tree
+            .pressable_ancestor_of_text("__rename_ref_session__")
+            .expect("rename ref session button");
+
+        // 1. Alternating mention_sessions order + adding/renaming unreferenced worker sessions.
+        core.component_event(churn_mentions_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert_bubbles_preserved(&tree, "mention_sessions churn");
+
+        // 2. Starting background workers mounts the isolated worker banner without rebuilding bubbles.
+        core.component_event(start_workers_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V1").is_some());
+        assert!(tree.text_node("WORKER_PILL_TWO").is_some());
+        assert_bubbles_preserved(&tree, "active_workers start");
+
+        // 3. Renaming an active worker updates the banner without rebuilding bubbles.
+        core.component_event(rename_worker_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V2").is_some());
+        assert!(tree.text_node("WORKER_PILL_V1").is_none());
+        assert_bubbles_preserved(&tree, "active_workers rename");
+
+        // 4. Finishing all workers removes the banner without rebuilding bubbles.
+        core.component_event(finish_workers_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V2").is_none());
+        assert_bubbles_preserved(&tree, "active_workers finish");
+
+        // 5. Adding worker + cross-topic needs_you cards and toggling tool details preserves bubbles.
+        core.component_event(add_needs_you_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("CROSS_TOPIC_NEEDS_YOU").is_some());
+        assert_bubbles_preserved(&tree, "needs_you appear");
+
+        if let Some(details_btn) = tree.pressable_ancestor_of_text("Tool details") {
+            core.component_event(details_btn, EventKind::Press, &EventPayload::None);
+            tree.pump(&mut core);
+            assert_bubbles_preserved(&tree, "needs_you toggle tool details");
+        }
+
+        core.component_event(clear_needs_you_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("CROSS_TOPIC_NEEDS_YOU").is_none());
+        assert_bubbles_preserved(&tree, "needs_you clear");
+
+        // 6. Renaming the *referenced* session MUST refresh its inline token label.
+        core.component_event(
+            rename_ref_session_btn,
+            EventKind::Press,
+            &EventPayload::None,
+        );
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("RefSessionV2").is_some(),
+            "renaming a referenced session must update its rendered inline token"
+        );
     }
 }
