@@ -60,11 +60,12 @@ pub fn secondary_btn(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let base_bg = if elevated {
-        theme.nested_tile_bg()
+        theme.tile_surface
     } else {
-        theme.surface_card
+        theme.card_surface
     };
-    let hover = mix_hsla(base_bg, theme.fg, if theme.dark { 0.09 } else { 0.06 });
+    let hover = mix_hsla(base_bg, theme.fg, if theme.dark { 0.08 } else { 0.05 });
+    let hover_border = theme.card_hover_border;
     let mut btn = button()
         .disabled(disabled)
         .on_press(on_press)
@@ -77,11 +78,13 @@ pub fn secondary_btn(
         .rounded(px(8.0))
         .flex_shrink_0()
         .bg(base_bg)
+        .border_1()
+        .border_color(theme.control_border)
         .opacity(if disabled { 0.45 } else { 1.0 })
         .transition_all()
         .duration(120.0)
         .ease_bezier(0.2, 0.0, 0.0, 1.0)
-        .hover(move |s| s.bg(hover))
+        .hover(move |s| s.bg(hover).border_color(hover_border))
         .active(|s| s.scale(0.97).opacity(0.88));
 
     if let Some(ic) = icon {
@@ -95,6 +98,57 @@ pub fn secondary_btn(
     btn.child(
         text(label.into())
             .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg)
+            .truncate(),
+    )
+    .into_element()
+}
+
+/// Compact hairline-outlined action button for card headers and toolbars.
+#[allow(clippy::too_many_arguments)]
+pub fn outline_action_btn(
+    label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    disabled: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover_bg = theme.card_hover_bg;
+    let hover_border = theme.card_hover_border;
+    let mut btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.control_border)
+        .opacity(if disabled { 0.45 } else { 1.0 })
+        .transition_all()
+        .duration(120.0)
+        .ease_bezier(0.2, 0.0, 0.0, 1.0)
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(|s| s.scale(0.97).opacity(0.88));
+
+    if let Some(ic) = icon {
+        btn = btn.child(
+            svg(ic)
+                .size(px(12.5))
+                .flex_shrink_0()
+                .text_color(theme.fg_secondary),
+        );
+    }
+    btn.child(
+        text(label.into())
+            .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.fg)
             .truncate(),

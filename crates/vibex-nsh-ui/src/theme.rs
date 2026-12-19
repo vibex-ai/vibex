@@ -1,9 +1,10 @@
-//! Shared semantic color tokens, appearance scaling, and borderless tonal
-//! surface hierarchy for Vibex Native Shell (`nsh`) surfaces.
+//! Shared semantic color tokens, appearance scaling, three-tier surface
+//! hierarchy, and subtle 1px hairline border tokens for Vibex Native Shell
+//! (`nsh`) surfaces.
 //!
-//! All surface steps are computed as opaque sRGB interpolations (`mix_hsla`) so
-//! cards, recessed tracks, raised controls, and overlays separate cleanly across
-//! all bundled and custom light/dark themes with zero 1px borders or hairlines.
+//! All tonal surface steps are computed as sRGB interpolations (`mix_hsla`) so
+//! canvas grounds, cards, icon tiles, recessed fields, and floating overlays
+//! separate cleanly across all bundled and custom light/dark themes.
 
 use nsh_core::prelude::*;
 
@@ -247,7 +248,8 @@ pub fn to_hsla(c: ThemeRgba) -> Hsla {
     c.to_hsla()
 }
 
-/// Resolved semantic color tokens for 100% borderless tonal color-block rendering.
+/// Resolved semantic color tokens for three-tier surface hierarchy and
+/// 1px soft hairline border rendering across light and dark modes.
 #[derive(Clone, Copy, PartialEq)]
 pub struct NshTheme {
     pub dark: bool,
@@ -261,6 +263,24 @@ pub struct NshTheme {
     pub surface_active: Hsla,
     pub pill_track: Hsla,
     pub input_bg: Hsla,
+    /// Tier 1 surface: crisp card face lifted above `canvas_bg`.
+    pub card_surface: Hsla,
+    /// Tier 1 hover surface for interactive workbench cards.
+    pub card_hover_bg: Hsla,
+    /// Tier 2 surface: icon tiles, inset slots, and nested interactive surfaces.
+    pub tile_surface: Hsla,
+    /// Subtle 1px hairline border framing cards and section panels.
+    pub card_border: Hsla,
+    /// Responsive 1px border highlight when hovering interactive cards.
+    pub card_hover_border: Hsla,
+    /// Crisp 1px inner hairline around icon tiles and nested inset slots.
+    pub tile_border: Hsla,
+    /// Subtle 1px structural divider (tab baseline, section separators, pagination rule).
+    pub divider_border: Hsla,
+    /// Subtle 1px outline around recessed text and search inputs.
+    pub input_border: Hsla,
+    /// Subtle 1px outline around secondary buttons and compact action controls.
+    pub control_border: Hsla,
     pub fg: Hsla,
     pub fg_secondary: Hsla,
     pub fg_muted: Hsla,
@@ -275,19 +295,51 @@ pub struct NshTheme {
 
 impl NshTheme {
     pub fn from_palette(p: NshThemePalette) -> Self {
+        let canvas_bg = to_hsla(p.canvas_bg);
+        let surface_card = to_hsla(p.surface_card);
+        let surface_tile = to_hsla(p.surface_tile);
+        let fg = to_hsla(p.fg);
+
+        let (card_surface, card_hover_bg, tile_surface) = if p.dark {
+            (
+                mix_hsla(canvas_bg, fg, 0.048),
+                mix_hsla(canvas_bg, fg, 0.078),
+                mix_hsla(canvas_bg, fg, 0.095),
+            )
+        } else {
+            let card = mix_hsla(surface_tile, surface_card, 0.22);
+            (card, mix_hsla(card, fg, 0.022), mix_hsla(card, fg, 0.045))
+        };
+
+        let card_border = with_alpha(fg, if p.dark { 0.09 } else { 0.10 });
+        let card_hover_border = with_alpha(fg, if p.dark { 0.20 } else { 0.21 });
+        let tile_border = with_alpha(fg, if p.dark { 0.12 } else { 0.10 });
+        let divider_border = with_alpha(fg, 0.08);
+        let input_border = with_alpha(fg, if p.dark { 0.11 } else { 0.12 });
+        let control_border = with_alpha(fg, 0.12);
+
         Self {
             dark: p.dark,
-            canvas_bg: to_hsla(p.canvas_bg),
+            canvas_bg,
             sidebar_bg: to_hsla(p.sidebar_bg),
-            surface_card: to_hsla(p.surface_card),
-            surface_tile: to_hsla(p.surface_tile),
+            surface_card,
+            surface_tile,
             surface_elevated: to_hsla(p.surface_elevated),
             surface_subtle: to_hsla(p.surface_subtle),
             surface_hover: to_hsla(p.surface_hover),
             surface_active: to_hsla(p.surface_active),
             pill_track: to_hsla(p.pill_track),
             input_bg: to_hsla(p.input_bg),
-            fg: to_hsla(p.fg),
+            card_surface,
+            card_hover_bg,
+            tile_surface,
+            card_border,
+            card_hover_border,
+            tile_border,
+            divider_border,
+            input_border,
+            control_border,
+            fg,
             fg_secondary: to_hsla(p.fg_secondary),
             fg_muted: to_hsla(p.fg_muted),
             primary: to_hsla(p.primary),

@@ -103,7 +103,8 @@ pub fn keycap(label: impl Into<String>, theme: NshTheme) -> View {
         )
 }
 
-/// Fixed-size tonal square container hosting an Agent or model brand mark.
+/// Fixed-size Tier 2 square tile hosting an Agent or model brand mark with a
+/// subtle 1px inner hairline.
 pub fn brand_mark_slot(
     identity: &str,
     is_model: bool,
@@ -119,7 +120,9 @@ pub fn brand_mark_slot(
     view()
         .size(px(box_px))
         .rounded(px((box_px * 0.28).clamp(5.0, 9.0)))
-        .bg(theme.nested_tile_bg())
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()

@@ -51,14 +51,24 @@ pub fn filter_chip_bar(
         let cb = on_select.clone();
         let id = item.id;
         let bg = if selected {
-            with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
+            with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.13 })
         } else {
-            theme.surface_card
+            theme.card_surface
+        };
+        let border = if selected {
+            with_alpha(theme.primary, if theme.dark { 0.42 } else { 0.34 })
+        } else {
+            theme.control_border
         };
         let hover = if selected {
-            with_alpha(theme.primary, if theme.dark { 0.30 } else { 0.20 })
+            with_alpha(theme.primary, if theme.dark { 0.28 } else { 0.19 })
         } else {
-            theme.surface_hover
+            theme.card_hover_bg
+        };
+        let hover_border = if selected {
+            with_alpha(theme.primary, if theme.dark { 0.52 } else { 0.44 })
+        } else {
+            theme.card_hover_border
         };
         let fg = if selected {
             theme.primary
@@ -71,14 +81,16 @@ pub fn filter_chip_bar(
             .flex_row()
             .items_center()
             .gap(px(5.0))
-            .h(px(26.0))
+            .h(px(28.0))
             .px(px(10.0))
-            .rounded_full()
+            .rounded(px(7.0))
             .bg(bg)
+            .border_1()
+            .border_color(border)
             .transition_colors()
             .duration(110.0)
             .ease_out()
-            .hover(move |s| s.bg(hover))
+            .hover(move |s| s.bg(hover).border_color(hover_border))
             .child(
                 text(item.label)
                     .text_size(px(11.5))

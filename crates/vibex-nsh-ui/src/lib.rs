@@ -5,8 +5,9 @@
 //! - Zero GPUI, zero `nsh-platform-gpui`, zero `vibex-desktop-runtime`, and
 //!   zero desktop-only OS dependencies so both desktop embedded NSH surfaces and
 //!   future native mobile NSH screens can share this foundation cleanly.
-//! - 100% borderless tonal color-block design (`无边框色块设计`): zero
-//!   `.border*` calls or 1px hairline dividers anywhere in this crate.
+//! - Three-tier surface hierarchy (canvas ground → card surface → icon tile)
+//!   paired with restrained 1px hairline strokes and centered workbench stage
+//!   primitives across light and dark modes.
 
 pub mod bridge;
 pub mod controls;
@@ -20,14 +21,15 @@ pub use bridge::{NshBridge, use_bridge_snapshot};
 pub use controls::{
     DropdownOption, FilterChipItem, SegmentItem, SortDirection, TableColumn, UnderlineTabItem,
     agent_capsule, anchored_menu_overlay, attach_one_shot_reveal, begin_page_render,
-    bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner, card_block,
-    danger_btn, empty_state, filter_chip_bar, ghost_btn, icon_btn, inline_confirm_strip, keycap,
-    kv_row, markdown_view, modal_dialog, multi_select_chips, multiline_field, muted_pill,
-    nav_rail_item, number_stepper, pagination_bar, primary_btn, reorder_controls, search_bar,
+    bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner, card_block, card_grid,
+    card_grid_columns, centered_stage, clamp_card_summary, danger_btn, empty_state,
+    filter_chip_bar, ghost_btn, icon_btn, icon_tile, inline_confirm_strip, keycap, kv_row,
+    markdown_view, modal_dialog, multi_select_chips, multiline_field, muted_pill, nav_rail_item,
+    number_stepper, outline_action_btn, pagination_bar, primary_btn, reorder_controls, search_bar,
     secondary_btn, secret_field, section_card, segmented_control, select_dropdown, setting_row,
     side_drawer, skeleton_bar, slider_control, sortable_table_header, spinning_icon_btn,
     status_badge, status_pill, text_field, text_field_interactive, toggle_switch, tonal_card,
-    tonal_tile, tonal_tooltip, underline_tabs,
+    tonal_tile, tonal_tooltip, underline_tabs, workbench_card, workbench_underline_tabs,
 };
 pub use format::{
     format_bytes, format_compact_number, format_duration_ms, format_latency_ms,
@@ -49,37 +51,59 @@ mod tests {
     use nsh_core::prelude::{Rgba, rgb};
 
     #[test]
-    fn borderless_tonal_design_forbids_all_border_calls() {
-        let forbidden = [
-            ".border(",
-            ".border_1(",
-            ".border_2(",
-            ".border_t(",
-            ".border_b(",
-            ".border_l(",
-            ".border_r(",
-            ".border_color(",
-        ];
-        let sources: &[(&str, &str)] = &[
-            ("theme.rs", include_str!("theme.rs")),
-            ("controls/mod.rs", include_str!("controls/mod.rs")),
-            ("controls/buttons.rs", include_str!("controls/buttons.rs")),
-            ("controls/surfaces.rs", include_str!("controls/surfaces.rs")),
-            ("controls/badges.rs", include_str!("controls/badges.rs")),
-            ("controls/inputs.rs", include_str!("controls/inputs.rs")),
-            ("controls/tabs.rs", include_str!("controls/tabs.rs")),
-            ("controls/overlays.rs", include_str!("controls/overlays.rs")),
-            ("controls/data.rs", include_str!("controls/data.rs")),
-            ("controls/markdown.rs", include_str!("controls/markdown.rs")),
-        ];
-        for (name, source) in sources {
-            for pat in forbidden {
-                assert!(
-                    !source.contains(pat),
-                    "vibex-nsh-ui module `{name}` violates borderless tonal design: found `{pat}`"
-                );
-            }
-        }
+    fn three_tier_surfaces_and_hairline_borders_separate_clearly_in_dark_and_light() {
+        let luminance = |c: nsh_core::prelude::Hsla| -> f32 {
+            let r: Rgba = c.into();
+            0.2126 * r.r + 0.7152 * r.g + 0.0722 * r.b
+        };
+
+        let dark = NshTheme::for_mode(true);
+        assert!(
+            luminance(dark.card_surface) > luminance(dark.canvas_bg) + 0.015,
+            "dark card surface must lift distinctly above canvas ground"
+        );
+        assert!(
+            luminance(dark.tile_surface) > luminance(dark.card_surface) + 0.015,
+            "dark tile surface must lift distinctly above card surface"
+        );
+        assert!(dark.card_border.a > 0.05 && dark.card_border.a <= 0.16);
+        assert!(dark.card_hover_border.a > dark.card_border.a);
+        assert!(dark.tile_border.a >= dark.card_border.a);
+
+        let light = NshTheme::for_mode(false);
+        assert!(
+            luminance(light.tile_surface) < luminance(light.card_surface) - 0.01,
+            "light tile surface must separate cleanly from card surface"
+        );
+        assert!(light.card_border.a > 0.05 && light.card_border.a <= 0.16);
+        assert!(light.card_hover_border.a > light.card_border.a);
+        assert!(light.divider_border.a > 0.04 && light.divider_border.a <= 0.14);
+    }
+
+    #[test]
+    fn card_grid_columns_caps_strictly_between_one_and_three() {
+        assert_eq!(card_grid_columns(360.0), 1);
+        assert_eq!(card_grid_columns(639.0), 1);
+        assert_eq!(card_grid_columns(640.0), 2);
+        assert_eq!(card_grid_columns(939.0), 2);
+        assert_eq!(card_grid_columns(940.0), 3);
+        assert_eq!(card_grid_columns(1120.0), 3);
+        assert_eq!(card_grid_columns(2560.0), 3);
+        assert_eq!(card_grid_columns(3840.0), 3);
+    }
+
+    #[test]
+    fn clamp_card_summary_collapses_whitespace_and_respects_visual_budget() {
+        assert_eq!(clamp_card_summary("  hello\n   world  ", 40), "hello world");
+        let long_en = "Provides repository inspection, pull request diff review, issue triage, and automated CI log diagnostics across local and remote git workspaces.";
+        let clamped_en = clamp_card_summary(long_en, 84);
+        assert!(clamped_en.ends_with('…'));
+        assert!(clamped_en.len() < long_en.len());
+
+        let long_zh = "为开发工作台提供完整的代码仓库检索、提交记录分析、自动化构建日志排查与多智能体协同配置能力，支持本地与远端实例无缝切换。";
+        let clamped_zh = clamp_card_summary(long_zh, 64);
+        assert!(clamped_zh.ends_with('…'));
+        assert!(clamped_zh.chars().count() <= 33);
     }
 
     #[test]

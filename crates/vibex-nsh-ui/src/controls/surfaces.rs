@@ -1,4 +1,5 @@
-//! Borderless tonal surface, card, row, callout, empty-state, and skeleton
+//! Three-tier tonal surface, hairline-framed card, centered workbench stage,
+//! responsive 1-3 column grid, row, callout, empty-state, and skeleton
 //! primitives.
 
 use nsh_core::{element::ImageSrc, prelude::*};
@@ -8,26 +9,207 @@ use crate::{
     theme::{NshTheme, mix_hsla},
 };
 
-/// Borderless grouped card plate (`surface_card` fill, 12px radius, zero outline).
+/// Grouped card plate (`card_surface` fill, 12px radius, subtle 1px hairline).
 pub fn tonal_card(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
         .rounded(px(12.0))
-        .bg(theme.surface_card)
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
 }
 
-/// Borderless nested tile sitting inside a [`tonal_card`].
+/// Nested tile sitting inside a [`tonal_card`] (`tile_surface` fill, 10px radius,
+/// crisp 1px inner hairline).
 pub fn tonal_tile(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
         .rounded(px(10.0))
-        .bg(theme.nested_tile_bg())
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.tile_border)
 }
 
-/// Borderless grouped section card: optional header above a solid `surface_card`
-/// plate (`rounded(12)`), containing rows separated by calm tonal spacing.
+/// Interactive precision engineering card surface for workbench grids.
+///
+/// Uses Tier 1 `card_surface` framed by `card_border`, elevating cleanly to
+/// `card_hover_bg` and `card_hover_border` on hover.
+pub fn workbench_card(theme: NshTheme) -> View {
+    let hover_bg = theme.card_hover_bg;
+    let hover_border = theme.card_hover_border;
+    view()
+        .flex_col()
+        .w_full()
+        .h_full()
+        .rounded(px(12.0))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .transition_colors()
+        .duration(130.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+}
+
+/// Square Tier 2 icon tile with a subtle 1px inner hairline so both dark and
+/// light glyphs stay crisp against any theme surface.
+pub fn icon_tile(box_px: f32, theme: NshTheme) -> View {
+    let radius = (box_px * 0.27).clamp(6.0, 10.0);
+    view()
+        .size(px(box_px))
+        .rounded(px(radius))
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.tile_border)
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+}
+
+/// Centered reading-width workbench stage container.
+///
+/// Constrains content to `max_width_px` and centers it horizontally on wide
+/// 2K/4K displays while smoothly filling narrow viewports with consistent
+/// horizontal padding.
+pub fn centered_stage(
+    max_width_px: f32,
+    horizontal_padding_px: f32,
+    child: impl IntoElement,
+) -> View {
+    view().w_full().flex_row().justify_center().child(
+        view()
+            .w_full()
+            .max_w(px(max_width_px))
+            .px(px(horizontal_padding_px))
+            .flex_col()
+            .min_w(px(0.0))
+            .child(child),
+    )
+}
+
+/// Resolve the strict 1–3 column count for a workbench card grid given the
+/// inner stage width in logical pixels.
+///
+/// Never exceeds 3 columns even on ultrawide displays.
+#[inline]
+pub fn card_grid_columns(available_width_px: f32) -> usize {
+    if available_width_px < 640.0 {
+        1
+    } else if available_width_px < 940.0 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Strict 1–3 column equal-width card grid built from stretched flex rows.
+///
+/// Pads partial trailing rows with empty flex spacers so every card retains
+/// identical width and crisp column alignment.
+pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
+    let cols = columns.clamp(1, 3);
+    let mut grid = view().w_full().flex_col().gap(px(gap_px));
+    let mut iter = items.into_iter();
+
+    loop {
+        let mut row_items: Vec<AnyElement> = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            if let Some(el) = iter.next() {
+                row_items.push(el);
+            } else {
+                break;
+            }
+        }
+        if row_items.is_empty() {
+            break;
+        }
+        let missing = cols.saturating_sub(row_items.len());
+        let mut row = view().w_full().flex_row().items_stretch().gap(px(gap_px));
+        for item in row_items {
+            row = row.child(view().flex_1().min_w(px(0.0)).child(item));
+        }
+        for _ in 0..missing {
+            row = row.child(view().flex_1().min_w(px(0.0)));
+        }
+        grid = grid.child(row);
+    }
+
+    grid
+}
+
+/// Cleanly collapse whitespace and clamp a card summary string to a target
+/// visual-unit budget (`CJK`/fullwidth chars count as `2`, narrow chars as `1`)
+/// so two-line card descriptions never clip vertically.
+pub fn clamp_card_summary(raw: &str, max_visual_units: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || max_visual_units == 0 {
+        return String::new();
+    }
+
+    let char_units = |ch: char| -> usize { if is_wide_visual_char(ch) { 2 } else { 1 } };
+
+    let total_units: usize = normalized.chars().map(char_units).sum();
+    if total_units <= max_visual_units {
+        return normalized;
+    }
+
+    let budget = max_visual_units.saturating_sub(1);
+    let mut units = 0usize;
+    let mut last_fit_byte = 0usize;
+    let mut last_space_byte = None;
+
+    for (byte_idx, ch) in normalized.char_indices() {
+        let w = char_units(ch);
+        if units + w > budget {
+            break;
+        }
+        units += w;
+        last_fit_byte = byte_idx + ch.len_utf8();
+        if ch == ' ' {
+            last_space_byte = Some(byte_idx);
+        }
+    }
+
+    let cut = match last_space_byte {
+        Some(space_idx) if space_idx * 10 >= last_fit_byte * 6 => space_idx,
+        _ => last_fit_byte,
+    };
+
+    let mut out = normalized[..cut]
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | '.' | ';' | ':' | '，' | '。' | '、')
+        })
+        .to_string();
+    if out.is_empty() {
+        out = normalized[..last_fit_byte].trim_end().to_string();
+    }
+    out.push('…');
+    out
+}
+
+#[inline]
+fn is_wide_visual_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+    )
+}
+
+/// Grouped section card: optional header above a framed `card_surface` plate
+/// (`rounded(12)`), containing rows separated by calm tonal spacing.
 pub fn section_card(
     title: Option<&str>,
     description: Option<&str>,
@@ -232,7 +414,7 @@ pub fn kv_row(
         .into_element()
 }
 
-/// Soft tonal callout plate (info / warning / danger / success) with zero borders.
+/// Soft tonal callout plate (info / warning / danger / success).
 pub fn callout_banner(
     icon: ImageSrc,
     message: impl Into<String>,
@@ -273,7 +455,7 @@ pub fn callout_banner(
     row.into_element()
 }
 
-/// Centered borderless empty-state plate with icon, headline, optional detail,
+/// Centered empty-state plate with framed icon tile, headline, optional detail,
 /// and optional CTA element.
 pub fn empty_state(
     icon: ImageSrc,
@@ -282,34 +464,22 @@ pub fn empty_state(
     action: Option<AnyElement>,
     theme: NshTheme,
 ) -> AnyElement {
-    let badge_bg = mix_hsla(
-        theme.surface_card,
-        theme.fg,
-        if theme.dark { 0.06 } else { 0.045 },
-    );
     let mut col = view()
         .w_full()
-        .py(px(28.0))
-        .px(px(20.0))
+        .py(px(32.0))
+        .px(px(24.0))
         .rounded(px(12.0))
-        .bg(theme.surface_card)
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
-        .child(
-            view()
-                .size(px(36.0))
-                .rounded(px(10.0))
-                .bg(badge_bg)
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(svg(icon).size(px(16.0)).text_color(theme.fg_muted)),
-        )
+        .gap(px(10.0))
+        .child(icon_tile(40.0, theme).child(svg(icon).size(px(18.0)).text_color(theme.fg_muted)))
         .child(
             text(title.into())
-                .text_size(px(13.0))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg),
         );
@@ -318,14 +488,14 @@ pub fn empty_state(
         col = col.child(
             text(desc)
                 .text_size(px(12.0))
-                .line_height(px(17.0))
+                .line_height(px(18.0))
                 .text_color(theme.fg_muted)
-                .max_w(px(360.0)),
+                .max_w(px(400.0)),
         );
     }
 
     if let Some(act) = action {
-        col = col.child(view().pt(px(4.0)).child(act));
+        col = col.child(view().pt(px(6.0)).child(act));
     }
 
     col.into_element()
@@ -334,9 +504,9 @@ pub fn empty_state(
 /// Restrained tonal skeleton placeholder bar for loading states.
 pub fn skeleton_bar(width_px: Option<f32>, height_px: f32, theme: NshTheme) -> View {
     let base = mix_hsla(
-        theme.surface_card,
+        theme.card_surface,
         theme.fg,
-        if theme.dark { 0.08 } else { 0.06 },
+        if theme.dark { 0.09 } else { 0.07 },
     );
     let mut bar = view()
         .h(px(height_px))

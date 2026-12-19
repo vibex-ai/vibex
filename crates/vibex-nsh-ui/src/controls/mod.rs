@@ -1,10 +1,9 @@
-//! Shared 100%-borderless tonal UI primitives for Vibex Native Shell (`nsh`)
-//! surfaces.
+//! Shared three-tier surface & precision hairline UI primitives for Vibex
+//! Native Shell (`nsh`) surfaces.
 //!
-//! Strictly enforces the borderless tonal color-block design system: zero
-//! `.border*` calls or 1px hairline rules anywhere. Visual hierarchy is
-//! expressed purely through opaque tonal surface steps, spacing rhythm,
-//! generous radii, and soft elevation shadows on floating overlays.
+//! Expresses visual hierarchy through three opaque tonal surface tiers
+//! (canvas ground → card surface → icon tile / inset surface) paired with
+//! subtle 1px hairline strokes, generous radii, and centered workbench stages.
 
 pub mod badges;
 pub mod buttons;
@@ -22,7 +21,10 @@ use std::time::{Duration, Instant};
 use nsh_core::{RevealOptions, ScrollAlignment, geometry::Points, prelude::*};
 
 pub use badges::{agent_capsule, brand_mark_slot, keycap, muted_pill, status_badge, status_pill};
-pub use buttons::{danger_btn, ghost_btn, icon_btn, primary_btn, secondary_btn, spinning_icon_btn};
+pub use buttons::{
+    danger_btn, ghost_btn, icon_btn, outline_action_btn, primary_btn, secondary_btn,
+    spinning_icon_btn,
+};
 pub use data::{
     FilterChipItem, SortDirection, TableColumn, filter_chip_bar, pagination_bar, reorder_controls,
     sortable_table_header,
@@ -37,12 +39,13 @@ pub use overlays::{
     multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,
 };
 pub use surfaces::{
-    callout_banner, card_block, empty_state, kv_row, section_card, setting_row, skeleton_bar,
-    tonal_card, tonal_tile,
+    callout_banner, card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
+    empty_state, icon_tile, kv_row, section_card, setting_row, skeleton_bar, tonal_card,
+    tonal_tile, workbench_card,
 };
 pub use tabs::{
     SegmentItem, UnderlineTabItem, breadcrumb_header, nav_rail_item, segmented_control,
-    underline_tabs,
+    underline_tabs, workbench_underline_tabs,
 };
 
 // ---------------------------------------------------------------------------

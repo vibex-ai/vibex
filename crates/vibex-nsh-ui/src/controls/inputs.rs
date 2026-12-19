@@ -50,6 +50,8 @@ pub fn text_field(
         .px(px(10.0))
         .rounded(px(8.0))
         .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
         .flex_row()
         .items_center()
         .child(inp);
@@ -63,7 +65,7 @@ pub fn text_field(
     shell.into_element()
 }
 
-/// Interactive borderless text input with optional auto-focus, select-all on
+/// Interactive recessed text input with optional auto-focus, select-all on
 /// focus, and Enter-to-submit handler.
 #[allow(clippy::too_many_arguments)]
 pub fn text_field_interactive(
@@ -107,6 +109,8 @@ pub fn text_field_interactive(
         .px(px(10.0))
         .rounded(px(8.0))
         .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
         .flex_row()
         .items_center()
         .child(inp);
@@ -120,8 +124,7 @@ pub fn text_field_interactive(
     shell.into_element()
 }
 
-/// Borderless secret / API-key input with reveal/hide eye toggle and optional
-/// copy button.
+/// Secret / API-key input with reveal/hide eye toggle and optional copy button.
 #[allow(clippy::too_many_arguments)]
 pub fn secret_field(
     value: impl IntoReactive<String> + Clone + 'static,
@@ -176,6 +179,8 @@ pub fn secret_field(
         .pr(px(4.0))
         .rounded(px(8.0))
         .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
         .flex_row()
         .items_center()
         .gap(px(4.0))
@@ -203,7 +208,7 @@ pub fn secret_field(
     shell.into_element()
 }
 
-/// Borderless multiline text / JSON / YAML / prompt editor field.
+/// Multiline text / JSON / YAML / prompt editor field.
 #[allow(clippy::too_many_arguments)]
 pub fn multiline_field(
     value: impl IntoReactive<String>,
@@ -237,11 +242,13 @@ pub fn multiline_field(
         .py(px(8.0))
         .rounded(px(8.0))
         .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
         .child(inp)
         .into_element()
 }
 
-/// Borderless search bar with leading magnifier icon and inline clear button.
+/// Search bar with leading magnifier icon, inline clear button, and 1px hairline.
 #[allow(clippy::too_many_arguments)]
 pub fn search_bar(
     query: Signal<String>,
@@ -281,6 +288,8 @@ pub fn search_bar(
         .pr(px(5.0))
         .rounded(px(8.0))
         .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
         .flex_row()
         .items_center()
         .gap(px(7.0))

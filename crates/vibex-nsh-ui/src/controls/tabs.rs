@@ -235,6 +235,110 @@ pub fn underline_tabs(
     strip.into_element()
 }
 
+/// Engineering-style workbench underline tab bar for switching primary section
+/// views (such as `Installed (N)` | `Browse Catalog`).
+///
+/// Inline-sized so it pairs cleanly with compact search and filter controls on
+/// the right edge of a workbench toolbar, with a crisp 2px active bottom
+/// indicator bar and optional tabular count badge.
+pub fn workbench_underline_tabs(
+    items: Vec<UnderlineTabItem>,
+    active_index: usize,
+    theme: NshTheme,
+    on_select: impl Fn(usize) + 'static,
+) -> AnyElement {
+    let on_select = Arc::new(on_select);
+    let hover_bg = with_alpha(theme.fg, if theme.dark { 0.05 } else { 0.04 });
+    let mut strip = view().flex_row().items_end().gap(px(4.0)).flex_shrink_0();
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let selected = idx == active_index;
+        let cb = on_select.clone();
+        let fg = if selected { theme.fg } else { theme.fg_muted };
+        let indicator_bg = if selected {
+            theme.primary
+        } else {
+            rgba(0x00000000).into()
+        };
+
+        let mut label_row = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .h(px(32.0));
+
+        if let Some(ic) = item.icon {
+            label_row = label_row.child(svg(ic).size(px(14.0)).flex_shrink_0().text_color(fg));
+        }
+
+        label_row = label_row.child(
+            text(item.label)
+                .text_size(px(13.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .truncate(),
+        );
+
+        if let Some(badge) = item.badge {
+            label_row = label_row.child(
+                view()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.12 })
+                    } else {
+                        theme.tile_surface
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        with_alpha(theme.primary, 0.28)
+                    } else {
+                        theme.tile_border
+                    })
+                    .child(
+                        text(badge)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
+                            .text_color(if selected {
+                                theme.primary
+                            } else {
+                                theme.fg_muted
+                            }),
+                    ),
+            );
+        }
+
+        let tab_btn = button()
+            .on_press(move || cb(idx))
+            .flex_col()
+            .items_stretch()
+            .rounded_t(px(7.0))
+            .flex_shrink_0()
+            .transition_colors()
+            .duration(110.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover_bg))
+            .child(label_row)
+            .child(
+                view()
+                    .w_full()
+                    .px(px(8.0))
+                    .child(view().w_full().h(px(2.0)).rounded_full().bg(indicator_bg)),
+            );
+
+        strip = strip.child(tab_btn);
+    }
+
+    strip.into_element()
+}
+
 /// Sidebar / navigation rail row supporting both wide labeled mode and compact
 /// collapsed icon-only mode (`compact = true`).
 #[allow(clippy::too_many_arguments)]
