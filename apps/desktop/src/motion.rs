@@ -1077,6 +1077,26 @@ impl Render for AnimatedHost {
 /// put the work this host exists to absorb straight back on it. Kept as element
 /// state instead, the host has one listener — its own animation — and the page
 /// hears nothing.
+struct SharedAnimatedHost {
+    inner: Rc<RefCell<AnimatedHost>>,
+}
+
+impl Render for SharedAnimatedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let host = self.inner.borrow();
+        let mut slot = div().refine_style(&host.style);
+        if let Some(selector) = host.debug_selector.clone() {
+            slot = slot.debug_selector(move || selector.to_string());
+        }
+        let build = host.build.clone();
+        slot.with_animation(
+            host.id.clone(),
+            host.animation.clone(),
+            move |this, phase| this.child(build(phase)),
+        )
+    }
+}
+
 pub(crate) fn animated_host_cached(
     window: &mut Window,
     cx: &mut App,
@@ -1084,30 +1104,33 @@ pub(crate) fn animated_host_cached(
     cache_style: StyleRefinement,
     host: AnimatedHost,
 ) -> AnyElement {
-    let pending = Rc::new(RefCell::new(Some(host)));
+    type SharedHost = Rc<RefCell<AnimatedHost>>;
+    // Store the mutable payload alongside the entity handle in element state
+    // so parent rebuilds refresh the payload without calling `entity.update`,
+    // `entity.read`, or `cx.notify` during draw: otherwise `entity` enters the
+    // parent's `own_dependencies` and breaks `gpui-fast`'s `splice_cached`
+    // after the first parent rebuild.
+    let pending = RefCell::new(Some(host));
     let entity = window.with_global_id(key.into(), |global_id, window| {
-        window.with_element_state::<Entity<AnimatedHost>, _>(global_id, |state, _| {
-            let entity = match state {
-                Some(entity) => entity,
+        window.with_element_state::<(Entity<SharedAnimatedHost>, SharedHost), _>(
+            global_id,
+            |state, _| match state {
+                Some((entity, shared)) => {
+                    if let Some(host) = pending.borrow_mut().take() {
+                        *shared.borrow_mut() = host;
+                    }
+                    (entity.clone(), (entity, shared))
+                }
                 None => {
                     let host = pending.borrow_mut().take().unwrap_or_default();
-                    cx.new(|_| host)
+                    let shared = Rc::new(RefCell::new(host));
+                    let inner = shared.clone();
+                    let entity = cx.new(|_| SharedAnimatedHost { inner });
+                    (entity.clone(), (entity, shared))
                 }
-            };
-            (entity.clone(), entity)
-        })
+            },
+        )
     });
-    if let Some(host) = pending.borrow_mut().take() {
-        entity.update(cx, |view, cx| {
-            *view = host;
-            // A `.cached()` view only re-renders when notified; when the
-            // enclosing parent legitimately rebuilt with updated inputs
-            // (theme, color, label), notify the host so it paints the new
-            // payload without ever notifying the parent (which does not
-            // observe the host).
-            cx.notify();
-        });
-    }
     entity.cached(cache_style).into_any_element()
 }
 
@@ -1264,6 +1287,112 @@ mod tests {
         assert!(
             mark_renders.get() > mark_before,
             "the cached mark's own frame is drawn"
+        );
+    }
+
+    /// Even after a `.cached()` parent legitimately rebuilds and updates the
+    /// payload passed to [`animated_host_cached`], subsequent ticks of the
+    /// animated host must still splice in place without rebuilding the parent.
+    #[gpui::test]
+    fn animated_host_cached_keeps_splicing_after_parent_rebuilds(cx: &mut TestAppContext) {
+        struct CachedParent {
+            renders: Rc<Cell<usize>>,
+            marks: Rc<Cell<usize>>,
+            version: usize,
+        }
+
+        impl Render for CachedParent {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let marks = self.marks.clone();
+                let _version = self.version;
+                div().size_full().child(animated_host_cached(
+                    window,
+                    cx,
+                    "rebuilt-parent-host",
+                    StyleRefinement::default().w(px(16.0)).h(px(16.0)),
+                    AnimatedHost::new(
+                        StyleRefinement::default().size_full(),
+                        None,
+                        ElementId::Name("rebuilt-parent-host-anim".into()),
+                        Animation::new(Duration::from_secs(1))
+                            .repeat()
+                            .with_max_fps(30.0),
+                        move |_| {
+                            marks.set(marks.get() + 1);
+                            Empty.into_any_element()
+                        },
+                    ),
+                ))
+            }
+        }
+
+        struct Shell {
+            parent: Entity<CachedParent>,
+        }
+
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.parent
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let parent_renders = Rc::new(Cell::new(0));
+        let mark_renders = Rc::new(Cell::new(0));
+        let parent = cx.new({
+            let parent_renders = parent_renders.clone();
+            let mark_renders = mark_renders.clone();
+            move |_| CachedParent {
+                renders: parent_renders,
+                marks: mark_renders,
+                version: 0,
+            }
+        });
+        let (_, cx) = cx.add_window_view({
+            let parent = parent.clone();
+            move |_, _| Shell { parent }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 1);
+
+        // Legitimate parent rebuild (e.g. a streamed token arriving in the
+        // transcript): refreshes the host's payload via element state.
+        cx.update(|_, cx| {
+            parent.update(cx, |this, cx| {
+                this.version += 1;
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 2);
+
+        // Subsequent animation ticks must splice without rebuilding the parent.
+        let marks_before_ticks = mark_renders.get();
+        for _ in 0..3 {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(
+            parent_renders.get(),
+            2,
+            "animated_host_cached must not pollute parent own_dependencies after a rebuild"
+        );
+        assert!(
+            mark_renders.get() > marks_before_ticks,
+            "the cached animated host must keep advancing its own frames"
         );
     }
 

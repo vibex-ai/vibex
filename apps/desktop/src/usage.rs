@@ -801,7 +801,7 @@ impl Render for UsageView {
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(nsh_view)
+            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full()))
     }
 }
 

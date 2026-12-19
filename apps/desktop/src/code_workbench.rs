@@ -7432,11 +7432,12 @@ impl CodeWorkbench {
     /// surfaces. Call from any top-level render path (including the main
     /// workbench when the right preview panel is closed) so sprite-atlas tiles
     /// and decoded RGBA buffers never linger in RAM.
+    pub(crate) fn browser_texture_orphans(&self) -> OrphanTextures {
+        self.browser_texture_orphans.clone()
+    }
+
     pub(crate) fn drain_browser_texture_orphans(&self, window: &mut Window) {
-        let orphans = std::mem::take(&mut *self.browser_texture_orphans.borrow_mut());
-        for image in orphans {
-            let _ = window.drop_image(image);
-        }
+        drain_browser_texture_orphans_queue(&self.browser_texture_orphans, window);
     }
 
     pub(crate) fn inline_ui_surface_browser_matches(
@@ -29296,6 +29297,13 @@ impl CodeRightRail {
                     ),
             )
             .into_any_element()
+    }
+}
+
+pub(crate) fn drain_browser_texture_orphans_queue(orphans: &OrphanTextures, window: &mut Window) {
+    let drained = std::mem::take(&mut *orphans.borrow_mut());
+    for image in drained {
+        let _ = window.drop_image(image);
     }
 }
 

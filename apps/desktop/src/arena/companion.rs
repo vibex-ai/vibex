@@ -106,6 +106,10 @@ pub(crate) struct Companion {
     /// session page reads persisted state and hands it down with the lane.
     best_ms: Option<u64>,
     battle: Option<Entity<ArenaView>>,
+    /// Mirrors `battle.is_some()` so callers such as `VibexWorkbench` can skip
+    /// calling `session_companion.read(cx)` on ordinary frames without adding
+    /// this 30fps view to their `gpui-fast` dependency set.
+    battle_active: Rc<Cell<bool>>,
     dismissal: Option<Subscription>,
 }
 impl EventEmitter<Awakened> for Companion {}
@@ -122,8 +126,28 @@ impl Companion {
             composer_focus: None,
             best_ms: None,
             battle: None,
+            battle_active: Rc::new(Cell::new(false)),
             dismissal: None,
         }
+    }
+
+    pub(crate) fn battle_active_flag(&self) -> Rc<Cell<bool>> {
+        self.battle_active.clone()
+    }
+
+    fn needs_track(
+        &self,
+        reward: Option<&str>,
+        running: bool,
+        best_ms: Option<u64>,
+        focus: Option<&FocusHandle>,
+    ) -> bool {
+        if self.stage != Stage::Idle || running {
+            return true;
+        }
+        self.best_ms != best_ms
+            || self.composer_focus.as_ref() != focus
+            || reward.and_then(Guardian::from_agent) != self.guardian
     }
     /// Follows the composer being rendered: which Agent it belongs to, whether
     /// its turn is running, and where the keyboard sits.
@@ -192,6 +216,7 @@ impl Companion {
         let Some(battle) = self.battle.take() else {
             return;
         };
+        self.battle_active.set(false);
         self.dismissal = None;
         battle.update(cx, |view, cx| view.close(cx));
         cx.notify();
@@ -255,6 +280,7 @@ impl Companion {
                     });
                 }
                 this.battle = None;
+                this.battle_active.set(false);
                 this.dismissal = None;
                 this.sample.set(None);
                 if let Some(focus) = focus.as_ref() {
@@ -266,6 +292,7 @@ impl Companion {
         ));
         let initial_focus = battle.downgrade();
         self.battle = Some(battle);
+        self.battle_active.set(true);
         window.on_next_frame(move |window, cx| {
             let _ = initial_focus.update(cx, |view, cx| view.resume(window, cx));
         });
@@ -364,10 +391,16 @@ pub(crate) fn lane_with_best(
     // Reduced motion drops the effect entirely — the setting asks for a still
     // workbench, and a roaming model is exactly the motion it turns off. The
     // companion is still told the turn ended, so nothing is left half-gone.
-    state.update(cx, |companion, cx| {
-        companion.best_ms = best_ms;
-        companion.track(reward, running && !reduced, focus, cx)
-    });
+    let active = running && !reduced;
+    let needs_update = state
+        .read(cx)
+        .needs_track(reward, active, best_ms, focus.as_ref());
+    if needs_update {
+        state.update(cx, |companion, cx| {
+            companion.best_ms = best_ms;
+            companion.track(reward, active, focus, cx)
+        });
+    }
     let companion = state.read(cx);
     if reduced || companion.battle().is_some() || companion.stage == Stage::Idle {
         return None;

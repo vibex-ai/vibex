@@ -7690,16 +7690,6 @@ fn fps_hud_offset_within_window(offset: FpsHudOffset, viewport: Size<Pixels>) ->
     }
 }
 
-struct WorkbenchTitleBarState {
-    should_move: bool,
-}
-
-impl Render for WorkbenchTitleBarState {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
 impl ReleaseChannel {
     fn parse(value: &str, source: &'static str) -> vibex_core::VibexResult<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
@@ -13116,6 +13106,38 @@ impl Render for SessionGroupPaneView {
     }
 }
 
+/// The floating title bar's own cached render boundary.
+///
+/// Keeping the title bar behind its own entity lets `VibexWorkbench` shallow
+/// redraws reuse the chrome via `gpui-fast` and keeps button hover fades local
+/// to the title bar rather than rebuilding the whole workbench.
+struct TitleBarView {
+    workbench: WeakEntity<VibexWorkbench>,
+}
+
+impl TitleBarView {
+    fn new(workbench: &Entity<VibexWorkbench>, cx: &mut Context<Self>) -> Self {
+        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        Self {
+            workbench: workbench.downgrade(),
+        }
+    }
+}
+
+impl Render for TitleBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workbench) = self.workbench.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let owner = cx.entity_id();
+        let element = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| this.render_title_bar(window, cx))
+        });
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
 /// The sidebar's own render boundary.
 ///
 /// The sidebar is the hottest subtree in the workbench: hover fades, the
@@ -14912,6 +14934,17 @@ pub struct VibexWorkbench {
     /// The reward effect of a won encounter, riding the composer of a session
     /// whose Agent has one unlocked.
     session_companion: Entity<crate::arena::Companion>,
+    /// Mirrors `session_companion.battle().is_some()` so `render_column_page`
+    /// skips `session_companion.read(cx)` on ordinary frames and keeps the
+    /// 30fps companion out of `VibexWorkbench`'s `gpui-fast` dependencies.
+    session_companion_battle_active: Rc<Cell<bool>>,
+    /// Shared orphan-texture queue drained in `VibexWorkbench::render` without
+    /// reading `self.code_workbench` (which would otherwise bind every
+    /// `CodeWorkbench` notify to `VibexWorkbench::own_dependencies`).
+    browser_texture_orphans: crate::browser_surface::OrphanTextures,
+    /// Tracks pointer-down window drag state for the client-decorated title bar
+    /// without creating a `window.use_state` entity observed by the workbench.
+    title_bar_drag_move: Rc<Cell<bool>>,
     new_session_worktree_name_input: Entity<InputState>,
     new_session_worktree_path_input: Entity<InputState>,
     new_session_project_search: Entity<InputState>,
@@ -15258,6 +15291,8 @@ pub struct VibexWorkbench {
     /// never evicted, so a group member cannot lose its timeline while it is on
     /// screen.
     session_view_lru: VecDeque<String>,
+    /// The title bar's own cached render boundary, created on first render.
+    title_bar_view: Option<Entity<TitleBarView>>,
     /// The sidebar's own render boundary, created on first render. See
     /// [`SidebarView`]; `None` only before the first frame.
     sidebar_view: Option<Entity<SidebarView>>,
@@ -16554,6 +16589,7 @@ impl VibexWorkbench {
         let home_arena =
             cx.new(|cx| crate::arena::HomeArena::new(new_session_input.read(cx).focus_handle(cx)));
         let session_companion = cx.new(|_| crate::arena::Companion::new());
+        let session_companion_battle_active = session_companion.read(cx).battle_active_flag();
         let new_session_worktree_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
                 "Worktree name",
@@ -16829,6 +16865,7 @@ impl VibexWorkbench {
             workbench.set_repo_hub_enabled(initial_repo_hub_beta, cx);
             workbench
         });
+        let browser_texture_orphans = code_workbench.read(cx).browser_texture_orphans();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
@@ -17353,6 +17390,9 @@ impl VibexWorkbench {
             new_session_input,
             home_arena,
             session_companion,
+            session_companion_battle_active,
+            browser_texture_orphans,
+            title_bar_drag_move: Rc::new(Cell::new(false)),
             new_session_worktree_name_input,
             new_session_worktree_path_input,
             new_session_project_search,
@@ -17493,6 +17533,7 @@ impl VibexWorkbench {
             view_session_id: selected_session_id,
             session_views: BTreeMap::new(),
             session_view_lru: VecDeque::new(),
+            title_bar_view: None,
             sidebar_view: None,
             sidebar_list_view: None,
             timeline_view: None,
@@ -76033,7 +76074,7 @@ impl VibexWorkbench {
         let is_macos = cfg!(target_os = "macos");
         let is_web = cfg!(target_family = "wasm");
         let is_client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
-        let drag_state = window.use_state(cx, |_, _| WorkbenchTitleBarState { should_move: false });
+        let drag_move = self.title_bar_drag_move.clone();
         let wide_window_controls = self.last_visibility.layout.viewport_width >= 760;
         // Which caption buttons exist is a platform decision: macOS and a
         // server-decorated Linux window draw none, Windows keeps its
@@ -76078,27 +76119,29 @@ impl VibexWorkbench {
             .when(is_macos, |this| {
                 this.on_double_click(|_, window, _| window.titlebar_double_click())
             })
-            .on_mouse_down_out(window.listener_for(&drag_state, |state, _, _, _| {
-                state.should_move = false;
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                window.listener_for(&drag_state, |state, _, _, _| {
-                    state.should_move = true;
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                window.listener_for(&drag_state, |state, _, _, _| {
-                    state.should_move = false;
-                }),
-            )
-            .on_mouse_move(window.listener_for(&drag_state, |state, _, window, _| {
-                if state.should_move {
-                    state.should_move = false;
+            .on_mouse_down_out({
+                let drag_move = drag_move.clone();
+                move |_, _, _| {
+                    drag_move.set(false);
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let drag_move = drag_move.clone();
+                move |_, _, _| {
+                    drag_move.set(true);
+                }
+            })
+            .on_mouse_up(MouseButton::Left, {
+                let drag_move = drag_move.clone();
+                move |_, _, _| {
+                    drag_move.set(false);
+                }
+            })
+            .on_mouse_move(move |_, window, _| {
+                if drag_move.replace(false) {
                     window.start_window_move();
                 }
-            }))
+            })
             .when(!window_controls.left.is_empty(), |this| {
                 this.child(workbench_window_controls(
                     WindowControlSide::Left,
@@ -111356,6 +111399,16 @@ impl VibexWorkbench {
     /// Created during a render rather than in `new` because the host has to
     /// observe `VibexWorkbench`, and the workbench entity is not registered yet
     /// while its own constructor runs.
+    fn ensure_title_bar_view(&mut self, cx: &mut Context<Self>) -> Entity<TitleBarView> {
+        if let Some(view) = self.title_bar_view.as_ref() {
+            return view.clone();
+        }
+        let workbench = cx.entity();
+        let view = cx.new(|cx| TitleBarView::new(&workbench, cx));
+        self.title_bar_view = Some(view.clone());
+        view
+    }
+
     fn ensure_sidebar_view(&mut self, cx: &mut Context<Self>) -> Entity<SidebarView> {
         if let Some(view) = self.sidebar_view.as_ref() {
             return view.clone();
@@ -112472,8 +112525,17 @@ impl VibexWorkbench {
         }
         // The tween outlives the render that started it, so its landing is its
         // own timer: readers of `is_travelling` have to know when the pane has
-        // come to rest, not only when it was last handed a new width.
-        let settle_request = animation_state.update(cx, |state, _| state.schedule_settle());
+        // come to rest, not only when it was last handed a new width. Guard
+        // with a read first so resting frames never invoke `Entity::update` or
+        // bump `write_generation`.
+        let settle_request = {
+            let state = animation_state.read(cx);
+            if !state.settle_scheduled && !state.hide_scheduled && state.is_travelling() {
+                animation_state.update(cx, |state, _| state.schedule_settle())
+            } else {
+                None
+            }
+        };
         if let Some(settle_request) = settle_request {
             cx.spawn({
                 let animation_state = animation_state.clone();
@@ -112650,8 +112712,14 @@ impl VibexWorkbench {
             self.render_single_session_drop_surface(timeline, cx)
         };
         // A duel opened from the composer's companion covers the session page
-        // the way the home page's own duel covers the new-session page.
-        crate::arena::session_surface(&self.session_companion, page, cx)
+        // the way the home page's own duel covers the new-session page. Skip
+        // reading the companion entity when no duel is active so its 30fps
+        // roaming poses stay out of `VibexWorkbench`'s dependency set.
+        if self.session_companion_battle_active.get() {
+            crate::arena::session_surface(&self.session_companion, page, cx)
+        } else {
+            page
+        }
     }
 
     /// The plain session view as a drop target: a session dragged onto it
@@ -130550,9 +130618,12 @@ impl Render for VibexWorkbench {
         motion::schedule_height_morph_frames(window);
         // Release retired browser textures even while the right preview panel
         // is closed; inline timeline canvases park their textures here too.
-        self.code_workbench
-            .read(cx)
-            .drain_browser_texture_orphans(window);
+        // Drain through the shared queue handle instead of `code_workbench.read(cx)`
+        // so unrelated `CodeWorkbench` notifications never dirty `VibexWorkbench`.
+        crate::code_workbench::drain_browser_texture_orphans_queue(
+            &self.browser_texture_orphans,
+            window,
+        );
         self.present_persistence_note(window, cx);
         self.present_settings_operation_notice(window, cx);
         self.present_archive_undo_notice(window, cx);
@@ -130755,7 +130826,18 @@ impl Render for VibexWorkbench {
                 self.render_shell(visibility, strings, window, cx)
             }
         });
-        let title_bar = (!opaque_cover_active).then(|| self.render_title_bar(window, cx));
+        let title_bar = (!opaque_cover_active).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(TITLE_BAR_HEIGHT))
+                .child(
+                    self.ensure_title_bar_view(cx)
+                        .cached(StyleRefinement::default().size_full()),
+                )
+        });
         let floating_sidebar = (!opaque_cover_active)
             .then(|| self.render_floating_sidebar(visibility, window, cx))
             .flatten();
