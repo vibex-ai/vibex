@@ -643,3 +643,21 @@ async fn a_direct_call_never_bypasses_a_broken_proxy() {
     assert!(seen.lock().await.head.is_empty());
     task.abort();
 }
+
+#[test]
+fn helper_ai_cli_spawn_applies_windows_no_window_and_linux_pdeathsig() {
+    let source = include_str!("../helper_ai.rs");
+    let (_, body) = source
+        .split_once("pub async fn complete_via_agent_account(")
+        .expect("complete_via_agent_account must exist");
+    let fn_body = body
+        .split_once("pub async fn complete_via_gateway(")
+        .map(|(head, _)| head)
+        .unwrap_or(body);
+    assert!(fn_body.contains("sanitize_inherited_appimage_environment"));
+    assert!(fn_body.contains("apply_windows_no_window"));
+    assert!(fn_body.contains("apply_windows_node_preload_hook_to_command"));
+    assert!(fn_body.contains("spawn_on_parent_death_signal_thread"));
+    assert!(fn_body.contains("attach_parent_death_signal"));
+    assert!(!fn_body.contains("command.output()"));
+}

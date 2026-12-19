@@ -635,6 +635,8 @@ pub async fn capture_html_snapshot_png(
     };
 
     let mut cmd = Command::new(&executable);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--no-first-run")
@@ -654,24 +656,39 @@ pub async fn capture_html_snapshot_png(
         .arg("--virtual-time-budget=1200")
         .arg(format!("--screenshot={}", png_path.display()))
         .arg(file_url.as_str())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
-    let result = match timeout(Duration::from_millis(SNAPSHOT_TIMEOUT_MS), cmd.status()).await {
-        Ok(Ok(status)) if status.success() => tokio::fs::read(&png_path)
-            .await
-            .ok()
-            .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
-            .and_then(|png_bytes| {
-                let (w, h) = parse_png_dimensions(&png_bytes)?;
-                Some(CapturedHtmlSnapshot {
-                    png_bytes,
-                    width: w,
-                    height: h,
-                })
-            }),
-        _ => None,
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    let spawned = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
+        cmd.spawn()
+    });
+
+    let result = match spawned {
+        Ok(mut child) => match timeout(Duration::from_millis(SNAPSHOT_TIMEOUT_MS), async move {
+            child.wait().await
+        })
+        .await
+        {
+            Ok(Ok(status)) if status.success() => tokio::fs::read(&png_path)
+                .await
+                .ok()
+                .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
+                .and_then(|png_bytes| {
+                    let (w, h) = parse_png_dimensions(&png_bytes)?;
+                    Some(CapturedHtmlSnapshot {
+                        png_bytes,
+                        width: w,
+                        height: h,
+                    })
+                }),
+            _ => None,
+        },
+        Err(_) => None,
     };
 
     let _ = tokio::fs::remove_dir_all(&run_dir).await;
@@ -1449,5 +1466,19 @@ mod tests {
         assert!(!doc.contains("html, body {\n  margin: 0;\n  padding: 16px;"));
         assert!(doc.contains("viewportCoupled"));
         assert!(doc.contains("RESIZE_SETTLE_MS"));
+    }
+
+    #[test]
+    fn html_snapshot_browser_spawn_applies_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("ui_sandbox.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("ui_sandbox.rs test module boundary");
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert!(!production.contains("cmd.status()"));
     }
 }

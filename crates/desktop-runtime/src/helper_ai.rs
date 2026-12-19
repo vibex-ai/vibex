@@ -190,13 +190,32 @@ pub async fn complete_via_agent_account(
     };
 
     let mut command = tokio::process::Command::new(&plan.program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut());
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    vibex_agent_acp::apply_windows_node_preload_hook_to_command(command.as_std_mut());
     command
         .args(&plan.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(request.timeout, command.output())
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    let child = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        command.spawn()
+    })
+    .map_err(|error| {
+        VibexError::provider(
+            HELPER_UPSTREAM,
+            format!(
+                "failed to launch Helper AI CLI `{}`: {}",
+                agent_id.as_str(),
+                error
+            ),
+        )
+    })?;
+    let output = tokio::time::timeout(request.timeout, child.wait_with_output())
         .await
         .map_err(|_| {
             VibexError::provider(

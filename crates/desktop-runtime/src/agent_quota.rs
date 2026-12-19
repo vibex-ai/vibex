@@ -664,6 +664,7 @@ impl CliLaunchSpec {
 fn hidden_quota_command(program: &str) -> Command {
     let mut cmd = Command::new(program);
     vibex_agent_acp::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+    vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     vibex_agent_acp::apply_windows_node_preload_hook_to_command(cmd.as_std_mut());
     let host_env = crate::shell_env::host_shell_env_snapshot();
     if let Some(host_path) = host_env.vars.get("PATH")
@@ -672,6 +673,15 @@ fn hidden_quota_command(program: &str) -> Command {
         cmd.env("PATH", host_path);
     }
     cmd
+}
+
+fn spawn_quota_command(mut cmd: Command) -> std::io::Result<tokio::process::Child> {
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
+        cmd.spawn()
+    })
 }
 
 fn push_unique_cli_spec(candidates: &mut Vec<CliLaunchSpec>, candidate: CliLaunchSpec) {
@@ -761,7 +771,8 @@ async fn run_cli_spec_output(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let child = spawn_quota_command(cmd).ok()?;
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .ok()?
         .ok()?;
@@ -1212,7 +1223,7 @@ async fn query_codex_app_server_quota(candidates: &[CliLaunchSpec]) -> Option<Co
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
-            if let Ok(spawned) = cmd.spawn() {
+            if let Ok(spawned) = spawn_quota_command(cmd) {
                 child = Some(spawned);
                 break;
             }
@@ -1772,7 +1783,7 @@ async fn query_antigravity_acp_server_quota(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().ok()?;
+        let mut child = spawn_quota_command(cmd).ok()?;
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let mut lines = BufReader::new(stdout).lines();
@@ -3840,7 +3851,21 @@ done
         );
         assert!(production.contains("fn hidden_quota_command("));
         assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("apply_windows_no_window"));
         assert!(production.contains("apply_windows_node_preload_hook_to_command"));
+        assert!(production.contains("fn spawn_quota_command("));
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert_eq!(
+            production.matches(".spawn()").count(),
+            1,
+            "every production subprocess in agent_quota.rs must spawn through spawn_quota_command"
+        );
+        assert_eq!(
+            production.matches(".output()").count(),
+            0,
+            "production subprocesses in agent_quota.rs must not bypass spawn_quota_command via .output()"
+        );
         assert!(
             production.contains("reqwest::redirect::Policy::none()"),
             "quota HTTP client must disable redirects so credentials cannot leak"

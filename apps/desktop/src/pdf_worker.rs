@@ -195,23 +195,20 @@ pub fn run_isolated_pdf_request(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(_) => {
-            return failed_execution(
-                "pdf_worker_spawn_failed",
-                "PDF worker process could not be started",
-                PdfWorkerDisposition::Crashed,
-                default_resources,
-                false,
-            );
-        }
-    };
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    let mut child =
+        match vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command) {
+            Ok(child) => child,
+            Err(_) => {
+                return failed_execution(
+                    "pdf_worker_spawn_failed",
+                    "PDF worker process could not be started",
+                    PdfWorkerDisposition::Crashed,
+                    default_resources,
+                    false,
+                );
+            }
+        };
 
     let started = Instant::now();
     let exit_status = loop {
@@ -960,5 +957,17 @@ mod tests {
         assert!(open_fd_count().is_some_and(|count| count > 0));
         assert!(direct_child_count().is_some());
         assert!(worker_temp_directory_count().is_some());
+    }
+
+    #[test]
+    fn pdf_worker_spawn_applies_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("pdf_worker.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("pdf_worker.rs test module boundary");
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_std_command_with_parent_death_signal"));
+        assert!(!production.contains("command.spawn()"));
     }
 }
