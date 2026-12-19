@@ -5668,16 +5668,26 @@ impl DesktopRuntime {
         let events = self.events.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(event) = receiver.recv().await {
-                match service.apply_telemetry_event(event) {
-                    Ok(true) => {
+                let svc = service.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || svc.apply_telemetry_event(event)).await;
+                match outcome {
+                    Ok(Ok(true)) => {
                         let _ = events.send(DesktopEvent::UsageInvalidated);
                     }
-                    Ok(false) => {}
-                    Err(error) => {
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
                         tracing::warn!(
                             target: "vibex_desktop",
                             error_code = %error.code,
                             "Agent usage telemetry persistence failed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "Agent usage telemetry persistence task failed"
                         );
                     }
                 }

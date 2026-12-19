@@ -829,7 +829,15 @@ impl OperatorPort for RuntimeOperatorPort {
         &self,
         request: AgentUsageStatisticsRequest,
     ) -> VibexResult<AgentUsageStatistics> {
-        self.usage.query_statistics(request)
+        let usage = self.usage.clone();
+        tokio::task::spawn_blocking(move || usage.query_statistics(request))
+            .await
+            .map_err(|_| {
+                VibexError::process(
+                    "agent_usage_query_task_failed",
+                    "Agent usage query task did not complete",
+                )
+            })?
     }
 
     async fn session_token_usage(

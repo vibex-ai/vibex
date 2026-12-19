@@ -22,10 +22,22 @@ use vibex_core::{
 };
 use vibex_db::{
     AgentSessionRuntimeRepository, AgentUsageFactProjection, AgentUsageRepository,
-    MAX_AGENT_USAGE_QUERY_ROWS, RuntimeBindingRepository, apply_migrations, open_database,
+    MAX_AGENT_USAGE_QUERY_ROWS, RuntimeBindingRepository, apply_migrations, database_is_current,
+    open_database,
 };
 
 type TokenUsageCacheMap = BTreeMap<(String, String), Option<AgentTokenUsage>>;
+
+/// Opens the usage database, migrating it only when the recorded schema version
+/// is behind this build so hot read/write queries never trigger redundant schema
+/// checks or compatibility backfill writes.
+fn open_migrated_database(path: &Path) -> VibexResult<rusqlite::Connection> {
+    let mut connection = open_database(path)?;
+    if !database_is_current(&connection)? {
+        apply_migrations(&mut connection)?;
+    }
+    Ok(connection)
+}
 
 #[derive(Clone)]
 pub struct AgentUsageService {
@@ -36,8 +48,7 @@ pub struct AgentUsageService {
 impl AgentUsageService {
     pub fn new(db_path: impl Into<PathBuf>) -> VibexResult<Self> {
         let db_path = db_path.into();
-        let mut connection = open_database(&db_path)?;
-        apply_migrations(&mut connection)?;
+        let _connection = open_migrated_database(&db_path)?;
         Ok(Self {
             db_path,
             token_usage_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -49,8 +60,7 @@ impl AgentUsageService {
     }
 
     pub fn apply_telemetry_event(&self, event: AgentUsageTelemetryEvent) -> VibexResult<bool> {
-        let mut connection = open_database(&self.db_path)?;
-        apply_migrations(&mut connection)?;
+        let mut connection = open_migrated_database(&self.db_path)?;
         match event {
             AgentUsageTelemetryEvent::ExecutionDispatched {
                 execution,
@@ -100,8 +110,7 @@ impl AgentUsageService {
         let binding_id = match binding_id {
             Some(binding_id) => Some(binding_id.clone()),
             None => {
-                let mut opened = open_database(&self.db_path)?;
-                apply_migrations(&mut opened)?;
+                let opened = open_migrated_database(&self.db_path)?;
                 let binding_id =
                     AgentSessionRuntimeRepository::get_runtime_state(&opened, session_id)?
                         .and_then(|state| state.current_binding_id);
@@ -123,11 +132,7 @@ impl AgentUsageService {
         }
         let connection = match connection {
             Some(connection) => connection,
-            None => {
-                let mut connection = open_database(&self.db_path)?;
-                apply_migrations(&mut connection)?;
-                connection
-            }
+            None => open_migrated_database(&self.db_path)?,
         };
         let usage = AgentUsageRepository::latest_observed_fact_for_binding(
             &connection,
@@ -162,8 +167,7 @@ impl AgentUsageService {
             .map(|bucket| bucket.start_at_ms)
             .unwrap_or(bounds.start_at_ms);
         let annual_end_at_ms = generated_at_ms.saturating_add(1);
-        let mut connection = open_database(&self.db_path)?;
-        apply_migrations(&mut connection)?;
+        let connection = open_migrated_database(&self.db_path)?;
         let all_facts = AgentUsageRepository::list_facts_in_range(
             &connection,
             bounds.start_at_ms.min(annual_start_at_ms),
@@ -191,23 +195,28 @@ impl AgentUsageService {
             .filter(|projection| matches_filters(projection, &request))
             .collect::<Vec<_>>();
         let buckets = build_time_buckets(&request, &time_zone, generated_at_ms, facts.as_slice())?;
+        // `all_facts` is ordered by `dispatched_at_ms ASC`, so `facts` preserves
+        // that order and each bucket's facts form a contiguous slice.
         let trend_buckets = buckets
             .iter()
             .map(|bucket| {
-                let bucket_facts = facts
-                    .iter()
-                    .copied()
-                    .filter(|projection| {
-                        projection.fact.dispatched_at_ms >= bucket.start_at_ms
-                            && projection.fact.dispatched_at_ms < bucket.end_at_ms
-                    })
-                    .collect::<Vec<_>>();
+                let start_idx = facts.partition_point(|projection| {
+                    projection.fact.dispatched_at_ms < bucket.start_at_ms
+                });
+                let end_idx = facts.partition_point(|projection| {
+                    projection.fact.dispatched_at_ms < bucket.end_at_ms
+                });
+                let bucket_facts = if start_idx <= end_idx {
+                    &facts[start_idx..end_idx]
+                } else {
+                    &[]
+                };
                 Ok(AgentUsageTrendBucket {
                     id: bucket.start_at_ms.to_string(),
                     label: bucket.label.clone(),
                     start_at_ms: bucket.start_at_ms,
                     end_at_ms: bucket.end_at_ms,
-                    aggregate: aggregate(bucket_facts.as_slice())?,
+                    aggregate: aggregate(bucket_facts)?,
                 })
             })
             .collect::<VibexResult<Vec<_>>>()?;
@@ -504,16 +513,22 @@ fn build_daily_buckets_for_span(
     day_count: i64,
     time_zone: &ResolvedUsageTimeZone,
 ) -> VibexResult<Vec<TimeBucket>> {
-    (0..day_count)
-        .map(|index| {
-            let date = first + Duration::days(index);
-            Ok(TimeBucket {
-                label: date.format("%Y-%m-%d").to_string(),
-                start_at_ms: local_midnight(*time_zone, date)?,
-                end_at_ms: local_midnight(*time_zone, next_date(date)?)?,
-            })
-        })
-        .collect()
+    if day_count <= 0 {
+        return Ok(Vec::new());
+    }
+    let mut buckets = Vec::with_capacity(day_count as usize);
+    let mut start_at_ms = local_midnight(*time_zone, first)?;
+    for index in 0..day_count {
+        let date = first + Duration::days(index);
+        let end_at_ms = local_midnight(*time_zone, next_date(date)?)?;
+        buckets.push(TimeBucket {
+            label: date.format("%Y-%m-%d").to_string(),
+            start_at_ms,
+            end_at_ms,
+        });
+        start_at_ms = end_at_ms;
+    }
+    Ok(buckets)
 }
 
 fn build_monthly_buckets_for_dates(
@@ -534,14 +549,17 @@ fn build_monthly_buckets_for_dates(
         )
     })?;
     let mut buckets = Vec::new();
+    let mut start_at_ms = local_midnight(*time_zone, month)?;
     while month <= final_month {
         let next = next_month(month)?;
+        let end_at_ms = local_midnight(*time_zone, next)?;
         buckets.push(TimeBucket {
             label: month.format("%Y-%m").to_string(),
-            start_at_ms: local_midnight(*time_zone, month)?,
-            end_at_ms: local_midnight(*time_zone, next)?,
+            start_at_ms,
+            end_at_ms,
         });
         month = next;
+        start_at_ms = end_at_ms;
     }
     Ok(buckets)
 }
@@ -603,16 +621,7 @@ fn build_annual_time_buckets(
 ) -> VibexResult<Vec<TimeBucket>> {
     let today = time_zone.local_datetime(now_ms)?.date();
     let first = today - Duration::days(364);
-    (0..365)
-        .map(|index| {
-            let date = first + Duration::days(index);
-            Ok(TimeBucket {
-                label: date.format("%Y-%m-%d").to_string(),
-                start_at_ms: local_midnight(*time_zone, date)?,
-                end_at_ms: local_midnight(*time_zone, next_date(date)?)?,
-            })
-        })
-        .collect()
+    build_daily_buckets_for_span(first, 365, time_zone)
 }
 
 fn build_annual_projection(

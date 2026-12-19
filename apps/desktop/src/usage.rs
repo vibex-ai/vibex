@@ -8,10 +8,13 @@
 //! All legacy GPUI Kit Usage Statistics views, tables, dropdowns, and plot
 //! renderers have been removed.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures_util::{StreamExt as _, future::join_all};
+use futures_channel::mpsc::unbounded;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     Task, Window, div,
@@ -41,6 +44,11 @@ use crate::nsh_host::{
 /// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`).
 pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_double_count;
 
+/// Trailing debounce applied to background `UsageInvalidated` telemetry bursts
+/// so live agent turns coalesce instead of starving interactive range/filter
+/// switches.
+const USAGE_INVALIDATION_DEBOUNCE: Duration = Duration::from_secs(2);
+
 struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<UsageBridge>,
@@ -65,6 +73,8 @@ pub struct UsageView {
     quota_task: Option<Task<()>>,
     generation: u64,
     refresh_task: Option<Task<()>>,
+    pending_invalidation_refresh: bool,
+    invalidation_debounce_task: Option<Task<()>>,
     nsh_host: Option<UsageNshHostState>,
 }
 
@@ -93,6 +103,8 @@ impl UsageView {
             quota_task: None,
             generation: 0,
             refresh_task: None,
+            pending_invalidation_refresh: false,
+            invalidation_debounce_task: None,
             nsh_host: None,
         }
     }
@@ -129,7 +141,10 @@ impl UsageView {
         self.quota_task = None;
         self.generation = self.generation.saturating_add(1);
         self.refresh_task = None;
+        self.pending_invalidation_refresh = false;
+        self.invalidation_debounce_task = None;
         self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
@@ -143,6 +158,7 @@ impl UsageView {
         if filter_changed || self.statistics.is_none() || self.stale {
             self.refresh(cx);
         } else {
+            self.push_snapshot_if_mounted(cx);
             cx.notify();
         }
         if !self.quotas_loaded && !self.quotas_loading {
@@ -153,11 +169,45 @@ impl UsageView {
     pub fn invalidate(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.stale = true;
         self.mark_dirty();
-        if visible {
-            self.refresh(cx);
-        } else {
+        if !visible {
+            self.pending_invalidation_refresh = false;
+            self.invalidation_debounce_task = None;
+            self.push_snapshot_if_mounted(cx);
             cx.notify();
+            return;
         }
+        // Never cancel an in-flight refresh (such as an interactive time-range
+        // or filter switch) when live agent usage telemetry arrives. Queue one
+        // debounced follow-up refresh instead so interactive switches finish
+        // immediately without starvation.
+        self.pending_invalidation_refresh = true;
+        if self.loading {
+            self.push_snapshot_if_mounted(cx);
+            cx.notify();
+            return;
+        }
+        self.schedule_invalidation_refresh(cx);
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
+    }
+
+    fn schedule_invalidation_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.invalidation_debounce_task.is_some() || self.backends.is_empty() {
+            return;
+        }
+        let entity = cx.weak_entity();
+        self.invalidation_debounce_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(USAGE_INVALIDATION_DEBOUNCE)
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                this.invalidation_debounce_task = None;
+                if this.pending_invalidation_refresh && !this.loading {
+                    this.pending_invalidation_refresh = false;
+                    this.refresh(cx);
+                }
+            });
+        }));
     }
 
     pub fn is_loading(&self) -> bool {
@@ -215,16 +265,21 @@ impl UsageView {
                     }
                 }
                 this.mark_dirty();
+                this.push_snapshot_if_mounted(cx);
                 cx.notify();
             });
         }));
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.pending_invalidation_refresh = false;
+        self.invalidation_debounce_task = None;
         self.mark_dirty();
-        cx.notify();
         if self.backends.is_empty() {
+            self.push_snapshot_if_mounted(cx);
+            cx.notify();
             return;
         }
         let backends = self.backends.clone();
@@ -234,81 +289,172 @@ impl UsageView {
         self.stale = self.statistics.is_some();
         self.error = None;
         let request = self.request.clone();
+        let sort_metric = request.sort_metric;
+        let sort_direction = request.sort_direction;
         let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if backends.len() == 1 {
-                return backends[0].agent().usage_statistics(request).await;
-            }
-            let futures = backends
-                .into_iter()
-                .map(|backend| {
+        if backends.len() == 1 {
+            let backend = backends.into_iter().next().expect("single backend");
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend.agent().usage_statistics(request).await
+            });
+            self.refresh_task = Some(cx.spawn(async move |_, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.loading = false;
+                    match outcome {
+                        Ok(Ok(statistics)) => {
+                            this.statistics = Some(Arc::new(statistics));
+                            this.stale = false;
+                            this.error = None;
+                        }
+                        Ok(Err(error)) => {
+                            this.error = Some((error.code, error.message));
+                            this.stale = this.statistics.is_some();
+                        }
+                        Err(error) => {
+                            this.error = Some((
+                                "agent_usage_refresh_task_failed".to_string(),
+                                error.to_string(),
+                            ));
+                            this.stale = this.statistics.is_some();
+                        }
+                    }
+                    if this.pending_invalidation_refresh {
+                        this.schedule_invalidation_refresh(cx);
+                    }
+                    this.mark_dirty();
+                    this.push_snapshot_if_mounted(cx);
+                    cx.notify();
+                });
+            }));
+        } else {
+            // Stream multi-instance results progressively so fast backends
+            // (typically the local runtime) update the dashboard immediately
+            // instead of blocking behind slow or stalled remote runtimes.
+            let (tx, mut rx) = unbounded();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                let mut pending = FuturesUnordered::new();
+                for backend in backends {
                     let req = request.clone();
-                    async move { backend.agent().usage_statistics(req).await }
-                })
-                .collect::<Vec<_>>();
-            let results = join_all(futures).await;
-            let mut merged_inputs = Vec::new();
-            let mut first_error = None;
-            for result in results {
-                match result {
-                    Ok(stats) => merged_inputs.push(stats),
-                    Err(err) => {
-                        if first_error.is_none() {
-                            first_error = Some(err);
+                    pending.push(async move { backend.agent().usage_statistics(req).await });
+                }
+                while let Some(result) = pending.next().await {
+                    if tx.unbounded_send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.refresh_task = Some(cx.spawn(async move |_, cx| {
+                let mut merged_inputs = Vec::new();
+                let mut first_error: Option<vibex_backend::BackendError> = None;
+
+                while let Some(result) = rx.next().await {
+                    match result {
+                        Ok(stats) => {
+                            merged_inputs.push(stats);
+                            let Some(merged) = merge_usage_statistics_sorted(
+                                merged_inputs.clone(),
+                                sort_metric,
+                                sort_direction,
+                            ) else {
+                                continue;
+                            };
+                            let updated = entity.update(cx, |this, cx| {
+                                if this.generation != generation {
+                                    return false;
+                                }
+                                this.statistics = Some(Arc::new(merged));
+                                this.stale = false;
+                                this.error = None;
+                                this.mark_dirty();
+                                this.push_snapshot_if_mounted(cx);
+                                cx.notify();
+                                true
+                            });
+                            if !matches!(updated, Ok(true)) {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(merged) = merge_usage_statistics(merged_inputs) {
-                Ok(merged)
-            } else if let Some(err) = first_error {
-                Err(err)
-            } else {
-                Err(vibex_backend::BackendError::offline(
-                    "usage_no_online_backend",
-                    locale::text(
-                        "No online backend available for usage statistics",
-                        "暂无可用于统计用量的在线后端",
-                        "暫無可用於統計用量的線上後端",
-                    ),
-                ))
-            }
-        });
-        self.refresh_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.loading = false;
-                match outcome {
-                    Ok(Ok(statistics)) => {
-                        this.statistics = Some(Arc::new(statistics));
-                        this.stale = false;
-                        this.error = None;
+
+                let runner_outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
                     }
-                    Ok(Err(error)) => {
-                        this.error = Some((error.code, error.message));
-                        this.stale = this.statistics.is_some();
+                    this.loading = false;
+                    if merged_inputs.is_empty() {
+                        match (first_error, runner_outcome) {
+                            (Some(error), _) => {
+                                this.error = Some((error.code, error.message));
+                                this.stale = this.statistics.is_some();
+                            }
+                            (None, Err(error)) => {
+                                this.error = Some((
+                                    "agent_usage_refresh_task_failed".to_string(),
+                                    error.to_string(),
+                                ));
+                                this.stale = this.statistics.is_some();
+                            }
+                            (None, Ok(())) => {
+                                this.error = Some((
+                                    "usage_no_online_backend".to_string(),
+                                    locale::text(
+                                        "No online backend available for usage statistics",
+                                        "暂无可用于统计用量的在线后端",
+                                        "暫無可用於統計用量的線上後端",
+                                    )
+                                    .to_string(),
+                                ));
+                                this.stale = this.statistics.is_some();
+                            }
+                        }
                     }
-                    Err(error) => {
-                        this.error = Some((
-                            "agent_usage_refresh_task_failed".to_string(),
-                            error.to_string(),
-                        ));
-                        this.stale = this.statistics.is_some();
+                    if this.pending_invalidation_refresh {
+                        this.schedule_invalidation_refresh(cx);
                     }
-                }
-                this.mark_dirty();
-                cx.notify();
-            });
-        }));
+                    this.mark_dirty();
+                    this.push_snapshot_if_mounted(cx);
+                    cx.notify();
+                });
+            }));
+        }
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
     fn mark_dirty(&mut self) {
         self.snapshot_dirty = true;
         self.snapshot_now_ms = unix_timestamp_ms();
+    }
+
+    fn push_snapshot_if_mounted(&mut self, cx: &mut Context<Self>) {
+        if self.nsh_host.is_none() {
+            return;
+        }
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        let usage_locale = UsageLocale::from_shared(locale::shared_locale());
+        let appearance = self.current_appearance(reduced_motion, cx);
+        let next_rev = self
+            .nsh_host
+            .as_mut()
+            .map(|h| h.env.next_revision())
+            .unwrap_or(1);
+        let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
+        if let Some(host) = self.nsh_host.as_mut() {
+            host.bridge.set_reduced_motion(reduced_motion);
+            host.bridge.push_snapshot(next_snapshot);
+        }
+        self.snapshot_dirty = false;
     }
 
     fn choose_range(&mut self, range: AgentUsageRange, cx: &mut Context<Self>) {
@@ -464,6 +610,7 @@ impl UsageView {
             UsageCommand::DismissError => {
                 if self.error.take().is_some() {
                     self.mark_dirty();
+                    self.push_snapshot_if_mounted(cx);
                     cx.notify();
                 }
             }
@@ -659,6 +806,18 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
 /// combined cross-instance view when the Usage dashboard is in `All instances`
 /// mode.
 pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentUsageStatistics> {
+    merge_usage_statistics_sorted(
+        items,
+        AgentUsageSortMetric::TotalTokens,
+        AgentUsageSortDirection::Descending,
+    )
+}
+
+fn merge_usage_statistics_sorted(
+    items: Vec<AgentUsageStatistics>,
+    sort_metric: AgentUsageSortMetric,
+    sort_direction: AgentUsageSortDirection,
+) -> Option<AgentUsageStatistics> {
     let mut iter = items.into_iter();
     let first = iter.next()?;
     let mut generated_at_ms = first.generated_at_ms;
@@ -726,16 +885,7 @@ pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentU
     trend_buckets.sort_by_key(|bucket| (bucket.start_at_ms, bucket.id.clone()));
 
     let mut dimension_rows = rows_by_id.into_values().collect::<Vec<_>>();
-    dimension_rows.sort_by(|left, right| {
-        right
-            .aggregate
-            .total_tokens
-            .value
-            .unwrap_or(0)
-            .cmp(&left.aggregate.total_tokens.value.unwrap_or(0))
-            .then_with(|| right.aggregate.requests.cmp(&left.aggregate.requests))
-            .then_with(|| left.label.cmp(&right.label))
-    });
+    sort_dimension_rows(&mut dimension_rows, sort_metric, sort_direction);
 
     Some(AgentUsageStatistics {
         generated_at_ms,
@@ -747,6 +897,51 @@ pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentU
         annual,
         breakdowns,
     })
+}
+
+fn sort_dimension_rows(
+    rows: &mut [AgentUsageDimensionRow],
+    metric: AgentUsageSortMetric,
+    direction: AgentUsageSortDirection,
+) {
+    rows.sort_by(|left, right| {
+        let left_value = dimension_sort_value(&left.aggregate, metric);
+        let right_value = dimension_sort_value(&right.aggregate, metric);
+        let value_order = match (left_value, right_value) {
+            (Some(left), Some(right)) => {
+                let order = left.cmp(&right);
+                if direction == AgentUsageSortDirection::Descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        value_order
+            .then_with(|| right.aggregate.requests.cmp(&left.aggregate.requests))
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn dimension_sort_value(
+    aggregate: &AgentUsageAggregate,
+    metric: AgentUsageSortMetric,
+) -> Option<u128> {
+    match metric {
+        AgentUsageSortMetric::Requests => Some(u128::from(aggregate.requests)),
+        AgentUsageSortMetric::TotalTokens => aggregate.total_tokens.value.map(u128::from),
+        AgentUsageSortMetric::InputTokens => aggregate.input_tokens.value.map(u128::from),
+        AgentUsageSortMetric::OutputTokens => aggregate.output_tokens.value.map(u128::from),
+        AgentUsageSortMetric::CachedTokens => aggregate.cached_tokens.value.map(u128::from),
+        AgentUsageSortMetric::CacheHitRate => aggregate.cache_hit_rate.basis_points.map(u128::from),
+        AgentUsageSortMetric::LastActivity => aggregate
+            .last_activity_at_ms
+            .and_then(|value| u128::try_from(value).ok()),
+    }
 }
 
 fn merge_metric(
@@ -1171,6 +1366,38 @@ mod tests {
                 this.request.sort_direction,
                 AgentUsageSortDirection::Ascending
             );
+            let snap = this.nsh_host.as_ref().unwrap().bridge.latest_snapshot();
+            assert_eq!(snap.request.range, AgentUsageRange::Last7Days);
+            assert_eq!(snap.request.sort_metric, AgentUsageSortMetric::Requests);
+            assert_eq!(
+                snap.request.sort_direction,
+                AgentUsageSortDirection::Ascending
+            );
+
+            // Background invalidation while a refresh is in flight must never
+            // cancel/bump generation; it queues a follow-up refresh instead.
+            this.loading = true;
+            this.stale = false;
+            this.generation = 7;
+            this.invalidate(true, cx);
+            assert_eq!(this.generation, 7);
+            assert!(this.stale);
+            assert!(this.pending_invalidation_refresh);
+            assert!(
+                this.nsh_host
+                    .as_ref()
+                    .unwrap()
+                    .bridge
+                    .latest_snapshot()
+                    .stale
+            );
+
+            // Hidden invalidation clears queued follow-up refreshes.
+            this.invalidate(false, cx);
+            assert!(this.stale);
+            assert!(!this.pending_invalidation_refresh);
+            assert!(this.invalidation_debounce_task.is_none());
+            this.loading = false;
         });
     }
 
@@ -1321,5 +1548,64 @@ mod tests {
         let bd = merged.breakdowns.expect("breakdowns");
         assert_eq!(bd.agents[0].total_tokens, 3_000);
         assert_eq!(bd.weekday_hours[0].requests, 5);
+    }
+
+    #[test]
+    fn merge_usage_statistics_sorted_respects_requested_metric_and_direction() {
+        let make_row = |id: &str, label: &str, requests: u64, total_tokens: u64| {
+            let mut aggregate = empty_statistics().totals;
+            aggregate.requests = requests;
+            aggregate.total_tokens = AgentUsageMetricValue {
+                value: Some(total_tokens),
+                coverage: AgentUsageMetricCoverage::Complete,
+                known_requests: requests,
+                derived_requests: 0,
+                total_requests: requests,
+            };
+            AgentUsageDimensionRow {
+                id: id.to_string(),
+                label: label.to_string(),
+                aggregate,
+            }
+        };
+
+        let mut local = empty_statistics();
+        local.dimension_rows = vec![
+            make_row("codex", "Codex", 2, 10_000),
+            make_row("claude", "Claude", 8, 2_000),
+        ];
+
+        let mut remote = empty_statistics();
+        remote.dimension_rows = vec![make_row("claude", "Claude", 4, 1_000)];
+
+        let by_requests_asc = merge_usage_statistics_sorted(
+            vec![local.clone(), remote.clone()],
+            AgentUsageSortMetric::Requests,
+            AgentUsageSortDirection::Ascending,
+        )
+        .expect("merged stats");
+        assert_eq!(
+            by_requests_asc
+                .dimension_rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+
+        let by_requests_desc = merge_usage_statistics_sorted(
+            vec![local, remote],
+            AgentUsageSortMetric::Requests,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect("merged stats");
+        assert_eq!(
+            by_requests_desc
+                .dimension_rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
     }
 }
