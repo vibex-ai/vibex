@@ -8349,16 +8349,8 @@ pub fn render_direct_chat_stage(
                             }
                             composer_text.set(edit_sync.next_text);
                         })
-                        .on_key_press(move |key: &str| match key {
-                            "Backspace" => {
-                                if composer_text.with_untracked(|t| t.is_empty())
-                                    && let Some(pred) = predicted_input_memo.get_untracked()
-                                {
-                                    b_key_dismiss
-                                        .send(BotSpaceCommand::DismissPredictedInput(pred.item_id));
-                                }
-                            }
-                            "Escape" => {
+                        .on_key_press(move |key: &str| {
+                            if key == "Escape" {
                                 if runtime_menu_open.get_untracked()
                                     || quick_menu_open.get_untracked()
                                 {
@@ -8379,6 +8371,7 @@ pub fn render_direct_chat_stage(
                                     return;
                                 }
                                 if composer_text.with_untracked(|t| t.is_empty())
+                                    && composer_composing_text.with_untracked(|c| c.is_empty())
                                     && let Some(pred) = predicted_input_memo.get_untracked()
                                 {
                                     b_key_dismiss
@@ -8389,7 +8382,6 @@ pub fn render_direct_chat_stage(
                                     stop_key_escape();
                                 }
                             }
-                            _ => {}
                         })
                         .on_submit(move |v: &str| {
                             if confirm_sub() {
@@ -20017,5 +20009,293 @@ mod tests {
                 "closing activity drawer via Escape must not stop the active bot turn"
             );
         }
+    }
+
+    #[test]
+    fn direct_chat_predicted_input_dismisses_on_escape_only_not_backspace() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Points,
+            Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotPredictedInput, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "bot-predict-dismiss".into(),
+            name: "PredictBot".into(),
+            description: "Test Bot".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        let bot_id = bot.id.clone();
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.direct_predicted_input = Some(BotPredictedInput {
+            item_id: "pred-bot-1".into(),
+            text: "Run clippy on vibex-bot-ui".into(),
+        });
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        type PredictedDismissSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static PREDICTED_DISMISS_SETUP: RefCell<Option<PredictedDismissSetup>> =
+                const { RefCell::new(None) };
+        }
+        PREDICTED_DISMISS_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id, snap, bridge)));
+
+        #[component]
+        fn PredictedDismissStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = PREDICTED_DISMISS_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("predicted dismiss setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let pump = |core: &mut Core<SimpleTextEngine>, input_id: &mut Option<NodeId>| {
+            for _ in 0..8 {
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                let had_events = !events.is_empty();
+                for ev in events {
+                    match ev {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => core.component_layout(host, id, &listener, frame),
+                        JsEvent::Event(id, kind, payload) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        if let MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } = item
+                        {
+                            *input_id = Some(id);
+                        }
+                    }
+                } else if !had_events {
+                    break;
+                }
+            }
+        };
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(720.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<PredictedDismissStage>(|| ());
+        core.mount_root(&root);
+        let mut input_id = None;
+        pump(&mut core, &mut input_id);
+        let input_id = input_id.expect("composer input mounted");
+
+        // Drain any initial mount commands unrelated to dismissal.
+        while rx.try_recv().is_ok() {}
+
+        // 1. Backspace in an empty composer must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "Backspace on empty composer must not dismiss predicted input"
+            );
+        }
+
+        // 2. Typing a character and deleting it down to empty (where on_change clears text
+        //    before on_key_press("Backspace") fires) must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "x".into(),
+                count: 1,
+            },
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: String::new(),
+                count: 2,
+            },
+        );
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "deleting the last character with Backspace must not dismiss predicted input"
+            );
+        }
+
+        // 3. Escape during active IME composition must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str("ni".into())),
+            ]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "Escape while composing must not dismiss predicted input"
+            );
+        }
+
+        // 4. Ending IME composition and pressing Escape in an empty composer dismisses it.
+        core.component_event(
+            input_id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        let mut dismissed_ids = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::DismissPredictedInput(id) = cmd {
+                dismissed_ids.push(id);
+            }
+        }
+        assert_eq!(
+            dismissed_ids,
+            vec!["pred-bot-1".to_string()],
+            "Escape in an empty uncomposed composer must dismiss predicted input"
+        );
     }
 }
