@@ -485,8 +485,9 @@ use crate::sidebar_aggregate::{
 };
 use crate::sidebar_mirror::{
     CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
-    SidebarSessionMirror, SidebarWorkspaceMirror, collect_bot_managed_session_mirrors,
-    fetch_runtime_sidebar_mirror, parse_mirrored_session_state, write_cache_atomic,
+    SidebarSessionMirror, SidebarWorkspaceMirror, collect_bot_created_session_ids,
+    collect_bot_managed_session_mirrors, fetch_runtime_sidebar_mirror,
+    parse_mirrored_session_state, write_cache_atomic,
 };
 use crate::sidebar_store::{
     PendingRemoteSidebarMutation, RuntimeSidebarStore, SidebarRuntimeRenderContext,
@@ -33119,28 +33120,57 @@ impl VibexWorkbench {
             .filter(|session| session.is_visible_on_sidebar())
             .map(|session| &session.id)
             .collect();
-        let bot_managed_sessions =
-            if self.bot_shell.statuses.is_empty() && self.bot_shell.sync_task.is_some() {
-                self.sidebar_mirrors
-                    .get(&active_id)
-                    .map(|existing| {
-                        existing
-                            .bot_managed_sessions
-                            .iter()
-                            .filter(|(session_id, _)| visible_session_ids.contains(session_id))
-                            .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                collect_bot_managed_session_mirrors(
+        let awaiting_bot_snapshot = self.bot_shell.is_awaiting_backend_snapshot();
+        let bot_managed_sessions = if awaiting_bot_snapshot {
+            self.sidebar_mirrors
+                .get(&active_id)
+                .map(|existing| {
+                    existing
+                        .bot_managed_sessions
+                        .iter()
+                        .filter(|(session_id, _)| visible_session_ids.contains(session_id))
+                        .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            collect_bot_managed_session_mirrors(
+                self.bot_shell
+                    .statuses
+                    .iter()
+                    .flat_map(|status| status.managed_sessions.iter()),
+                &visible_session_ids,
+            )
+        };
+        let bot_created_session_ids = if awaiting_bot_snapshot {
+            self.sidebar_mirrors
+                .get(&active_id)
+                .map(|existing| {
+                    existing
+                        .bot_created_session_ids
+                        .iter()
+                        .filter(|session_id| visible_session_ids.contains(session_id))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let mut created = collect_bot_created_session_ids(
+                self.bot_shell.all_managed_sessions.iter().chain(
                     self.bot_shell
                         .statuses
                         .iter()
                         .flat_map(|status| status.managed_sessions.iter()),
-                    &visible_session_ids,
-                )
-            };
+                ),
+                &visible_session_ids,
+            );
+            for session_id in &self.bot_shell.bot_created_session_ids {
+                if visible_session_ids.contains(session_id) {
+                    created.insert(session_id.clone());
+                }
+            }
+            created
+        };
 
         RuntimeSidebarMirror {
             runtime_id: active_id,
@@ -33155,6 +33185,7 @@ impl VibexWorkbench {
             running_session_count,
             organization,
             bot_managed_sessions,
+            bot_created_session_ids,
         }
     }
 
@@ -39417,6 +39448,36 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Resolves the User/Bot control classification for one sidebar session on
+    /// `runtime_id`.
+    ///
+    /// Live `bot_shell` state is authoritative once the active focal runtime has
+    /// loaded its sessions and Bot snapshot; non-focal runtimes — and a focal
+    /// runtime whose sessions or Bot snapshot are still loading after a switch —
+    /// fall back to that runtime's mirrored Bot custody metadata in
+    /// [`Self::sidebar_mirrors`].
+    fn sidebar_session_control_kind_for_runtime(
+        &self,
+        runtime_id: &str,
+        session_id: &VibexSessionId,
+    ) -> SidebarSessionControlKind {
+        let is_active_runtime = runtime_id == self.active_sidebar_runtime_id();
+        if is_active_runtime
+            && self.sessions_loaded
+            && !self.bot_shell.is_awaiting_backend_snapshot()
+        {
+            return self.bot_shell.session_control_kind(session_id);
+        }
+        if let Some(mirror) = self.sidebar_mirrors.get(runtime_id) {
+            let (bot_created, bot_controlled) = mirror.bot_session_control_flags(session_id);
+            return SidebarSessionControlKind::from_bot_flags(bot_created, bot_controlled);
+        }
+        if is_active_runtime {
+            return self.bot_shell.session_control_kind(session_id);
+        }
+        SidebarSessionControlKind::user_only()
+    }
+
     /// The sidebar projection with the toolbar's session filter applied.
     ///
     /// The filter is a presentation decision, so it is applied to the rows in
@@ -39471,7 +39532,6 @@ impl VibexWorkbench {
         let pinned = &self.sidebar_state.pinned_ids;
         let pending_user_request_ids = &self.pending_user_request_ids;
         let turn_pending = &self.pending_agent_turn_session_ids;
-        let bot_shell = &self.bot_shell;
         let today = chrono::Local::now().date_naive();
         let filtered = groups
             .iter()
@@ -39500,7 +39560,7 @@ impl VibexWorkbench {
                         state,
                         unread,
                         pinned,
-                        bot_shell.session_control_kind(&session.id),
+                        self.sidebar_session_control_kind_for_runtime(&runtime_id, &session.id),
                         today,
                     )
                 };
@@ -39634,8 +39694,6 @@ impl VibexWorkbench {
         if !filter.narrowed() {
             return groups;
         }
-        let is_active_runtime = runtime_id == self.active_sidebar_runtime_id();
-        let bot_shell = &self.bot_shell;
         let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
         let unread = &org_view.unread_session_ids;
         let pinned = &org_view.pinned_session_ids;
@@ -39644,11 +39702,8 @@ impl VibexWorkbench {
             .iter()
             .filter_map(|group| {
                 let keep = |session: &AgentSession| {
-                    let control = if is_active_runtime {
-                        bot_shell.session_control_kind(&session.id)
-                    } else {
-                        SidebarSessionControlKind::user_only()
-                    };
+                    let control =
+                        self.sidebar_session_control_kind_for_runtime(runtime_id, &session.id);
                     sidebar_session_matches_filter_on_date(
                         session,
                         filter,
@@ -40878,13 +40933,14 @@ impl VibexWorkbench {
             return true;
         }
         let state = self.sidebar_session_row_state(session);
+        let runtime_id = self.active_sidebar_runtime_id();
         sidebar_session_matches_filter(
             session,
             filter,
             state,
             &self.unread_agent_completion_session_ids,
             &self.sidebar_state.pinned_ids,
-            self.bot_shell.session_control_kind(&session.id),
+            self.sidebar_session_control_kind_for_runtime(&runtime_id, &session.id),
         )
     }
 
@@ -76689,6 +76745,7 @@ impl VibexWorkbench {
 
         let show_control_scope_filters = self.ui_state.developer.vibex_bot_beta
             || self.bot_shell.has_any_bot_linked_sessions()
+            || self.sidebar_mirrors.has_any_bot_linked_sessions()
             || filters.contains(SidebarSessionFilter::UserSessions)
             || filters.contains(SidebarSessionFilter::BotSessions);
         let mut rows: Vec<AnyElement> = Vec::with_capacity(SidebarSessionFilter::ALL.len() + 1);
@@ -86782,11 +86839,9 @@ impl VibexWorkbench {
                                                     )
                                                     .or_else(|| {
                                                         (!self.sessions_loaded
-                                                            || (self.bot_shell.statuses.is_empty()
-                                                                && self
-                                                                    .bot_shell
-                                                                    .sync_task
-                                                                    .is_some()))
+                                                            || self
+                                                                .bot_shell
+                                                                .is_awaiting_backend_snapshot())
                                                             .then(|| {
                                                                 self.render_mirrored_sidebar_bot_session_badge(
                                                                     rt,
@@ -173768,6 +173823,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             let cached_a = Rc::new(Vec::new());
             this.sidebar_store
@@ -173990,6 +174046,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // 1. Same-ID cross-runtime UI state isolation (rename, context menu, appearance popover).
@@ -174130,6 +174187,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             this.activate_sidebar_authority("server:remote-a", cx);
             assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
@@ -174344,6 +174402,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             let offline_proj = ProjectId::parse("project_offline_c").unwrap();
@@ -174386,6 +174445,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // 1. Tabs mode targeting non-focal online Tab (LOCAL_RUNTIME_ID).
@@ -174697,6 +174757,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 1,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Offline remote-c mirror
@@ -174740,6 +174801,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Enter Tabs mode on non-focal online LOCAL_RUNTIME_ID and start batch mode.
@@ -174903,6 +174965,7 @@ mod route_picker_tests {
                     attention_session_ids: BTreeSet::new(),
                     running_session_count: 5,
                     bot_managed_sessions: BTreeMap::new(),
+                    bot_created_session_ids: BTreeSet::new(),
                 });
             }
 
@@ -175120,6 +175183,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             // Park the local authority by switching the shell to a remote authority.
             this.activate_sidebar_authority("server:remote-b", cx);
@@ -177180,6 +177244,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Simulate clicking a session on non-focal runtime "remote-b":
@@ -177462,6 +177527,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Switch focal authority to remote-dev while targeting remote_session_a.
@@ -177573,6 +177639,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             };
             this.sidebar_mirrors.upsert(local_mirror);
             let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
@@ -177801,6 +177868,268 @@ mod route_picker_tests {
     }
 
     #[gpui::test]
+    fn remote_sidebar_user_and_bot_session_filters_use_mirrored_bot_metadata_across_instances(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.developer.vibex_bot_beta = true;
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let remote_project_id = ProjectId::parse("project_remote_filter").unwrap();
+            let remote_workspace_id =
+                vibex_core::WorkspaceId::parse("workspace_remote_filter").unwrap();
+            let bot_active_id = VibexSessionId::parse("session_remote_bot_active").unwrap();
+            let bot_paused_id = VibexSessionId::parse("session_remote_bot_paused").unwrap();
+            let bot_released_id = VibexSessionId::parse("session_remote_bot_released").unwrap();
+            let user_handed_id = VibexSessionId::parse("session_remote_user_handed").unwrap();
+            let plain_user_id = VibexSessionId::parse("session_remote_plain_user").unwrap();
+            let bot_id = vibex_core::BotId::parse("bot_remote_filter").unwrap();
+
+            let make_mirror_session = |id: &VibexSessionId, title: &str, updated_at_ms: i64| {
+                SidebarSessionMirror {
+                    id: id.clone(),
+                    workspace_id: remote_workspace_id.clone(),
+                    project_id: remote_project_id.clone(),
+                    title: title.to_string(),
+                    agent_id: "codex".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: updated_at_ms - 50,
+                    updated_at_ms,
+                    last_message_at_ms: Some(updated_at_ms),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }
+            };
+
+            let mut bot_managed_sessions = BTreeMap::new();
+            bot_managed_sessions.insert(
+                bot_active_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: vibex_core::BotManagedSessionState::Controlled,
+                },
+            );
+            bot_managed_sessions.insert(
+                bot_paused_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: vibex_core::BotManagedSessionState::PausedByHuman,
+                },
+            );
+            bot_managed_sessions.insert(
+                user_handed_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::HandedOver,
+                    custody_state: vibex_core::BotManagedSessionState::Controlled,
+                },
+            );
+            let bot_created_session_ids = BTreeSet::from([
+                bot_active_id.clone(),
+                bot_paused_id.clone(),
+                bot_released_id.clone(),
+            ]);
+
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-gpu".to_string(),
+                display_name: "Remote GPU".to_string(),
+                is_live: true,
+                synced_at_ms: Some(2_000),
+                projects: vec![SidebarProjectMirror {
+                    id: remote_project_id.clone(),
+                    name: "Remote Repo".to_string(),
+                    root_path: "/srv/remote-repo".to_string(),
+                }],
+                workspaces: vec![SidebarWorkspaceMirror {
+                    id: remote_workspace_id.clone(),
+                    project_id: remote_project_id.clone(),
+                    root_path: "/srv/remote-repo".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![
+                    make_mirror_session(&bot_active_id, "Bot Active", 500),
+                    make_mirror_session(&bot_paused_id, "Bot Paused", 490),
+                    make_mirror_session(&bot_released_id, "Bot Released", 480),
+                    make_mirror_session(&user_handed_id, "User Handed", 470),
+                    make_mirror_session(&plain_user_id, "Plain User", 460),
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions,
+                bot_created_session_ids,
+            });
+
+            // Populate local focal `bot_shell.statuses` so switching to the remote
+            // instance exercises the real-world case where previous-backend
+            // `statuses` are non-empty during `reset_for_backend_switch()`.
+            let local_bot_id = vibex_core::BotId::parse("bot_local_prev").unwrap();
+            this.bot_shell.statuses = vec![vibex_core::BotStatusSnapshot {
+                bot: vibex_core::BotRecord {
+                    id: local_bot_id,
+                    slug: "local-bot".to_string(),
+                    name: "LocalBot".to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: vibex_core::BotAvatar::default(),
+                    reply_style: vibex_core::BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: Default::default(),
+                    execution_policy: Default::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: vibex_core::WorkspaceId::new(),
+                    home_session_id: None,
+                    accepted_offers: Vec::new(),
+                    memory_config: Default::default(),
+                    look_around: Default::default(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    archived_at_ms: None,
+                },
+                expression: vibex_core::BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                managed_sessions: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: String::new(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+            }];
+
+            let collect_ids = |groups: &Rc<Vec<SidebarProjectProjection>>| -> BTreeSet<String> {
+                groups
+                    .iter()
+                    .flat_map(|g| &g.compact_sessions)
+                    .map(|s| s.id.as_str().to_string())
+                    .collect()
+            };
+
+            let mut bot_filter = SidebarSessionFilters::default();
+            bot_filter.toggle(SidebarSessionFilter::BotSessions, true);
+            let mut user_filter = SidebarSessionFilters::default();
+            user_filter.toggle(SidebarSessionFilter::UserSessions, true);
+
+            let expected_bot_ids = BTreeSet::from([
+                bot_active_id.as_str().to_string(),
+                bot_paused_id.as_str().to_string(),
+                bot_released_id.as_str().to_string(),
+                user_handed_id.as_str().to_string(),
+            ]);
+            let expected_user_ids = BTreeSet::from([
+                bot_paused_id.as_str().to_string(),
+                bot_released_id.as_str().to_string(),
+                plain_user_id.as_str().to_string(),
+            ]);
+
+            // 1. Non-focal remote instance (e.g. clicking its tab in multi-instance sidebar):
+            // Bot sessions filter must show remote Bot sessions and User sessions filter
+            // must exclude sessions currently under active Bot write control.
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-gpu")),
+                expected_bot_ids,
+                "non-focal remote Bot sessions filter must classify via mirrored Bot metadata"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-gpu")),
+                expected_user_ids,
+                "non-focal remote User sessions filter must exclude Bot-controlled sessions"
+            );
+
+            // 2. Switching focal authority to the remote instance while `!sessions_loaded`
+            // and `bot_shell` has been reset for the backend switch:
+            this.runtime_registry.set_active("remote-gpu");
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-gpu", cx);
+            assert!(!this.sessions_loaded);
+            assert!(this.bot_shell.is_awaiting_backend_snapshot());
+
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_bot_ids,
+                "focal remote Bot sessions filter must fall back to mirror while sessions load"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_user_ids,
+                "focal remote User sessions filter must fall back to mirror while sessions load"
+            );
+
+            // 3. Once `sessions_loaded` becomes true, before the incoming backend's
+            // `apply_bots_snapshot` lands, filtering and focal mirror snapshotting
+            // must still use the incoming runtime's mirrored Bot metadata even though
+            // previous-runtime `bot_shell.statuses` is non-empty.
+            let (remote_workspaces, remote_sessions, _) = this
+                .sidebar_mirrors
+                .get("remote-gpu")
+                .expect("remote mirror")
+                .to_projection_inputs();
+            this.workspaces = remote_workspaces;
+            this.sessions = remote_sessions;
+            this.sessions_loaded = true;
+            this.invalidate_sidebar_projection_cache();
+
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_bot_ids,
+                "focal remote Bot sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_user_ids,
+                "focal remote User sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+
+            let preserved_mirror = this.snapshot_focal_sidebar_mirror();
+            assert!(preserved_mirror.bot_managed_sessions.contains_key(&bot_active_id));
+            assert!(preserved_mirror.bot_created_session_ids.contains(&bot_released_id));
+        });
+    }
+
+    #[gpui::test]
     fn authority_new_session_cache_preserves_agents_and_workspace_across_runtime_switches(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -177900,6 +178229,7 @@ mod route_picker_tests {
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
                 bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Switch from local to unvisited remote-a: local gets cached, remote-a misses cache

@@ -396,6 +396,15 @@ pub(super) struct BotShellState {
     pub sync_in_flight: bool,
     pub sync_pending: bool,
     pub sync_generation: u64,
+    /// Set by [`Self::reset_for_backend_switch`] and cleared once
+    /// `apply_bots_snapshot` lands for the incoming backend so sidebar filters,
+    /// mirrored badges, and outgoing mirror snapshots know `statuses` / control
+    /// sets do not yet belong to the newly attached runtime.
+    pub snapshot_stale_after_switch: bool,
+    /// Becomes `true` once `apply_bots_snapshot` has settled at least once for
+    /// the current backend, distinguishing initial startup sync from later
+    /// refreshes on a backend that genuinely has zero Bots.
+    pub has_applied_backend_snapshot: bool,
     pub events_task: Option<Task<()>>,
     pub event_refresh_debounce_task: Option<Task<()>>,
     pub pending_event_refresh_detail: bool,
@@ -916,6 +925,8 @@ impl BotShellState {
         self.all_managed_sessions.clear();
         self.bot_created_session_ids.clear();
         self.bot_controlled_session_ids.clear();
+        self.snapshot_stale_after_switch = true;
+        self.has_applied_backend_snapshot = false;
     }
 
     /// Recomputes `bot_created_session_ids` and `bot_controlled_session_ids`
@@ -980,6 +991,22 @@ impl BotShellState {
     /// Applies an incremental `BotEvent::ManagedSessionUpdated` record locally
     /// before the debounced full snapshot refresh lands.
     pub(super) fn apply_managed_session_event(&mut self, record: &BotManagedSessionRecord) -> bool {
+        if self.snapshot_stale_after_switch {
+            let mut changed = false;
+            if record.origin == BotManagedSessionOrigin::Created {
+                changed |= self
+                    .bot_created_session_ids
+                    .insert(record.session_id.clone());
+            }
+            if record.state == BotManagedSessionState::Controlled {
+                changed |= self
+                    .bot_controlled_session_ids
+                    .insert(record.session_id.clone());
+            } else {
+                changed |= self.bot_controlled_session_ids.remove(&record.session_id);
+            }
+            return changed;
+        }
         let mut patched_all = false;
         for managed in &mut self.all_managed_sessions {
             if managed.bot_id == record.bot_id && managed.session_id == record.session_id {
@@ -1031,6 +1058,18 @@ impl BotShellState {
 
     pub(super) fn has_any_bot_linked_sessions(&self) -> bool {
         !self.bot_created_session_ids.is_empty() || !self.bot_controlled_session_ids.is_empty()
+    }
+
+    /// Returns `true` while the active backend's Bot snapshot has not yet
+    /// landed (immediately after a backend switch or during initial startup
+    /// sync), so sidebar filtering, mirrored badges, and focal mirror snapshots
+    /// should fall back to cached/mirrored Bot custody metadata.
+    pub(super) fn is_awaiting_backend_snapshot(&self) -> bool {
+        self.snapshot_stale_after_switch
+            || (!self.has_applied_backend_snapshot
+                && self.statuses.is_empty()
+                && !self.has_any_bot_linked_sessions()
+                && self.sync_task.is_some())
     }
 
     pub(super) fn is_card_action_in_flight(&self, key: &BotCardSuppressionKey) -> bool {
@@ -1787,6 +1826,8 @@ impl VibexWorkbench {
         self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
+        self.bot_shell.snapshot_stale_after_switch = false;
+        self.bot_shell.has_applied_backend_snapshot = true;
         let control_sets_changed = self.bot_shell.rebuild_session_control_sets();
         if let Some(created_id) = self.bot_shell.creating_bot_created_id.as_ref()
             && self
@@ -6769,9 +6810,29 @@ mod tests {
             SidebarSessionControlKind::from_bot_flags(true, true),
         );
 
-        // Backend switch clears the cached sets.
+        // Backend switch clears the cached sets and marks the snapshot stale
+        // even while previous-runtime `statuses` remain populated.
         shell.reset_for_backend_switch();
+        assert!(shell.snapshot_stale_after_switch);
+        assert!(shell.is_awaiting_backend_snapshot());
         assert!(!shell.has_any_bot_linked_sessions());
+        assert_eq!(
+            shell.session_control_kind(&bot_active_sid),
+            SidebarSessionControlKind::user_only(),
+        );
+
+        // An incremental event arriving before the incoming backend's snapshot
+        // lands must not resurrect previous-backend sessions from stale `statuses`.
+        let incoming_sid = VibexSessionId::parse("session_incoming_bot").expect("incoming sid");
+        assert!(shell.apply_managed_session_event(&make_record(
+            &incoming_sid,
+            BotManagedSessionOrigin::Created,
+            BotManagedSessionState::Controlled,
+        )));
+        assert_eq!(
+            shell.session_control_kind(&incoming_sid),
+            SidebarSessionControlKind::from_bot_flags(true, true),
+        );
         assert_eq!(
             shell.session_control_kind(&bot_active_sid),
             SidebarSessionControlKind::user_only(),
