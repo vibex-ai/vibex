@@ -14,6 +14,7 @@ pub enum ContentSurfaceKind {
     GitCommit,
     Terminal,
     Browser,
+    SideChat,
     Pdf,
     Office,
 }

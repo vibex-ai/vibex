@@ -36,6 +36,9 @@ mod project_port;
 mod remote_read_pacing;
 #[path = "session_clone.rs"]
 mod session_clone;
+#[path = "session_features.rs"]
+mod session_features;
+pub(crate) use session_features::SideChatPaneView;
 #[path = "session_images.rs"]
 mod session_images;
 use remote_read_pacing::{
@@ -6592,6 +6595,7 @@ enum RightRailActivity {
     Files,
     Git,
     ChildAgents,
+    SideChat,
 }
 
 impl RightRailActivity {
@@ -6600,7 +6604,13 @@ impl RightRailActivity {
     /// The rail carries panel toggles only. The terminal and the embedded
     /// browser are preview surfaces, not rail panels, so they open from the
     /// editor panel's own tool menus instead of from here.
-    const ALL: [Self; 4] = [Self::Editor, Self::Files, Self::Git, Self::ChildAgents];
+    const ALL: [Self; 5] = [
+        Self::Editor,
+        Self::Files,
+        Self::Git,
+        Self::ChildAgents,
+        Self::SideChat,
+    ];
 
     fn id(self) -> &'static str {
         match self {
@@ -6608,6 +6618,7 @@ impl RightRailActivity {
             Self::Files => right_rail_activity_id(RightRailMode::Files),
             Self::Git => right_rail_activity_id(RightRailMode::Git),
             Self::ChildAgents => "rail_activity_child_agents",
+            Self::SideChat => "rail_activity_side_chat",
         }
     }
 
@@ -6617,6 +6628,7 @@ impl RightRailActivity {
             Self::Files => right_rail_mode_icon(RightRailMode::Files),
             Self::Git => right_rail_mode_icon(RightRailMode::Git),
             Self::ChildAgents => Icon::new(IconName::Bot),
+            Self::SideChat => Icon::default().path("icons/vibex/message-square.svg"),
         }
     }
 }
@@ -15413,6 +15425,19 @@ pub struct VibexWorkbench {
     /// The child Agent rail's own render boundary, created on first render. See
     /// [`ChildAgentRailView`]; `None` only before the first frame.
     child_agent_rail_view: Option<Entity<ChildAgentRailView>>,
+    /// Side-chat sessions keyed by their own session id (hidden from the main
+    /// project sidebar list, addressable like delegated sessions).
+    side_chat_sessions_by_id: BTreeMap<String, AgentSession>,
+    /// Retained render boundaries for open Side Chat tabs in [`CodeWorkbench`].
+    side_chat_pane_views: BTreeMap<String, Entity<SideChatPaneView>>,
+    /// Floating selection toolbar controller (Copy / Quote / Translate / Side Chat).
+    selection_menu: crate::selection_menu::SelectionMenuController,
+    /// Deferred settle task after pointer/keyboard text selection completes.
+    selection_menu_settle_task: Option<Task<()>>,
+    /// Selection-level underline translations and turn-level inline translations.
+    translation_state: crate::translation::ConversationTranslationState,
+    /// Grace-period timer before dismissing the hovered translation popover.
+    translation_leave_task: Option<Task<()>>,
     /// Markdown surfaces the render in progress has painted.
     ///
     /// A retained unit view clears this before it renders and observes what it
@@ -17063,6 +17088,12 @@ impl VibexWorkbench {
                 } => {
                     this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
                 }
+                CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
+                    this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                }
+                CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
+                    this.confirm_or_delete_side_chat(session_id, window, cx);
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -17182,6 +17213,20 @@ impl VibexWorkbench {
                         hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
                     });
                 }
+            },
+        ));
+        let selection_workbench = cx.weak_entity();
+        let selection_window = window.window_handle();
+        agent_subscriptions.push(TextSelection::observe_touch_selection(
+            window,
+            cx,
+            move |cx| {
+                let weak = selection_workbench.clone();
+                let _ = cx.update_window(selection_window, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.on_window_text_selection_changed(window, cx);
+                    });
+                });
             },
         ));
         let sidebar_state = SidebarState {
@@ -17658,6 +17703,12 @@ impl VibexWorkbench {
             timeline_surface_views: BTreeMap::new(),
             turn_preview_rail_views: BTreeMap::new(),
             child_agent_rail_view: None,
+            side_chat_sessions_by_id: BTreeMap::new(),
+            side_chat_pane_views: BTreeMap::new(),
+            selection_menu: crate::selection_menu::SelectionMenuController::default(),
+            selection_menu_settle_task: None,
+            translation_state: crate::translation::ConversationTranslationState::default(),
+            translation_leave_task: None,
             timeline_painted_markdown_surfaces: BTreeSet::new(),
             #[cfg(test)]
             markdown_surfaces_built: 0,
@@ -30083,6 +30134,12 @@ impl VibexWorkbench {
         self.phone_panel_open_mode = None;
         self.sessions.clear();
         self.delegated_sessions.clear();
+        self.side_chat_sessions_by_id.clear();
+        self.side_chat_pane_views.clear();
+        self.selection_menu.close(true);
+        self.selection_menu_settle_task = None;
+        self.translation_state = crate::translation::ConversationTranslationState::default();
+        self.translation_leave_task = None;
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
@@ -37103,11 +37160,20 @@ impl VibexWorkbench {
                             // Same rule the per-snapshot merge keeps: an
                             // authoritative list is one read, and a terminal
                             // session read without its link is not the
-                            // authority withdrawing the PTY.
-                            this.sessions = sessions
-                                .into_iter()
-                                .map(|session| this.retain_known_terminal_link(session))
-                                .collect();
+                            // authority withdrawing the PTY. Side-chat sessions
+                            // stay out of the main sidebar list and live in
+                            // `side_chat_sessions_by_id`.
+                            let mut root_sessions = Vec::with_capacity(sessions.len());
+                            for session in sessions {
+                                let session = this.retain_known_terminal_link(session);
+                                if this.is_side_chat_session_id(session.id.as_str()) {
+                                    this.side_chat_sessions_by_id
+                                        .insert(session.id.as_str().to_string(), session);
+                                } else {
+                                    root_sessions.push(session);
+                                }
+                            }
+                            this.sessions = root_sessions;
                             // The read is authoritative for whole rows, so a
                             // dispatch whose turn it shows settled is answered
                             // here rather than by the submission that armed it.
@@ -37959,6 +38025,8 @@ impl VibexWorkbench {
         let mut valid_session_ids = root_session_ids.clone();
         valid_session_ids.extend(self.delegated_sessions.keys().cloned());
         valid_session_ids.extend(self.delegated_tree.keys().cloned());
+        valid_session_ids.extend(self.side_chat_sessions_by_id.keys().cloned());
+        valid_session_ids.extend(self.ui_state.session.side_chat_sessions.values().cloned());
         valid_session_ids.extend(
             self.ui_state
                 .sidebar
@@ -38422,6 +38490,12 @@ impl VibexWorkbench {
                 .insert(session.id.as_str().to_string());
         } else {
             self.auto_continue_session_ids.remove(session.id.as_str());
+        }
+        if self.is_side_chat_session_id(session.id.as_str()) {
+            self.sessions.retain(|root| root.id != session.id);
+            self.side_chat_sessions_by_id
+                .insert(session.id.as_str().to_string(), session);
+            return;
         }
         if delegated {
             self.sessions.retain(|root| root.id != session.id);
@@ -40416,12 +40490,14 @@ impl VibexWorkbench {
         workspaces
     }
 
-    /// One session by id, whether it is a navigation root or a delegated child.
+    /// One session by id, whether it is a navigation root, delegated child, or
+    /// side chat.
     fn registered_session(&self, session_id: &str) -> Option<&AgentSession> {
         self.sessions
             .iter()
             .find(|session| session.id.as_str() == session_id)
             .or_else(|| self.delegated_sessions.get(session_id))
+            .or_else(|| self.side_chat_sessions_by_id.get(session_id))
     }
 
     fn registered_session_mut(&mut self, session_id: &str) -> Option<&mut AgentSession> {
@@ -40429,6 +40505,7 @@ impl VibexWorkbench {
             .iter_mut()
             .find(|session| session.id.as_str() == session_id)
             .or_else(|| self.delegated_sessions.get_mut(session_id))
+            .or_else(|| self.side_chat_sessions_by_id.get_mut(session_id))
     }
 
     /// Whether a mutation has taken this session off the sidebar locally and
@@ -45501,6 +45578,7 @@ impl VibexWorkbench {
             .iter()
             .map(|session_id| session_id.as_str().to_string())
             .collect::<BTreeSet<_>>();
+        self.delete_linked_side_chats_for_parents(&session_id_set, cx);
         self.pending_session_deletion_ids
             .extend(session_id_set.iter().cloned());
         self.optimistically_remove_sessions(&session_id_set, SidebarSessionRemoval::Delete);
@@ -46063,6 +46141,7 @@ impl VibexWorkbench {
         {
             pinned.extend(layout.painted_session_ids());
         }
+        pinned.extend(self.pinned_side_chat_session_ids());
         pinned
     }
 
@@ -48631,9 +48710,12 @@ impl VibexWorkbench {
             // session currently shown in the center timeline. Do not leave a
             // previous parent's child session visible after navigation.
             self.clear_child_agent_context();
+            self.selection_menu.close(motion::reduced_motion(cx));
             self.ui_surface_inline_loading.clear();
+            let keep_side_chat_id = self.side_chat_session_id_for(session_id.as_str());
             self.code_workbench.update(cx, |workbench, cx| {
                 workbench.sync_inline_ui_surface_browsers_for_session(&session_id, cx);
+                workbench.close_other_side_chat_tabs(keep_side_chat_id.as_deref(), cx);
             });
         }
         self.session_generation = self.session_generation.saturating_add(1);
@@ -50775,6 +50857,13 @@ impl VibexWorkbench {
                     .retain(|session| !removed.contains(session.id.as_str()));
                 self.delegated_sessions
                     .retain(|session_id, _| !removed.contains(session_id));
+                self.side_chat_sessions_by_id
+                    .retain(|session_id, _| !removed.contains(session_id));
+                self.side_chat_pane_views
+                    .retain(|session_id, _| !removed.contains(session_id));
+                self.ui_state.session.side_chat_sessions.retain(|parent, side| {
+                    !removed.contains(parent) && !removed.contains(side)
+                });
                 self.delegated_tree
                     .retain(|session_id, _| !removed.contains(session_id));
                 self.reconcile_sidebar_state();
@@ -55124,6 +55213,7 @@ impl VibexWorkbench {
             .as_ref()
             .map(|client| client.backend.acquire_disconnect_guard());
         let updated_at_ms_before_send = self.session_updated_at_ms(session_id.as_str());
+        let side_chat_parent_session_id = self.side_chat_parent_session_id(&session_id);
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let _remote_disconnect_guard = remote_disconnect_guard;
             let outcome = backend
@@ -55131,6 +55221,7 @@ impl VibexWorkbench {
                 .send_message_with_mentions(MutationRequest::new(
                     vibex_core::HumanAgentMessageRequest {
                         mentions,
+                        side_chat_parent_session_id,
                         message: SendAgentMessageRequest {
                             session_id: session_id.clone(),
                             message_idempotency_key: idempotency_key,
@@ -55524,6 +55615,7 @@ impl VibexWorkbench {
         let updated_at_ms_before_send = self.session_updated_at_ms(session_id.as_str());
         let reasoning_effort = selection.reasoning_effort.clone();
         let message_backend = self.backend.clone();
+        let side_chat_parent_session_id = self.side_chat_parent_session_id(&session_id);
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let outcome = if let Some(invocation) = command_invocation {
                 runtime
@@ -55560,6 +55652,7 @@ impl VibexWorkbench {
                         .send_message_with_mentions(MutationRequest::new(
                             vibex_core::HumanAgentMessageRequest {
                                 mentions,
+                                side_chat_parent_session_id,
                                 message: SendAgentMessageRequest {
                                     session_id: session_id.clone(),
                                     message_idempotency_key: idempotency_key,
@@ -64304,6 +64397,7 @@ impl VibexWorkbench {
                         let submission = message_backend.agent().send_message_with_mentions(
                             MutationRequest::new(vibex_core::HumanAgentMessageRequest {
                                 mentions,
+                                side_chat_parent_session_id: None,
                                 message: SendAgentMessageRequest {
                                     session_id: session_id.clone(),
                                     // The key the projection that opened this
@@ -66983,6 +67077,7 @@ impl VibexWorkbench {
             return;
         };
         let session_id_set = BTreeSet::from([session_id.as_str().to_string()]);
+        self.delete_linked_side_chats_for_parents(&session_id_set, cx);
         self.pending_session_deletion_ids
             .extend(session_id_set.iter().cloned());
         self.optimistically_remove_sessions(&session_id_set, SidebarSessionRemoval::Delete);
@@ -67088,6 +67183,7 @@ impl VibexWorkbench {
             .iter()
             .map(|session_id| session_id.as_str().to_string())
             .collect::<BTreeSet<_>>();
+        self.delete_linked_side_chats_for_parents(&session_id_set, cx);
         self.pending_session_deletion_ids
             .extend(session_id_set.iter().cloned());
         self.optimistically_remove_sessions(&session_id_set, SidebarSessionRemoval::Delete);
@@ -71642,6 +71738,11 @@ impl VibexWorkbench {
             self.ui_state.workbench.show_git_change_count && pending_commit_count > 0;
         let child_agents_available = has_managed_child_agent_delegations(&self.timeline.items)
             || !self.child_agent_tabs.is_empty();
+        let side_chat_session_id = self.selected_session_side_chat_id();
+        let side_chat_active = preview_open
+            && side_chat_session_id
+                .as_deref()
+                .is_some_and(|id| self.code_workbench.read(cx).is_side_chat_tab_active(id));
         // The insertion line only draws while a drag is in flight, so a
         // finished or cancelled drag cannot leave one behind.
         let drop_target = cx
@@ -71654,6 +71755,7 @@ impl VibexWorkbench {
             let available = match activity {
                 RightRailActivity::Git => git_available,
                 RightRailActivity::ChildAgents => child_agents_available,
+                RightRailActivity::SideChat => side_chat_session_id.is_some(),
                 _ => true,
             };
             if !available {
@@ -71716,6 +71818,63 @@ impl VibexWorkbench {
                         ))
                         .selected(panel_open && self.child_agent_panel_active)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)))
+                        .into_any_element()
+                }
+                RightRailActivity::SideChat => {
+                    let menu_entity = cx.weak_entity();
+                    let delete_side_chat_id = side_chat_session_id.clone();
+                    div()
+                        .id("activity-side-chat-wrap")
+                        .child(
+                            right_rail_activity_button(
+                                "activity-side-chat",
+                                RightRailActivity::SideChat.icon(),
+                            )
+                            .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
+                            .selected(side_chat_active)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_side_chat_for_selected(None, None, window, cx)
+                            })),
+                        )
+                        .context_menu(move |menu, _, _| {
+                            let open_entity = menu_entity.clone();
+                            let delete_entity = menu_entity.clone();
+                            let delete_id = delete_side_chat_id.clone();
+                            let mut menu = menu
+                                .min_w(px(180.0))
+                                .max_w(px(220.0))
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Open Side Chat",
+                                        "打开侧聊",
+                                        "開啟側聊",
+                                    ))
+                                    .icon(Icon::default().path("icons/vibex/message-square.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = open_entity.update(cx, |this, cx| {
+                                            this.open_side_chat_for_selected(
+                                                None, None, window, cx,
+                                            );
+                                        });
+                                    }),
+                                );
+                            if let Some(sid) = delete_id {
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Delete Side Chat",
+                                        "删除侧聊",
+                                        "刪除側聊",
+                                    ))
+                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = delete_entity.update(cx, |this, cx| {
+                                            this.confirm_or_delete_side_chat(&sid, window, cx);
+                                        });
+                                    }),
+                                );
+                            }
+                            menu
+                        })
                         .into_any_element()
                 }
             };
@@ -100834,6 +100993,51 @@ impl VibexWorkbench {
                 }),
         );
 
+        let helper_ai_enabled = self.ui_state.helper_ai.is_configured();
+        let turn_translated = context.session_id.as_ref().is_some_and(|sid| {
+            self.translation_state
+                .turn_has_translation(sid.as_str(), &context.turn_id)
+        });
+        let translate_entity = entity.clone();
+        let translate_session_id = context.session_id.clone();
+        let translate_turn_id = context.turn_id.clone();
+        menu = menu.item(
+            PopupMenuItem::new(locale::text("Translate Turn", "翻译本轮", "翻譯本輪"))
+                .icon(Icon::default().path("icons/vibex/globe.svg"))
+                .disabled(!helper_ai_enabled)
+                .on_click(move |_, window, cx| {
+                    let turn_id = translate_turn_id.clone();
+                    let sid = translate_session_id.clone();
+                    let _ = translate_entity.update(cx, |this, cx| {
+                        this.start_turn_translation(sid, turn_id, window, cx);
+                    });
+                }),
+        );
+        if turn_translated {
+            let hide_entity = entity.clone();
+            let hide_session_id = context.session_id.clone();
+            let hide_turn_id = context.turn_id.clone();
+            menu = menu.item(
+                PopupMenuItem::new(locale::text(
+                    "Hide Translation",
+                    "隐藏译文",
+                    "隱藏譯文",
+                ))
+                .on_click(move |_, _, cx| {
+                    let turn_id = hide_turn_id.clone();
+                    let sid = hide_session_id.clone();
+                    let _ = hide_entity.update(cx, |this, cx| {
+                        if let Some(sid) = sid.as_ref() {
+                            this.translation_state
+                                .clear_turn_translations(sid.as_str(), &turn_id);
+                            this.notify_timeline_surface_views_only(cx);
+                            cx.notify();
+                        }
+                    });
+                }),
+            );
+        }
+
         if context.row_is_live_view && context.fork_sequence > 0 {
             let fork_entity = entity.clone();
             let fork_session_id = context.session_id.clone();
@@ -102505,6 +102709,18 @@ impl VibexWorkbench {
                 body_max_width,
                 cx,
             );
+            let inline_translation = self.render_row_inline_translation(&row.id, cx);
+            let body_with_translation = if let Some(translation) = inline_translation {
+                v_flex()
+                    .min_w_0()
+                    .max_w_full()
+                    .when_some(body_max_width, |this, width| this.max_w(px(width)))
+                    .child(body_el)
+                    .child(translation)
+                    .into_any_element()
+            } else {
+                body_el
+            };
             if let Some(folded) = folded
                 && !search_highlight_active
             {
@@ -102514,11 +102730,11 @@ impl VibexWorkbench {
                     .min_w_0()
                     .max_w_full()
                     .when_some(body_max_width, |this, width| this.max_w(px(width)))
-                    .child(body_el)
+                    .child(body_with_translation)
                     .child(fold_toggle)
                     .into_any_element()
             } else {
-                body_el
+                body_with_translation
             }
         };
         // A `/goal` prompt is an ordinary message with a badge. The badge and
@@ -103115,15 +103331,18 @@ impl VibexWorkbench {
                 Arc::new(BTreeMap::new()),
                 None,
             );
+            let surface_id = format!("markdown:{}", row.id);
             let markdown_state = self.markdown_text_state(
-                &format!("markdown:{}", row.id),
+                &surface_id,
                 &annotated_source,
                 search_highlight.as_ref(),
                 arriving,
                 cx,
             );
+            let underlines =
+                self.render_surface_translation_underlines(&surface_id, &markdown_state, cx);
             let markdown_entity = cx.weak_entity();
-            session_markdown_text_view(
+            let text_view = session_markdown_text_view(
                 &markdown_state,
                 MarkdownPresentation::Agent,
                 cx,
@@ -103133,8 +103352,10 @@ impl VibexWorkbench {
                     let _ = markdown_entity
                         .update(cx, |this, cx| this.open_markdown_link(url, "", window, cx));
                 },
-            )
+            );
+            (text_view, underlines)
         });
+        let inline_translation = self.render_row_inline_translation(&row.id, cx);
         let timestamp = conversation_conclusion
             .then(|| self.timeline_row_timestamp(row))
             .flatten();
@@ -103271,10 +103492,20 @@ impl VibexWorkbench {
                         .child(toc),
                 )
             })
-            .when_some(markdown_view, |this, body| {
-                this.child(div().w_full().min_w_0().child(body))
+            .when_some(markdown_view, |this, (body, underlines)| {
+                this.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .child(body)
+                        .when_some(underlines, |this, overlay| this.child(overlay)),
+                )
             })
             .when_some(windowed_body, |this, body| this.child(body))
+            .when_some(inline_translation, |this, translation| {
+                this.child(translation)
+            })
             .when_some(body_reveal_control, |this, control| {
                 this.child(div().w_full().min_w_0().child(control))
             })
@@ -106977,7 +107208,8 @@ impl VibexWorkbench {
         );
         let parser_revision = token_plugin.parser_revision();
         let link_view = view;
-        markdown_text_view(
+        let underlines = self.render_surface_translation_underlines(&id, &state, cx);
+        let text_view = markdown_text_view(
             &state,
             MarkdownPresentation::Agent,
             cx,
@@ -107009,8 +107241,19 @@ impl VibexWorkbench {
         .min_w_0()
         .max_w_full()
         .when_some(body_max_width, |this, width| this.max_w(px(width)))
-        .whitespace_normal()
-        .into_any_element()
+        .whitespace_normal();
+        if let Some(underlines) = underlines {
+            div()
+                .relative()
+                .w_auto()
+                .min_w_0()
+                .max_w_full()
+                .child(text_view)
+                .child(underlines)
+                .into_any_element()
+        } else {
+            text_view.into_any_element()
+        }
     }
 
     /// Render a user message body: its text exactly as written.
@@ -107027,7 +107270,19 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let source: Arc<str> = Arc::from(escape_markdown_literal(&value));
         let state = self.markdown_text_state(&id, &source, search_highlight.as_ref(), false, cx);
-        user_message_text_body(&state, body_max_width, cx)
+        let body = user_message_text_body(&state, body_max_width, cx);
+        if let Some(underlines) = self.render_surface_translation_underlines(&id, &state, cx) {
+            div()
+                .relative()
+                .w_auto()
+                .min_w_0()
+                .max_w_full()
+                .child(body)
+                .child(underlines)
+                .into_any_element()
+        } else {
+            body
+        }
     }
 
     fn render_composer_suggestions(
@@ -109351,7 +109606,9 @@ impl VibexWorkbench {
         } else {
             32.0
         };
+        let action_session_id = self.view_session_id.clone();
         let primary_action = if session_running {
+            let stop_session_id = action_session_id.clone();
             Button::new("interrupt-agent")
                 .danger()
                 .compact()
@@ -109369,7 +109626,11 @@ impl VibexWorkbench {
                     "停止目前回覆",
                 ))
                 .disabled(self.agent_action_pending || !enabled)
-                .on_click(cx.listener(|this, _, window, cx| this.interrupt_session(window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.with_session_view_for_render(stop_session_id.as_ref(), |this| {
+                        this.interrupt_session(window, cx)
+                    })
+                }))
                 .into_any_element()
         } else {
             // The send disc is the one saturated control on the surface, and
@@ -109426,7 +109687,14 @@ impl VibexWorkbench {
                 })
                 .loading(send_loading)
                 .disabled(!can_send || !enabled)
-                .on_click(cx.listener(|this, _, window, cx| this.submit_composer(window, cx)))
+                .on_click(cx.listener({
+                    let send_session_id = action_session_id.clone();
+                    move |this, _, window, cx| {
+                        this.with_session_view_for_render(send_session_id.as_ref(), |this| {
+                            this.submit_composer(window, cx)
+                        })
+                    }
+                }))
                 .into_any_element()
         };
         // The send/stop action seats on exactly one of the two layouts — the
@@ -109564,9 +109832,17 @@ impl VibexWorkbench {
                                     "关闭错误提示",
                                     "關閉錯誤提示",
                                 ))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_error = None;
-                                    cx.notify();
+                                .on_click(cx.listener({
+                                    let dismiss_session_id = action_session_id.clone();
+                                    move |this, _, _, cx| {
+                                        this.with_session_view_for_render(
+                                            dismiss_session_id.as_ref(),
+                                            |this| {
+                                                this.agent_error = None;
+                                            },
+                                        );
+                                        cx.notify();
+                                    }
                                 })),
                         ),
                 )
@@ -109658,8 +109934,14 @@ impl VibexWorkbench {
                                                     && (self.agent_action_pending
                                                         || self.agent_turn_pending),
                                             )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.activate_continue_button(cx)
+                                            .on_click(cx.listener({
+                                                let continue_session_id = action_session_id.clone();
+                                                move |this, _, _, cx| {
+                                                    this.with_session_view_for_render(
+                                                        continue_session_id.as_ref(),
+                                                        |this| this.activate_continue_button(cx),
+                                                    )
+                                                }
                                             })),
                                     ),
                             )
@@ -111726,21 +112008,35 @@ impl VibexWorkbench {
     /// Keys in `timeline_surface_views` (and `turn_preview_rail_views`) that are
     /// currently mounted on screen in either single-session or split-pane mode.
     fn visible_timeline_surface_keys(&self) -> Vec<String> {
-        if let Some(layout) = self
+        let mut keys = if let Some(layout) = self
             .active_pane_host()
             .and_then(|host| self.pane_layout(&host))
         {
             let painted: Vec<String> = layout.painted_session_ids().into_iter().collect();
             if !painted.is_empty() {
-                return painted;
+                painted
+            } else {
+                vec![
+                    self.selected_session_id
+                        .as_ref()
+                        .or(self.timeline.session_id.as_ref())
+                        .map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string()),
+                ]
+            }
+        } else {
+            vec![
+                self.selected_session_id
+                    .as_ref()
+                    .or(self.timeline.session_id.as_ref())
+                    .map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string()),
+            ]
+        };
+        for side_chat_id in self.pinned_side_chat_session_ids() {
+            if !keys.contains(&side_chat_id) {
+                keys.push(side_chat_id);
             }
         }
-        vec![
-            self.selected_session_id
-                .as_ref()
-                .or(self.timeline.session_id.as_ref())
-                .map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string()),
-        ]
+        keys
     }
 
     /// Repaints only the currently visible cached transcript surfaces, skipping
@@ -131092,6 +131388,12 @@ impl Render for VibexWorkbench {
             .flatten();
         let composer_suggestion_overlay =
             suggestion_target.map(|target| self.render_composer_suggestions(target, window, cx));
+        let selection_floating_menu_overlay = (!opaque_cover_active)
+            .then(|| self.render_selection_floating_menu_overlay(window, cx))
+            .flatten();
+        let translation_hover_overlay = (!opaque_cover_active)
+            .then(|| self.render_translation_hover_overlay(window, cx))
+            .flatten();
         let attachment_image_preview = (!opaque_cover_active)
             .then(|| self.render_attachment_image_preview(window, cx))
             .flatten();
@@ -131230,6 +131532,24 @@ impl Render for VibexWorkbench {
                     && this.selected_session_id.is_some()
                 {
                     this.open_conversation_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && !modifiers.control
+                    && !modifiers.platform
+                    && !modifiers.alt
+                    && !modifiers.shift
+                    && !this.runtime_manager_open
+                    && !this.settings_open
+                    && !this.command_palette_open
+                    && !window.has_active_dialog(cx)
+                    && !window.has_active_sheet(cx)
+                    && this
+                        .selection_menu
+                        .dismiss_current(motion::reduced_motion(cx))
+                {
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -131395,22 +131715,35 @@ impl Render for VibexWorkbench {
             .capture_any_mouse_down(
                 cx.listener(|this, _, _, cx| this.clear_session_search_highlight(cx)),
             )
-            .on_mouse_up(
+            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.selection_menu.begin_drag(motion::reduced_motion(cx));
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.handle_translation_pointer_move(event.position, window, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
                     this.finish_sidebar_resize(cx);
                     this.finish_right_panel_resize(cx);
                     this.finish_composer_terminal_resize(cx);
                     this.finish_fps_hud_drag(cx);
+                    this.selection_menu.end_drag();
+                    this.schedule_selection_menu_settle(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.finish_sidebar_resize(cx);
                     this.finish_right_panel_resize(cx);
                     this.finish_composer_terminal_resize(cx);
                     this.finish_fps_hud_drag(cx);
+                    this.selection_menu.end_drag();
+                    this.schedule_selection_menu_settle(window, cx);
                 }),
             )
             .size_full()
@@ -131438,6 +131771,36 @@ impl Render for VibexWorkbench {
             .children(inline_composer_attachments)
             .when_some(floating_sidebar, |this, sidebar| this.child(sidebar))
             .when_some(composer_suggestion_overlay, |this, overlay| {
+                this.child(overlay)
+            })
+            // Window-level capture mouse-up listener so text selections ending
+            // over any nested surface that stops propagation still settle the
+            // floating selection menu reliably.
+            .child({
+                let mouse_up_entity = cx.weak_entity();
+                gpui::canvas(
+                    |bounds, _, _| bounds,
+                    move |_, _, window, _| {
+                        let entity = mouse_up_entity.clone();
+                        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                            {
+                                let _ = entity.update(cx, |this, cx| {
+                                    this.selection_menu.end_drag();
+                                    this.schedule_selection_menu_settle(window, cx);
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
+            .when_some(translation_hover_overlay, |this, overlay| {
+                this.child(overlay)
+            })
+            .when_some(selection_floating_menu_overlay, |this, overlay| {
                 this.child(overlay)
             })
             .when_some(attachment_image_preview, |this, preview| {
@@ -141376,6 +141739,7 @@ mod tests {
                 RightRailActivity::Files,
                 RightRailActivity::Git,
                 RightRailActivity::ChildAgents,
+                RightRailActivity::SideChat,
             ]
         );
 
@@ -141392,6 +141756,7 @@ mod tests {
                 RightRailActivity::Editor,
                 RightRailActivity::Files,
                 RightRailActivity::ChildAgents,
+                RightRailActivity::SideChat,
             ]
         );
     }
@@ -141412,6 +141777,7 @@ mod tests {
                 RightRailActivity::Git,
                 RightRailActivity::Editor,
                 RightRailActivity::ChildAgents,
+                RightRailActivity::SideChat,
             ]
         );
         assert_eq!(
@@ -141426,6 +141792,7 @@ mod tests {
                 RightRailActivity::ChildAgents,
                 RightRailActivity::Files,
                 RightRailActivity::Git,
+                RightRailActivity::SideChat,
             ]
         );
         assert_eq!(

@@ -2072,6 +2072,10 @@ pub struct SessionUiState {
     /// a turn so the composer can offer it as a Tab-acceptable placeholder.
     #[serde(default = "default_predict_session_input")]
     pub predict_session_input: bool,
+    /// One-to-one mapping from a main session id to its attached side-chat
+    /// session id. Each main session holds at most one side chat at a time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub side_chat_sessions: BTreeMap<String, String>,
 }
 
 impl SessionUiState {
@@ -2135,6 +2139,7 @@ impl Default for SessionUiState {
             auto_archive_after_days: None,
             auto_update_session_title: default_auto_update_session_title(),
             predict_session_input: default_predict_session_input(),
+            side_chat_sessions: BTreeMap::new(),
         }
     }
 }
@@ -2689,7 +2694,15 @@ impl DesktopUiStateV1 {
         self.preview.split_sizes =
             normalize_split_sizes(std::mem::take(&mut self.preview.split_sizes));
         self.preview.layout.normalize();
-        normalize_preview_layouts(&mut self.preview.layout_scopes, None);
+        normalize_preview_layouts(&mut self.preview.layout_scopes, None, None);
+        self.session.side_chat_sessions = std::mem::take(&mut self.session.side_chat_sessions)
+            .into_iter()
+            .filter_map(|(parent_id, side_chat_id)| {
+                let parent_id = bounded_required(&parent_id, 256)?;
+                let side_chat_id = bounded_required(&side_chat_id, 256)?;
+                (parent_id != side_chat_id).then_some((parent_id, side_chat_id))
+            })
+            .collect();
         normalize_workspace_layouts(&mut self.workspace_layouts);
         let mut recovery = crate::EditorBufferRegistry::default();
         recovery.restore_recovery(std::mem::take(&mut self.preview.editor_recovery));
@@ -2883,6 +2896,13 @@ impl DesktopUiStateV1 {
         self.session
             .dismissed_permission_alerts
             .retain(|id, _| references.session_ids.contains(id));
+        self.session
+            .side_chat_sessions
+            .retain(|parent_id, side_chat_id| {
+                parent_id != side_chat_id
+                    && references.session_ids.contains(parent_id)
+                    && references.session_ids.contains(side_chat_id)
+            });
         self.terminal
             .tab_order
             .retain(|id| references.terminal_ids.contains(id));
@@ -2893,6 +2913,7 @@ impl DesktopUiStateV1 {
             .retain(|id, _| references.terminal_ids.contains(id));
         self.preview.layout.tabs.retain(|_, tab| {
             !matches!(&tab.target, crate::PreviewTarget::Terminal { terminal_id } if !references.terminal_ids.contains(terminal_id))
+                && !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !references.session_ids.contains(session_id))
         });
         self.preview.layout.normalize();
         self.preview.layout_scopes.retain(|owner, _| {
@@ -2901,6 +2922,7 @@ impl DesktopUiStateV1 {
         normalize_preview_layouts(
             &mut self.preview.layout_scopes,
             Some(&references.terminal_ids),
+            Some(&references.session_ids),
         );
         self.preview
             .pinned_tab_ids
@@ -3411,6 +3433,7 @@ fn normalize_composer_queue(queue: &mut Vec<ComposerQueueEntry>) {
 fn normalize_preview_layouts(
     layouts: &mut BTreeMap<String, crate::PreviewState>,
     terminal_ids: Option<&BTreeSet<String>>,
+    session_ids: Option<&BTreeSet<String>>,
 ) {
     let mut normalized = std::mem::take(layouts)
         .into_iter()
@@ -3419,6 +3442,11 @@ fn normalize_preview_layouts(
             if let Some(terminal_ids) = terminal_ids {
                 layout.tabs.retain(|_, tab| {
                     !matches!(&tab.target, crate::PreviewTarget::Terminal { terminal_id } if !terminal_ids.contains(terminal_id))
+                });
+            }
+            if let Some(session_ids) = session_ids {
+                layout.tabs.retain(|_, tab| {
+                    !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !session_ids.contains(session_id))
                 });
             }
             layout.normalize();

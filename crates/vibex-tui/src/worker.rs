@@ -1694,6 +1694,7 @@ impl Dispatch {
                                 MutationRequest::new(vibex_core::HumanAgentMessageRequest {
                                     message: request.payload,
                                     mentions,
+                                    side_chat_parent_session_id: None,
                                 });
                             self.facade.agent().send_message_with_mentions(human).await
                         }
@@ -1793,6 +1794,7 @@ impl Dispatch {
                     let human = MutationRequest::new(vibex_core::HumanAgentMessageRequest {
                         message: request.payload,
                         mentions,
+                        side_chat_parent_session_id: None,
                     });
                     self.facade.agent().send_message_with_mentions(human).await
                 };

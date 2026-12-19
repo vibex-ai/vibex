@@ -539,6 +539,15 @@ pub(crate) enum CodeWorkbenchEvent {
         pr_number: Option<u64>,
         open_create_pr: bool,
     },
+    /// Ask the parent workbench to open or create the active session's side chat
+    /// inside the preview editor pane.
+    OpenSideChatRequested {
+        pane_id: Option<String>,
+    },
+    /// Ask the parent workbench to delete the side chat linked to `session_id`.
+    DeleteSideChatRequested {
+        session_id: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -9235,6 +9244,95 @@ impl CodeWorkbench {
         self.open_browser_tab(None, pane_id, false, window, cx);
     }
 
+    pub fn open_side_chat_tab(
+        &mut self,
+        session_id: String,
+        pane_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.preview.open(
+            PreviewTarget::SideChat { session_id },
+            pane_id.as_deref(),
+            unix_timestamp_ms(),
+        );
+        if let Some(id) = id {
+            self.activate_tab(&id, cx);
+            self.persist(cx);
+            self.request_preview_panel(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_side_chat_tab(&mut self, session_id: &str, cx: &mut Context<Self>) -> bool {
+        let tab_id = PreviewTarget::SideChat {
+            session_id: session_id.to_string(),
+        }
+        .tab_id();
+        if self.preview.close(&tab_id, true) {
+            self.persist(cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn close_other_side_chat_tabs(
+        &mut self,
+        keep_session_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let stale_tabs: Vec<String> = self
+            .preview
+            .tabs
+            .values()
+            .filter_map(|tab| match &tab.target {
+                PreviewTarget::SideChat { session_id }
+                    if keep_session_id != Some(session_id.as_str()) =>
+                {
+                    Some(tab.id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let mut closed = false;
+        for tab_id in stale_tabs {
+            closed |= self.preview.close(&tab_id, true);
+        }
+        if closed {
+            self.persist(cx);
+            cx.notify();
+        }
+        closed
+    }
+
+    pub fn is_side_chat_tab_active(&self, session_id: &str) -> bool {
+        let tab_id = PreviewTarget::SideChat {
+            session_id: session_id.to_string(),
+        }
+        .tab_id();
+        self.preview_active_tab_is(&tab_id)
+    }
+
+    pub fn open_side_chat_session_ids(&self) -> Vec<String> {
+        self.preview
+            .tabs
+            .values()
+            .filter_map(|tab| match &tab.target {
+                PreviewTarget::SideChat { session_id } => Some(session_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn request_open_side_chat(&mut self, pane_id: Option<String>, cx: &mut Context<Self>) {
+        cx.emit(CodeWorkbenchEvent::OpenSideChatRequested { pane_id });
+    }
+
+    fn request_delete_side_chat(&mut self, session_id: String, cx: &mut Context<Self>) {
+        cx.emit(CodeWorkbenchEvent::DeleteSideChatRequested { session_id });
+    }
+
     fn open_browser_tab(
         &mut self,
         url: Option<String>,
@@ -15027,10 +15125,13 @@ impl CodeWorkbench {
         let new_browser_pane_id = pane_id.clone();
         let open_file_entity = cx.weak_entity();
         let open_file_pane_id = pane_id.clone();
+        let side_chat_entity = cx.weak_entity();
+        let side_chat_pane_id = pane_id.clone();
         let tabs_menu_entity = cx.weak_entity();
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
+        let side_chat_available = self.parent.is_some() && self.workspace.is_some();
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
         let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
@@ -15221,8 +15322,30 @@ impl CodeWorkbench {
                                 let browser_pane_id = new_browser_pane_id.clone();
                                 let file_entity = open_file_entity.clone();
                                 let file_pane_id = open_file_pane_id.clone();
+                                let sc_entity = side_chat_entity.clone();
+                                let sc_pane_id = side_chat_pane_id.clone();
                                 menu.min_w(px(176.0))
                                     .max_w(px(176.0))
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Side Chat",
+                                            "侧聊",
+                                            "側聊",
+                                        ))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/message-square.svg"),
+                                        )
+                                        .disabled(!side_chat_available)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = sc_entity.update(cx, |this, cx| {
+                                                this.request_open_side_chat(
+                                                    Some(sc_pane_id.clone()),
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                    )
                                     .item(
                                         PopupMenuItem::new(locale::text(
                                             "New terminal",
@@ -15427,6 +15550,27 @@ impl CodeWorkbench {
                                 .pr_1p5()
                                 .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
                                 .child(
+                                    Button::new("preview-open-side-chat")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/message-square.svg"),
+                                        )
+                                        .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
+                                        .accessibility_label(locale::text(
+                                            "Side Chat",
+                                            "侧聊",
+                                            "側聊",
+                                        ))
+                                        .disabled(!side_chat_available)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_open_side_chat(None, cx)
+                                        })),
+                                )
+                                .child(
                                     Button::new("preview-new-terminal")
                                         .xsmall()
                                         .ghost()
@@ -15629,6 +15773,7 @@ impl CodeWorkbench {
         let workspace_available = self.workspace.is_some();
         let terminal_available = workspace_available && self.terminal_transport.is_some();
         let browser_available = workspace_available && self.browser_transport.is_some();
+        let side_chat_available = workspace_available && self.parent.is_some();
         let file_browser_available = self.local_workspace_root.is_some();
         let git_available = workspace_available && self.git_repository_available;
         let is_detached = self.preview_detached;
@@ -15645,6 +15790,8 @@ impl CodeWorkbench {
         };
         let no_workspace_hint = locale::text("No workspace", "未连接工作区", "未連接工作區");
 
+        let side_chat_entity = cx.weak_entity();
+        let side_chat_pane_id = pane_id.to_string();
         let terminal_entity = cx.weak_entity();
         let terminal_pane_id = pane_id.to_string();
         let browser_entity = cx.weak_entity();
@@ -15659,6 +15806,23 @@ impl CodeWorkbench {
         let mut actions = v_flex()
             .w_full()
             .gap_2()
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-side-chat:{pane_id}"),
+                Icon::default().path("icons/vibex/message-square.svg"),
+                locale::text("Side Chat", "侧聊", "側聊"),
+                if side_chat_available {
+                    PreviewEmptyTrailing::None
+                } else {
+                    PreviewEmptyTrailing::Hint(no_workspace_hint)
+                },
+                side_chat_available,
+                Rc::new(move |_, cx| {
+                    let _ = side_chat_entity.update(cx, |this, cx| {
+                        this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
+                    });
+                }),
+                cx,
+            ))
             .child(Self::render_preview_empty_action_row(
                 format!("preview-empty-new-terminal:{pane_id}"),
                 Icon::new(IconName::SquareTerminal),
@@ -16123,6 +16287,10 @@ impl CodeWorkbench {
         let tab_group = format!("preview-tab:{tab_id}");
         let dot_group = tab_group.clone();
         let close_group = tab_group.clone();
+        let side_chat_session_id = match &tab.target {
+            PreviewTarget::SideChat { session_id } => Some(session_id.clone()),
+            _ => None,
+        };
         // A folder `Tab` paints its own plate, separators and hover fill, so the
         // tab only carries what is specific to a preview: the drag payload, the
         // middle-click close, the focus and keyboard handling, and its menu.
@@ -16409,9 +16577,29 @@ impl CodeWorkbench {
                         let close_right_pane = context_pane_id.clone();
                         let close_all_entity = context_entity.clone();
                         let close_all_pane = context_pane_id.clone();
+                        let delete_side_chat_entity = context_entity.clone();
+                        let delete_side_chat_id = side_chat_session_id.clone();
                         let mut menu = menu
                             .min_w(px(208.0))
-                            .max_w(px(208.0))
+                            .max_w(px(208.0));
+                        if let Some(session_id) = delete_side_chat_id {
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Delete Side Chat",
+                                        "删除侧聊",
+                                        "刪除側聊",
+                                    ))
+                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = delete_side_chat_entity.update(cx, |this, cx| {
+                                            this.request_delete_side_chat(session_id.clone(), cx);
+                                        });
+                                    }),
+                                )
+                                .separator();
+                        }
+                        menu = menu
                             .item(
                                 PopupMenuItem::new(locale::text(
                                     "Close tab",
@@ -16818,6 +17006,23 @@ impl CodeWorkbench {
                 focus_request_id,
                 cx,
             ),
+            PreviewTarget::SideChat { session_id } => self
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.upgrade())
+                .map(|parent| {
+                    parent
+                        .update(cx, |workbench, cx| {
+                            workbench.ensure_side_chat_pane_view(&session_id, cx)
+                        })
+                        .into_any_element()
+                })
+                .unwrap_or_else(|| {
+                    self.render_empty(
+                        locale::text("Side Chat is unavailable", "侧聊不可用", "側聊無法使用"),
+                        cx,
+                    )
+                }),
             PreviewTarget::Terminal { terminal_id } => self
                 .terminal_surfaces
                 .get(&terminal_id)
@@ -30593,6 +30798,7 @@ fn tab_label(target: &PreviewTarget) -> String {
             .clone()
             .map(|subject| truncate_label(&subject, COMMIT_TAB_LABEL_MAX_CHARS))
             .unwrap_or_else(|| commit_hash.chars().take(8).collect()),
+        PreviewTarget::SideChat { .. } => locale::text("Side Chat", "侧聊", "側聊").to_string(),
     }
 }
 
@@ -31028,6 +31234,10 @@ fn preview_target_icon(
             Some(favicon) => img(favicon).size(px(14.0)).into_any_element(),
             None => Icon::new(IconName::Globe).size(px(14.0)).into_any_element(),
         },
+        PreviewTarget::SideChat { .. } => Icon::default()
+            .path("icons/vibex/message-square.svg")
+            .size(px(14.0))
+            .into_any_element(),
     }
 }
 
@@ -31069,7 +31279,8 @@ fn preview_tab_visual_status(
             .map(git_preview_visual_status),
         PreviewTarget::GitCommit { .. }
         | PreviewTarget::Terminal { .. }
-        | PreviewTarget::Browser { .. } => None,
+        | PreviewTarget::Browser { .. }
+        | PreviewTarget::SideChat { .. } => None,
     }
 }
 
@@ -31290,6 +31501,7 @@ fn surface_kind(target: &PreviewTarget) -> ContentSurfaceKind {
         },
         PreviewTarget::Terminal { .. } => ContentSurfaceKind::Terminal,
         PreviewTarget::Browser { .. } => ContentSurfaceKind::Browser,
+        PreviewTarget::SideChat { .. } => ContentSurfaceKind::SideChat,
         PreviewTarget::GitDiff { .. } => ContentSurfaceKind::GitDiff,
         PreviewTarget::GitCommit { .. } => ContentSurfaceKind::GitCommit,
     }
@@ -32741,8 +32953,8 @@ fn preview_target_references_path(target: &PreviewTarget, path: &str) -> bool {
             .as_deref()
             .is_some_and(|target| path_is_equal_or_descendant(target, path)),
         PreviewTarget::Terminal { .. } => false,
-        // A browser tab names no workspace file, so no path operation owns it.
-        PreviewTarget::Browser { .. } => false,
+        // A browser or side-chat tab names no workspace file, so no path operation owns it.
+        PreviewTarget::Browser { .. } | PreviewTarget::SideChat { .. } => false,
     }
 }
 

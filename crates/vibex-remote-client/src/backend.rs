@@ -11956,6 +11956,7 @@ mod tests {
                 provenance: vibex_core::MessageProvenance::HumanInput,
             },
             mentions: Vec::new(),
+            side_chat_parent_session_id: None,
         }
     }
 

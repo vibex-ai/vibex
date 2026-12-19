@@ -48,6 +48,10 @@ pub enum PreviewTarget {
         #[serde(alias = "focusRequestId")]
         focus_request_id: Option<u64>,
     },
+    SideChat {
+        #[serde(alias = "sessionId")]
+        session_id: String,
+    },
 }
 
 impl PreviewTarget {
@@ -80,6 +84,9 @@ impl PreviewTarget {
                 *subject = subject.take().and_then(|value| normalized_text(&value));
                 *focus_path = focus_path.take().and_then(|value| normalized_text(&value));
             }
+            Self::SideChat { session_id } => {
+                *session_id = normalized_text(session_id)?;
+            }
         }
         Some(self)
     }
@@ -93,6 +100,7 @@ impl PreviewTarget {
                 format!("git:{}:{path}", if *staged { "staged" } else { "unstaged" })
             }
             Self::GitCommit { commit_hash, .. } => format!("git-commit:{commit_hash}"),
+            Self::SideChat { session_id } => format!("side-chat:{session_id}"),
         }
     }
 

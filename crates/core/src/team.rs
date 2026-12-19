@@ -38,6 +38,13 @@ pub struct HumanAgentMessageRequest {
     pub message: SendAgentMessageRequest,
     #[serde(default)]
     pub mentions: Vec<VibexUseMention>,
+    /// Parent main conversation when this message is sent inside a side chat.
+    ///
+    /// The authority validates access to the parent session, grants read-only
+    /// context access, and injects a bounded main-conversation context block
+    /// into `prompt_context` without altering the visible user message text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_parent_session_id: Option<VibexSessionId>,
 }
 
 impl std::fmt::Debug for HumanAgentMessageRequest {
@@ -45,6 +52,10 @@ impl std::fmt::Debug for HumanAgentMessageRequest {
         f.debug_struct("HumanAgentMessageRequest")
             .field("message", &self.message)
             .field("mention_count", &self.mentions.len())
+            .field(
+                "side_chat_parent_session_id",
+                &self.side_chat_parent_session_id,
+            )
             .finish()
     }
 }

@@ -16561,6 +16561,7 @@ fn build_human_message_request(
 ) -> vibex_core::HumanAgentMessageRequest {
     vibex_core::HumanAgentMessageRequest {
         mentions,
+        side_chat_parent_session_id: None,
         message: build_send_agent_message_request(
             session_id,
             selection,
