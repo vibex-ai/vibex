@@ -905,7 +905,7 @@ impl JobEngine {
         };
         let exit = match &outcome {
             RunOutcome::Exited(exit) => {
-                process::reap_group(spawned.pgid);
+                process::reap_group(spawned.pgid).await;
                 *exit
             }
             _ => process::kill_tree(&mut spawned).await,
