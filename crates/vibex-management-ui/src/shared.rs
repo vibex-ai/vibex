@@ -154,25 +154,22 @@ pub fn workbench_toolbar_dock(left_controls: AnyElement, search_control: AnyElem
         .into_element()
 }
 
-/// Fixed-size Tier 2 leading mark slot (`box_px × box_px`) with crisp 1px
-/// inner hairline. Renders a runtime-fetched data-URI image when available,
-/// falling back cleanly to a crisp monochrome SVG glyph.
+/// Frameless fixed-size leading mark slot (`box_px × box_px`). Renders a
+/// runtime-fetched data-URI image directly without an outer border box,
+/// falling back cleanly to a generous bare monochrome SVG glyph.
 pub fn resource_mark_slot(
     icon_data_uri: Option<&str>,
     fallback_icon: ImageSrc,
     box_px: f32,
     theme: NshTheme,
 ) -> View {
-    let radius = (box_px * 0.23).clamp(7.0, 12.0);
-    let inner_px = (box_px * 0.68).clamp(18.0, 34.0);
-    let glyph_px = (box_px * 0.46).clamp(15.0, 24.0);
+    let radius = (box_px * 0.22).clamp(6.0, 11.0);
+    let inner_px = (box_px * 0.88).clamp(24.0, 44.0);
+    let glyph_px = (box_px * 0.68).clamp(22.0, 34.0);
 
     let mut slot = view()
         .size(px(box_px))
         .rounded(px(radius))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -183,7 +180,7 @@ pub fn resource_mark_slot(
         slot = slot.child(
             image(ImageSrc::from(uri.to_string()))
                 .size(px(inner_px))
-                .rounded(px((radius - 2.0).max(5.0))),
+                .rounded(px(radius)),
         );
     } else {
         slot = slot.child(
@@ -210,7 +207,7 @@ pub fn agent_logo_cluster(
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap(px(4.0))
+        .gap(px(6.0))
         .pt(px(2.0));
 
     let agent_map: BTreeMap<&str, &AgentTargetInfo> =
@@ -225,14 +222,9 @@ pub fn agent_logo_cluster(
             .get(id.as_str())
             .map(|a| a.display_name.as_str())
             .unwrap_or(id.as_str());
-        let logo = icons::agent_brand_logo(identity, false, 12.0, theme.fg, theme.fg_muted);
+        let logo = icons::agent_brand_logo(identity, false, 15.0, theme.fg, theme.fg_muted);
         row = row.child(
             view()
-                .size(px(20.0))
-                .rounded(px(6.0))
-                .bg(theme.tile_surface)
-                .border_1()
-                .border_color(theme.tile_border)
                 .flex_row()
                 .items_center()
                 .justify_center()
@@ -244,21 +236,11 @@ pub fn agent_logo_cluster(
     if enabled_agent_ids.len() > max_visible {
         let extra = enabled_agent_ids.len() - max_visible;
         row = row.child(
-            view()
-                .h(px(20.0))
-                .px(px(5.0))
-                .rounded(px(6.0))
-                .bg(theme.tile_surface)
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(
-                    text(format!("+{extra}"))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(theme.fg_muted),
-                ),
+            text(format!("+{extra}"))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(theme.fg_muted),
         );
     }
 
@@ -487,7 +469,7 @@ pub fn catalog_card_frame(
             text(title)
                 .flex_shrink(1.0)
                 .min_w(px(0.0))
-                .text_size(px(13.5))
+                .text_size(px(14.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
                 .truncate(),
@@ -572,9 +554,7 @@ pub fn catalog_card_frame(
     let footer_rail = view()
         .w_full()
         .min_w(px(0.0))
-        .pt(px(10.0))
-        .border_t_1()
-        .border_color(with_alpha(theme.fg, if theme.dark { 0.06 } else { 0.07 }))
+        .pt(px(4.0))
         .flex_row()
         .items_center()
         .justify_between()
@@ -583,7 +563,7 @@ pub fn catalog_card_frame(
         .child(view().flex_shrink_0().child(trailing_action));
 
     workbench_card(theme)
-        .p(px(15.0))
+        .p(px(17.0))
         .gap(px(12.0))
         .justify_between()
         .overflow_hidden()
@@ -888,7 +868,7 @@ pub fn resource_sidebar_skeleton(count: usize, theme: NshTheme) -> AnyElement {
 /// Geometry-matched precision card skeletons for all five section grids.
 pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
     workbench_card(theme)
-        .p(px(15.0))
+        .p(px(17.0))
         .gap(px(12.0))
         .child(
             view()
@@ -896,7 +876,7 @@ pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .child(skeleton_bar(Some(36.0), 36.0, theme))
+                .child(skeleton_bar(Some(32.0), 32.0, theme))
                 .child(
                     view()
                         .flex_1()
@@ -918,9 +898,7 @@ pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
         .child(
             view()
                 .w_full()
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(theme.divider_border)
+                .pt(px(4.0))
                 .flex_row()
                 .items_center()
                 .justify_between()

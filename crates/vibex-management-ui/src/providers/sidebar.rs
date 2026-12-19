@@ -334,16 +334,12 @@ pub fn render_sidebar_with_width(
                 .gap(px(12.0))
                 .child(
                     view()
-                        .size(px(36.0))
-                        .rounded(px(8.0))
-                        .bg(theme.tile_surface)
-                        .border_1()
-                        .border_color(theme.tile_border)
+                        .size(px(32.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .child(svg(icons::server()).size(px(17.0)).text_color(gw_tone)),
+                        .child(svg(icons::server()).size(px(24.0)).text_color(gw_tone)),
                 )
                 .child(
                     view()
@@ -995,16 +991,12 @@ fn render_provider_overview_card(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let icon_tile = view()
-        .size(px(36.0))
-        .rounded(px(8.0))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
+        .size(px(34.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
-        .child(ws_bare_provider_mark(&item.brand_identity, 19.0, theme))
+        .child(ws_bare_provider_mark(&item.brand_identity, 26.0, theme))
         .into_element();
 
     let title_badge = if item.needs_key {
@@ -1212,18 +1204,14 @@ fn render_route_overview_card(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let icon_tile = view()
-        .size(px(36.0))
-        .rounded(px(8.0))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
+        .size(px(34.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
         .child(
             svg(icons::route())
-                .size(px(17.0))
+                .size(px(24.0))
                 .text_color(if item.enabled {
                     theme.info
                 } else {

@@ -70,7 +70,7 @@ mod tests {
             luminance(dark.tile_surface) > luminance(dark.card_surface) + 0.015,
             "dark tile surface must lift distinctly above card surface"
         );
-        assert!(dark.card_border.a > 0.05 && dark.card_border.a <= 0.16);
+        assert!(dark.card_border.a > 0.03 && dark.card_border.a <= 0.12);
         assert!(dark.card_hover_border.a > dark.card_border.a);
         assert!(dark.tile_border.a >= dark.card_border.a);
 
@@ -79,7 +79,7 @@ mod tests {
             luminance(light.tile_surface) < luminance(light.card_surface) - 0.01,
             "light tile surface must separate cleanly from card surface"
         );
-        assert!(light.card_border.a > 0.05 && light.card_border.a <= 0.16);
+        assert!(light.card_border.a > 0.04 && light.card_border.a <= 0.14);
         assert!(light.card_hover_border.a > light.card_border.a);
         assert!(light.divider_border.a > 0.04 && light.divider_border.a <= 0.14);
     }

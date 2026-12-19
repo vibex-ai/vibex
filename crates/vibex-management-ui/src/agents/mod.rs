@@ -18,8 +18,7 @@ use vibex_nsh_ui::{
     callout_banner, card_grid, card_grid_columns, centered_stage, clamp_card_summary, danger_btn,
     empty_state, grouped_list_card, icons, muted_pill, outline_action_btn, pill_filter_bar,
     search_bar, secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge,
-    status_pill, toggle_switch, tonal_card, tonal_tile, with_alpha, workbench_breadcrumb_bar,
-    workbench_card,
+    status_pill, toggle_switch, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 
 use crate::{
@@ -1239,18 +1238,12 @@ fn render_agent_builtin_tools_section(
                         .gap(px(12.0))
                         .child(
                             view()
-                                .size(px(32.0))
-                                .rounded(px(8.0))
-                                .bg(if active {
-                                    with_alpha(theme.info, if theme.dark { 0.16 } else { 0.10 })
-                                } else {
-                                    theme.tile_surface
-                                })
+                                .size(px(28.0))
                                 .flex_shrink_0()
                                 .flex_row()
                                 .items_center()
                                 .justify_center()
-                                .child(svg(icon_src).size(px(15.0)).text_color(if active {
+                                .child(svg(icon_src).size(px(20.0)).text_color(if active {
                                     theme.info
                                 } else {
                                     theme.fg_muted
@@ -1308,16 +1301,14 @@ fn render_install_loading_card(detail: &SelectedAgentDetailView, theme: NshTheme
                 .gap(px(12.0))
                 .child(
                     view()
-                        .size(px(36.0))
-                        .rounded(px(8.0))
-                        .bg(theme.accent_cta_bg())
+                        .size(px(32.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .child(
                             svg(icons::download())
-                                .size(px(16.0))
+                                .size(px(22.0))
                                 .text_color(theme.accent_cta_fg()),
                         ),
                 )

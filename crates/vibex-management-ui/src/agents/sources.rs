@@ -479,14 +479,12 @@ fn render_route_group_row(
                 .gap(px(10.0))
                 .child(
                     view()
-                        .size(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(theme.segmented_track(true))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .child(svg(icons::route()).size(px(15.0)).text_color(
+                        .child(svg(icons::route()).size(px(20.0)).text_color(
                             if group.is_default {
                                 theme.primary
                             } else {
@@ -926,14 +924,12 @@ fn empty_invitation_tile(
                 .gap(px(10.0))
                 .child(
                     view()
-                        .size(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(theme.segmented_track(true))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .child(svg(icon).size(px(15.0)).text_color(theme.primary)),
+                        .child(svg(icon).size(px(20.0)).text_color(theme.primary)),
                 )
                 .child(
                     view()

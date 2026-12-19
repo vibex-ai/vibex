@@ -302,21 +302,21 @@ impl NshTheme {
 
         let (card_surface, card_hover_bg, tile_surface) = if p.dark {
             (
-                mix_hsla(canvas_bg, fg, 0.052),
-                mix_hsla(canvas_bg, fg, 0.078),
-                mix_hsla(canvas_bg, fg, 0.095),
+                mix_hsla(canvas_bg, fg, 0.048),
+                mix_hsla(canvas_bg, fg, 0.072),
+                mix_hsla(canvas_bg, fg, 0.088),
             )
         } else {
             let card = mix_hsla(surface_tile, surface_card, 0.14);
             (card, mix_hsla(card, fg, 0.024), mix_hsla(card, fg, 0.048))
         };
 
-        let card_border = with_alpha(fg, if p.dark { 0.082 } else { 0.090 });
-        let card_hover_border = with_alpha(fg, if p.dark { 0.175 } else { 0.195 });
-        let tile_border = with_alpha(fg, if p.dark { 0.105 } else { 0.095 });
-        let divider_border = with_alpha(fg, if p.dark { 0.075 } else { 0.080 });
-        let input_border = with_alpha(fg, if p.dark { 0.095 } else { 0.110 });
-        let control_border = with_alpha(fg, if p.dark { 0.110 } else { 0.120 });
+        let card_border = with_alpha(fg, if p.dark { 0.040 } else { 0.060 });
+        let card_hover_border = with_alpha(fg, if p.dark { 0.105 } else { 0.135 });
+        let tile_border = with_alpha(fg, if p.dark { 0.055 } else { 0.070 });
+        let divider_border = with_alpha(fg, if p.dark { 0.052 } else { 0.062 });
+        let input_border = with_alpha(fg, if p.dark { 0.060 } else { 0.082 });
+        let control_border = with_alpha(fg, if p.dark { 0.065 } else { 0.088 });
 
         Self {
             dark: p.dark,
@@ -566,14 +566,14 @@ impl NshTheme {
         mix_hsla(
             self.canvas_bg,
             self.info,
-            if self.dark { 0.16 } else { 0.10 },
+            if self.dark { 0.14 } else { 0.09 },
         )
     }
 
     /// Subtle hairline framing [`Self::chip_active_bg`].
     #[inline]
     pub fn chip_active_border(&self) -> Hsla {
-        with_alpha(self.info, if self.dark { 0.34 } else { 0.28 })
+        with_alpha(self.info, if self.dark { 0.20 } else { 0.18 })
     }
 
     /// Readable ink color paired with [`Self::chip_active_bg`].

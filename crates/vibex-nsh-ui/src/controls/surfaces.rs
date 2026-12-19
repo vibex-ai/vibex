@@ -45,7 +45,7 @@ pub fn workbench_card(theme: NshTheme) -> View {
         .flex_col()
         .w_full()
         .h_full()
-        .rounded(px(12.0))
+        .rounded(px(14.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
@@ -185,16 +185,10 @@ pub fn see_all_btn(
         .into_element()
 }
 
-/// Square Tier 2 icon tile with a subtle 1px inner hairline so both dark and
-/// light glyphs stay crisp against any theme surface.
-pub fn icon_tile(box_px: f32, theme: NshTheme) -> View {
-    let radius = (box_px * 0.27).clamp(6.0, 10.0);
+/// Frameless centered icon alignment slot without an outer border or plate.
+pub fn icon_tile(box_px: f32, _theme: NshTheme) -> View {
     view()
         .size(px(box_px))
-        .rounded(px(radius))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -710,7 +704,7 @@ pub fn empty_state(
         .items_center()
         .justify_center()
         .gap(px(10.0))
-        .child(icon_tile(40.0, theme).child(svg(icon).size(px(18.0)).text_color(theme.fg_muted)))
+        .child(icon_tile(36.0, theme).child(svg(icon).size(px(26.0)).text_color(theme.fg_muted)))
         .child(
             text(title.into())
                 .text_size(px(13.5))

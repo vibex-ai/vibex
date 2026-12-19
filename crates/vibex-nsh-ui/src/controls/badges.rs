@@ -103,8 +103,8 @@ pub fn keycap(label: impl Into<String>, theme: NshTheme) -> View {
         )
 }
 
-/// Fixed-size Tier 2 square tile hosting an Agent or model brand mark with a
-/// subtle 1px inner hairline.
+/// Frameless fixed-size alignment slot hosting an Agent or model brand mark
+/// directly on the parent surface without an enclosing box or border.
 pub fn brand_mark_slot(
     identity: &str,
     is_model: bool,
@@ -112,17 +112,14 @@ pub fn brand_mark_slot(
     logo_px: f32,
     theme: NshTheme,
 ) -> View {
+    let bare_px = (logo_px * 1.38).min(box_px * 0.90);
     let logo = if is_model {
-        icons::model_brand_logo(identity, logo_px, theme.fg, theme.fg_muted)
+        icons::model_brand_logo(identity, bare_px, theme.fg, theme.fg_muted)
     } else {
-        icons::agent_brand_logo(identity, false, logo_px, theme.fg, theme.fg_muted)
+        icons::agent_brand_logo(identity, false, bare_px, theme.fg, theme.fg_muted)
     };
     view()
         .size(px(box_px))
-        .rounded(px((box_px * 0.28).clamp(5.0, 9.0)))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()

@@ -411,16 +411,12 @@ fn quick_action_tile(
         .hover(move |s| s.bg(hover).border_color(hover_border))
         .child(
             view()
-                .size(px(34.0))
-                .rounded(px(9.0))
-                .bg(theme.tile_surface)
-                .border_1()
-                .border_color(theme.tile_border)
+                .size(px(30.0))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .child(svg(icon).size(px(16.0)).text_color(theme.primary)),
+                .child(svg(icon).size(px(22.0)).text_color(theme.primary)),
         )
         .child(
             view()
@@ -546,7 +542,7 @@ fn render_preset_tile(
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(ws_bare_provider_mark(&preset.brand_identity, 20.0, theme))
+                                .child(ws_bare_provider_mark(&preset.brand_identity, 24.0, theme))
                                 .child(
                                     text(preset.display_name.clone())
                                         .text_size(px(13.0))

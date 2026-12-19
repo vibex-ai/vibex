@@ -28,7 +28,7 @@ use vibex_core::{
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
-    segmented_control, tonal_tooltip, with_alpha, workbench_breadcrumb_bar,
+    segmented_control, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -1354,23 +1354,19 @@ pub fn ws_page_header(
         .into_element()
 }
 
-/// Monochrome icon plate used on identity headers (Gateway, Route Group).
+/// Frameless bare icon slot used on identity headers (Gateway, Route Group).
 pub fn ws_header_icon_plate(
     icon: nsh_core::element::ImageSrc,
     tone: Hsla,
-    theme: NshTheme,
+    _theme: NshTheme,
 ) -> AnyElement {
     view()
-        .size(px(40.0))
-        .rounded(px(10.0))
-        .bg(theme.tinted_surface(tone))
-        .border_1()
-        .border_color(with_alpha(tone, if theme.dark { 0.32 } else { 0.24 }))
+        .size(px(36.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
-        .child(svg(icon).size(px(20.0)).text_color(tone))
+        .child(svg(icon).size(px(28.0)).text_color(tone))
         .into_element()
 }
 
