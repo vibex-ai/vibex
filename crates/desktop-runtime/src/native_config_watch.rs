@@ -332,7 +332,51 @@ pub(crate) fn native_config_watch_targets_with_overrides(
             &["user-state.json", "settings.json"],
         ),
         // Qwen Code
-        watch_target(home_dir.join(".qwen"), &["oauth_creds.json"]),
+        watch_target(
+            home_dir.join(".qwen"),
+            &["oauth_creds.json", "settings.json"],
+        ),
+        // Kiro CLI
+        watch_target(home_dir.join(".kiro"), &["auth.json", "credentials.json"]),
+        // goose
+        watch_target(xdg_config.join("goose"), &["config.yaml", "config.json"]),
+        // Mistral Vibe
+        watch_target(home_dir.join(".vibe"), &["config.toml"]),
+        // Augment CLI
+        watch_target(home_dir.join(".augment"), &["session.json"]),
+        // Factory Droid
+        watch_target(home_dir.join(".factory"), &["auth.json", "settings.json"]),
+        // Kilo
+        watch_target(xdg_config.join("kilo"), &["auth.json", "kilo.json"]),
+        // Qoder & Qoder CN
+        watch_target(home_dir.join(".qoder"), &["auth.json", "settings.json"]),
+        watch_target(home_dir.join(".qoder-cn"), &["auth.json", "settings.json"]),
+        // TRAE CLI
+        watch_target(
+            home_dir.join(".trae"),
+            &["auth.json", "credentials.json", "config.toml"],
+        ),
+        // OMP
+        watch_target(
+            xdg_config.join("omp"),
+            &["auth.json", "settings.json", "models.json"],
+        ),
+        // Kimchi
+        watch_target(
+            xdg_config.join("kimchi").join("harness"),
+            &["auth.json", "settings.json", "models.json"],
+        ),
+        // OpenHands
+        watch_target(
+            home_dir.join(".openhands"),
+            &["config.toml", "settings.json"],
+        ),
+        // OpenClaw
+        watch_target(xdg_config.join("openclaw"), &["openclaw.json"]),
+        // Crush
+        watch_target(xdg_config.join("crush"), &["crush.json"]),
+        // GitLab Duo
+        watch_target(xdg_config.join("gitlab-duo"), &["auth.json", "config.json"]),
     ];
 
     if let Some(catalog_path) = resolve_codex_model_catalog_path(&codex_dir, home_dir) {

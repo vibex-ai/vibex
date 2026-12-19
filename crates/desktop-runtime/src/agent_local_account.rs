@@ -106,10 +106,258 @@ pub fn detect_local_agent_account(
         "deepseek-harness" => detect_deepseek_harness(home, host_env),
         "hermes" => detect_hermes(home, host_env),
         "cline" => detect_cline(home, host_env),
+        "kiro" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Kiro Account",
+            &[
+                ".kiro/credentials.json",
+                ".kiro/auth.json",
+                ".aws/credentials",
+            ],
+            &["AWS_ACCESS_KEY_ID", "AWS_PROFILE"],
+        ),
+        "trae" => detect_local_files_or_env(
+            home,
+            host_env,
+            "TRAE Account",
+            &[".trae/auth.json", ".trae/credentials.json"],
+            &["TRAE_API_KEY"],
+        ),
+        "qoder" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Qoder Account",
+            &[".qoder/auth.json", ".qoder/credentials.json"],
+            &["QODER_API_KEY"],
+        ),
+        "qoder-cn" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Qoder CN Account",
+            &[".qoder-cn/auth.json", ".qoder-cn/credentials.json"],
+            &["QODER_API_KEY"],
+        ),
+        "goose" => detect_local_files_or_env(
+            home,
+            host_env,
+            "goose Config",
+            &[".config/goose/config.yaml", ".goose/config.yaml"],
+            &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY"],
+        ),
+        "mistral-vibe" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Mistral Vibe",
+            &[".vibe/config.toml"],
+            &["MISTRAL_API_KEY"],
+        ),
+        "auggie" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Augment Account",
+            &[".augment/session.json"],
+            &["AUGMENT_SESSION_AUTH", "AUGMENT_API_TOKEN"],
+        ),
+        "amp-acp" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Amp Account",
+            &[".local/share/amp/secrets.json"],
+            &["AMP_API_KEY"],
+        ),
+        "factory-droid" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Factory Account",
+            &[".factory/auth.json", ".factory/settings.json"],
+            &["FACTORY_API_KEY"],
+        ),
+        "junie" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Junie Account",
+            &[".junie/auth.json"],
+            &["JUNIE_API_KEY"],
+        ),
+        "kilo" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Kilo Account",
+            &[".config/kilo/auth.json", ".kilo/auth.json"],
+            &["KILOCODE_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "glm-acp-agent" => detect_local_files_or_env(
+            home,
+            host_env,
+            "GLM API Key",
+            &[],
+            &["Z_AI_API_KEY", "ZHIPU_API_KEY"],
+        ),
+        "codewhale" => detect_local_files_or_env(
+            home,
+            host_env,
+            "CodeWhale",
+            &[".codewhale/auth.json", ".codewhale/config.toml"],
+            &["CODEWHALE_API_KEY", "OPENAI_API_KEY"],
+        ),
+        "poolside" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Poolside",
+            &[".poolside/auth.json"],
+            &["POOLSIDE_API_KEY"],
+        ),
+        "gitlab-duo" => detect_local_files_or_env(
+            home,
+            host_env,
+            "GitLab Duo",
+            &[
+                ".config/gitlab-duo/auth.json",
+                ".config/glab-cli/config.yml",
+            ],
+            &["GITLAB_TOKEN"],
+        ),
+        "muse-code" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Meta Muse Code",
+            &[".config/muse/auth.json"],
+            &["META_API_KEY"],
+        ),
+        "minimax-code" => detect_local_files_or_env(
+            home,
+            host_env,
+            "MiniMax Code",
+            &[".minimax/auth.json", ".minimax/config.json"],
+            &["MINIMAX_API_KEY"],
+        ),
+        "bob" => detect_local_files_or_env(
+            home,
+            host_env,
+            "IBM Bob",
+            &[".bob/auth.json"],
+            &["BOB_API_KEY", "IBM_BOB_API_KEY"],
+        ),
+        "cortex-code" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Snowflake Cortex",
+            &[".snowflake/connections.toml", ".snowflake/config.toml"],
+            &["SNOWFLAKE_ACCOUNT"],
+        ),
+        "omp" => detect_local_files_or_env(
+            home,
+            host_env,
+            "OMP",
+            &[".config/omp/auth.json", ".omp/auth.json"],
+            &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"],
+        ),
+        "kimchi" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Kimchi",
+            &[".config/kimchi/harness/auth.json"],
+            &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        ),
+        "openhands" => detect_local_files_or_env(
+            home,
+            host_env,
+            "OpenHands",
+            &[".openhands/config.toml", ".openhands/settings.json"],
+            &["LLM_API_KEY"],
+        ),
+        "blackbox" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Blackbox AI",
+            &[".blackbox/config.json", ".blackbox-cli-v2/config.json"],
+            &["BLACKBOX_API_KEY"],
+        ),
+        "openclaw" => detect_local_files_or_env(
+            home,
+            host_env,
+            "OpenClaw",
+            &[".config/openclaw/openclaw.json", ".openclaw/openclaw.json"],
+            &["OPENCLAW_API_KEY"],
+        ),
+        "crush" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Crush",
+            &[".config/crush/crush.json"],
+            &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ZAI_API_KEY"],
+        ),
+        "aider" => detect_local_files_or_env(
+            home,
+            host_env,
+            "Aider",
+            &[".aider.conf.yml"],
+            &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        ),
+        "fast-agent" => detect_local_files_or_env(
+            home,
+            host_env,
+            "fast-agent",
+            &[],
+            &["GENERIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        ),
+        "sigit" | "cagent" | "command-code" | "autodev" | "stakpak" | "vtcode" | "crow-cli"
+        | "dirac" | "dimcode" | "deepagents" | "minion-code" | "nova" | "autohand" | "harn" => {
+            detect_local_files_or_env(
+                home,
+                host_env,
+                "API Key",
+                &[],
+                &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+            )
+        }
         _ => LocalAgentAccountDetection {
             pending_background_check: true,
             ..Default::default()
         },
+    }
+}
+
+/// Lightweight zero-process detector for catalog Agents whose local
+/// credentials live in standard config files or API key environment variables.
+fn detect_local_files_or_env(
+    home: &Path,
+    host_env: &HostShellEnvSnapshot,
+    label: &str,
+    relative_files: &[&str],
+    env_keys: &[&str],
+) -> LocalAgentAccountDetection {
+    for rel in relative_files {
+        let path = home.join(rel);
+        if path.is_file()
+            && fs::metadata(&path)
+                .map(|meta| meta.len() > 2)
+                .unwrap_or(false)
+        {
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(AgentAccountKind::Subscription),
+                plan_label: Some(label.to_string()),
+                authenticated_via_method: Some("local_config_file".to_string()),
+                ..Default::default()
+            };
+        }
+    }
+    for key in env_keys {
+        if non_empty_env(host_env, key).is_some() {
+            return LocalAgentAccountDetection {
+                authenticated: true,
+                account_kind: Some(AgentAccountKind::ApiKey),
+                plan_label: Some(format!("{label} ({key})")),
+                authenticated_via_method: Some("local_api_key_env".to_string()),
+                ..Default::default()
+            };
+        }
+    }
+    LocalAgentAccountDetection {
+        pending_background_check: true,
+        ..Default::default()
     }
 }
 

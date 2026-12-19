@@ -1251,11 +1251,15 @@ impl ProviderConfigService {
             descriptor.provider_control,
             AgentProviderControl::ManagedConfigOverlay {
                 strategy: ConfigOverlayStrategy::PiModelsJson
+                    | ConfigOverlayStrategy::KimchiModelsJson
+                    | ConfigOverlayStrategy::OmpModelsJson
             }
         ) && !matches!(
             descriptor.model_control,
             AgentModelControl::ManagedConfigOverlay {
                 strategy: ConfigOverlayStrategy::PiModelsJson
+                    | ConfigOverlayStrategy::KimchiModelsJson
+                    | ConfigOverlayStrategy::OmpModelsJson
             }
         ) {
             return Ok(None);
@@ -2232,6 +2236,7 @@ fn private_home_env_key(agent_id: &str) -> Option<&'static str> {
         "grok" => Some("GROK_HOME"),
         "hermes" => Some("HERMES_HOME"),
         "kilo" => None,
+        "kimchi" => Some("KIMCHI_CODING_AGENT_DIR"),
         // Kimi Code CLI resolves its state root from `KIMI_CODE_HOME` and
         // defaults to `~/.kimi-code`. The archived Python CLI used
         // `KIMI_SHARE_DIR` and `~/.kimi`, and 2.x reads that name only inside
@@ -2240,9 +2245,13 @@ fn private_home_env_key(agent_id: &str) -> Option<&'static str> {
         // real home while Vibex wrote a config it never loads.
         "kimi" => Some("KIMI_CODE_HOME"),
         "mistral-vibe" => Some("VIBE_HOME"),
+        "omp" => Some("OMP_CONFIG_DIR"),
+        "openclaw" => Some("OPENCLAW_HOME"),
+        "openhands" => Some("OPENHANDS_HOME"),
         "pi" => Some("PI_CODING_AGENT_DIR"),
         "qwen-code" => Some("QWEN_HOME"),
         "stakpak" => None,
+        "trae" => Some("TRAE_HOME"),
         "vtcode" => Some("VTCODE_CONFIG_PATH"),
         // zcode-acp-server resolves provider state from
         // $HOME/.zcode/v2/config.json. Point HOME at the stable private
@@ -2825,6 +2834,20 @@ fn build_overlay(
             )?,
             true,
         ),
+        ConfigOverlayStrategy::KimchiModelsJson
+        | ConfigOverlayStrategy::OmpModelsJson
+        | ConfigOverlayStrategy::PiModelsJson => (
+            "models.json",
+            "json",
+            pi_overlay(
+                provider,
+                binding,
+                endpoint,
+                model,
+                require_secret_env_key(secret_env_key)?,
+            )?,
+            true,
+        ),
         ConfigOverlayStrategy::KimiToml => (
             "config.toml",
             "toml",
@@ -2841,18 +2864,6 @@ fn build_overlay(
             "config.toml",
             "toml",
             mistral_vibe_overlay(
-                provider,
-                binding,
-                endpoint,
-                model,
-                require_secret_env_key(secret_env_key)?,
-            )?,
-            true,
-        ),
-        ConfigOverlayStrategy::PiModelsJson => (
-            "models.json",
-            "json",
-            pi_overlay(
                 provider,
                 binding,
                 endpoint,
@@ -2883,6 +2894,12 @@ fn build_overlay(
                 require_secret_env_key(secret_env_key)?,
             )?,
             false,
+        ),
+        ConfigOverlayStrategy::TraeToml => (
+            "config.toml",
+            "toml",
+            trae_overlay(endpoint, model, require_secret_env_key(secret_env_key)?)?,
+            true,
         ),
         ConfigOverlayStrategy::VtcodeToml => (
             "vtcode.toml",
@@ -3907,11 +3924,15 @@ fn projected_runtime_model_id(
         descriptor.provider_control,
         AgentProviderControl::ManagedConfigOverlay {
             strategy: ConfigOverlayStrategy::PiModelsJson
+                | ConfigOverlayStrategy::KimchiModelsJson
+                | ConfigOverlayStrategy::OmpModelsJson
         }
     ) || matches!(
         descriptor.model_control,
         AgentModelControl::ManagedConfigOverlay {
             strategy: ConfigOverlayStrategy::PiModelsJson
+                | ConfigOverlayStrategy::KimchiModelsJson
+                | ConfigOverlayStrategy::OmpModelsJson
         }
     ) {
         let provider_id = sanitize_provider_id(
@@ -5766,6 +5787,66 @@ fn pi_registry_model_id(provider_id: &str, model: Option<&AgentConfiguredModelBi
         .strip_prefix(&format!("{provider_id}/"))
         .unwrap_or(model_id)
         .to_string()
+}
+
+fn trae_overlay(
+    endpoint: Option<&ModelProviderEndpoint>,
+    model: Option<&AgentConfiguredModelBinding>,
+    secret_env_key: &str,
+) -> VibexResult<String> {
+    let model_id = projection_model_id(model).unwrap_or("vibex-model");
+    let block = match model.map(|entry| entry.wire_protocol_id.as_str()) {
+        Some(vibex_core::WIRE_PROTOCOL_OPENAI_RESPONSES) => "byted_gpt",
+        Some(vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES) => "claude",
+        Some(vibex_core::WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI) => "gemini",
+        _ => "open_ai",
+    };
+    let mut provider_block = toml::map::Map::new();
+    provider_block.insert(
+        "model".to_string(),
+        toml::Value::String(model_id.to_string()),
+    );
+    if let Some(url) = endpoint.map(|endpoint| endpoint.url.trim_end_matches('/'))
+        && !url.is_empty()
+    {
+        provider_block.insert("base_url".to_string(), toml::Value::String(url.to_string()));
+    }
+    provider_block.insert(
+        "api_key".to_string(),
+        toml::Value::String(format!("${{{secret_env_key}}}")),
+    );
+    let mut model_table = toml::map::Map::new();
+    model_table.insert("name".to_string(), toml::Value::String("vibex".to_string()));
+    model_table.insert(
+        "description".to_string(),
+        toml::Value::String("Vibex Model Provider".to_string()),
+    );
+    model_table.insert(block.to_string(), toml::Value::Table(provider_block));
+
+    let mut root = toml::map::Map::new();
+    root.insert(
+        "model_provider".to_string(),
+        toml::Value::String("custom".to_string()),
+    );
+    root.insert(
+        "model".to_string(),
+        toml::Value::String("vibex".to_string()),
+    );
+    root.insert(
+        "cli_auth_credentials_store".to_string(),
+        toml::Value::String("ephemeral".to_string()),
+    );
+    root.insert(
+        "models".to_string(),
+        toml::Value::Array(vec![toml::Value::Table(model_table)]),
+    );
+    toml::to_string_pretty(&toml::Value::Table(root)).map_err(|error| {
+        VibexError::validation(
+            "agent_projection_overlay_serialize_failed",
+            "TRAE CLI TOML overlay could not be serialized",
+        )
+        .with_diagnostic("error", error.to_string())
+    })
 }
 
 fn pi_model_reasoning(
@@ -8482,8 +8563,18 @@ mod tests {
         }
     }
 
-    fn typed_projection_expectations() -> [TypedProjectionExpectation; 22] {
+    fn typed_projection_expectations() -> [TypedProjectionExpectation; 35] {
         [
+            TypedProjectionExpectation {
+                agent_id: "aider",
+                base_url_key: Some("OPENAI_API_BASE"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("AIDER_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
             TypedProjectionExpectation {
                 agent_id: "antigravity",
                 base_url_key: Some("GOOGLE_GEMINI_BASE_URL"),
@@ -8707,6 +8798,126 @@ mod tests {
                 overlay_path: Some("vtcode.toml"),
                 overlay_format: Some("toml"),
                 runtime_home_env_key: Some("VTCODE_CONFIG_PATH"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "autodev",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("AUTODEV_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "cagent",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("DOCKER_AGENT_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "command-code",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("COMMAND_CODE_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "crush",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("CRUSH_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "fast-agent",
+                base_url_key: Some("GENERIC_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "GENERIC_API_KEY",
+                model_env_key: Some("FAST_AGENT_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "kimchi",
+                base_url_key: None,
+                fixed_base_url: None,
+                secret_env_key: "VIBEX_KIMCHI_API_KEY",
+                model_env_key: None,
+                overlay_path: Some("models.json"),
+                overlay_format: Some("json"),
+                runtime_home_env_key: Some("KIMCHI_CODING_AGENT_DIR"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "muse-code",
+                base_url_key: Some("META_API_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "META_API_KEY",
+                model_env_key: Some("MUSE_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "omp",
+                base_url_key: None,
+                fixed_base_url: None,
+                secret_env_key: "VIBEX_OMP_API_KEY",
+                model_env_key: None,
+                overlay_path: Some("models.json"),
+                overlay_format: Some("json"),
+                runtime_home_env_key: Some("OMP_CONFIG_DIR"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "openclaw",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("OPENCLAW_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: Some("OPENCLAW_HOME"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "openhands",
+                base_url_key: Some("LLM_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "LLM_API_KEY",
+                model_env_key: Some("LLM_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: Some("OPENHANDS_HOME"),
+            },
+            TypedProjectionExpectation {
+                agent_id: "sigit",
+                base_url_key: Some("OPENAI_BASE_URL"),
+                fixed_base_url: None,
+                secret_env_key: "OPENAI_API_KEY",
+                model_env_key: Some("SIGIT_MODEL"),
+                overlay_path: None,
+                overlay_format: None,
+                runtime_home_env_key: None,
+            },
+            TypedProjectionExpectation {
+                agent_id: "trae",
+                base_url_key: None,
+                fixed_base_url: None,
+                secret_env_key: "VIBEX_TRAE_API_KEY",
+                model_env_key: None,
+                overlay_path: Some("config.toml"),
+                overlay_format: Some("toml"),
+                runtime_home_env_key: Some("TRAE_HOME"),
             },
         ]
     }
@@ -9051,6 +9262,31 @@ mod tests {
                     Some("VIBEX_VTCODE_API_KEY")
                 );
             }
+            "kimchi" | "omp" => {
+                let value: serde_json::Value = serde_json::from_str(&overlay.content).unwrap();
+                let provider = &value["providers"]["matrix-provider"];
+                assert_eq!(provider["baseUrl"], ENDPOINT);
+                assert_eq!(
+                    provider["apiKey"],
+                    if agent_id == "kimchi" {
+                        "$VIBEX_KIMCHI_API_KEY"
+                    } else {
+                        "$VIBEX_OMP_API_KEY"
+                    }
+                );
+                assert_eq!(provider["models"][0]["id"], "agent-model");
+            }
+            "trae" => {
+                let value: toml::Value = toml::from_str(&overlay.content).unwrap();
+                assert_eq!(
+                    value["models"][0]["open_ai"]["model"].as_str(),
+                    Some("agent-model")
+                );
+                assert_eq!(
+                    value["models"][0]["open_ai"]["api_key"].as_str(),
+                    Some("${VIBEX_TRAE_API_KEY}")
+                );
+            }
             _ => {}
         }
     }
@@ -9256,7 +9492,7 @@ mod tests {
     fn all_typed_catalog_projectors_map_provider_env_secret_model_and_private_state() {
         let descriptors = vibex_core::catalog_projection_descriptors().unwrap();
         let expectations = typed_projection_expectations();
-        assert_eq!(expectations.len(), 22);
+        assert_eq!(expectations.len(), 35);
         // Every catalog Agent that owns an automatic projector must be covered
         // here, so a new Agent cannot silently ship without assertions.
         let covered = expectations
@@ -9378,7 +9614,7 @@ mod tests {
                 );
             }
             let expected_model = match expected.agent_id {
-                "pi" => "matrix-provider/agent-model",
+                "pi" | "kimchi" | "omp" => "matrix-provider/agent-model",
                 "hermes" => "custom:agent-model",
                 _ => "agent-model",
             };

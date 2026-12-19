@@ -649,22 +649,65 @@ pub struct AgentCatalogListResponse {
 /// to enumerate the Agents a reader can actually meet — including the ones that
 /// follow the generic dialect and therefore appear in no deviation table.
 pub const USER_VISIBLE_AGENT_IDS: &[&str] = &[
+    "aider",
+    "amp-acp",
     "antigravity",
+    "auggie",
+    "autodev",
+    "autohand",
+    "blackbox",
+    "bob",
+    "cagent",
     "claude",
     "cline",
     "codebuddy-code",
+    "codewhale",
     "codex",
-    "cursor",
-    "gemini",
+    "command-code",
     "copilot",
-    "devin",
-    "grok",
-    "hermes",
-    "kimi",
-    "opencode",
-    "pi",
-    "zcode",
+    "cortex-code",
+    "corust-agent",
+    "crow-cli",
+    "crush",
+    "cursor",
+    "deepagents",
     "deepseek-harness",
+    "devin",
+    "dimcode",
+    "dirac",
+    "factory-droid",
+    "fast-agent",
+    "gemini",
+    "gitlab-duo",
+    "glm-acp-agent",
+    "goose",
+    "grok",
+    "harn",
+    "hermes",
+    "junie",
+    "kilo",
+    "kimchi",
+    "kimi",
+    "kiro",
+    "minimax-code",
+    "minion-code",
+    "mistral-vibe",
+    "muse-code",
+    "nova",
+    "omp",
+    "openclaw",
+    "opencode",
+    "openhands",
+    "pi",
+    "poolside",
+    "qoder",
+    "qoder-cn",
+    "qwen-code",
+    "sigit",
+    "stakpak",
+    "trae",
+    "vtcode",
+    "zcode",
 ];
 
 /// Returns whether an Agent is currently part of Vibex's user-facing catalog.
@@ -857,7 +900,9 @@ impl AgentSnapshotEntry {
 pub fn builtin_agent_launch_class(agent_id: &AgentId) -> AgentLaunchClass {
     match agent_id.as_str() {
         "claude" | "codex" => AgentLaunchClass::AdapterBridgedCli,
-        "zcode" | "pi" | "deepseek-harness" => AgentLaunchClass::CompanionAcpServer,
+        "zcode" | "pi" | "deepseek-harness" | "amp-acp" | "crush" | "aider" => {
+            AgentLaunchClass::CompanionAcpServer
+        }
         _ => AgentLaunchClass::NativeAcp,
     }
 }
@@ -868,21 +913,64 @@ pub fn builtin_agent_launch_class(agent_id: &AgentId) -> AgentLaunchClass {
 /// existing CLI (`claude`, `codex`), and launching native terminal sessions.
 pub fn builtin_agent_user_native_cli_names(agent_id: &AgentId) -> &'static [&'static str] {
     match agent_id.as_str() {
+        "aider" => &["aider"],
+        "amp-acp" => &["amp"],
         "antigravity" => &["agy", "antigravity"],
+        "auggie" => &["auggie"],
+        "autodev" => &["autodev", "xiuper"],
+        "autohand" => &["autohand"],
+        "blackbox" => &["blackbox"],
+        "bob" => &["bob"],
+        "cagent" => &["cagent", "docker-agent"],
         "claude" => &["claude"],
         "cline" => &["cline"],
         "codebuddy-code" => &["codebuddy"],
+        "codewhale" => &["codewhale"],
         "codex" => &["codex"],
+        "command-code" => &["cmd", "command-code", "commandcode"],
         "copilot" => &["copilot"],
+        "cortex-code" => &["cortex"],
+        "corust-agent" => &["corust-agent-acp"],
+        "crow-cli" => &["crow-cli"],
+        "crush" => &["crush"],
         "cursor" => &["cursor-agent", "agent"],
+        "deepagents" => &["deepagents-acp", "deepagents"],
         "deepseek-harness" => &["dsh"],
         "devin" => &["devin"],
+        "dimcode" => &["dimcode"],
+        "dirac" => &["dirac-cli", "dirac"],
+        "factory-droid" => &["droid"],
+        "fast-agent" => &["fast-agent-acp", "fast-agent"],
         "gemini" => &["gemini"],
+        "gitlab-duo" => &["duo", "gitlab-duo"],
+        "glm-acp-agent" => &["glm-acp-agent"],
+        "goose" => &["goose"],
         "grok" => &["grok"],
+        "harn" => &["harn"],
         "hermes" => &["hermes"],
+        "junie" => &["junie"],
+        "kilo" => &["kilo"],
+        "kimchi" => &["kimchi"],
         "kimi" => &["kimi"],
+        "kiro" => &["kiro-cli"],
+        "minimax-code" => &["mcode", "code-acp"],
+        "minion-code" => &["minion-code"],
+        "mistral-vibe" => &["vibe", "vibe-acp"],
+        "muse-code" => &["muse"],
+        "nova" => &["nova"],
+        "omp" => &["omp"],
+        "openclaw" => &["openclaw"],
         "opencode" => &["opencode"],
+        "openhands" => &["openhands"],
         "pi" => &["pi"],
+        "poolside" => &["pool"],
+        "qoder" => &["qodercli", "qoder"],
+        "qoder-cn" => &["qoderclicn", "qodercn"],
+        "qwen-code" => &["qwen"],
+        "sigit" => &["sigit"],
+        "stakpak" => &["stakpak"],
+        "trae" => &["traecli", "traex"],
+        "vtcode" => &["vtcode"],
         "zcode" => &["zcode"],
         _ => &[],
     }
@@ -895,8 +983,8 @@ pub fn builtin_agent_user_native_cli_names(agent_id: &AgentId) -> &'static [&'st
 /// installed ACP adapter binaries (`claude-agent-acp`, `codex-acp`), not the
 /// interactive CLIs themselves. For `CompanionAcpServer` agents, these are the
 /// dedicated ACP server executables (`agy_acp_server`, `zcode-acp-server`,
-/// `pi-acp`, `deepseek-harness-acp`) so an interactive TUI CLI is never
-/// mistakenly launched as an ACP server.
+/// `pi-acp`, `deepseek-harness-acp`, `amp-acp`, `crush-acp`, `aider-acp`) so an
+/// interactive TUI CLI is never mistakenly launched as an ACP server.
 pub fn builtin_agent_user_acp_command_candidates(
     definition: &AgentDefinition,
 ) -> Vec<AgentCommandConfig> {
@@ -905,26 +993,80 @@ pub fn builtin_agent_user_acp_command_candidates(
         args: args.iter().map(|arg| (*arg).to_string()).collect(),
     };
     match definition.id.as_str() {
+        "aider" => vec![cmd("aider-acp", &[])],
+        "amp-acp" => vec![cmd("amp-acp", &[])],
         "antigravity" => vec![
             cmd("agy", &["acp"]),
             cmd("antigravity", &["acp"]),
             cmd("agy_acp_server", &[]),
             cmd("agy_acp_server.par", &[]),
         ],
+        "auggie" => vec![cmd("auggie", &["--acp"])],
+        "autodev" => vec![cmd("autodev", &["acp"]), cmd("xiuper", &["acp"])],
+        "autohand" => vec![cmd("autohand", &["--acp"])],
+        "blackbox" => vec![cmd("blackbox", &["--experimental-acp"])],
+        "bob" => vec![cmd("bob", &["acp"])],
+        "cagent" => vec![
+            cmd("cagent", &["acp"]),
+            cmd("docker-agent", &["acp"]),
+            cmd("docker", &["agent", "serve", "acp"]),
+        ],
         "claude" => vec![cmd("claude-agent-acp", &[])],
         "cline" => vec![cmd("cline", &["--acp"])],
         "codebuddy-code" => vec![cmd("codebuddy", &["--acp"])],
+        "codewhale" => vec![cmd("codewhale", &["serve", "--acp"])],
         "codex" => vec![cmd("codex-acp", &[])],
+        "command-code" => vec![
+            cmd("cmd", &["acp"]),
+            cmd("command-code", &["acp"]),
+            cmd("commandcode", &["acp"]),
+        ],
         "copilot" => vec![cmd("copilot", &["--acp"])],
+        "cortex-code" => vec![cmd("cortex", &["acp", "serve"])],
+        "corust-agent" => vec![cmd("corust-agent-acp", &[])],
+        "crow-cli" => vec![cmd("crow-cli", &["acp"])],
+        "crush" => vec![cmd("crush-acp", &[])],
         "cursor" => vec![cmd("cursor-agent", &["acp"]), cmd("agent", &["acp"])],
+        "deepagents" => vec![cmd("deepagents-acp", &[])],
         "deepseek-harness" => vec![cmd("deepseek-harness-acp", &[])],
         "devin" => vec![cmd("devin", &["acp"])],
+        "dimcode" => vec![cmd("dimcode", &["acp"])],
+        "dirac" => vec![cmd("dirac-cli", &["--acp"]), cmd("dirac", &["--acp"])],
+        "factory-droid" => vec![cmd("droid", &["exec", "--output-format", "acp-daemon"])],
+        "fast-agent" => vec![cmd("fast-agent-acp", &["-x"])],
         "gemini" => vec![cmd("gemini", &["--acp"])],
+        "gitlab-duo" => vec![cmd("duo", &["acp"]), cmd("gitlab-duo", &["acp"])],
+        "glm-acp-agent" => vec![cmd("glm-acp-agent", &[])],
+        "goose" => vec![cmd("goose", &["acp"])],
         "grok" => vec![cmd("grok", &["--no-auto-update", "agent", "stdio"])],
+        "harn" => vec![cmd("harn", &["serve", "acp"])],
         "hermes" => vec![cmd("hermes", &["acp"])],
+        "junie" => vec![cmd("junie", &["--acp", "true"])],
+        "kilo" => vec![cmd("kilo", &["acp"])],
+        "kimchi" => vec![cmd("kimchi", &["--mode", "acp"])],
         "kimi" => vec![cmd("kimi", &["acp"])],
+        "kiro" => vec![cmd("kiro-cli", &["acp"])],
+        "minimax-code" => vec![cmd("code-acp", &["acp"]), cmd("mcode", &["acp"])],
+        "minion-code" => vec![cmd("minion-code", &["acp"])],
+        "mistral-vibe" => vec![cmd("vibe-acp", &[])],
+        "muse-code" => vec![cmd("muse", &["acp"])],
+        "nova" => vec![cmd("nova", &["acp"])],
+        "omp" => vec![cmd("omp", &["acp"])],
+        "openclaw" => vec![cmd("openclaw", &["acp"])],
         "opencode" => vec![cmd("opencode", &["acp"])],
+        "openhands" => vec![cmd("openhands", &["acp"])],
         "pi" => vec![cmd("pi-acp", &[])],
+        "poolside" => vec![cmd("pool", &["acp"])],
+        "qoder" => vec![cmd("qodercli", &["--acp"]), cmd("qoder", &["--acp"])],
+        "qoder-cn" => vec![cmd("qoderclicn", &["--acp"]), cmd("qodercn", &["--acp"])],
+        "qwen-code" => vec![cmd("qwen", &["--acp", "--experimental-skills"])],
+        "sigit" => vec![cmd("sigit", &[])],
+        "stakpak" => vec![cmd("stakpak", &["acp"])],
+        "trae" => vec![
+            cmd("traecli", &["acp", "serve"]),
+            cmd("traex", &["acp", "serve"]),
+        ],
+        "vtcode" => vec![cmd("vtcode", &["acp"])],
         "zcode" => vec![cmd("zcode-acp-server", &[])],
         _ => definition
             .command
@@ -942,9 +1084,11 @@ pub fn builtin_agent_user_acp_command_candidates(
 
 /// Maps Vibex's stable Agent ids onto managed ACP identities.
 ///
-/// Most ids are upstream ACP Registry identities. CodeWhale, Hermes, and Kiro
-/// use Vibex-owned latest-channel distributions when their Registry entry is
-/// absent, stale, or not directly executable.
+/// Most ids are upstream ACP Registry identities. CodeWhale, Hermes, Kiro,
+/// TRAE, Qoder CN, OMP, OpenHands, Docker Agent, OpenClaw, Command Code,
+/// AutoDev, and Crush use Vibex-owned latest-channel distributions when their
+/// Registry entry is absent, stale, or not directly executable. Blackbox AI
+/// and Aider use external user-installed binaries.
 pub fn acp_registry_agent_id(agent_id: &AgentId) -> Option<&'static str> {
     match agent_id.as_str() {
         "antigravity" => return Some("antigravity-acp"),
@@ -959,6 +1103,16 @@ pub fn acp_registry_agent_id(agent_id: &AgentId) -> Option<&'static str> {
         "codewhale" => return Some("codewhale"),
         "hermes" => return Some("hermes"),
         "kiro" => return Some("kiro"),
+        "trae" => return Some("trae"),
+        "qoder-cn" => return Some("qoder-cn"),
+        "omp" => return Some("omp"),
+        "openhands" => return Some("openhands"),
+        "cagent" => return Some("cagent"),
+        "openclaw" => return Some("openclaw"),
+        "command-code" => return Some("command-code"),
+        "autodev" => return Some("autodev"),
+        "crush" => return Some("crush"),
+        "blackbox" | "aider" => return None,
         _ => {}
     }
     acp_agent_catalog_entries()
@@ -1215,48 +1369,12 @@ mod tests {
             .iter()
             .map(|definition| definition.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        let expected = [
-            "amp-acp",
-            "antigravity",
-            "auggie",
-            "claude",
-            "cline",
-            "codebuddy-code",
-            "codex",
-            "codewhale",
-            "copilot",
-            "crow-cli",
-            "cursor",
-            "deepagents",
-            "deepseek-harness",
-            "devin",
-            "dimcode",
-            "dirac",
-            "factory-droid",
-            "gemini",
-            "glm-acp-agent",
-            "goose",
-            "grok",
-            "hermes",
-            "junie",
-            "kilo",
-            "kimi",
-            "kiro",
-            "minion-code",
-            "mistral-vibe",
-            "nova",
-            "opencode",
-            "pi",
-            "poolside",
-            "qoder",
-            "qwen-code",
-            "stakpak",
-            "vtcode",
-            "zcode",
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
+        let expected = USER_VISIBLE_AGENT_IDS
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
 
+        assert_eq!(actual.len(), 59);
         assert_eq!(actual, expected);
     }
 
@@ -1451,34 +1569,16 @@ mod tests {
             .filter(|definition| is_user_visible_agent(&definition.id))
             .map(|definition| definition.id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        let expected = [
-            "antigravity",
-            "claude",
-            "cline",
-            "codebuddy-code",
-            "codex",
-            "cursor",
-            "deepseek-harness",
-            "devin",
-            "gemini",
-            "copilot",
-            "grok",
-            "hermes",
-            "kimi",
-            "opencode",
-            "pi",
-            "zcode",
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
+        let expected = USER_VISIBLE_AGENT_IDS
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
 
+        assert_eq!(visible.len(), 59);
         assert_eq!(visible, expected);
-        assert!(
-            definitions
-                .iter()
-                .filter(|definition| !is_user_visible_agent(&definition.id))
-                .all(|definition| !expected.contains(definition.id.as_str()))
-        );
+        assert!(!is_user_visible_agent(
+            &AgentId::parse("unlisted-builtin-agent").unwrap()
+        ));
     }
 
     #[test]

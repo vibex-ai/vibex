@@ -44,6 +44,44 @@ pub enum TerminalCli {
     Codebuddy,
     Devin,
     Hermes,
+    QwenCode,
+    Kiro,
+    FactoryDroid,
+    Goose,
+    Junie,
+    Amp,
+    Auggie,
+    Kilo,
+    MistralVibe,
+    Qoder,
+    QoderCn,
+    Codewhale,
+    Poolside,
+    Stakpak,
+    Vtcode,
+    CrowCli,
+    Dirac,
+    Dimcode,
+    Nova,
+    GitlabDuo,
+    MuseCode,
+    MinimaxCode,
+    Bob,
+    CortexCode,
+    Autohand,
+    FastAgent,
+    Kimchi,
+    Harn,
+    Trae,
+    Omp,
+    OpenHands,
+    Cagent,
+    Blackbox,
+    OpenClaw,
+    CommandCode,
+    AutoDev,
+    Crush,
+    Aider,
 }
 
 impl TerminalCli {
@@ -63,6 +101,44 @@ impl TerminalCli {
         Self::Codebuddy,
         Self::Devin,
         Self::Hermes,
+        Self::QwenCode,
+        Self::Kiro,
+        Self::FactoryDroid,
+        Self::Goose,
+        Self::Junie,
+        Self::Amp,
+        Self::Auggie,
+        Self::Kilo,
+        Self::MistralVibe,
+        Self::Qoder,
+        Self::QoderCn,
+        Self::Codewhale,
+        Self::Poolside,
+        Self::Stakpak,
+        Self::Vtcode,
+        Self::CrowCli,
+        Self::Dirac,
+        Self::Dimcode,
+        Self::Nova,
+        Self::GitlabDuo,
+        Self::MuseCode,
+        Self::MinimaxCode,
+        Self::Bob,
+        Self::CortexCode,
+        Self::Autohand,
+        Self::FastAgent,
+        Self::Kimchi,
+        Self::Harn,
+        Self::Trae,
+        Self::Omp,
+        Self::OpenHands,
+        Self::Cagent,
+        Self::Blackbox,
+        Self::OpenClaw,
+        Self::CommandCode,
+        Self::AutoDev,
+        Self::Crush,
+        Self::Aider,
     ];
 
     pub fn for_agent(agent_id: &AgentId) -> Option<Self> {
@@ -81,6 +157,44 @@ impl TerminalCli {
             "codebuddy-code" => Some(Self::Codebuddy),
             "devin" => Some(Self::Devin),
             "hermes" => Some(Self::Hermes),
+            "qwen-code" => Some(Self::QwenCode),
+            "kiro" => Some(Self::Kiro),
+            "factory-droid" => Some(Self::FactoryDroid),
+            "goose" => Some(Self::Goose),
+            "junie" => Some(Self::Junie),
+            "amp-acp" => Some(Self::Amp),
+            "auggie" => Some(Self::Auggie),
+            "kilo" => Some(Self::Kilo),
+            "mistral-vibe" => Some(Self::MistralVibe),
+            "qoder" => Some(Self::Qoder),
+            "qoder-cn" => Some(Self::QoderCn),
+            "codewhale" => Some(Self::Codewhale),
+            "poolside" => Some(Self::Poolside),
+            "stakpak" => Some(Self::Stakpak),
+            "vtcode" => Some(Self::Vtcode),
+            "crow-cli" => Some(Self::CrowCli),
+            "dirac" => Some(Self::Dirac),
+            "dimcode" => Some(Self::Dimcode),
+            "nova" => Some(Self::Nova),
+            "gitlab-duo" => Some(Self::GitlabDuo),
+            "muse-code" => Some(Self::MuseCode),
+            "minimax-code" => Some(Self::MinimaxCode),
+            "bob" => Some(Self::Bob),
+            "cortex-code" => Some(Self::CortexCode),
+            "autohand" => Some(Self::Autohand),
+            "fast-agent" => Some(Self::FastAgent),
+            "kimchi" => Some(Self::Kimchi),
+            "harn" => Some(Self::Harn),
+            "trae" => Some(Self::Trae),
+            "omp" => Some(Self::Omp),
+            "openhands" => Some(Self::OpenHands),
+            "cagent" => Some(Self::Cagent),
+            "blackbox" => Some(Self::Blackbox),
+            "openclaw" => Some(Self::OpenClaw),
+            "command-code" => Some(Self::CommandCode),
+            "autodev" => Some(Self::AutoDev),
+            "crush" => Some(Self::Crush),
+            "aider" => Some(Self::Aider),
             _ => None,
         }
     }
@@ -101,6 +215,44 @@ impl TerminalCli {
             Self::Codebuddy => "codebuddy-code",
             Self::Devin => "devin",
             Self::Hermes => "hermes",
+            Self::QwenCode => "qwen-code",
+            Self::Kiro => "kiro",
+            Self::FactoryDroid => "factory-droid",
+            Self::Goose => "goose",
+            Self::Junie => "junie",
+            Self::Amp => "amp-acp",
+            Self::Auggie => "auggie",
+            Self::Kilo => "kilo",
+            Self::MistralVibe => "mistral-vibe",
+            Self::Qoder => "qoder",
+            Self::QoderCn => "qoder-cn",
+            Self::Codewhale => "codewhale",
+            Self::Poolside => "poolside",
+            Self::Stakpak => "stakpak",
+            Self::Vtcode => "vtcode",
+            Self::CrowCli => "crow-cli",
+            Self::Dirac => "dirac",
+            Self::Dimcode => "dimcode",
+            Self::Nova => "nova",
+            Self::GitlabDuo => "gitlab-duo",
+            Self::MuseCode => "muse-code",
+            Self::MinimaxCode => "minimax-code",
+            Self::Bob => "bob",
+            Self::CortexCode => "cortex-code",
+            Self::Autohand => "autohand",
+            Self::FastAgent => "fast-agent",
+            Self::Kimchi => "kimchi",
+            Self::Harn => "harn",
+            Self::Trae => "trae",
+            Self::Omp => "omp",
+            Self::OpenHands => "openhands",
+            Self::Cagent => "cagent",
+            Self::Blackbox => "blackbox",
+            Self::OpenClaw => "openclaw",
+            Self::CommandCode => "command-code",
+            Self::AutoDev => "autodev",
+            Self::Crush => "crush",
+            Self::Aider => "aider",
         }
     }
 
@@ -127,6 +279,44 @@ impl TerminalCli {
             Self::Codebuddy => "codebuddy",
             Self::Devin => "devin",
             Self::Hermes => "hermes",
+            Self::QwenCode => "qwen",
+            Self::Kiro => "kiro-cli",
+            Self::FactoryDroid => "droid",
+            Self::Goose => "goose",
+            Self::Junie => "junie",
+            Self::Amp => "amp",
+            Self::Auggie => "auggie",
+            Self::Kilo => "kilo",
+            Self::MistralVibe => "vibe",
+            Self::Qoder => "qodercli",
+            Self::QoderCn => "qoderclicn",
+            Self::Codewhale => "codewhale",
+            Self::Poolside => "pool",
+            Self::Stakpak => "stakpak",
+            Self::Vtcode => "vtcode",
+            Self::CrowCli => "crow-cli",
+            Self::Dirac => "dirac-cli",
+            Self::Dimcode => "dimcode",
+            Self::Nova => "nova",
+            Self::GitlabDuo => "duo",
+            Self::MuseCode => "muse",
+            Self::MinimaxCode => "mcode",
+            Self::Bob => "bob",
+            Self::CortexCode => "cortex",
+            Self::Autohand => "autohand",
+            Self::FastAgent => "fast-agent",
+            Self::Kimchi => "kimchi",
+            Self::Harn => "harn",
+            Self::Trae => "traecli",
+            Self::Omp => "omp",
+            Self::OpenHands => "openhands",
+            Self::Cagent => "cagent",
+            Self::Blackbox => "blackbox",
+            Self::OpenClaw => "openclaw",
+            Self::CommandCode => "cmd",
+            Self::AutoDev => "autodev",
+            Self::Crush => "crush",
+            Self::Aider => "aider",
         }
     }
 
@@ -140,6 +330,11 @@ impl TerminalCli {
         match self {
             Self::Cline => &["--tui"],
             Self::Hermes => &["--tui"],
+            Self::Kiro => &["chat"],
+            Self::Goose => &["session"],
+            Self::FastAgent => &["go"],
+            Self::Cagent => &["run"],
+            Self::OpenClaw => &["tui"],
             _ => &[],
         }
     }
@@ -153,11 +348,20 @@ impl TerminalCli {
             | Self::Pi
             | Self::Grok
             | Self::Cursor
-            | Self::Codebuddy => vec![prompt.to_string()],
+            | Self::Codebuddy
+            | Self::QwenCode
+            | Self::FactoryDroid
+            | Self::Junie
+            | Self::Auggie
+            | Self::MistralVibe
+            | Self::Qoder
+            | Self::QoderCn
+            | Self::Omp
+            | Self::Blackbox => vec![prompt.to_string()],
             Self::Cline => vec![prompt.to_string()],
-            // OpenCode's positional is the project directory, so a positional
+            // OpenCode and Kilo's positional is the project directory, so a positional
             // prompt would be read as "open this project" and silently dropped.
-            Self::OpenCode => vec!["--prompt".to_string(), prompt.to_string()],
+            Self::OpenCode | Self::Kilo => vec!["--prompt".to_string(), prompt.to_string()],
             // Copilot's positional is a subcommand, and Antigravity rejects
             // positional prompts outright; `-i` (`--prompt-interactive`) is
             // their documented "start interactive and run this prompt" entry
@@ -165,17 +369,69 @@ impl TerminalCli {
             Self::Copilot | Self::Antigravity => vec!["-i".to_string(), prompt.to_string()],
             // Devin separates paths from the prompt with `--`.
             Self::Devin => vec!["--".to_string(), prompt.to_string()],
-            // Kimi's interactive session has no initial-prompt flag (`-p` is
-            // non-interactive), and Hermes' TUI takes none either. The reader
-            // types the first turn in the TUI instead of losing it to a flag
-            // the CLI would treat as a command.
-            Self::Kimi | Self::Hermes => Vec::new(),
+            // CLIs whose interactive sessions take no initial-prompt flag (or
+            // where positional arguments select subcommands/files). The reader
+            // types the first turn in the TUI instead of risking a rejected arg.
+            Self::Kimi
+            | Self::Hermes
+            | Self::Kiro
+            | Self::Goose
+            | Self::Amp
+            | Self::Codewhale
+            | Self::Poolside
+            | Self::Stakpak
+            | Self::Vtcode
+            | Self::CrowCli
+            | Self::Dirac
+            | Self::Dimcode
+            | Self::Nova
+            | Self::GitlabDuo
+            | Self::MuseCode
+            | Self::MinimaxCode
+            | Self::Bob
+            | Self::CortexCode
+            | Self::Autohand
+            | Self::FastAgent
+            | Self::Kimchi
+            | Self::Harn
+            | Self::Trae
+            | Self::OpenHands
+            | Self::Cagent
+            | Self::OpenClaw
+            | Self::CommandCode
+            | Self::AutoDev
+            | Self::Crush
+            | Self::Aider => Vec::new(),
         }
     }
 
     /// Whether this CLI can accept an initial prompt at all.
     pub fn accepts_initial_prompt(self) -> bool {
-        !matches!(self, Self::Kimi | Self::Hermes)
+        matches!(
+            self,
+            Self::Claude
+                | Self::Codex
+                | Self::OpenCode
+                | Self::Gemini
+                | Self::Antigravity
+                | Self::Pi
+                | Self::Grok
+                | Self::Cline
+                | Self::Copilot
+                | Self::Cursor
+                | Self::Codebuddy
+                | Self::Devin
+                | Self::QwenCode
+                | Self::FactoryDroid
+                | Self::Junie
+                | Self::Auggie
+                | Self::Kilo
+                | Self::MistralVibe
+                | Self::Qoder
+                | Self::QoderCn
+                | Self::Omp
+                | Self::Blackbox
+        )
     }
 
     /// The arguments that make a native CLI start on a chosen model.
@@ -183,6 +439,42 @@ impl TerminalCli {
         let Some(model_id) = model_id.filter(|model| !model.trim().is_empty()) else {
             return Vec::new();
         };
+        if !matches!(
+            self,
+            Self::Claude
+                | Self::Codex
+                | Self::OpenCode
+                | Self::Gemini
+                | Self::Antigravity
+                | Self::Pi
+                | Self::Grok
+                | Self::Cline
+                | Self::Copilot
+                | Self::Cursor
+                | Self::Kimi
+                | Self::Codebuddy
+                | Self::Devin
+                | Self::Hermes
+                | Self::QwenCode
+                | Self::FactoryDroid
+                | Self::Auggie
+                | Self::Kilo
+                | Self::Qoder
+                | Self::QoderCn
+                | Self::MinimaxCode
+                | Self::Bob
+                | Self::CortexCode
+                | Self::Autohand
+                | Self::FastAgent
+                | Self::Kimchi
+                | Self::Trae
+                | Self::Omp
+                | Self::Blackbox
+                | Self::CommandCode
+                | Self::Aider
+        ) {
+            return Vec::new();
+        }
         let normalized = if matches!(self, Self::Antigravity) {
             normalize_antigravity_cli_model_id(model_id, false)
         } else {
@@ -236,7 +528,7 @@ impl TerminalCli {
                     format!("model_reasoning_effort=\"{effort}\""),
                 ]
             }
-            Self::Pi
+            Self::Pi | Self::Omp
                 if matches!(
                     effort,
                     "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
@@ -244,9 +536,9 @@ impl TerminalCli {
             {
                 vec!["--thinking".to_string(), effort.to_string()]
             }
-            // Pi spells "no thinking" as `off`; Vibex's neutral value is
+            // Pi / OMP spell "no thinking" as `off`; Vibex's neutral value is
             // `none`, so the two are translated rather than dropped.
-            Self::Pi if effort == "none" => {
+            Self::Pi | Self::Omp if effort == "none" => {
                 vec!["--thinking".to_string(), "off".to_string()]
             }
             // Grok validates the ladder and rejects anything else at startup.
@@ -306,7 +598,9 @@ impl TerminalCli {
             // Grok reused most of Claude's permission vocabulary, but its
             // `manual` spelling is `default`, and it has no `max` effort.
             Self::Grok => permission_mode("--permission-mode", grok_permission_mode(mode)),
-            Self::Gemini => permission_mode("--approval-mode", gemini_approval_mode(mode)),
+            Self::Gemini | Self::QwenCode => {
+                permission_mode("--approval-mode", gemini_approval_mode(mode))
+            }
             // Antigravity CLI accepts `--mode accept-edits|auto|plan` plus
             // `--dangerously-skip-permissions`. `accept-edits` works across
             // every account tier (whereas `--mode auto` is account-gated and
@@ -324,7 +618,7 @@ impl TerminalCli {
             Self::Codebuddy => {
                 permission_mode("--permission-mode", codebuddy_permission_mode(mode))
             }
-            Self::OpenCode => match mode {
+            Self::OpenCode | Self::Kilo => match mode {
                 ConversationMode::Plan => vec!["--agent".to_string(), "plan".to_string()],
                 ConversationMode::Auto | ConversationMode::Bypass | ConversationMode::Never => {
                     vec!["--auto".to_string()]
@@ -380,7 +674,7 @@ impl TerminalCli {
                 }
                 _ => Vec::new(),
             },
-            Self::Pi => Vec::new(),
+            _ => Vec::new(),
         }
     }
 
@@ -394,43 +688,61 @@ impl TerminalCli {
     pub fn resume_arguments(self, native_session_id: Option<&str>) -> Vec<String> {
         if let Some(id) = native_session_id.filter(|id| !id.trim().is_empty()) {
             return match self {
-                Self::Claude => vec!["--resume".to_string(), id.to_string()],
+                Self::Claude
+                | Self::Gemini
+                | Self::Antigravity
+                | Self::Grok
+                | Self::Copilot
+                | Self::Cursor
+                | Self::Codebuddy
+                | Self::Devin
+                | Self::Hermes
+                | Self::QwenCode
+                | Self::FactoryDroid
+                | Self::Junie
+                | Self::Auggie
+                | Self::MistralVibe
+                | Self::Qoder
+                | Self::QoderCn => vec!["--resume".to_string(), id.to_string()],
                 // Codex spells resume as a subcommand, not a flag.
                 Self::Codex => vec!["resume".to_string(), id.to_string()],
-                Self::OpenCode => vec!["--session".to_string(), id.to_string()],
-                Self::Gemini => vec!["--resume".to_string(), id.to_string()],
-                Self::Antigravity => vec!["--resume".to_string(), id.to_string()],
-                Self::Pi => vec!["--session".to_string(), id.to_string()],
-                Self::Grok => vec!["--resume".to_string(), id.to_string()],
+                Self::OpenCode | Self::Pi | Self::Kimi | Self::Kilo | Self::Omp => {
+                    vec!["--session".to_string(), id.to_string()]
+                }
                 Self::Cline => vec!["--id".to_string(), id.to_string()],
-                Self::Copilot => vec!["--resume".to_string(), id.to_string()],
-                Self::Cursor => vec!["--resume".to_string(), id.to_string()],
-                Self::Kimi => vec!["--session".to_string(), id.to_string()],
-                Self::Codebuddy => vec!["--resume".to_string(), id.to_string()],
-                Self::Devin => vec!["--resume".to_string(), id.to_string()],
-                Self::Hermes => vec!["--resume".to_string(), id.to_string()],
+                Self::Kiro | Self::Goose => vec!["--resume".to_string()],
+                _ => Vec::new(),
             };
         }
         match self {
             // `--continue` needs no id, which is what makes a restart keep its
             // history even when the CLI exited without printing one.
-            Self::Claude => vec!["--continue".to_string()],
+            Self::Claude
+            | Self::OpenCode
+            | Self::Antigravity
+            | Self::Pi
+            | Self::Grok
+            | Self::Copilot
+            | Self::Cursor
+            | Self::Kimi
+            | Self::Codebuddy
+            | Self::Devin
+            | Self::Hermes
+            | Self::FactoryDroid
+            | Self::Junie
+            | Self::Auggie
+            | Self::Kilo
+            | Self::MistralVibe
+            | Self::Qoder
+            | Self::QoderCn
+            | Self::Omp => vec!["--continue".to_string()],
             Self::Codex => vec!["resume".to_string(), "--last".to_string()],
-            Self::OpenCode => vec!["--continue".to_string()],
-            // Gemini resumes by index or `latest`, never by a bare flag.
-            Self::Gemini => vec!["--resume".to_string(), "latest".to_string()],
-            Self::Antigravity => vec!["--continue".to_string()],
-            Self::Pi => vec!["--continue".to_string()],
-            Self::Grok => vec!["--continue".to_string()],
-            Self::Copilot => vec!["--continue".to_string()],
-            Self::Cursor => vec!["--continue".to_string()],
-            Self::Kimi => vec!["--continue".to_string()],
-            Self::Codebuddy => vec!["--continue".to_string()],
-            Self::Devin => vec!["--continue".to_string()],
-            Self::Hermes => vec!["--continue".to_string()],
-            // Cline's only resume knob is `--id`, and guessing one would open
-            // somebody else's conversation.
-            Self::Cline => Vec::new(),
+            // Gemini and Qwen Code resume by index or `latest`, never by a bare flag.
+            Self::Gemini | Self::QwenCode => vec!["--resume".to_string(), "latest".to_string()],
+            Self::Kiro | Self::Goose => vec!["--resume".to_string()],
+            // Cline and CLIs without a verified continue flag start fresh instead
+            // of passing an unrecognized flag that aborts launch.
+            _ => Vec::new(),
         }
     }
 
@@ -465,6 +777,44 @@ impl TerminalCli {
             Self::Codebuddy => &["codebuddy --resume ", "codebuddy -r ", "cbc --resume "],
             Self::Devin => &["devin --resume ", "devin -r "],
             Self::Hermes => &["hermes --resume ", "hermes -r "],
+            Self::QwenCode => &["qwen --resume ", "qwen -r "],
+            Self::Kiro => &["kiro-cli chat --resume ", "kiro-cli --resume "],
+            Self::FactoryDroid => &["droid --resume ", "droid -r "],
+            Self::Goose => &["goose session --name ", "goose session --resume "],
+            Self::Junie => &["junie --resume ", "junie -r "],
+            Self::Amp => &["amp threads continue "],
+            Self::Auggie => &["auggie --resume ", "auggie -r "],
+            Self::Kilo => &["kilo --session ", "kilo -s "],
+            Self::MistralVibe => &["vibe --resume ", "vibe -r "],
+            Self::Qoder => &["qodercli --resume ", "qodercli -r "],
+            Self::QoderCn => &["qoderclicn --resume ", "qoderclicn -r "],
+            Self::Codewhale => &["codewhale --resume "],
+            Self::Poolside => &["pool --resume ", "pool resume "],
+            Self::Stakpak => &["stakpak --resume ", "stakpak -s "],
+            Self::Vtcode => &["vtcode --resume ", "vtcode resume "],
+            Self::CrowCli => &["crow-cli --resume "],
+            Self::Dirac => &["dirac-cli --resume "],
+            Self::Dimcode => &["dimcode --resume "],
+            Self::Nova => &["nova --resume "],
+            Self::GitlabDuo => &["duo --resume ", "duo resume "],
+            Self::MuseCode => &["muse --resume ", "muse resume "],
+            Self::MinimaxCode => &["mcode --resume ", "mcode -r "],
+            Self::Bob => &["bob --resume ", "bob -r "],
+            Self::CortexCode => &["cortex --resume ", "cortex -r "],
+            Self::Autohand => &["autohand --resume ", "autohand -r "],
+            Self::FastAgent => &["fast-agent go --resume "],
+            Self::Kimchi => &["kimchi --resume ", "kimchi --session "],
+            Self::Harn => &["harn --resume "],
+            Self::Trae => &["traecli --resume ", "traex --resume "],
+            Self::Omp => &["omp --session ", "omp --resume "],
+            Self::OpenHands => &["openhands --resume ", "openhands resume "],
+            Self::Cagent => &["cagent run --resume "],
+            Self::Blackbox => &["blackbox --resume "],
+            Self::OpenClaw => &["openclaw tui --session "],
+            Self::CommandCode => &["cmd --resume ", "cmd -r "],
+            Self::AutoDev => &["autodev --resume "],
+            Self::Crush => &["crush --resume "],
+            Self::Aider => &["aider --restore-chat-history "],
         }
     }
 }

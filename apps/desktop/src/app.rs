@@ -172276,7 +172276,8 @@ Intro paragraph.
                 .iter()
                 .all(|candidate| vibex_core::is_user_visible_agent(&candidate.agent_id))
         );
-        assert!(!ids.contains(&"goose"));
+        assert!(ids.contains(&"goose"));
+        assert!(!ids.contains(&"unlisted-catalog-agent"));
     }
 
     #[test]

@@ -550,6 +550,184 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         &["vtcode", "acp"],
     )
     .with_env(&[("VT_ACP_ENABLED", "1"), ("VT_ACP_ZED_ENABLED", "1")]),
+    AcpAgentCatalogEntry::new(
+        "autohand",
+        "Autohand Code",
+        "Autohand Code CLI with native ACP support",
+        "0.9.15",
+        "https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md",
+        &["autohand", "--acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "bob",
+        "IBM Bob",
+        "IBM Bob AI-powered development partner connected through ACP",
+        "2.1.0",
+        "https://bob.ibm.com/docs/shell/getting-started/install-and-setup",
+        &["npx", "-y", "@ibm/bob@2.1.0", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "cortex-code",
+        "Cortex Code",
+        "Snowflake's Cortex Code CLI coding agent",
+        "1.0.73",
+        "https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli",
+        &["cortex", "acp", "serve"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "corust-agent",
+        "Corust Agent",
+        "Co-building with a seasoned Rust partner over ACP",
+        "0.6.0",
+        "https://corust.ai/",
+        &["corust-agent-acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "fast-agent",
+        "fast-agent",
+        "Code and build agents with comprehensive multi-provider support",
+        "0.10.66",
+        "https://fast-agent.ai/acp/",
+        &["uvx", "--from", "fast-agent-acp==0.10.66", "fast-agent-acp", "-x"],
+    )
+    .with_env(&[("FAST_AGENT_MODEL", "codexplan")]),
+    AcpAgentCatalogEntry::new(
+        "gitlab-duo",
+        "GitLab Duo",
+        "GitLab Duo CLI coding agent connected through ACP",
+        "10.11.0",
+        "https://docs.gitlab.com/user/gitlab_duo_cli/use/#use-the-gitlab-duo-cli-in-an-acp-client",
+        &["duo", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "harn",
+        "Harn",
+        "Runs .harn agent pipelines as a native ACP coding agent over stdio",
+        "0.10.204",
+        "https://harnlang.com",
+        &["harn", "serve", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "kimchi",
+        "Kimchi",
+        "Coding agent powered by multi-model orchestration",
+        "1.68.0",
+        "https://kimchi.dev",
+        &["kimchi", "--mode", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "minimax-code",
+        "MiniMax Code",
+        "MiniMax AI coding agent with native Agent Client Protocol support",
+        "0.8.9",
+        "https://agent.minimax.io",
+        &["npx", "-y", "@minimax-ai/code-acp@0.8.9", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "muse-code",
+        "Muse Code",
+        "Meta's coding agent built for Muse Spark with ACP support",
+        "1.5.1",
+        "https://dev.meta.ai/docs/muse-code",
+        &["muse", "acp"],
+    )
+    .with_env(&[("MUSE_EXPERIMENTAL_ACP", "on")]),
+    AcpAgentCatalogEntry::new(
+        "sigit",
+        "siGit Code",
+        "Local-first coding agent with native ACP support",
+        "1.7.12",
+        "https://github.com/getsigit/sigit",
+        &["sigit"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "trae",
+        "TRAE CLI",
+        "ByteDance TRAE CLI coding agent connected through ACP",
+        "0.225.0",
+        "https://docs.trae.cn/cli_agent-client-protocol",
+        &["traecli", "acp", "serve"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "qoder-cn",
+        "Qoder CN",
+        "Alibaba Qoder CLI China edition connected through ACP",
+        "1.2.1",
+        "https://docs.qoder.cn/cli/installation",
+        &["npx", "-y", "@qodercn-ai/qoderclicn@1.2.1", "--acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "omp",
+        "OMP",
+        "Oh My Pi terminal coding agent with native ACP support",
+        "19.8.4",
+        "https://omp.sh",
+        &["omp", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "openhands",
+        "OpenHands",
+        "OpenHands open-source AI software engineering agent over ACP",
+        "1.16.0",
+        "https://docs.openhands.dev/openhands/usage/run-openhands/acp",
+        &["uvx", "--from", "openhands==1.16.0", "openhands", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "cagent",
+        "Docker Agent",
+        "Docker's YAML-driven multi-agent runtime connected through ACP",
+        "1.172.0",
+        "https://docs.docker.com/ai/docker-agent/features/acp/",
+        &["cagent", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "blackbox",
+        "Blackbox AI",
+        "Blackbox AI CLI coding agent connected through ACP",
+        ACP_AGENT_MANUAL_VERSION,
+        "https://docs.blackbox.ai/features/blackbox-cli/acp-integration",
+        &["blackbox", "--experimental-acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "openclaw",
+        "OpenClaw",
+        "OpenClaw gateway bridge agent connected through ACP",
+        "2026.12.16",
+        "https://docs.openclaw.ai/cli/acp",
+        &["openclaw", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "command-code",
+        "Command Code",
+        "Command Code CLI coding agent with native ACP support",
+        "1.100.1",
+        "https://commandcode.ai/docs/acp",
+        &["npx", "-y", "command-code@1.100.1", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "autodev",
+        "AutoDev",
+        "AutoDev Xiuper AI-native development agent connected through ACP",
+        "1.0.2",
+        "https://github.com/phodal/auto-dev",
+        &["npx", "-y", "@xiuper/cli@1.0.2", "acp"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "crush",
+        "Crush",
+        "Charm's Crush coding agent connected through the crush-acp bridge",
+        "0.5.0",
+        "https://github.com/charmbracelet/crush",
+        &["npx", "-y", "crush-acp@0.5.0"],
+    ),
+    AcpAgentCatalogEntry::new(
+        "aider",
+        "Aider",
+        "Aider AI pair programming agent connected through the aider-acp bridge",
+        ACP_AGENT_MANUAL_VERSION,
+        "https://github.com/jorgejhms/aider-acp",
+        &["aider-acp"],
+    ),
 ];
 
 pub fn acp_agent_catalog_entries() -> &'static [AcpAgentCatalogEntry] {
@@ -737,7 +915,7 @@ mod tests {
     #[test]
     fn catalog_ids_and_presets_are_unique_and_commands_are_complete() {
         let entries = acp_agent_catalog_entries();
-        assert_eq!(entries.len(), 33);
+        assert_eq!(entries.len(), 55);
 
         let ids = entries
             .iter()
@@ -779,7 +957,9 @@ mod tests {
             deepseek.command,
             &["npx", "-y", "@openma/deepseek-harness-acp@0.4.43"]
         );
-        assert!(!entries.iter().any(|entry| entry.id == "corust-agent"));
+        assert!(entries.iter().any(|entry| entry.id == "gitlab-duo"));
+        assert!(entries.iter().any(|entry| entry.id == "trae"));
+        assert!(entries.iter().any(|entry| entry.id == "openhands"));
     }
 
     #[test]

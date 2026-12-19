@@ -1283,11 +1283,14 @@ pub enum ConfigOverlayStrategy {
     GrokToml,
     HermesYaml,
     KiloInlineJson,
+    KimchiModelsJson,
     KimiToml,
     MistralVibeToml,
+    OmpModelsJson,
     PiModelsJson,
     QwenCodeJson,
     StakpakToml,
+    TraeToml,
     VtcodeToml,
     ZcodeJson,
 }
@@ -1312,7 +1315,9 @@ impl ConfigOverlayStrategy {
                 | Self::DiracToml
                 | Self::FactoryDroidJson
                 | Self::KiloInlineJson
+                | Self::KimchiModelsJson
                 | Self::MistralVibeToml
+                | Self::OmpModelsJson
                 | Self::PiModelsJson
         )
     }
@@ -1331,6 +1336,8 @@ impl ConfigOverlayStrategy {
                 | Self::OpenCodeInlineProvider
                 | Self::GrokToml
                 | Self::KiloInlineJson
+                | Self::KimchiModelsJson
+                | Self::OmpModelsJson
                 | Self::PiModelsJson
         )
     }
@@ -2639,7 +2646,9 @@ mod tests {
             ConfigOverlayStrategy::DiracToml,
             ConfigOverlayStrategy::FactoryDroidJson,
             ConfigOverlayStrategy::KiloInlineJson,
+            ConfigOverlayStrategy::KimchiModelsJson,
             ConfigOverlayStrategy::MistralVibeToml,
+            ConfigOverlayStrategy::OmpModelsJson,
             ConfigOverlayStrategy::PiModelsJson,
         ] {
             assert!(strategy.supports_request_headers(), "{strategy:?}");
@@ -2650,6 +2659,7 @@ mod tests {
             ConfigOverlayStrategy::GooseJson,
             ConfigOverlayStrategy::CrowCliYaml,
             ConfigOverlayStrategy::HermesYaml,
+            ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_request_headers(), "{strategy:?}");
         }
@@ -2660,6 +2670,7 @@ mod tests {
             ConfigOverlayStrategy::DiracToml,
             ConfigOverlayStrategy::FactoryDroidJson,
             ConfigOverlayStrategy::MistralVibeToml,
+            ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_dynamic_session_header(), "{strategy:?}");
         }
@@ -2669,6 +2680,8 @@ mod tests {
             ConfigOverlayStrategy::OpenCodeInlineProvider,
             ConfigOverlayStrategy::GrokToml,
             ConfigOverlayStrategy::KiloInlineJson,
+            ConfigOverlayStrategy::KimchiModelsJson,
+            ConfigOverlayStrategy::OmpModelsJson,
             ConfigOverlayStrategy::PiModelsJson,
         ] {
             assert!(strategy.supports_dynamic_session_header(), "{strategy:?}");

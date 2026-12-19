@@ -436,6 +436,53 @@ const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
     // runtime negotiates both, and guessing here would override live evidence.
     AgentDialectProfile::generic("opencode")
         .profiled("dedicated runtime handling for wire APIs and stream-error recovery"),
+    // Meta Muse Code requires `MUSE_EXPERIMENTAL_ACP=on` to enable its ACP server.
+    AgentDialectProfile::generic("muse-code")
+        .profiled("requires experimental ACP gate and scrubs Meta API key on account launches")
+        .with_required_env(&[("MUSE_EXPERIMENTAL_ACP", "on")])
+        .with_credential_scrub(&["META_API_KEY"]),
+    // fast-agent expects a starting model environment variable when launched from
+    // the Registry spec and scrubs conflicting API keys on account launches.
+    AgentDialectProfile::generic("fast-agent")
+        .profiled("sets default model environment variable and scrubs provider keys")
+        .with_required_env(&[("FAST_AGENT_MODEL", "codexplan")])
+        .with_credential_scrub(&["GENERIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]),
+    // Augment CLI self-updates unless disabled in environment.
+    AgentDialectProfile::generic("auggie")
+        .profiled("disables background CLI auto-update during ACP sessions")
+        .with_required_env(&[("AUGMENT_DISABLE_AUTO_UPDATE", "1")])
+        .with_credential_scrub(&["AUGMENT_SESSION_AUTH", "AUGMENT_API_TOKEN"]),
+    // VT Code requires ACP enablement flags in its process environment.
+    AgentDialectProfile::generic("vtcode")
+        .profiled("enables ACP protocol mode via VT_ACP_ENABLED environment flags")
+        .with_required_env(&[("VT_ACP_ENABLED", "1"), ("VT_ACP_ZED_ENABLED", "1")]),
+    // Kimchi disables background update checks and telemetry under managed launches.
+    AgentDialectProfile::generic("kimchi")
+        .profiled("disables update checks and telemetry during managed ACP launches")
+        .with_required_env(&[
+            ("KIMCHI_NO_UPDATE_CHECK", "1"),
+            ("KIMCHI_TELEMETRY_ENABLED", "0"),
+        ]),
+    // Qwen Code scrubs inherited OpenAI/DashScope keys on agent-account launches.
+    AgentDialectProfile::generic("qwen-code")
+        .profiled("scrubs inherited API keys on Qwen OAuth account launches")
+        .with_credential_scrub(&["OPENAI_API_KEY", "OPENAI_BASE_URL", "DASHSCOPE_API_KEY"]),
+    // TRAE CLI scrubs inherited provider keys on personal/enterprise account launches.
+    AgentDialectProfile::generic("trae")
+        .profiled("scrubs inherited provider keys on TRAE account launches")
+        .with_credential_scrub(&["TRAE_API_KEY", "OPENAI_API_KEY"]),
+    // OpenHands reads LLM_* environment variables unless scrubbed on account launches.
+    AgentDialectProfile::generic("openhands")
+        .profiled("scrubs inherited LLM_* keys on OpenHands account launches")
+        .with_credential_scrub(&["LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"]),
+    // GitLab Duo reads GITLAB_TOKEN unless scrubbed on interactive OAuth launches.
+    AgentDialectProfile::generic("gitlab-duo")
+        .profiled("scrubs inherited GitLab token on account launches")
+        .with_credential_scrub(&["GITLAB_TOKEN"]),
+    // Blackbox AI reads BLACKBOX_API_KEY unless scrubbed on account launches.
+    AgentDialectProfile::generic("blackbox")
+        .profiled("scrubs inherited Blackbox API key on account launches")
+        .with_credential_scrub(&["BLACKBOX_API_KEY"]),
 ];
 
 /// Dialect profile for `agent_id`, or the generic fallback.

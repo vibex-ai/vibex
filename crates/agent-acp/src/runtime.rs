@@ -21569,6 +21569,151 @@ fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
             "GLM_API_KEY",
             "GLM_BASE_URL",
         ],
+        "qwen-code" => &[
+            "QWEN_HOME",
+            "QWEN_CODE_HOME",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "DASHSCOPE_API_KEY",
+        ],
+        "kiro" => &["AWS_REGION", "AWS_PROFILE", "AWS_ACCESS_KEY_ID"],
+        "factory-droid" => &[
+            "FACTORY_HOME_OVERRIDE",
+            "FACTORY_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "goose" => &[
+            "GOOSE_HOME",
+            "GOOSE_PATH_ROOT",
+            "GOOSE_PROVIDER",
+            "GOOSE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "junie" => &["JUNIE_API_KEY", "JUNIE_MODEL", "JUNIE_MODEL_LOCATIONS"],
+        "amp-acp" => &["AMP_API_KEY", "AMP_CLI_PATH"],
+        "auggie" => &[
+            "AUGMENT_SESSION_AUTH",
+            "AUGMENT_API_TOKEN",
+            "AUGMENT_DISABLE_AUTO_UPDATE",
+        ],
+        "kilo" => &["KILO_CONFIG_CONTENT", "KILOCODE_API_KEY", "OPENAI_API_KEY"],
+        "mistral-vibe" => &["VIBE_HOME", "MISTRAL_API_KEY", "VIBE_ACTIVE_MODEL"],
+        "qoder" => &["QODER_CONFIG_DIR", "QODER_API_KEY"],
+        "qoder-cn" => &["QODERCN_CONFIG_DIR", "QODER_API_KEY"],
+        "codewhale" => &[
+            "CODEWHALE_HOME",
+            "CODEWHALE_BASE_URL",
+            "CODEWHALE_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "glm-acp-agent" => &[
+            "Z_AI_API_KEY",
+            "ZHIPU_API_KEY",
+            "ACP_GLM_BASE_URL",
+            "ACP_GLM_MODEL",
+        ],
+        "poolside" => &[
+            "POOLSIDE_API_KEY",
+            "POOLSIDE_STANDALONE_BASE_URL",
+            "POOLSIDE_STANDALONE_MODEL",
+        ],
+        "stakpak" => &["STAKPAK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "vtcode" => &[
+            "VTCODE_CONFIG_PATH",
+            "VT_ACP_ENABLED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "crow-cli" => &["CROW_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "dirac" => &[
+            "DIRAC_DIR",
+            "DIRAC_API_KEY",
+            "DIRAC_BASE_URL",
+            "DIRAC_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "dimcode" => &["DIMCODE_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "deepagents" => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+        ],
+        "minion-code" => &["MINION_ROOT", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        "nova" => &["NOVA_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "gitlab-duo" => &["GITLAB_TOKEN", "GITLAB_URL"],
+        "muse-code" => &[
+            "MUSE_EXPERIMENTAL_ACP",
+            "META_API_KEY",
+            "META_API_BASE_URL",
+            "MUSE_MODEL",
+        ],
+        "minimax-code" => &["MINIMAX_API_KEY", "MINIMAX_BASE_URL"],
+        "bob" => &["BOB_API_KEY", "IBM_BOB_API_KEY"],
+        "cortex-code" => &[
+            "SNOWFLAKE_ACCOUNT",
+            "SNOWFLAKE_USER",
+            "SNOWFLAKE_DEFAULT_CONNECTION_NAME",
+        ],
+        "autohand" => &["AUTOHAND_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "fast-agent" => &[
+            "FAST_AGENT_MODEL",
+            "GENERIC_API_KEY",
+            "GENERIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "sigit" => &["SIGIT_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "kimchi" => &[
+            "KIMCHI_CODING_AGENT_DIR",
+            "KIMCHI_START_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "harn" => &["HARN_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "corust-agent" => &["CORUST_API_KEY"],
+        "trae" => &[
+            "TRAE_HOME",
+            "TRAECLI_HOME",
+            "TRAE_API_KEY",
+            "OPENAI_API_KEY",
+        ],
+        "omp" => &[
+            "OMP_CONFIG_DIR",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+        ],
+        "openhands" => &["OPENHANDS_HOME", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"],
+        "cagent" => &["DOCKER_AGENT_MODEL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "blackbox" => &["BLACKBOX_API_KEY"],
+        "openclaw" => &[
+            "OPENCLAW_HOME",
+            "OPENCLAW_API_KEY",
+            "OPENCLAW_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "command-code" => &[
+            "COMMAND_CODE_API_KEY",
+            "COMMAND_CODE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "autodev" => &["AUTODEV_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "crush" => &[
+            "CRUSH_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ZAI_API_KEY",
+        ],
+        "aider" => &[
+            "AIDER_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+        ],
         _ => &[],
     }
 }
@@ -21678,6 +21823,61 @@ where
             home.join(".grok").join("user-settings.json"),
             home.join(".grok").join("config.json"),
         ],
+        "qwen-code" => vec![
+            env_dir("QWEN_CODE_HOME")
+                .or_else(|| env_dir("QWEN_HOME"))
+                .unwrap_or_else(|| home.join(".qwen"))
+                .join("settings.json"),
+        ],
+        "goose" => vec![
+            env_dir("GOOSE_HOME")
+                .unwrap_or_else(|| xdg_config.join("goose"))
+                .join("config.yaml"),
+        ],
+        "mistral-vibe" => vec![
+            env_dir("VIBE_HOME")
+                .unwrap_or_else(|| home.join(".vibe"))
+                .join("config.toml"),
+        ],
+        "qoder" => vec![
+            env_dir("QODER_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder"))
+                .join("settings.json"),
+        ],
+        "qoder-cn" => vec![
+            env_dir("QODERCN_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder-cn"))
+                .join("settings.json"),
+        ],
+        "trae" => vec![
+            env_dir("TRAE_HOME")
+                .unwrap_or_else(|| home.join(".trae"))
+                .join("config.toml"),
+        ],
+        "omp" => {
+            let omp_dir = env_dir("OMP_CONFIG_DIR").unwrap_or_else(|| xdg_config.join("omp"));
+            vec![omp_dir.join("settings.json"), omp_dir.join("models.json")]
+        }
+        "kimchi" => {
+            let kimchi_dir = env_dir("KIMCHI_CODING_AGENT_DIR")
+                .unwrap_or_else(|| xdg_config.join("kimchi").join("harness"));
+            vec![
+                kimchi_dir.join("settings.json"),
+                kimchi_dir.join("models.json"),
+            ]
+        }
+        "openhands" => vec![
+            env_dir("OPENHANDS_HOME")
+                .unwrap_or_else(|| home.join(".openhands"))
+                .join("config.toml"),
+        ],
+        "openclaw" => vec![
+            env_dir("OPENCLAW_HOME")
+                .unwrap_or_else(|| xdg_config.join("openclaw"))
+                .join("openclaw.json"),
+        ],
+        "crush" => vec![xdg_config.join("crush").join("crush.json")],
+        "aider" => vec![home.join(".aider.conf.yml")],
         "devin" => vec![
             home.join(".devin").join("config.json"),
             xdg_config.join("devin").join("config.json"),

@@ -47,8 +47,14 @@ const ZCODE_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 0, 
 const ACP_REGISTRY_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
 const NPM_REGISTRY_BASE_URL: &str = "https://registry.npmjs.org";
+const PYPI_API_BASE_URL: &str = "https://pypi.org/pypi";
 const KIRO_MANIFEST_URL: &str = "https://prod.download.cli.kiro.dev/stable/latest/manifest.json";
 const KIRO_DOWNLOAD_BASE_URL: &str = "https://prod.download.cli.kiro.dev/stable/latest";
+const TRAE_MANIFEST_URL: &str =
+    "https://lf-cdn.trae.com.cn/obj/trae-com-cn/trae-cli/v2/public/stable/latest.json";
+const OMP_MANIFEST_BASE_URL: &str = "https://build.stencil.so/api/products/omp/latest";
+const DOCKER_AGENT_LATEST_RELEASE_URL: &str =
+    "https://github.com/docker/docker-agent/releases/latest";
 const REGISTRY_CACHE_MAX_AGE_MS: i64 = 60 * 60 * 1_000;
 const REGISTRY_MAX_BYTES: usize = 5 * 1024 * 1024;
 const DOWNLOAD_MAX_BYTES: u64 = 768 * 1024 * 1024;
@@ -60,8 +66,12 @@ const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const UV_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 0, 0);
 const MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 5, 0);
+const FAST_AGENT_MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 12, 0);
 const DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
+const BOB_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
 const PI_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
+const MINIMAX_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
+const OPENCLAW_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(24, 16, 0);
 /// The npm channel of Kimi Code CLI declares `engines.node >= 22.19.0`; a
 /// managed Node below that line installs successfully and then refuses to
 /// start. The default floor (22.0.0) is too low for this Agent.
@@ -79,6 +89,12 @@ const UVX_WINDOWS_SUBPROCESS_HOOK_MARKER: &str = "vibex_windows_subprocess_hook_
 const AMP_CLI_PACKAGE: &str = "@ampcode/cli";
 const CODEWHALE_CLI_PACKAGE: &str = "codewhale";
 const DEEPSEEK_HARNESS_ACP_PACKAGE: &str = "@openma/deepseek-harness-acp";
+const QODER_CN_CLI_PACKAGE: &str = "@qodercn-ai/qoderclicn";
+const COMMAND_CODE_CLI_PACKAGE: &str = "command-code";
+const AUTODEV_CLI_PACKAGE: &str = "@xiuper/cli";
+const CRUSH_ACP_PACKAGE: &str = "crush-acp";
+const OPENCLAW_CLI_PACKAGE: &str = "openclaw";
+const OPENHANDS_PYPI_PACKAGE: &str = "openhands";
 const HERMES_CLI_PACKAGE: &str = "hermes-agent";
 /// The newest `hermes-agent` release published on PyPI.
 ///
@@ -245,7 +261,7 @@ impl AgentInstallService {
     /// entry point. The caller then falls back to the bare command on `PATH`,
     /// which is the same behavior an externally installed Agent gets.
     pub fn native_cli_launch(&self, agent_id: &AgentId) -> Option<ManagedCliLaunch> {
-        TerminalCli::for_agent(agent_id)?;
+        let cli = TerminalCli::for_agent(agent_id)?;
         let record = self.read_record(agent_id).ok().flatten()?;
         if !record_has_usable_installation(&record) {
             return None;
@@ -260,9 +276,22 @@ impl AgentInstallService {
         if matches!(agent_id.as_str(), "claude" | "codex") {
             return managed_adapter_native_cli(agent_id, root, &manifest);
         }
+        // These Agents distribute a standalone ACP bridge package that does not
+        // bundle the interactive CLI (`mcode`, `crush`), so terminal mode must
+        // fall through to the user's native CLI on PATH rather than launching
+        // the stdio ACP adapter inside a PTY.
+        if matches!(agent_id.as_str(), "minimax-code" | "crush") {
+            return None;
+        }
         let mut path_entries = Vec::new();
         let (program, arguments) = match manifest.launch {
             ManifestLaunch::Binary { command, .. } => {
+                // Binary distributions for `amp-acp` (`./amp-acp`) and
+                // `mistral-vibe` (`./vibe-acp`) ship headless ACP adapters
+                // rather than the interactive `amp` / `vibe` TUI binaries.
+                if matches!(agent_id.as_str(), "amp-acp" | "mistral-vibe") {
+                    return None;
+                }
                 let program = root.join(safe_relative_path(&command, "binary command").ok()?);
                 if !program.is_file() {
                     return None;
@@ -328,7 +357,7 @@ impl AgentInstallService {
                 )
             }
             ManifestLaunch::Python { .. } => {
-                let entry = managed_uvx_entry_point(agent_id)?;
+                let entry = managed_uvx_entry_point(agent_id).unwrap_or(cli.executable());
                 let bin_dir = if cfg!(windows) {
                     root.join("venv").join("Scripts")
                 } else {
@@ -719,7 +748,13 @@ impl AgentInstallService {
                 ),
                 None,
             ),
-            ResolvedDistribution::Uvx(_) => (None, Some(self.select_uv_runtime().await?)),
+            ResolvedDistribution::Uvx(_) => (
+                None,
+                Some(
+                    self.select_uv_runtime_with_minimum(&minimum_uv_version(&agent_id))
+                        .await?,
+                ),
+            ),
             ResolvedDistribution::Binary(_) if latest_npm_companion(&agent_id).is_some() => (
                 Some(
                     self.select_node_runtime(&minimum_node_version(&agent_id))
@@ -1104,6 +1139,56 @@ impl AgentInstallService {
                     },
                 }
             }
+            ManagedCliAgent::Trae => self.fetch_latest_trae_entry(agent.registry_id()).await?,
+            ManagedCliAgent::Omp => self.fetch_latest_omp_entry(agent.registry_id()).await?,
+            ManagedCliAgent::DockerAgent => {
+                self.fetch_latest_docker_agent_entry(agent.registry_id())
+                    .await?
+            }
+            ManagedCliAgent::QoderCn => {
+                self.load_latest_npm_entry(
+                    agent.registry_id(),
+                    QODER_CN_CLI_PACKAGE,
+                    vec!["--acp".to_string()],
+                )
+                .await?
+            }
+            ManagedCliAgent::OpenHands => {
+                self.load_latest_uvx_entry(
+                    agent.registry_id(),
+                    OPENHANDS_PYPI_PACKAGE,
+                    vec!["acp".to_string()],
+                )
+                .await?
+            }
+            ManagedCliAgent::CommandCode => {
+                self.load_latest_npm_entry(
+                    agent.registry_id(),
+                    COMMAND_CODE_CLI_PACKAGE,
+                    vec!["acp".to_string()],
+                )
+                .await?
+            }
+            ManagedCliAgent::AutoDev => {
+                self.load_latest_npm_entry(
+                    agent.registry_id(),
+                    AUTODEV_CLI_PACKAGE,
+                    vec!["acp".to_string()],
+                )
+                .await?
+            }
+            ManagedCliAgent::Crush => {
+                self.load_latest_npm_entry(agent.registry_id(), CRUSH_ACP_PACKAGE, Vec::new())
+                    .await?
+            }
+            ManagedCliAgent::OpenClaw => {
+                self.load_latest_npm_entry(
+                    agent.registry_id(),
+                    OPENCLAW_CLI_PACKAGE,
+                    vec!["acp".to_string()],
+                )
+                .await?
+            }
         };
         Ok((agent.registry_id().to_string(), entry))
     }
@@ -1236,8 +1321,14 @@ impl AgentInstallService {
         let archive_url = target.archive.clone();
         let archive_for_extract = archive.clone();
         let staging_for_extract = staging.clone();
+        let raw_target_rel = command_rel.clone();
         tokio::task::spawn_blocking(move || {
-            extract_archive(&archive_for_extract, &archive_url, &staging_for_extract)
+            extract_archive_with_raw_target(
+                &archive_for_extract,
+                &archive_url,
+                &staging_for_extract,
+                Some(&raw_target_rel),
+            )
         })
         .await
         .map_err(|error| {
@@ -1973,6 +2064,223 @@ impl AgentInstallService {
         })
     }
 
+    async fn load_latest_uvx_entry(
+        &self,
+        id: &str,
+        package: &str,
+        args: Vec<String>,
+    ) -> VibexResult<RegistryEntry> {
+        let encoded = url::form_urlencoded::byte_serialize(package.as_bytes()).collect::<String>();
+        let url = format!("{PYPI_API_BASE_URL}/{encoded}/json");
+        let bytes = self.fetch_limited(&url, REGISTRY_MAX_BYTES).await?;
+        let metadata: PypiPackageMetadata = serde_json::from_slice(&bytes).map_err(|error| {
+            VibexError::validation(
+                "agent_pypi_metadata_invalid",
+                "latest PyPI package metadata was invalid",
+            )
+            .with_diagnostic("package", package.to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let version = metadata.info.version;
+        validate_npm_version(&version, "latest PyPI package version")?;
+        Ok(RegistryEntry {
+            id: id.to_string(),
+            version: version.clone(),
+            distribution: RegistryDistribution {
+                binary: None,
+                npx: None,
+                uvx: Some(RegistryUvxDistribution {
+                    package: format!("{package}=={version}"),
+                    args,
+                }),
+                kiro: None,
+            },
+        })
+    }
+
+    async fn fetch_latest_trae_entry(&self, id: &str) -> VibexResult<RegistryEntry> {
+        let bytes = self
+            .fetch_limited(TRAE_MANIFEST_URL, REGISTRY_MAX_BYTES)
+            .await?;
+        let manifest: TraeReleaseManifest = serde_json::from_slice(&bytes).map_err(|error| {
+            VibexError::validation(
+                "agent_trae_manifest_invalid",
+                "latest TRAE CLI manifest was invalid",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        validate_npm_version(&manifest.version, "latest TRAE CLI version")?;
+        let platform_key = current_platform_key()?;
+        let trae_platform = match platform_key {
+            "darwin-aarch64" => "macos-aarch64",
+            "darwin-x86_64" => "macos-x86_64",
+            "linux-aarch64" => "linux-aarch64",
+            "linux-x86_64" => "linux-x86_64",
+            "windows-aarch64" => "windows-aarch64",
+            "windows-x86_64" => "windows-x86_64",
+            _ => {
+                return Err(VibexError::capability(
+                    "agent_trae_platform_unsupported",
+                    "TRAE CLI is not available for this platform",
+                ));
+            }
+        };
+        let artifact = manifest
+            .artifacts
+            .into_iter()
+            .find(|item| item.platform == trae_platform)
+            .ok_or_else(|| {
+                VibexError::capability(
+                    "agent_trae_platform_unsupported",
+                    "TRAE CLI manifest has no artifact for this platform",
+                )
+            })?;
+        validate_https_url(&artifact.url, "TRAE CLI archive")?;
+        let sha256 = validate_sha256(&artifact.sha256)?;
+        let cmd = if cfg!(windows) {
+            "./traex.exe"
+        } else {
+            "./traex"
+        };
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            platform_key.to_string(),
+            RegistryBinaryTarget {
+                archive: artifact.url,
+                cmd: cmd.to_string(),
+                args: vec!["acp".to_string(), "serve".to_string()],
+                sha256: Some(sha256),
+            },
+        );
+        Ok(RegistryEntry {
+            id: id.to_string(),
+            version: manifest.version,
+            distribution: RegistryDistribution {
+                binary: Some(binary),
+                npx: None,
+                uvx: None,
+                kiro: None,
+            },
+        })
+    }
+
+    async fn fetch_latest_omp_entry(&self, id: &str) -> VibexResult<RegistryEntry> {
+        let platform_key = current_platform_key()?;
+        let omp_target = match platform_key {
+            "darwin-aarch64" => "macos-arm64",
+            "darwin-x86_64" => "macos-x86_64",
+            "linux-aarch64" => "linux-arm64",
+            "linux-x86_64" => "linux-x86_64",
+            "windows-aarch64" => "windows-arm64",
+            "windows-x86_64" => "windows-x86_64",
+            _ => {
+                return Err(VibexError::capability(
+                    "agent_omp_platform_unsupported",
+                    "OMP is not available for this platform",
+                ));
+            }
+        };
+        let url = format!("{OMP_MANIFEST_BASE_URL}/{omp_target}?channel=stable");
+        let bytes = self.fetch_limited(&url, REGISTRY_MAX_BYTES).await?;
+        let manifest: OmpReleaseManifest = serde_json::from_slice(&bytes).map_err(|error| {
+            VibexError::validation(
+                "agent_omp_manifest_invalid",
+                "latest OMP release metadata was invalid",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        validate_npm_version(&manifest.build.version, "latest OMP version")?;
+        validate_https_url(&manifest.download, "OMP binary")?;
+        let sha256 = validate_sha256(&manifest.file.sha256)?;
+        let cmd = if cfg!(windows) { "./omp.exe" } else { "./omp" };
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            platform_key.to_string(),
+            RegistryBinaryTarget {
+                archive: manifest.download,
+                cmd: cmd.to_string(),
+                args: vec!["acp".to_string()],
+                sha256: Some(sha256),
+            },
+        );
+        Ok(RegistryEntry {
+            id: id.to_string(),
+            version: manifest.build.version,
+            distribution: RegistryDistribution {
+                binary: Some(binary),
+                npx: None,
+                uvx: None,
+                kiro: None,
+            },
+        })
+    }
+
+    async fn fetch_latest_docker_agent_entry(&self, id: &str) -> VibexResult<RegistryEntry> {
+        let platform_key = current_platform_key()?;
+        let (asset_name, cmd) = match platform_key {
+            "darwin-aarch64" => ("docker-agent-darwin-arm64", "./docker-agent"),
+            "darwin-x86_64" => ("docker-agent-darwin-amd64", "./docker-agent"),
+            "linux-aarch64" => ("docker-agent-linux-arm64", "./docker-agent"),
+            "linux-x86_64" => ("docker-agent-linux-amd64", "./docker-agent"),
+            "windows-aarch64" => ("docker-agent-windows-arm64.exe", "./docker-agent.exe"),
+            "windows-x86_64" => ("docker-agent-windows-amd64.exe", "./docker-agent.exe"),
+            _ => {
+                return Err(VibexError::capability(
+                    "agent_cagent_platform_unsupported",
+                    "Docker Agent is not available for this platform",
+                ));
+            }
+        };
+        let response = self
+            .http_client()?
+            .head(DOCKER_AGENT_LATEST_RELEASE_URL)
+            .send()
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "agent_cagent_release_lookup_failed",
+                    "Docker Agent latest release lookup failed",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        let tag = response
+            .url()
+            .path_segments()
+            .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "agent_cagent_release_tag_missing",
+                    "Docker Agent release tag could not be parsed",
+                )
+            })?
+            .to_string();
+        let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
+        validate_npm_version(&version, "latest Docker Agent version")?;
+        let archive =
+            format!("https://github.com/docker/docker-agent/releases/download/{tag}/{asset_name}");
+        validate_https_url(&archive, "Docker Agent binary")?;
+        let mut binary = BTreeMap::new();
+        binary.insert(
+            platform_key.to_string(),
+            RegistryBinaryTarget {
+                archive,
+                cmd: cmd.to_string(),
+                args: vec!["acp".to_string()],
+                sha256: None,
+            },
+        );
+        Ok(RegistryEntry {
+            id: id.to_string(),
+            version,
+            distribution: RegistryDistribution {
+                binary: Some(binary),
+                npx: None,
+                uvx: None,
+                kiro: None,
+            },
+        })
+    }
+
     async fn resolve_verified_npm_package(
         &self,
         package: &str,
@@ -2351,12 +2659,26 @@ impl AgentInstallService {
         node_runtime_at(&target, version)
     }
 
-    async fn select_uv_runtime(&self) -> VibexResult<UvRuntime> {
-        if let Some(runtime) = self.select_external_uv_runtime().await {
+    async fn select_uv_runtime_with_minimum(
+        &self,
+        minimum_version: &semver::Version,
+    ) -> VibexResult<UvRuntime> {
+        if let Some(runtime) = self.select_external_uv_runtime().await
+            && &runtime.version >= minimum_version
+        {
             return Ok(runtime);
         }
         let _guard = self.acquire_operation("shared:runtime:uv".into()).await;
-        self.ensure_managed_uv_runtime().await
+        let runtime = self.ensure_managed_uv_runtime().await?;
+        if &runtime.version < minimum_version {
+            return Err(VibexError::capability(
+                "agent_uv_version_unsupported",
+                "uv runtime is older than this Agent requires",
+            )
+            .with_diagnostic("detectedVersion", runtime.version.to_string())
+            .with_diagnostic("minimumVersion", minimum_version.to_string()));
+        }
+        Ok(runtime)
     }
 
     async fn select_external_uv_runtime(&self) -> Option<UvRuntime> {
@@ -2744,6 +3066,15 @@ enum ManagedCliAgent {
     Hermes,
     Kiro,
     KimiCode,
+    Trae,
+    QoderCn,
+    Omp,
+    OpenHands,
+    DockerAgent,
+    OpenClaw,
+    CommandCode,
+    AutoDev,
+    Crush,
 }
 
 impl ManagedCliAgent {
@@ -2755,6 +3086,15 @@ impl ManagedCliAgent {
             "hermes" => Some(Self::Hermes),
             "kiro" => Some(Self::Kiro),
             "kimi" => Some(Self::KimiCode),
+            "trae" => Some(Self::Trae),
+            "qoder-cn" => Some(Self::QoderCn),
+            "omp" => Some(Self::Omp),
+            "openhands" => Some(Self::OpenHands),
+            "cagent" => Some(Self::DockerAgent),
+            "openclaw" => Some(Self::OpenClaw),
+            "command-code" => Some(Self::CommandCode),
+            "autodev" => Some(Self::AutoDev),
+            "crush" => Some(Self::Crush),
             _ => None,
         }
     }
@@ -2767,6 +3107,15 @@ impl ManagedCliAgent {
             Self::Hermes => "hermes",
             Self::Kiro => "kiro",
             Self::KimiCode => "kimi",
+            Self::Trae => "trae",
+            Self::QoderCn => "qoder-cn",
+            Self::Omp => "omp",
+            Self::OpenHands => "openhands",
+            Self::DockerAgent => "cagent",
+            Self::OpenClaw => "openclaw",
+            Self::CommandCode => "command-code",
+            Self::AutoDev => "autodev",
+            Self::Crush => "crush",
         }
     }
 }
@@ -2857,6 +3206,46 @@ struct KiroReleasePackage {
     sha256: String,
     #[serde(default)]
     cli_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PypiPackageMetadata {
+    info: PypiPackageInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct PypiPackageInfo {
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TraeReleaseManifest {
+    version: String,
+    artifacts: Vec<TraeReleaseArtifact>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TraeReleaseArtifact {
+    platform: String,
+    url: String,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmpReleaseManifest {
+    build: OmpReleaseBuild,
+    file: OmpReleaseFile,
+    download: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmpReleaseBuild {
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OmpReleaseFile {
+    sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3126,10 +3515,20 @@ fn require_registry_id(agent_id: &AgentId) -> VibexResult<&'static str> {
 fn minimum_node_version(agent_id: &AgentId) -> semver::Version {
     match agent_id.as_str() {
         "deepseek-harness" => DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION,
+        "bob" => BOB_MINIMUM_NODE_VERSION,
         "pi" => PI_MINIMUM_NODE_VERSION,
+        "minimax-code" => MINIMAX_MINIMUM_NODE_VERSION,
         "kimi" => KIMI_MINIMUM_NODE_VERSION,
+        "openclaw" => OPENCLAW_MINIMUM_NODE_VERSION,
         "zcode" => ZCODE_MINIMUM_NODE_VERSION,
         _ => MINIMUM_NODE_VERSION,
+    }
+}
+
+fn minimum_uv_version(agent_id: &AgentId) -> semver::Version {
+    match agent_id.as_str() {
+        "fast-agent" => FAST_AGENT_MINIMUM_UV_VERSION,
+        _ => MINIMUM_UV_VERSION,
     }
 }
 
@@ -3144,6 +3543,7 @@ fn latest_npm_companion(agent_id: &AgentId) -> Option<&'static str> {
 fn managed_uvx_entry_point(agent_id: &AgentId) -> Option<&'static str> {
     match agent_id.as_str() {
         "hermes" => Some("hermes"),
+        "openhands" => Some("openhands"),
         _ => None,
     }
 }
@@ -3159,8 +3559,8 @@ fn managed_uvx_runtime_dependencies(agent_id: &AgentId) -> Vec<VerifiedUvxPackag
     }
 }
 
-fn managed_uvx_allows_prereleases(_agent_id: &AgentId) -> bool {
-    false
+fn managed_uvx_allows_prereleases(agent_id: &AgentId) -> bool {
+    agent_id.as_str() == "fast-agent"
 }
 
 fn npm_companion_command(agent_id: &AgentId) -> Option<&'static str> {
@@ -4019,6 +4419,8 @@ async fn run_trusted_npm_setup(
     let setup = match agent_id.as_str() {
         "amp-acp" => Some((AMP_CLI_PACKAGE, "install.cjs", Vec::new())),
         "codewhale" => Some((CODEWHALE_CLI_PACKAGE, "scripts/install.js", Vec::new())),
+        "qoder" => Some(("@qoder-ai/qodercli", "postinstall.cjs", Vec::new())),
+        "qoder-cn" => Some((QODER_CN_CLI_PACKAGE, "postinstall.cjs", Vec::new())),
         // `@openma/deepseek-harness-acp` 0.4.43+ downloads its standalone
         // `@deepseek-ai/dsh` runtime on first run instead of bundling the
         // tarball inside the npm package. Prefetch it during managed
@@ -5571,6 +5973,15 @@ fn publish_staging(staging: &Path, target: &Path) -> VibexResult<()> {
 }
 
 fn extract_archive(archive: &Path, source_url: &str, destination: &Path) -> VibexResult<()> {
+    extract_archive_with_raw_target(archive, source_url, destination, None)
+}
+
+fn extract_archive_with_raw_target(
+    archive: &Path,
+    source_url: &str,
+    destination: &Path,
+    raw_target_rel: Option<&Path>,
+) -> VibexResult<()> {
     let url = Url::parse(source_url).map_err(|error| {
         VibexError::validation("agent_archive_url_invalid", "Agent archive URL was invalid")
             .with_diagnostic("error", error.to_string())
@@ -5605,17 +6016,32 @@ fn extract_archive(archive: &Path, source_url: &str, destination: &Path) -> Vibe
             "Agent archive format is not supported",
         ))
     } else {
-        let name = url
-            .path_segments()
-            .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
-            .ok_or_else(|| {
-                VibexError::validation(
-                    "agent_archive_filename_missing",
-                    "raw Agent binary URL had no filename",
-                )
-            })?;
-        validate_safe_segment(name, "raw Agent binary filename")?;
-        fs::copy(archive, destination.join(name)).map_err(|error| {
+        let target = if let Some(rel) = raw_target_rel {
+            let path = destination.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    storage_error(
+                        "agent_raw_binary_parent_failed",
+                        "raw Agent binary parent directory could not be created",
+                        error,
+                    )
+                })?;
+            }
+            path
+        } else {
+            let name = url
+                .path_segments()
+                .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "agent_archive_filename_missing",
+                        "raw Agent binary URL had no filename",
+                    )
+                })?;
+            validate_safe_segment(name, "raw Agent binary filename")?;
+            destination.join(name)
+        };
+        fs::copy(archive, target).map_err(|error| {
             storage_error(
                 "agent_raw_binary_copy_failed",
                 "raw Agent binary could not be staged",

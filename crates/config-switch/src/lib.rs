@@ -4599,6 +4599,95 @@ fn fallback_agent_roots(agent_id: &AgentId) -> Vec<PathBuf> {
                     .unwrap_or_else(|| home.join(".config").join("openclaw")),
             );
         }
+        "qoder" => {
+            roots.push(
+                non_empty_env_path("QODER_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder")),
+            );
+        }
+        "qoder-cn" => {
+            roots.push(
+                non_empty_env_path("QODERCN_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder-cn")),
+            );
+        }
+        "trae" => {
+            roots.push(non_empty_env_path("TRAE_HOME").unwrap_or_else(|| home.join(".trae")));
+            if let Some(cli_home) = non_empty_env_path("TRAECLI_HOME") {
+                roots.push(cli_home);
+            }
+        }
+        "omp" => {
+            roots.push(
+                non_empty_env_path("OMP_CONFIG_DIR")
+                    .or_else(|| non_empty_env_path("XDG_CONFIG_HOME").map(|path| path.join("omp")))
+                    .unwrap_or_else(|| home.join(".config").join("omp")),
+            );
+            roots.push(home.join(".omp"));
+        }
+        "kimchi" => {
+            roots.push(
+                non_empty_env_path("KIMCHI_CODING_AGENT_DIR")
+                    .unwrap_or_else(|| home.join(".config").join("kimchi").join("harness")),
+            );
+        }
+        "muse-code" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("muse"))
+                    .unwrap_or_else(|| home.join(".config").join("muse")),
+            );
+        }
+        "sigit" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("sigit"))
+                    .unwrap_or_else(|| home.join(".config").join("sigit")),
+            );
+        }
+        "openhands" => {
+            roots.push(
+                non_empty_env_path("OPENHANDS_HOME").unwrap_or_else(|| home.join(".openhands")),
+            );
+        }
+        "cagent" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("cagent"))
+                    .unwrap_or_else(|| home.join(".config").join("cagent")),
+            );
+        }
+        "blackbox" => {
+            roots.push(home.join(".blackbox"));
+            roots.push(home.join(".blackbox-cli-v2"));
+        }
+        "gitlab-duo" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("gitlab-duo"))
+                    .unwrap_or_else(|| home.join(".config").join("gitlab-duo")),
+            );
+        }
+        "kiro" => {
+            roots.push(home.join(".kiro"));
+        }
+        "factory-droid" => {
+            roots.push(home.join(".factory"));
+        }
+        "auggie" => {
+            roots.push(home.join(".augment"));
+        }
+        "mistral-vibe" => {
+            roots.push(non_empty_env_path("VIBE_HOME").unwrap_or_else(|| home.join(".vibe")));
+        }
+        "crush" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("crush"))
+                    .unwrap_or_else(|| home.join(".config").join("crush")),
+            );
+        }
+        "aider" => {
+            roots.push(home.join(".aider"));
+        }
         _ => {
             roots.push(
                 non_empty_env_path(&format!("{}_HOME", agent_env_prefix(agent_id.as_str())))
@@ -5460,6 +5549,29 @@ fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'stat
         "poolside" => Some(&["pool"]),
         "stakpak" => Some(&["stakpak"]),
         "vtcode" => Some(&["vtcode"]),
+        "autohand" => Some(&["autohand"]),
+        "bob" => Some(&["bob"]),
+        "cortex-code" => Some(&["cortex"]),
+        "gitlab-duo" => Some(&["duo", "gitlab-duo"]),
+        "harn" => Some(&["harn"]),
+        "kimchi" => Some(&["kimchi"]),
+        "muse-code" => Some(&["muse"]),
+        "sigit" => Some(&["sigit"]),
+        "trae" => Some(&["traecli", "traex"]),
+        "qoder" => Some(&["qodercli", "qoder"]),
+        "qoder-cn" => Some(&["qoderclicn", "qodercn"]),
+        "kiro" => Some(&["kiro-cli"]),
+        "junie" => Some(&["junie"]),
+        "auggie" => Some(&["auggie"]),
+        "omp" => Some(&["omp"]),
+        "openhands" => Some(&["openhands"]),
+        "cagent" => Some(&["cagent", "docker-agent"]),
+        "blackbox" => Some(&["blackbox"]),
+        "openclaw" => Some(&["openclaw"]),
+        "command-code" => Some(&["cmd", "command-code", "commandcode"]),
+        "autodev" => Some(&["autodev", "xiuper"]),
+        "crush" => Some(&["crush", "crush-acp"]),
+        "aider" => Some(&["aider"]),
         _ => None,
     }
 }
