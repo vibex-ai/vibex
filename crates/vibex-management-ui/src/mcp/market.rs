@@ -40,7 +40,7 @@ pub fn render_mcp_market_content(
 
     let mut body_col = view().w_full().flex_col().gap(px(20.0));
 
-    if mcp.market_loading && mcp.market_entries.is_empty() {
+    if mcp.market_loading {
         let skeletons: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
         body_col = body_col.child(card_grid(skeletons, columns, 16.0));
         return body_col.into_element();

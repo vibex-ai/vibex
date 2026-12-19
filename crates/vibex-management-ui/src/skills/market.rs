@@ -43,7 +43,7 @@ pub fn render_skills_market_content(
     let page_entries =
         market_page_slice(&skills.market_entries, skills.market_page, MARKET_PAGE_SIZE);
 
-    if skills.market_loading && skills.market_entries.is_empty() {
+    if skills.market_loading {
         let skeletons: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
         body_col = body_col.child(card_grid(skeletons, columns, 16.0));
         return body_col.into_element();
@@ -73,10 +73,15 @@ pub fn render_skills_market_content(
         return body_col.into_element();
     }
 
-    let cards: Vec<AnyElement> = page_entries
+    let mut cards: Vec<AnyElement> = page_entries
         .iter()
         .map(|entry| render_skill_catalog_card(snap, entry, locale, theme, bridge.clone()))
         .collect();
+    if skills.market_loading_more {
+        for _ in 0..columns.clamp(1, 3) {
+            cards.push(catalog_card_skeleton(theme));
+        }
+    }
     body_col = body_col.child(card_grid(cards, columns, 16.0));
 
     // In-flow pagination directly below the grid
@@ -556,14 +561,12 @@ pub fn render_skill_install_review(
         let b_md = bridge.clone();
         items.push(
             tonal_tile(theme)
-                .max_h(px(420.0))
-                .p(px(14.0))
-                .child(scroll().w_full().max_h(px(392.0)).child(markdown_view(
-                    doc.body.clone(),
-                    "",
-                    theme,
-                    move |url| b_md.send(ManagementCommand::OpenExternalUrl { url }),
-                )))
+                .w_full()
+                .min_h(px(320.0))
+                .p(px(18.0))
+                .child(markdown_view(doc.body.clone(), "", theme, move |url| {
+                    b_md.send(ManagementCommand::OpenExternalUrl { url })
+                }))
                 .into_element(),
         );
         items

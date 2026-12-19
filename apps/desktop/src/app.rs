@@ -34358,8 +34358,8 @@ impl VibexWorkbench {
         }
     }
 
-    /// Renders the compact borderless tonal `InstanceScopePicker` strip at the
-    /// top of Management Center and Forge Hub when remote instances exist.
+    /// Renders the compact inline `InstanceScopePicker` pill in the top bar
+    /// beside Management Center or Repo Hub when remote instances exist.
     fn render_instance_scope_picker_bar(
         &self,
         id: &'static str,
@@ -34388,90 +34388,67 @@ impl VibexWorkbench {
         h_flex()
             .id(id)
             .flex_none()
-            .w_full()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .px_5()
-            .py_2()
-            .bg(cx
-                .theme()
-                .secondary
-                .opacity(if is_dark { 0.24 } else { 0.32 }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
+                Button::new(SharedString::from(format!("{id}-btn")))
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .rounded(px(7.0))
+                    .px_2p5()
+                    .tooltip(locale::text("Configuration target", "配置目标", "設定目標"))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text("Configuration target", "配置目标", "設定目標")),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{id}-btn")))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .bg(pill_bg)
-                            .text_color(pill_fg)
-                            .rounded(px(7.0))
-                            .px_2p5()
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(render_runtime_scope_icon(
+                                picker.target_os_kind,
+                                picker.target_is_local,
+                                picker.target_is_online,
+                                pill_fg,
+                            ))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(render_runtime_scope_icon(
-                                        picker.target_os_kind,
-                                        picker.target_is_local,
-                                        picker.target_is_online,
-                                        pill_fg,
-                                    ))
-                                    .child(
-                                        div()
-                                            .max_w(px(200.0))
-                                            .truncate()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(pill_fg)
-                                            .child(picker.target_label.clone()),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::ChevronDown)
-                                            .size(px(11.0))
-                                            .text_color(pill_fg.opacity(0.75)),
-                                    ),
+                                div()
+                                    .max_w(px(180.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(pill_fg)
+                                    .child(picker.target_label.clone()),
                             )
-                            .dropdown_menu(move |mut menu, _window, _cx| {
-                                for opt in &options {
-                                    let opt_id = opt.runtime_id.clone();
-                                    let checked = opt_id == target_id;
-                                    let ent = entity.clone();
-                                    let label = if opt.is_online || opt.is_local {
-                                        opt.label.clone()
-                                    } else {
-                                        format!(
-                                            "{} · {}",
-                                            opt.label,
-                                            locale::text("Offline", "离线", "離線")
-                                        )
-                                    };
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label).checked(checked).on_click(
-                                            move |_, _, cx| {
-                                                let _ = ent.update(cx, |this, cx| {
-                                                    this.select_config_target_runtime(
-                                                        opt_id.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(11.0))
+                                    .text_color(pill_fg.opacity(0.75)),
+                            ),
+                    )
+                    .dropdown_menu(move |mut menu, _window, _cx| {
+                        for opt in &options {
+                            let opt_id = opt.runtime_id.clone();
+                            let checked = opt_id == target_id;
+                            let ent = entity.clone();
+                            let label = if opt.is_online || opt.is_local {
+                                opt.label.clone()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    opt.label,
+                                    locale::text("Offline", "离线", "離線")
+                                )
+                            };
+                            menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                                move |_, _, cx| {
+                                    let _ = ent.update(cx, |this, cx| {
+                                        this.select_config_target_runtime(opt_id.clone(), cx);
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    }),
             )
             .into_any_element()
     }
@@ -34649,85 +34626,67 @@ impl VibexWorkbench {
         h_flex()
             .id("usage-runtime-filter-bar")
             .flex_none()
-            .w_full()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .px_5()
-            .py_2()
-            .bg(cx
-                .theme()
-                .secondary
-                .opacity(if is_dark { 0.24 } else { 0.32 }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
+                Button::new("usage-runtime-filter-btn")
+                    .xsmall()
+                    .ghost()
+                    .compact()
+                    .bg(pill_bg)
+                    .text_color(pill_fg)
+                    .rounded(px(7.0))
+                    .px_2p5()
+                    .tooltip(locale::text("Usage scope", "统计范围", "統計範圍"))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(locale::text("Usage scope", "统计范围", "統計範圍")),
-                    )
-                    .child(
-                        Button::new("usage-runtime-filter-btn")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .bg(pill_bg)
-                            .text_color(pill_fg)
-                            .rounded(px(7.0))
-                            .px_2p5()
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .max_w(px(220.0))
-                                            .truncate()
-                                            .text_xs()
-                                            .font_medium()
-                                            .text_color(pill_fg)
-                                            .child(current_label),
-                                    )
-                                    .child(
-                                        Icon::new(IconName::ChevronDown)
-                                            .size(px(11.0))
-                                            .text_color(pill_fg.opacity(0.75)),
-                                    ),
+                                div()
+                                    .max_w(px(180.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(pill_fg)
+                                    .child(current_label),
                             )
-                            .dropdown_menu(move |mut menu, _window, _cx| {
-                                for (opt_filter, opt_label, is_online) in &items {
-                                    let checked = *opt_filter == active_filter;
-                                    let next_filter = opt_filter.clone();
-                                    let ent = entity.clone();
-                                    let label = if *is_online {
-                                        opt_label.clone()
-                                    } else {
-                                        format!(
-                                            "{} · {}",
-                                            opt_label,
-                                            locale::text("Offline", "离线", "離線")
-                                        )
-                                    };
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(checked)
-                                            .disabled(!*is_online)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = ent.update(cx, |this, cx| {
-                                                    this.select_usage_runtime_filter(
-                                                        next_filter.clone(),
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    ),
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(11.0))
+                                    .text_color(pill_fg.opacity(0.75)),
+                            ),
+                    )
+                    .dropdown_menu(move |mut menu, _window, _cx| {
+                        for (opt_filter, opt_label, is_online) in &items {
+                            let checked = *opt_filter == active_filter;
+                            let next_filter = opt_filter.clone();
+                            let ent = entity.clone();
+                            let label = if *is_online {
+                                opt_label.clone()
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    opt_label,
+                                    locale::text("Offline", "离线", "離線")
+                                )
+                            };
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(checked)
+                                    .disabled(!*is_online)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = ent.update(cx, |this, cx| {
+                                            this.select_usage_runtime_filter(
+                                                next_filter.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
             )
             .into_any_element()
     }
@@ -42022,9 +41981,7 @@ impl VibexWorkbench {
         candidates
     }
 
-    fn sidebar_move_group_creation_candidates_read(
-        &self,
-    ) -> Option<(String, String, Vec<String>)> {
+    fn sidebar_move_group_creation_candidates_read(&self) -> Option<(String, String, Vec<String>)> {
         if self.sidebar_move_selected_items.is_empty() {
             return None;
         }
@@ -76455,6 +76412,7 @@ impl VibexWorkbench {
                             .bg(cx.theme().background)
                             .text_color(cx.theme().foreground)
                             .when(management_open, |this| {
+                                let picker = self.build_instance_scope_picker_snapshot();
                                 this.child(
                                     h_flex()
                                         .min_w_0()
@@ -76481,10 +76439,18 @@ impl VibexWorkbench {
                                                 .text_sm()
                                                 .font_medium()
                                                 .child(strings.sidebar_providers),
-                                        ),
+                                        )
+                                        .when(picker.visible, |row| {
+                                            row.child(self.render_instance_scope_picker_bar(
+                                                "management-instance-scope-picker",
+                                                &picker,
+                                                cx,
+                                            ))
+                                        }),
                                 )
                             })
                             .when(usage_open, |this| {
+                                let show_usage_filter = !self.runtime_registry.runtimes.is_empty();
                                 this.child(
                                     h_flex()
                                         .min_w_0()
@@ -76523,7 +76489,12 @@ impl VibexWorkbench {
                                                             "用量统计",
                                                             "用量統計",
                                                         )),
-                                                ),
+                                                )
+                                                .when(show_usage_filter, |row| {
+                                                    row.child(
+                                                        self.render_usage_runtime_filter_bar(cx),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -76560,6 +76531,7 @@ impl VibexWorkbench {
                                 )
                             })
                             .when(forge_open, |this| {
+                                let picker = self.build_instance_scope_picker_snapshot();
                                 this.child(
                                     h_flex()
                                         .w_full()
@@ -76599,7 +76571,14 @@ impl VibexWorkbench {
                                                             "仓库中心",
                                                             "倉庫中心",
                                                         )),
-                                                ),
+                                                )
+                                                .when(picker.visible, |row| {
+                                                    row.child(self.render_instance_scope_picker_bar(
+                                                        "forge-instance-scope-picker",
+                                                        &picker,
+                                                        cx,
+                                                    ))
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -78324,27 +78303,27 @@ impl VibexWorkbench {
                     }
                 },
             ))
-            .on_drop(cx.listener(
-                |this, drag: &SidebarRuntimeSectionDrag, _, cx| {
+            .on_drop(
+                cx.listener(|this, drag: &SidebarRuntimeSectionDrag, _, cx| {
                     let available_ids = this.all_registered_runtime_ids();
                     this.finish_sidebar_runtime_drag(&drag.runtime_id, &available_ids, None, cx);
                     cx.stop_propagation();
-                },
-            ))
+                }),
+            )
             // A group pane's tab dragged onto the sidebar leaves
             // the group: the sidebar is the surface the group's
             // members also live on, so dragging a tab out of the
             // workspace and dropping it here is the gesture that
             // takes the session back out.
-            .on_drag_move(cx.listener(
-                |this, event: &DragMoveEvent<SessionGroupTabDrag>, _, cx| {
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SessionGroupTabDrag>, _, cx| {
                     let inside = event.bounds.contains(&event.event.position);
                     if this.session_group_tab_removal_active != inside {
                         this.session_group_tab_removal_active = inside;
                         cx.notify();
                     }
-                },
-            ))
+                }),
+            )
             // This acts on the drag's own host, whichever host
             // is in front; see `refuse_cross_host_tab_drop`.
             .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
@@ -86229,12 +86208,7 @@ impl VibexWorkbench {
         // while the pointer is on the row: the left edge belongs to the Agent
         // logo, and the slot it keeps keeps the title from reflowing on hover.
         let disclosure = if is_focal {
-            self.delegated_toggle_slot_read(
-                workbench.clone(),
-                &session_id_string,
-                &hover_group,
-                cx,
-            )
+            self.delegated_toggle_slot_read(workbench.clone(), &session_id_string, &hover_group, cx)
         } else {
             None
         };
@@ -86334,10 +86308,13 @@ impl VibexWorkbench {
                                 },
                                 cx,
                             ))
-                            .on_click(workbench_listener(toggle_workbench, move |this, _, _, cx| {
-                                this.sidebar_state.toggle_selected(select_id.clone());
-                                cx.notify();
-                            })),
+                            .on_click(workbench_listener(
+                                toggle_workbench,
+                                move |this, _, _, cx| {
+                                    this.sidebar_state.toggle_selected(select_id.clone());
+                                    cx.notify();
+                                },
+                            )),
                     )
                 })
                 .child(
@@ -113330,13 +113307,6 @@ impl VibexWorkbench {
                             ),
                     )
                 })
-                .when(picker.visible, |this| {
-                    this.child(self.render_instance_scope_picker_bar(
-                        "management-instance-scope-picker",
-                        &picker,
-                        cx,
-                    ))
-                })
                 .child(if target_offline {
                     self.render_instance_offline_card(
                         "management-instance-offline",
@@ -113359,15 +113329,11 @@ impl VibexWorkbench {
                 })
                 .into_any_element()
         } else if usage_open {
-            let show_usage_filter = !self.runtime_registry.runtimes.is_empty();
             v_flex()
                 .id("usage-shell")
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .when(show_usage_filter, |this| {
-                    this.child(self.render_usage_runtime_filter_bar(cx))
-                })
                 .child(
                     div().flex_1().min_w_0().min_h_0().w_full().child(
                         self.usage_view
@@ -113385,13 +113351,6 @@ impl VibexWorkbench {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .when(picker.visible, |this| {
-                    this.child(self.render_instance_scope_picker_bar(
-                        "forge-instance-scope-picker",
-                        &picker,
-                        cx,
-                    ))
-                })
                 .child(if target_offline {
                     self.render_instance_offline_card(
                         "forge-instance-offline",
@@ -149659,7 +149618,9 @@ mod tests {
         assert!(handler.contains("self.timeline_scroll.max_offset_for_scrollbar().y <= px(0.0)"));
         assert!(handler.contains(".timer(AGENT_TIMELINE_SCROLL_IDLE_DELAY)"));
         assert_eq!(
-            handler.matches("this.notify_timeline_surfaces(cx);").count(),
+            handler
+                .matches("this.notify_timeline_surfaces(cx);")
+                .count(),
             1
         );
         assert_eq!(handler.matches("cx.notify();").count(), 0);

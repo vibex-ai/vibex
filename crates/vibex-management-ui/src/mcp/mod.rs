@@ -37,11 +37,23 @@ use crate::{
     },
 };
 
+/// Coarse route mode for the MCP workspace so overview search bars stay stably
+/// mounted while catalog search snapshots stream in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpRouteMode {
+    Catalog,
+    Installed,
+    Editor,
+    Import,
+    InstallReview,
+}
+
 /// Local NSH Signals owned by the MCP workspace so text editing, filtering,
 /// and drill-down detail state never round-trip across the bridge on every
 /// keystroke.
 #[derive(Clone, Copy)]
 pub struct McpLocalState {
+    pub route_mode: Signal<McpRouteMode>,
     pub installed_search: Signal<String>,
     pub installed_transport: Signal<Option<McpMarketTransportFilter>>,
     pub detail_id: Signal<Option<String>>,
@@ -70,6 +82,7 @@ pub struct McpLocalState {
 impl McpLocalState {
     pub fn init() -> Self {
         Self {
+            route_mode: signal(McpRouteMode::Catalog),
             installed_search: signal(String::new()),
             installed_transport: signal(None),
             detail_id: signal(None),
@@ -97,6 +110,20 @@ impl McpLocalState {
     /// Re-seed local Signals only when the host advances a session nonce.
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let mcp = &snap.mcp;
+        let next_mode = if mcp.editor_open {
+            McpRouteMode::Editor
+        } else if mcp.import_open {
+            McpRouteMode::Import
+        } else if mcp.market_open && mcp.market_install_target.is_some() {
+            McpRouteMode::InstallReview
+        } else if mcp.market_open {
+            McpRouteMode::Catalog
+        } else {
+            McpRouteMode::Installed
+        };
+        if self.route_mode.get_untracked() != next_mode {
+            self.route_mode.set(next_mode);
+        }
         if self.editor_nonce.get_untracked() != mcp.editor_nonce {
             self.editor_nonce.set(mcp.editor_nonce);
             self.draft_editing_id
@@ -183,6 +210,287 @@ pub fn filter_mcp_servers_with_transport<'a>(
                     .is_some_and(|d| d.to_lowercase().contains(&q))
         })
         .collect()
+}
+
+/// Live-snapshot MCP workbench router that keeps the catalog/installed search
+/// bar stably mounted across snapshot updates so typing and continuous
+/// backspacing never lose keyboard focus.
+#[allow(clippy::too_many_arguments)]
+pub fn render_mcp_workbench_live(
+    snap_sig: Signal<ManagementSnapshot>,
+    local: McpLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    root_width: Signal<f32>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    dynamic(move || {
+        let mode = local.route_mode.get();
+        let detail_id = local.detail_id.get();
+
+        match mode {
+            McpRouteMode::Editor | McpRouteMode::Import | McpRouteMode::InstallReview => {
+                let b = bridge.clone();
+                return dynamic(move || {
+                    let snap = snap_sig.get();
+                    let w = root_width.get();
+                    render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                })
+                .into_element();
+            }
+            McpRouteMode::Installed if detail_id.is_some() => {
+                let b = bridge.clone();
+                return dynamic(move || {
+                    let snap = snap_sig.get();
+                    let w = root_width.get();
+                    render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                })
+                .into_element();
+            }
+            McpRouteMode::Catalog | McpRouteMode::Installed => {}
+        }
+
+        let in_catalog = mode == McpRouteMode::Catalog;
+        let b_import = bridge.clone();
+        let b_new = bridge.clone();
+
+        let header_slot = dynamic(move || {
+            let snap = snap_sig.get();
+            let installed_count = snap.mcp.servers.len();
+            let summary = Some(if installed_count > 0 {
+                locale.tr_fmt(
+                    "{n} installed · stdio & HTTP/SSE",
+                    "已安装 {n} 个 · 支持本地 stdio 与远程服务",
+                    "已安裝 {n} 個 · 支援本機 stdio 與遠端服務",
+                    &[("n", installed_count.to_string())],
+                )
+            } else {
+                locale
+                    .tr(
+                        "Connect local stdio and remote HTTP/SSE tool servers",
+                        "连接本地 stdio 与远程 HTTP/SSE 工具服务器",
+                        "連接本機 stdio 與遠端 HTTP/SSE 工具伺服器",
+                    )
+                    .to_string()
+            });
+            let bi = b_import.clone();
+            let bn = b_new.clone();
+            workbench_section_header(
+                locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"),
+                summary,
+                vec![
+                    view()
+                        .tooltip(tonal_tooltip(
+                            locale.tr("Import existing MCP", "导入现有 MCP", "匯入現有 MCP"),
+                            theme,
+                        ))
+                        .child(secondary_btn(
+                            locale.tr("Import", "导入", "匯入"),
+                            Some(icons::import()),
+                            false,
+                            false,
+                            30.0,
+                            theme,
+                            move || bi.send(ManagementCommand::OpenMcpImport),
+                        ))
+                        .into_element(),
+                    accent_cta_btn(
+                        locale.tr("New server", "新建服务", "新增服務"),
+                        Some(icons::plus()),
+                        false,
+                        30.0,
+                        theme,
+                        move || bn.send(ManagementCommand::OpenMcpEditor { server_id: None }),
+                    ),
+                ],
+                theme,
+            )
+            .into_element()
+        });
+
+        let b_space = bridge.clone();
+        let b_filter = bridge.clone();
+        let left_controls = dynamic(move || {
+            let snap = snap_sig.get();
+            let installed_count = snap.mcp.servers.len();
+            let installed_label = if installed_count > 0 {
+                format!(
+                    "{} {}",
+                    locale.tr("Installed", "已安装", "已安裝"),
+                    installed_count
+                )
+            } else {
+                locale.tr("Installed", "已安装", "已安裝").to_string()
+            };
+            let active_space = if in_catalog { 0 } else { 1 };
+            let bs = b_space.clone();
+            let space_switcher = segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Catalog", "目录", "目錄")),
+                    SegmentItem::text(installed_label),
+                ],
+                active_space,
+                false,
+                32.0,
+                false,
+                theme,
+                move |idx| {
+                    local.detail_id.set(None);
+                    if idx == 0 {
+                        bs.send(ManagementCommand::OpenMcpMarket);
+                    } else {
+                        bs.send(ManagementCommand::CloseMcpMarket);
+                    }
+                },
+            );
+
+            let transport_chips: AnyElement = if in_catalog {
+                let bf = b_filter.clone();
+                let active_transport = mcp_transport_chip_id(snap.mcp.market_transport);
+                pill_filter_bar(
+                    mcp_transport_chip_items(locale),
+                    active_transport,
+                    theme,
+                    move |id| {
+                        bf.send(ManagementCommand::SetMcpMarketTransport {
+                            transport: parse_mcp_transport_chip(&id),
+                        });
+                    },
+                )
+            } else {
+                let active_transport = mcp_transport_chip_id(local.installed_transport.get());
+                pill_filter_bar(
+                    mcp_transport_chip_items(locale),
+                    active_transport,
+                    theme,
+                    move |id| local.installed_transport.set(parse_mcp_transport_chip(&id)),
+                )
+            };
+
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(space_switcher)
+                .child(toolbar_divider(theme))
+                .child(transport_chips)
+                .into_element()
+        })
+        .into_element();
+
+        // Stably mounted search control — never torn down by snapshot refreshes.
+        let search_control: AnyElement = if in_catalog {
+            let b_change = bridge.clone();
+            let b_submit = bridge.clone();
+            view()
+                .w(px(252.0))
+                .flex_shrink_0()
+                .child(search_bar_submit(
+                    local.market_query,
+                    locale.tr("Search MCP catalog", "搜索 MCP 目录", "搜尋 MCP 目錄"),
+                    false,
+                    32.0,
+                    theme,
+                    move |val| {
+                        b_change.send(ManagementCommand::McpMarketQueryChanged {
+                            query: val,
+                            immediate: false,
+                        });
+                    },
+                    move |val| {
+                        b_submit.send(ManagementCommand::McpMarketQueryChanged {
+                            query: val,
+                            immediate: true,
+                        });
+                    },
+                ))
+                .into_element()
+        } else {
+            view()
+                .w(px(252.0))
+                .flex_shrink_0()
+                .child(search_bar(
+                    local.installed_search,
+                    locale.tr("Filter installed", "筛选已安装", "篩選已安裝"),
+                    false,
+                    32.0,
+                    theme,
+                    move |val| local.installed_search.set(val),
+                ))
+                .into_element()
+        };
+
+        let toolbar_dock = workbench_toolbar_dock(left_controls, search_control);
+
+        let b_body = bridge.clone();
+        let main_body = dynamic(move || {
+            let snap = snap_sig.get();
+            let width = root_width.get();
+            let grid_inner_width =
+                (width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+            let columns = card_grid_columns(grid_inner_width);
+            if in_catalog {
+                market::render_mcp_market_content(&snap, columns, theme, b_body.clone())
+            } else {
+                render_mcp_installed_list(&snap, local, columns, theme, b_body.clone())
+            }
+        });
+
+        let b_manual = bridge.clone();
+        let manual_footer = in_catalog.then(|| {
+            view()
+                .w_full()
+                .pt(px(16.0))
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text(locale.tr(
+                        "Need a private or custom MCP server?",
+                        "需要接入私有或自定义 MCP 服务器？",
+                        "需要接入私有或自訂 MCP 伺服器？",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
+                )
+                .child(secondary_btn(
+                    locale.tr("Add manually", "手动配置", "手動設定"),
+                    Some(icons::plus()),
+                    false,
+                    true,
+                    28.0,
+                    theme,
+                    move || b_manual.send(ManagementCommand::OpenMcpEditor { server_id: None }),
+                ))
+        });
+
+        let stage_content = view()
+            .w_full()
+            .pt(px(22.0))
+            .pb(px(48.0))
+            .flex_col()
+            .gap(px(16.0))
+            .child(header_slot)
+            .child(toolbar_dock)
+            .child(view().w_full().pt(px(2.0)).child(main_body))
+            .children(manual_footer);
+
+        scroll()
+            .size_full()
+            .min_h(px(0.0))
+            .child(centered_stage(
+                WORKBENCH_STAGE_MAX_WIDTH,
+                STAGE_HORIZONTAL_PADDING,
+                stage_content,
+            ))
+            .into_element()
+    })
+    .into_element()
 }
 
 /// Top-level single-canvas MCP workbench router.

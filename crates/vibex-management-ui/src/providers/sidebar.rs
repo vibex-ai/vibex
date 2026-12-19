@@ -15,8 +15,8 @@ use nsh_core::prelude::*;
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, accent_cta_btn, anchored_menu_overlay, card_grid,
     card_grid_columns, centered_stage, danger_btn, empty_state, ghost_btn, icon_btn, icons,
-    muted_pill, search_bar, secondary_btn, section_heading, segmented_control, spinning_icon_btn,
-    status_badge, status_pill, toggle_switch, tonal_card, tonal_tooltip, with_alpha,
+    muted_pill, search_bar, secondary_btn, section_heading, segmented_control, status_badge,
+    status_pill, toggle_switch, tonal_card, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -32,7 +32,8 @@ use crate::{
     },
     shared::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_logo_cluster,
-        catalog_card_frame, toolbar_divider, workbench_section_header, workbench_toolbar_dock,
+        catalog_card_frame, catalog_card_skeleton, toolbar_divider, workbench_section_header,
+        workbench_toolbar_dock,
     },
 };
 
@@ -598,6 +599,53 @@ pub fn render_sidebar_with_width(
         )
     });
 
+    let b_cat = bridge.clone();
+    let cat_hover = theme.card_hover_bg;
+    let cat_refreshing = p.catalog_footer.refreshing;
+    let mut cat_icon = svg(icons::refresh())
+        .size(px(12.0))
+        .flex_shrink_0()
+        .text_color(theme.fg_secondary);
+    if cat_refreshing {
+        cat_icon = cat_icon.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1100.0));
+    }
+    let catalog_pill = view()
+        .flex_shrink_0()
+        .tooltip(tonal_tooltip(
+            locale.tr(
+                "Refresh models.dev catalog",
+                "刷新 models.dev 模型目录",
+                "重新整理 models.dev 模型目錄",
+            ),
+            theme,
+        ))
+        .child(
+            button()
+                .disabled(cat_refreshing)
+                .on_press(move || b_cat.send(ManagementCommand::RefreshModelCatalog))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(theme.card_surface)
+                .border_1()
+                .border_color(theme.card_border)
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .transition_colors()
+                .duration(110.0)
+                .ease_out()
+                .hover(move |s| s.bg(cat_hover))
+                .child(cat_icon)
+                .child(
+                    text(p.catalog_footer.summary_label.clone())
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        );
+
     let left_dock = view()
         .flex_row()
         .flex_wrap()
@@ -612,6 +660,7 @@ pub fn render_sidebar_with_width(
                 .child(filter_trigger)
                 .child(filter_popover),
         )
+        .child(catalog_pill)
         .children(rec_chip)
         .into_element();
 
@@ -670,7 +719,11 @@ pub fn render_sidebar_with_width(
             total_providers.to_string()
         };
 
-        let body: AnyElement = if total_providers == 0 {
+        let body: AnyElement = if p.loading && total_providers == 0 {
+            let skeletons: Vec<AnyElement> =
+                (0..6).map(|_| catalog_card_skeleton(theme)).collect();
+            card_grid(skeletons, columns, 16.0).into_element()
+        } else if total_providers == 0 {
             let b_add = bridge.clone();
             let b_imp = bridge.clone();
             empty_state(
@@ -873,34 +926,6 @@ pub fn render_sidebar_with_width(
             .child(body)
     });
 
-    // ── Quiet Catalog Freshness Footer ───────────────────────────────────
-    let b_cat = bridge.clone();
-    let catalog_footer = view()
-        .w_full()
-        .pt(px(14.0))
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            text(p.catalog_footer.summary_label.clone())
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        )
-        .child(spinning_icon_btn(
-            icons::refresh(),
-            26.0,
-            13.0,
-            theme.fg_secondary,
-            p.catalog_footer.refreshing,
-            p.catalog_footer.refreshing,
-            theme,
-            move || b_cat.send(ManagementCommand::RefreshModelCatalog),
-        ));
-
     // ── Stage Assembly with Keyboard Navigation ──────────────────────────
     let b_key = bridge;
     let stage = view()
@@ -947,8 +972,7 @@ pub fn render_sidebar_with_width(
         .children(batch_bar)
         .children(rec_panel)
         .children(providers_section)
-        .children(routes_section)
-        .child(catalog_footer);
+        .children(routes_section);
 
     scroll()
         .size_full()

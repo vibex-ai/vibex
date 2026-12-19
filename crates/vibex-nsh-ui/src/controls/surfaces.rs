@@ -769,17 +769,20 @@ pub fn empty_state(
     col.into_element()
 }
 
-/// Restrained tonal skeleton placeholder bar for loading states.
+/// Restrained tonal skeleton placeholder bar with subtle breathing pulse for loading states.
 pub fn skeleton_bar(width_px: Option<f32>, height_px: f32, theme: NshTheme) -> View {
     let base = mix_hsla(
         theme.card_surface,
         theme.fg,
-        if theme.dark { 0.09 } else { 0.07 },
+        if theme.dark { 0.11 } else { 0.08 },
     );
     let mut bar = view()
         .h(px(height_px))
         .rounded(px((height_px * 0.5).min(8.0)))
         .bg(base);
+    if !reduce_motion() {
+        bar = bar.animation(KeyframeAnimation::new(Keyframes::Pulse).duration(1500.0));
+    }
     if let Some(w) = width_px {
         bar = bar.w(px(w)).flex_shrink_0();
     } else {

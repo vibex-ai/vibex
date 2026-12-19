@@ -36,7 +36,7 @@ pub use inputs::{
 pub use markdown::markdown_view;
 pub use overlays::{
     DropdownOption, anchored_menu_overlay, bottom_sheet_drawer, inline_confirm_strip, modal_dialog,
-    multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,
+    modal_dialog_custom, multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,
 };
 pub use surfaces::{
     callout_banner, card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,

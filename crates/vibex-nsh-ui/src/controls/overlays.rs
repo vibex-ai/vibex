@@ -439,7 +439,7 @@ pub fn modal_dialog(
 
     let card = view()
         .w_full()
-        .max_w(px(width_px.min(780.0)))
+        .max_w(px(width_px.min(960.0)))
         .max_h(Percentage(1.0))
         .rounded(px(14.0))
         .bg(theme.surface_elevated)
@@ -485,6 +485,82 @@ pub fn modal_dialog(
                 .child(body),
         )
         .child(footer_row);
+
+    overlay()
+        .inset_0()
+        .on_cancel(move || close_esc())
+        .bg(theme.modal_scrim())
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .p(px(24.0))
+        .on_press(move |_: &PressEvent| close_scrim())
+        .child(card)
+        .into_element()
+}
+
+/// Centered modal dialog with a custom (optionally reactive) title slot and
+/// optional full-width footer slot, keeping the outer modal shell mounted
+/// across multi-step transitions without flicker.
+pub fn modal_dialog_custom(
+    title_el: AnyElement,
+    width_px: f32,
+    body: AnyElement,
+    footer_el: Option<AnyElement>,
+    theme: NshTheme,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    let on_close = Arc::new(on_close);
+    let close_scrim = on_close.clone();
+    let close_esc = on_close.clone();
+    let close_x = on_close;
+
+    let mut card = view()
+        .w_full()
+        .max_w(px(width_px.min(960.0)))
+        .max_h(Percentage(1.0))
+        .rounded(px(14.0))
+        .bg(theme.surface_elevated)
+        .border_1()
+        .border_color(theme.card_border)
+        .shadow_lg()
+        .flex_col()
+        .overflow_hidden()
+        .on_press(|_: &PressEvent| {})
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .py(px(14.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(view().flex_1().min_w(px(0.0)).child(title_el))
+                .child(icon_btn(
+                    icons::x_mark(),
+                    28.0,
+                    14.0,
+                    theme.fg_muted,
+                    false,
+                    theme,
+                    move || close_x(),
+                )),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_h(px(0.0))
+                .px(px(20.0))
+                .pb(px(16.0))
+                .flex_col()
+                .child(body),
+        );
+
+    if let Some(footer) = footer_el {
+        card = card.child(footer);
+    }
 
     overlay()
         .inset_0()

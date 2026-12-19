@@ -389,6 +389,16 @@ impl ForgeHubView {
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.clear_all_caches();
+        self.clear_displayed_workspace_state();
+        self.loading = self.workspace_id.is_some();
+        self.refreshing = false;
+        self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.error_message = None;
+        self.notice_message = None;
+        self.load_seq = self.load_seq.saturating_add(1);
+        self._load_task = None;
+        cx.notify();
         if let Some(ws) = self.workspace_id.clone() {
             self.activate(Some(ws), None, false, cx);
         }

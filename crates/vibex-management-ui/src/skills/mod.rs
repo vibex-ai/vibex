@@ -12,7 +12,7 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{ResourceDiscoveryStatus, Skill, SkillMarketSort, SkillStatus};
 use vibex_nsh_ui::{
-    FilterChipItem, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
     centered_stage, danger_btn, empty_state, icons, markdown_view, muted_pill, pill_filter_bar,
     search_bar, search_bar_submit, secondary_btn, section_card, segmented_control, status_pill,
     tonal_tile, tonal_tooltip, workbench_breadcrumb_bar,
@@ -34,9 +34,21 @@ use crate::{
     },
 };
 
+/// Coarse route mode for the Skills workspace so overview search bars stay
+/// stably mounted across catalog search & summary streaming updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillsRouteMode {
+    Catalog,
+    Installed,
+    Editor,
+    Import,
+    InstallReview,
+}
+
 /// Local NSH Signals owned by the Skills workspace.
 #[derive(Clone, Copy)]
 pub struct SkillsLocalState {
+    pub route_mode: Signal<SkillsRouteMode>,
     pub installed_search: Signal<String>,
     pub detail_id: Signal<Option<String>>,
     pub editor_nonce: Signal<u64>,
@@ -54,6 +66,7 @@ pub struct SkillsLocalState {
 impl SkillsLocalState {
     pub fn init() -> Self {
         Self {
+            route_mode: signal(SkillsRouteMode::Catalog),
             installed_search: signal(String::new()),
             detail_id: signal(None),
             editor_nonce: signal(0),
@@ -71,6 +84,20 @@ impl SkillsLocalState {
 
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let skills = &snap.skills;
+        let next_mode = if skills.editor_open {
+            SkillsRouteMode::Editor
+        } else if skills.import_open {
+            SkillsRouteMode::Import
+        } else if skills.market_open && skills.market_install_target.is_some() {
+            SkillsRouteMode::InstallReview
+        } else if skills.market_open {
+            SkillsRouteMode::Catalog
+        } else {
+            SkillsRouteMode::Installed
+        };
+        if self.route_mode.get_untracked() != next_mode {
+            self.route_mode.set(next_mode);
+        }
         if self.editor_nonce.get_untracked() != skills.editor_nonce {
             self.editor_nonce.set(skills.editor_nonce);
             self.draft_editing_id
@@ -120,6 +147,323 @@ pub fn filter_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
                     .is_some_and(|p| p.to_lowercase().contains(&q))
         })
         .collect()
+}
+
+/// Live-snapshot Skills workbench router keeping overview search controls
+/// stably mounted across catalog loading and summary streaming updates.
+#[allow(clippy::too_many_arguments)]
+pub fn render_skills_workbench_live(
+    snap_sig: Signal<ManagementSnapshot>,
+    local: SkillsLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    root_width: Signal<f32>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    dynamic(move || {
+        let mode = local.route_mode.get();
+        let detail_id = local.detail_id.get();
+
+        match mode {
+            SkillsRouteMode::Editor | SkillsRouteMode::Import | SkillsRouteMode::InstallReview => {
+                let b = bridge.clone();
+                return dynamic(move || {
+                    let snap = snap_sig.get();
+                    let w = root_width.get();
+                    render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                })
+                .into_element();
+            }
+            SkillsRouteMode::Installed if detail_id.is_some() => {
+                let b = bridge.clone();
+                return dynamic(move || {
+                    let snap = snap_sig.get();
+                    let w = root_width.get();
+                    render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                })
+                .into_element();
+            }
+            SkillsRouteMode::Catalog | SkillsRouteMode::Installed => {}
+        }
+
+        let in_catalog = mode == SkillsRouteMode::Catalog;
+        let b_import = bridge.clone();
+        let b_new = bridge.clone();
+
+        let header_slot = dynamic(move || {
+            let snap = snap_sig.get();
+            let installed_count = snap.skills.skills.len();
+            let summary = Some(if installed_count > 0 {
+                locale.tr_fmt(
+                    "{n} installed · reusable SKILL.md bundles",
+                    "已安装 {n} 个 · 可复用 SKILL.md 指令包",
+                    "已安裝 {n} 個 · 可重複使用 SKILL.md 指令包",
+                    &[("n", installed_count.to_string())],
+                )
+            } else {
+                locale
+                    .tr(
+                        "Reusable SKILL.md instruction bundles synced across Agents",
+                        "跨 Agent 复用的 SKILL.md 能力与指令集",
+                        "跨 Agent 重複使用的 SKILL.md 能力與指令集",
+                    )
+                    .to_string()
+            });
+            let bi = b_import.clone();
+            let bn = b_new.clone();
+            workbench_section_header(
+                locale.tr("Skills", "Skills", "Skills"),
+                summary,
+                vec![
+                    view()
+                        .tooltip(tonal_tooltip(
+                            locale.tr("Import existing Skills", "导入现有 Skill", "匯入現有 Skill"),
+                            theme,
+                        ))
+                        .child(secondary_btn(
+                            locale.tr("Import", "导入", "匯入"),
+                            Some(icons::import()),
+                            false,
+                            false,
+                            30.0,
+                            theme,
+                            move || bi.send(ManagementCommand::OpenSkillImport),
+                        ))
+                        .into_element(),
+                    accent_cta_btn(
+                        locale.tr("New Skill", "新建 Skill", "新增 Skill"),
+                        Some(icons::plus()),
+                        false,
+                        30.0,
+                        theme,
+                        move || bn.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
+                    ),
+                ],
+                theme,
+            )
+            .into_element()
+        });
+
+        let b_space = bridge.clone();
+        let b_sort = bridge.clone();
+        let left_controls = dynamic(move || {
+            let snap = snap_sig.get();
+            let installed_count = snap.skills.skills.len();
+            let installed_label = if installed_count > 0 {
+                format!(
+                    "{} {}",
+                    locale.tr("Installed", "已安装", "已安裝"),
+                    installed_count
+                )
+            } else {
+                locale.tr("Installed", "已安装", "已安裝").to_string()
+            };
+            let active_space = if in_catalog { 0 } else { 1 };
+            let bs = b_space.clone();
+            let space_switcher = segmented_control(
+                vec![
+                    SegmentItem::text(locale.tr("Catalog", "目录", "目錄")),
+                    SegmentItem::text(installed_label),
+                ],
+                active_space,
+                false,
+                32.0,
+                false,
+                theme,
+                move |idx| {
+                    local.detail_id.set(None);
+                    if idx == 0 {
+                        bs.send(ManagementCommand::OpenSkillMarket);
+                    } else {
+                        bs.send(ManagementCommand::CloseSkillMarket);
+                    }
+                },
+            );
+
+            if !in_catalog {
+                return space_switcher;
+            }
+
+            let raw = local.market_query.get();
+            let trimmed_len = raw.trim().chars().count();
+            let sort_inline: AnyElement = if skill_market_search_query(&raw).is_some() {
+                muted_pill(locale.tr("Relevance", "按相关性", "依相關性"), false, theme)
+                    .into_element()
+            } else {
+                let sort_id = match snap.skills.market_sort {
+                    SkillMarketSort::Recommended => "recommended",
+                    SkillMarketSort::Installs => "installs",
+                };
+                let cb = b_sort.clone();
+                let mut row = view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(pill_filter_bar(
+                        vec![
+                            FilterChipItem::new(
+                                "recommended",
+                                locale.tr("Recommended", "推荐", "推薦"),
+                            ),
+                            FilterChipItem::new(
+                                "installs",
+                                locale.tr("Most installed", "最多安装", "最多安裝"),
+                            ),
+                        ],
+                        sort_id,
+                        theme,
+                        move |id| {
+                            let next = if id == "installs" {
+                                SkillMarketSort::Installs
+                            } else {
+                                SkillMarketSort::Recommended
+                            };
+                            cb.send(ManagementCommand::SetSkillMarketSort { sort: next });
+                        },
+                    ));
+                if trimmed_len == 1 {
+                    row = row.child(
+                        text(locale.tr(
+                            "Type at least 2 characters",
+                            "至少输入 2 个字符搜索",
+                            "至少輸入 2 個字元搜尋",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                    );
+                }
+                row.into_element()
+            };
+
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(space_switcher)
+                .child(toolbar_divider(theme))
+                .child(sort_inline)
+                .into_element()
+        })
+        .into_element();
+
+        // Stably mounted search control — never unmounted during catalog searches.
+        let search_control: AnyElement = if in_catalog {
+            let b_change = bridge.clone();
+            let b_submit = bridge.clone();
+            view()
+                .w(px(252.0))
+                .flex_shrink_0()
+                .child(search_bar_submit(
+                    local.market_query,
+                    locale.tr(
+                        "Search Skills catalog",
+                        "搜索 Skills 目录",
+                        "搜尋 Skills 目錄",
+                    ),
+                    false,
+                    32.0,
+                    theme,
+                    move |val| {
+                        b_change.send(ManagementCommand::SkillMarketQueryChanged {
+                            query: val,
+                            immediate: false,
+                        });
+                    },
+                    move |val| {
+                        b_submit.send(ManagementCommand::SkillMarketQueryChanged {
+                            query: val,
+                            immediate: true,
+                        });
+                    },
+                ))
+                .into_element()
+        } else {
+            view()
+                .w(px(252.0))
+                .flex_shrink_0()
+                .child(search_bar(
+                    local.installed_search,
+                    locale.tr("Filter installed", "筛选已安装", "篩選已安裝"),
+                    false,
+                    32.0,
+                    theme,
+                    move |val| local.installed_search.set(val),
+                ))
+                .into_element()
+        };
+
+        let toolbar_dock = workbench_toolbar_dock(left_controls, search_control);
+
+        let b_body = bridge.clone();
+        let main_body = dynamic(move || {
+            let snap = snap_sig.get();
+            let width = root_width.get();
+            let grid_inner_width =
+                (width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+            let columns = card_grid_columns(grid_inner_width);
+            if in_catalog {
+                market::render_skills_market_content(&snap, columns, theme, b_body.clone())
+            } else {
+                render_skills_installed_list(&snap, local, columns, theme, b_body.clone())
+            }
+        });
+
+        let b_manual = bridge.clone();
+        let manual_footer = in_catalog.then(|| {
+            view()
+                .w_full()
+                .pt(px(16.0))
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text(locale.tr(
+                        "Author a custom SKILL.md bundle?",
+                        "想编写自定义 SKILL.md 指令包？",
+                        "想撰寫自訂 SKILL.md 指令包？",
+                    ))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_muted),
+                )
+                .child(secondary_btn(
+                    locale.tr("Write Skill", "创建 Skill", "建立 Skill"),
+                    Some(icons::plus()),
+                    false,
+                    true,
+                    28.0,
+                    theme,
+                    move || b_manual.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
+                ))
+        });
+
+        let stage_content = view()
+            .w_full()
+            .pt(px(22.0))
+            .pb(px(48.0))
+            .flex_col()
+            .gap(px(16.0))
+            .child(header_slot)
+            .child(toolbar_dock)
+            .child(view().w_full().pt(px(2.0)).child(main_body))
+            .children(manual_footer);
+
+        scroll()
+            .size_full()
+            .min_h(px(0.0))
+            .child(centered_stage(
+                WORKBENCH_STAGE_MAX_WIDTH,
+                STAGE_HORIZONTAL_PADDING,
+                stage_content,
+            ))
+            .into_element()
+    })
+    .into_element()
 }
 
 /// Top-level single-canvas Skills workbench router.
@@ -890,14 +1234,15 @@ fn render_skill_detail(
             None,
             vec![
                 tonal_tile(theme)
-                    .max_h(px(420.0))
-                    .p(px(14.0))
-                    .child(scroll().w_full().max_h(px(392.0)).child(markdown_view(
+                    .w_full()
+                    .min_h(px(320.0))
+                    .p(px(18.0))
+                    .child(markdown_view(
                         markdown.to_string(),
                         "",
                         theme,
                         move |url| b_md.send(ManagementCommand::OpenExternalUrl { url }),
-                    )))
+                    ))
                     .into_element(),
             ],
             theme,

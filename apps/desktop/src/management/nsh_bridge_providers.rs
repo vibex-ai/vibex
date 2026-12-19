@@ -422,7 +422,7 @@ impl ManagementCenter {
         }
     }
 
-    fn project_preset(&self, preset: &ProviderPreset) -> ProviderPresetView {
+    pub(super) fn project_preset(&self, preset: &ProviderPreset) -> ProviderPresetView {
         let is_user_defined = preset.is_user_defined();
         let wire_api = preset
             .default_wire_api()
@@ -1683,7 +1683,7 @@ fn project_gateway_status(
     }
 }
 
-fn join_brand_candidates(candidates: &[Option<&str>]) -> String {
+pub(super) fn join_brand_candidates(candidates: &[Option<&str>]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for candidate in candidates.iter().flatten() {
         let trimmed = candidate.trim();
@@ -1989,21 +1989,23 @@ mod tests {
 
     #[test]
     fn serialize_provider_overrides_json_projects_eight_fields_and_object_aliases() {
-        let mut metadata = vibex_core::ModelProviderMetadata::default();
-        metadata.auth_header_mode = Some("x-api-key".into());
-        metadata.user_agent_mode = Some("custom".into());
-        metadata.tls_accept_invalid = true;
-        metadata.connect_timeout_ms = Some(5000);
-        metadata.request_timeout_ms = Some(60000);
-        metadata.stream_idle_timeout_ms = Some(30000);
-        metadata.auto_refresh_models = true;
-        metadata.model_aliases = vec![vibex_core::ProviderModelAlias {
-            alias: "fast".into(),
-            upstream: "gpt-4o-mini".into(),
-        }];
-        // Unrelated metadata fields must not leak into overrides JSON.
-        metadata.note = Some("internal note".into());
-        metadata.catalog_id = Some("openai".into());
+        let metadata = vibex_core::ModelProviderMetadata {
+            auth_header_mode: Some("x-api-key".into()),
+            user_agent_mode: Some("custom".into()),
+            tls_accept_invalid: true,
+            connect_timeout_ms: Some(5000),
+            request_timeout_ms: Some(60000),
+            stream_idle_timeout_ms: Some(30000),
+            auto_refresh_models: true,
+            model_aliases: vec![vibex_core::ProviderModelAlias {
+                alias: "fast".into(),
+                upstream: "gpt-4o-mini".into(),
+            }],
+            // Unrelated metadata fields must not leak into overrides JSON.
+            note: Some("internal note".into()),
+            catalog_id: Some("openai".into()),
+            ..Default::default()
+        };
 
         let json = serialize_provider_overrides_json(&metadata);
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid overrides JSON");

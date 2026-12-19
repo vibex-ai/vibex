@@ -1328,6 +1328,119 @@ pub struct ProviderNativeImportModalView {
     pub sources: Vec<NativeImportSourceGroupView>,
 }
 
+/// Active tab inside the NSH Agent Add-Configuration picker modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentProviderModalTab {
+    #[default]
+    Providers,
+    RouteGroups,
+}
+
+/// Opening step of the NSH Agent Add/Edit Model Provider modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentProviderModalMode {
+    #[default]
+    Picker,
+    Form,
+}
+
+/// One existing shared Provider row shown in the Agent Add-Configuration picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPickerProviderItem {
+    pub id: String,
+    pub display_name: String,
+    pub brand_identity: String,
+    pub subtitle: String,
+    pub in_use: bool,
+}
+
+/// One existing Route Group row shown in the Agent Add-Configuration picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPickerRouteGroupItem {
+    pub id: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub in_use: bool,
+}
+
+/// One model row edited inside the NSH Agent Model Provider modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProfileModelItem {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub configured: bool,
+    pub enabled: bool,
+    pub wire_api: Option<ProviderModelWireApi>,
+    pub reasoning: Option<bool>,
+    pub reasoning_efforts: Vec<ProviderReasoningEffortLevel>,
+    pub reasoning_efforts_text: String,
+    pub supports_image: Option<bool>,
+    pub supports_pdf: Option<bool>,
+    pub supports_temperature: Option<bool>,
+    pub context_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Root-layer NSH modal state for Agent "Add Configuration" (`Picker`) and
+/// "Add / Edit Model Provider" (`Form`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentProviderModalView {
+    pub nonce: u64,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub initial_mode: AgentProviderModalMode,
+    pub initial_tab: AgentProviderModalTab,
+    pub editing_profile_id: Option<String>,
+    pub shared_profile_id: Option<String>,
+    pub agent_owns_catalog: bool,
+    pub shows_api_key: bool,
+    pub non_api_key_credential_title: Option<String>,
+    pub non_api_key_credential_detail: Option<String>,
+    pub shows_model: bool,
+    pub fixed_endpoint: Option<String>,
+    pub supported_wire_apis: Vec<ProviderModelWireApi>,
+    pub existing_providers: Vec<AgentPickerProviderItem>,
+    pub route_groups: Vec<AgentPickerRouteGroupItem>,
+    pub presets: Vec<ProviderPresetView>,
+    pub display_name: String,
+    pub note: String,
+    pub website_url: String,
+    pub base_url: String,
+    pub secret_configured: bool,
+    pub secret_loaded: Option<String>,
+    pub protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+    pub headers: Vec<(String, String)>,
+    pub configured_models: Vec<AgentProfileModelItem>,
+    pub fetched_nonce: u64,
+    pub fetched_models: Vec<AgentProfileModelItem>,
+    pub fetching_models: bool,
+    pub saving: bool,
+    pub testing: bool,
+    pub detecting_apis: bool,
+    pub detected_wire_api: Option<ProviderModelWireApi>,
+    pub error: Option<String>,
+}
+
+/// Complete form payload submitted from the NSH Agent Model Provider modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProfileModalSubmit {
+    pub agent_id: String,
+    pub editing_profile_id: Option<String>,
+    pub preset_id: Option<String>,
+    pub no_key: bool,
+    pub display_name: String,
+    pub note: String,
+    pub website_url: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub secret_edited: bool,
+    pub secret_clear: bool,
+    pub protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+    pub headers: Vec<(String, String)>,
+    pub detected_wire_api: Option<ProviderModelWireApi>,
+    pub configured_models: Vec<AgentProfileModelItem>,
+}
+
 /// Complete Arc-sharded snapshot sent from GPUI `ManagementCenter` into NSH
 /// `ManagementRoot`.
 #[derive(Clone, Debug, PartialEq)]
@@ -1345,6 +1458,7 @@ pub struct ManagementSnapshot {
     pub providers_section: Arc<ProvidersSlice>,
     pub gateway_live: Arc<GatewayLiveSlice>,
     pub native_import_modal: Option<Arc<ProviderNativeImportModalView>>,
+    pub agent_provider_modal: Option<Arc<AgentProviderModalView>>,
     /// Runtime-fetched market & installed resource icons encoded as
     /// `data:<mime>;base64,...` URIs keyed by MCP market `entry.id` or asset URL.
     pub market_icons: Arc<BTreeMap<String, String>>,
@@ -1369,6 +1483,7 @@ impl Default for ManagementSnapshot {
             providers_section: Arc::new(ProvidersSlice::default()),
             gateway_live: Arc::new(GatewayLiveSlice::default()),
             native_import_modal: None,
+            agent_provider_modal: None,
             market_icons: Arc::new(BTreeMap::new()),
             mcp: Arc::new(McpSlice::default()),
             skills: Arc::new(SkillsSlice::default()),
@@ -1632,6 +1747,41 @@ pub enum ManagementCommand {
         agent_id: String,
         ordered_profile_ids: Vec<String>,
     },
+    CloseAgentProviderModal,
+    BindAgentExistingProvider {
+        agent_id: String,
+        shared_provider_id: String,
+    },
+    BindAgentExistingRouteGroup {
+        agent_id: String,
+        route_id: String,
+    },
+    OpenAgentNewRouteGroupFromPicker {
+        agent_id: String,
+    },
+    OpenSharedProviderFromAgentModal {
+        shared_provider_id: String,
+    },
+    FetchAgentProfileModalModels {
+        agent_id: String,
+        editing_profile_id: Option<String>,
+        preset_id: Option<String>,
+        base_url: String,
+        api_key: String,
+        protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+        headers: Vec<(String, String)>,
+        configured_models: Vec<AgentProfileModelItem>,
+    },
+    TestAgentProfileModalConnection(Box<AgentProfileModalSubmit>),
+    DetectAgentProfileModalApis {
+        agent_id: String,
+        base_url: String,
+        api_key: String,
+        no_key: bool,
+        protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+        headers: Vec<(String, String)>,
+    },
+    SaveAgentProfileModal(Box<AgentProfileModalSubmit>),
 
     // ── MCP ──────────────────────────────────────────────────────────────
     SelectMcpServer {

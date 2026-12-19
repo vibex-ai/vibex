@@ -144,10 +144,21 @@ impl UsageView {
             self.slow_backends.clear();
         }
         self.backends = backends;
+        self.statistics = None;
+        self.loading = true;
+        self.stale = false;
+        self.error = None;
         self.subscription_quotas = Arc::from([]);
+        self.quotas_loading = true;
         self.quotas_loaded = false;
         self.quotas_error = None;
+        self.generation = self.generation.saturating_add(1);
+        self.refresh_task = None;
+        self.quota_generation = self.quota_generation.saturating_add(1);
+        self.quota_task = None;
         self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
         self.refresh(cx);
         self.refresh_quotas(false, cx);
     }

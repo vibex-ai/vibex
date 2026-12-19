@@ -28,14 +28,16 @@ use vibex_nsh_ui::{NshTheme, apply_ui_font, begin_page_render, use_bridge_snapsh
 pub use bridge::{
     AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
     AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
-    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
-    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, CustomAgentSubmit,
-    GatewayDetailTab, GatewayDetailView, GatewayInflightView, GatewayLiveRequestView,
-    GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView, GatewayServedGroupView,
-    GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView, GatewayUpstreamKeysView,
-    MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge,
-    ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit, McpSlice,
-    ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentPickerProviderItem,
+    AgentPickerRouteGroupItem, AgentProfileModalSubmit, AgentProfileModelItem,
+    AgentProviderModalMode, AgentProviderModalTab, AgentProviderModalView,
+    AgentProviderProfileItem, AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice,
+    CustomAgentSubmit, GatewayDetailTab, GatewayDetailView, GatewayInflightView,
+    GatewayLiveRequestView, GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView,
+    GatewayServedGroupView, GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView,
+    GatewayUpstreamKeysView, MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS,
+    ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit,
+    McpSlice, ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
     NativeImportSourceGroupView, NavSummarySlice, PresetCategoryKind, PromptEditorDraftInit,
     PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch, ProviderCredentialView,
     ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView, ProviderExtraBodyRow,
@@ -60,7 +62,10 @@ pub use bridge::{
 };
 
 use crate::{
-    agents::AgentsLocalState,
+    agents::{
+        AgentsLocalState,
+        provider_modal::{AgentProviderModalLocalState, render_agent_provider_modal},
+    },
     mcp::McpLocalState,
     nav::{COMPACT_LAYOUT_MAX_WIDTH, render_top_nav_bar},
     overlays::{
@@ -87,16 +92,52 @@ impl Component for ManagementRoot {
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
         let native_import_local = NativeImportModalLocalState::init();
+        let agent_provider_modal_local = AgentProviderModalLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
+        let initial_snap = snap_sig.get_untracked();
+        let shell_key: Signal<(
+            ManagementSection,
+            vibex_nsh_ui::NshLocale,
+            vibex_nsh_ui::NshThemePalette,
+            vibex_nsh_ui::NshUiAppearance,
+        )> = signal((
+            initial_snap.active_section,
+            initial_snap.locale,
+            initial_snap.theme,
+            initial_snap.appearance,
+        ));
 
         let b_main = bridge.clone();
         let b_modal = bridge;
 
-        let shell = dynamic(move || {
+        // Lightweight snapshot sync driver: updates section local state and
+        // coarse shell routing without tearing down focused inputs.
+        let sync_driver = dynamic(move || {
             let snap = snap_sig.get();
-            let width = root_width.get();
-            let section_scope = match snap.active_section {
+            agents_local.sync_from_snapshot(&snap);
+            providers_local.sync_from_snapshot(&snap);
+            mcp_local.sync_from_snapshot(&snap);
+            skills_local.sync_from_snapshot(&snap);
+            prompts_local.sync_from_snapshot(&snap);
+            native_import_local.sync_from_snapshot(&snap);
+            agent_provider_modal_local.sync_from_snapshot(&snap);
+
+            let next_key = (
+                snap.active_section,
+                snap.locale,
+                snap.theme,
+                snap.appearance,
+            );
+            if shell_key.get_untracked() != next_key {
+                shell_key.set(next_key);
+            }
+            view().size(px(0.0)).into_element()
+        });
+
+        let shell = dynamic(move || {
+            let (active_section, locale, palette, appearance) = shell_key.get();
+            let section_scope = match active_section {
                 ManagementSection::Agents => 1,
                 ManagementSection::Providers | ManagementSection::Gateway => 2,
                 ManagementSection::Mcp => 3,
@@ -105,98 +146,111 @@ impl Component for ManagementRoot {
                 _ => 6,
             };
             begin_page_render(section_scope, false);
-            agents_local.sync_from_snapshot(&snap);
-            providers_local.sync_from_snapshot(&snap);
-            mcp_local.sync_from_snapshot(&snap);
-            skills_local.sync_from_snapshot(&snap);
-            prompts_local.sync_from_snapshot(&snap);
-            native_import_local.sync_from_snapshot(&snap);
 
-            let theme = NshTheme::from_palette(snap.theme);
-            let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
-            let workbench_width = compute_workbench_width(width);
-
-            let b_reset = b_main.clone();
-            let top_nav = render_top_nav_bar(
-                &snap,
-                compact_stacked,
-                prompts_local.dirty,
-                confirm_modal,
-                providers_local.detail_open,
-                theme,
-                b_main.clone(),
-                move |section| match section {
-                    ManagementSection::Agents => {
-                        b_reset.send(ManagementCommand::CloseAgentDetail);
-                        b_reset.send(ManagementCommand::CloseCustomAgentEditor);
-                    }
-                    ManagementSection::Providers | ManagementSection::Gateway => {
-                        providers_local.detail_open.set(false);
-                        b_reset.send(ManagementCommand::CancelCreateProviderPage);
-                        b_reset.send(ManagementCommand::CancelCreateRouteGroupPage);
-                    }
-                    ManagementSection::Mcp => {
-                        mcp_local.detail_id.set(None);
-                        b_reset.send(ManagementCommand::CloseMcpEditor);
-                        b_reset.send(ManagementCommand::CloseMcpImport);
-                        b_reset.send(ManagementCommand::CancelMcpMarketInstall);
-                    }
-                    ManagementSection::Skills => {
-                        skills_local.detail_id.set(None);
-                        b_reset.send(ManagementCommand::CloseSkillEditor);
-                        b_reset.send(ManagementCommand::CloseSkillImport);
-                        b_reset.send(ManagementCommand::CancelSkillMarketInstall);
-                    }
-                    ManagementSection::PromptsHooks => {
-                        prompts_local.editor_open.set(false);
-                    }
-                    _ => {}
-                },
-            );
-
-            let canvas_view = match snap.active_section {
-                ManagementSection::Agents => agents::render_agents_workbench(
-                    snap.clone(),
-                    agents_local,
+            let theme = NshTheme::from_palette(palette);
+            let b_nav = b_main.clone();
+            let top_nav = dynamic(move || {
+                let snap = snap_sig.get();
+                let width = root_width.get();
+                let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
+                let b_reset = b_nav.clone();
+                render_top_nav_bar(
+                    &snap,
+                    compact_stacked,
+                    prompts_local.dirty,
                     confirm_modal,
-                    workbench_width,
+                    providers_local.detail_open,
                     theme,
-                    b_main.clone(),
-                ),
-                ManagementSection::Providers | ManagementSection::Gateway => {
+                    b_nav.clone(),
+                    move |section| match section {
+                        ManagementSection::Agents => {
+                            b_reset.send(ManagementCommand::CloseAgentDetail);
+                            b_reset.send(ManagementCommand::CloseCustomAgentEditor);
+                        }
+                        ManagementSection::Providers | ManagementSection::Gateway => {
+                            providers_local.detail_open.set(false);
+                            b_reset.send(ManagementCommand::CancelCreateProviderPage);
+                            b_reset.send(ManagementCommand::CancelCreateRouteGroupPage);
+                        }
+                        ManagementSection::Mcp => {
+                            mcp_local.detail_id.set(None);
+                            b_reset.send(ManagementCommand::CloseMcpEditor);
+                            b_reset.send(ManagementCommand::CloseMcpImport);
+                            b_reset.send(ManagementCommand::CancelMcpMarketInstall);
+                        }
+                        ManagementSection::Skills => {
+                            skills_local.detail_id.set(None);
+                            b_reset.send(ManagementCommand::CloseSkillEditor);
+                            b_reset.send(ManagementCommand::CloseSkillImport);
+                            b_reset.send(ManagementCommand::CancelSkillMarketInstall);
+                        }
+                        ManagementSection::PromptsHooks => {
+                            prompts_local.editor_open.set(false);
+                        }
+                        _ => {}
+                    },
+                )
+            });
+
+            let b_ws = b_main.clone();
+            let canvas_view: AnyElement = match active_section {
+                ManagementSection::Agents => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
+                    agents::render_agents_workbench(
+                        snap,
+                        agents_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_ws.clone(),
+                    )
+                })
+                .into_element(),
+                ManagementSection::Providers | ManagementSection::Gateway => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
                     providers::render_providers_workbench(
-                        snap.clone(),
+                        snap,
                         providers_local,
                         confirm_modal,
                         workbench_width,
                         theme,
-                        b_main.clone(),
+                        b_ws.clone(),
                     )
-                }
-                ManagementSection::Mcp => mcp::render_mcp_workbench(
-                    snap.clone(),
+                })
+                .into_element(),
+                ManagementSection::Mcp => mcp::render_mcp_workbench_live(
+                    snap_sig,
                     mcp_local,
                     confirm_modal,
-                    workbench_width,
+                    root_width,
+                    locale,
                     theme,
-                    b_main.clone(),
+                    b_ws,
                 ),
-                ManagementSection::Skills => skills::render_skills_workbench(
-                    snap.clone(),
+                ManagementSection::Skills => skills::render_skills_workbench_live(
+                    snap_sig,
                     skills_local,
                     confirm_modal,
-                    workbench_width,
+                    root_width,
+                    locale,
                     theme,
-                    b_main.clone(),
+                    b_ws,
                 ),
-                ManagementSection::PromptsHooks => prompts::render_prompts_workbench(
-                    snap.clone(),
-                    prompts_local,
-                    confirm_modal,
-                    workbench_width,
-                    theme,
-                    b_main.clone(),
-                ),
+                ManagementSection::PromptsHooks => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
+                    prompts::render_prompts_workbench(
+                        snap,
+                        prompts_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_ws.clone(),
+                    )
+                })
+                .into_element(),
                 _ => view().size(px(0.0)).into_element(),
             };
 
@@ -229,7 +283,7 @@ impl Component for ManagementRoot {
                         }
                     })
                     .child(body),
-                &snap.appearance,
+                &appearance,
             );
 
             container.into_element()
@@ -260,6 +314,21 @@ impl Component for ManagementRoot {
             render_native_import_modal(native_import_local, snap.locale, theme, b_native.clone())
         });
 
+        let b_agent_modal = b_modal.clone();
+        let agent_provider_modal_layer = dynamic(move || {
+            if !agent_provider_modal_local.open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let snap = snap_sig.get_untracked();
+            let theme = NshTheme::from_palette(snap.theme);
+            render_agent_provider_modal(
+                agent_provider_modal_local,
+                snap.locale,
+                theme,
+                b_agent_modal.clone(),
+            )
+        });
+
         let b_provider_modal = b_modal;
         let provider_overlay_layer = dynamic(move || {
             if !providers_local.import_modal_open.get() {
@@ -280,12 +349,14 @@ impl Component for ManagementRoot {
             .inset(px(0.0))
             .pointer_events(PointerEvents::BoxNone)
             .child(provider_overlay_layer)
+            .child(agent_provider_modal_layer)
             .child(native_import_layer)
             .child(confirm_layer);
 
         view()
             .size_full()
             .relative()
+            .child(sync_driver)
             .child(shell)
             .child(modal_layer)
     }

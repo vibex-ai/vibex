@@ -1,20 +1,32 @@
-//! Retained runtime helpers and Agent-dialog model editor primitives for the
-//! Provider workspace.
+//! Retained runtime helpers for the Provider workspace.
 //!
-//! All Providers, Route Groups, and Model Gateway workspace UI renders via
-//! Native Shell (`crates/vibex-management-ui/src/providers/`). Only
-//! `model_editor` remains for the Agent-scoped `ManagementProfileDialog`.
+//! All Agents, Providers, Route Groups, and Model Gateway workspace UI —
+//! including the Agent Add Configuration / Edit Model Provider modals — renders
+//! via Native Shell (`crates/vibex-management-ui/`).
 
 use super::*;
 
-mod model_editor;
 mod routes;
 
-pub(in crate::management) use model_editor::{ModelEditDraft, ModelEditorConfig, WireChoice};
-// Only tests reach it; the editor itself reads the live fields.
-#[cfg(test)]
-pub(in crate::management) use model_editor::capability_matches_suggestion;
 pub(crate) use routes::GatewayRouteTrail;
+
+#[cfg(test)]
+pub(in crate::management) fn capability_matches_suggestion(
+    capabilities: &vibex_core::ProviderModelCapabilities,
+    field: &str,
+    suggested: &str,
+) -> bool {
+    let current = match field {
+        "contextTokens" => capabilities.context_tokens.map(|value| value.to_string()),
+        "outputTokens" => capabilities.output_tokens.map(|value| value.to_string()),
+        "reasoning" => capabilities.reasoning.map(|value| value.to_string()),
+        "imageInput" => capabilities.image_input.map(|value| value.to_string()),
+        "pdfInput" => capabilities.pdf_input.map(|value| value.to_string()),
+        "temperature" => capabilities.temperature.map(|value| value.to_string()),
+        _ => return false,
+    };
+    current.as_deref() == Some(suggested)
+}
 
 impl ManagementCenter {
     /// The Agents that may bind a model source, in the order the snapshot
