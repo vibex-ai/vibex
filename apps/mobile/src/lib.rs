@@ -308,6 +308,7 @@ fn root_view(
         }))
         .child(dynamic({
             let connecting_actions = connecting_actions.clone();
+            let open_settings = open_settings.clone();
             move || {
                 let Some(runtime) = connected.get() else {
                     return view().into_element();
@@ -344,6 +345,7 @@ fn root_view(
                         on_retry: connecting_actions.0.clone(),
                         on_switch_runtime: connecting_actions.1.clone(),
                         on_disconnect: connecting_actions.2.clone(),
+                        on_open_settings: open_settings.clone(),
                     })
                     .into_element(),
                 }

@@ -671,13 +671,20 @@ fn OfflineTranscriptShell() -> impl IntoElement {
 /// The same shell while its runtime is unreachable.
 #[component]
 fn OfflineShell() -> impl IntoElement {
+    let settings_opens = signal(0u32);
     let mut host = host_with(None, None);
     host.connection = signal(ConnectionState::Offline);
     host.connection_error = signal(Some(SharedString::from(
         "The runtime could not be reached.",
     )));
     host.timeline = signal(Vec::new());
-    session::session(host)
+    host.on_open_settings = Rc::new(move || settings_opens.update(|count| *count += 1));
+    view()
+        .size_full()
+        .child(session::session(host))
+        .child(text(move || {
+            format!("offline-settings-opens={}", settings_opens.get())
+        }))
 }
 
 fn sidebar_fixture(
@@ -1828,6 +1835,9 @@ fn an_unreachable_runtime_shows_the_connecting_pages_ways_back() {
             "`{action}` is offered on the unavailable page"
         );
     }
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("offline-settings-opens=1").unwrap();
 }
 
 #[test]

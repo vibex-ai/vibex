@@ -24,3 +24,7 @@ unicode-width.workspace = true
 vibex-brands = { path = "../vibex-brands" }
 vibex-locale = { path = "../vibex-locale" }
 vibex-ui = { path = "../vibex-ui", default-features = false }
+
+[dev-dependencies]
+nsh-engine = { version = "0.10.0", default-features = false }
+nsh-testing = { version = "0.10.0", default-features = false }

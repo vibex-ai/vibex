@@ -244,6 +244,59 @@ fn removing_the_only_saved_runtime_in_switcher_returns_to_initial_pairing_page()
     );
 }
 
+#[test]
+fn settings_opens_over_connecting_page_and_switcher_mode() {
+    let directory = TempDir::new().unwrap();
+    seed_multi_route_runtime(directory.path(), Some("Studio Mac"), true);
+    let mut config = EngineConfig::new(Root::of::<vibex_mobile::App>());
+    config.data_dir = Some(directory.path().to_path_buf());
+    let mut app = Headless::start(config).unwrap();
+
+    // Boots straight onto the connecting page with Settings accessible.
+    app.wait_for("role:button[Switch runtime]").unwrap();
+    app.wait_for("role:button[Settings]").unwrap();
+    app.press("role:button[Settings]").unwrap();
+    app.wait_for("Appearance").unwrap();
+    app.press("role:button[Back]").unwrap();
+    app.wait_for_gone("Appearance", std::time::Duration::from_secs(5))
+        .unwrap();
+
+    // Switching to runtime switcher keeps Settings accessible alongside Back,
+    // and Settings opens cleanly over the switcher overlay. Both the underlying
+    // connecting page and the switcher overlay mount a Settings button, so
+    // `nth=1` targets the switcher overlay's topmost control.
+    app.press("role:button[Switch runtime]").unwrap();
+    app.wait_for("role:button[Back]").unwrap();
+    app.wait_for("role:button[Settings] >> nth=1").unwrap();
+    app.wait_for("Studio Mac").unwrap();
+
+    let back_bounds = app
+        .screen()
+        .layout("role:button[Back]")
+        .unwrap()
+        .expect("back button in switcher")
+        .bounds;
+    let settings_bounds = app
+        .screen()
+        .layout("role:button[Settings] >> nth=1")
+        .unwrap()
+        .expect("settings button in switcher")
+        .bounds;
+    assert!(
+        back_bounds.origin.x.0 + back_bounds.size.width.0 < settings_bounds.origin.x.0,
+        "Back and Settings must not overlap in switcher: back={back_bounds:?}, settings={settings_bounds:?}"
+    );
+
+    app.press("role:button[Settings] >> nth=1").unwrap();
+    app.wait_for("Appearance").unwrap();
+    // Settings mounts on top of the switcher overlay, so its Back button is
+    // `nth=1` (after the switcher's own Back button).
+    app.press("role:button[Back] >> nth=1").unwrap();
+    app.wait_for_gone("Appearance", std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(app.screen().shows("Studio Mac"));
+}
+
 #[component]
 fn PairingWithUpdate() -> impl IntoElement {
     let installed = signal(None::<SharedString>);

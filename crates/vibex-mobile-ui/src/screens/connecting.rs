@@ -10,7 +10,11 @@ use std::rc::Rc;
 
 use nsh_core::{element::ImageSrc, prelude::*};
 
-use crate::{copy, theme, ui::brand};
+use crate::{
+    copy, theme,
+    ui::{action, brand},
+    update,
+};
 
 /// Where the phone stands with the runtime it is trying to reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,8 @@ pub struct ConnectingHost {
     pub on_retry: Rc<dyn Fn()>,
     pub on_switch_runtime: Rc<dyn Fn()>,
     pub on_disconnect: Rc<dyn Fn()>,
+    /// Opens the settings sheet over the page.
+    pub on_open_settings: Rc<dyn Fn()>,
 }
 
 /// The page.
@@ -52,6 +58,7 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
     let on_retry = host.on_retry.clone();
     let on_switch = host.on_switch_runtime.clone();
     let on_disconnect = host.on_disconnect.clone();
+    let on_open_settings = host.on_open_settings.clone();
 
     view()
         .flex_1()
@@ -111,7 +118,7 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
                     let on_retry = on_retry.clone();
                     move || {
                         let on_retry = on_retry.clone();
-                        crate::ui::action::primary(
+                        action::primary(
                             copy::text("Retry", "重试", "重試"),
                             icon(include_str!("../../assets/icons/refresh.svg")),
                             move || on_retry(),
@@ -125,7 +132,7 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
                     // outline: these buttons sit directly on the page, and the
                     // pairing page's own entries are the same shape. An
                     // outlined row here reads as a card the page does not have.
-                    crate::ui::action::block(
+                    action::block(
                         copy::text("Switch runtime", "切换运行时", "切換執行環境"),
                         icon(include_str!("../../assets/icons/refresh.svg")),
                         move || on_switch(),
@@ -134,7 +141,7 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
                 })
                 .child({
                     let on_disconnect = on_disconnect.clone();
-                    crate::ui::action::block(
+                    action::block(
                         copy::text("Disconnect", "断开连接", "中斷連線"),
                         icon(include_str!("../../assets/icons/plug-zap.svg")),
                         move || on_disconnect(),
@@ -142,9 +149,134 @@ pub fn connecting(host: ConnectingHost) -> impl IntoElement {
                     .w_full()
                 }),
         )
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .right(px(8.0))
+                .pt_safe_area()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(update::floating_button())
+                        .child(action::floating_icon(
+                            icon(include_str!("../../assets/icons/settings.svg")),
+                            copy::text("Settings", "设置", "設定"),
+                            move || on_open_settings(),
+                        )),
+                ),
+        )
 }
 
 /// An SVG from this crate's assets, drawn inline.
 fn icon(markup: &'static str) -> ImageSrc {
     ImageSrc::svg_markup(markup)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use nsh_core::prelude::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::{ConnectingHost, ConnectionState, connecting};
+    use crate::update::{self, Availability};
+
+    #[component]
+    fn ConnectingWithUpdate() -> impl IntoElement {
+        let state = signal(ConnectionState::Connecting);
+        let settings_opens = signal(0u32);
+        let installed = signal(None::<SharedString>);
+        update::status().set(Availability::Available {
+            version: "9.9.9".to_owned(),
+            download: Some("https://example.com/vibex-9.9.9.apk".to_owned()),
+        });
+        spawn(async move {
+            loop {
+                timer(std::time::Duration::from_millis(20)).await;
+                if let Some(url) = update::take_install() {
+                    installed.set(Some(url.into()));
+                    break;
+                }
+            }
+        });
+        let noop: Rc<dyn Fn()> = Rc::new(|| {});
+        let host = ConnectingHost {
+            state,
+            error: signal(None),
+            on_retry: noop.clone(),
+            on_switch_runtime: Rc::new(move || state.set(ConnectionState::Offline)),
+            on_disconnect: noop,
+            on_open_settings: Rc::new(move || settings_opens.update(|count| *count += 1)),
+        };
+        view()
+            .size_full()
+            .child(connecting(host))
+            .child(text(move || {
+                format!("settings-opens={}", settings_opens.get())
+            }))
+            .child(when(
+                move || installed.get().is_some(),
+                move || text(move || installed.get().unwrap_or_default()),
+            ))
+    }
+
+    #[test]
+    fn connecting_page_exposes_top_right_update_and_settings_controls() {
+        let config = EngineConfig::new(Root::of::<ConnectingWithUpdate>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Connecting to desktop...").unwrap();
+        app.wait_for("role:button[Install update]").unwrap();
+        app.wait_for("role:button[Settings]").unwrap();
+
+        let update_bounds = app
+            .screen()
+            .layout("role:button[Install update]")
+            .unwrap()
+            .expect("update button on connecting page")
+            .bounds;
+        let settings_bounds = app
+            .screen()
+            .layout("role:button[Settings]")
+            .unwrap()
+            .expect("settings button on connecting page")
+            .bounds;
+        let switch_bounds = app
+            .screen()
+            .layout("role:button[Switch runtime]")
+            .unwrap()
+            .expect("switch runtime button on connecting page")
+            .bounds;
+        assert!(
+            update_bounds.origin.x.0 + update_bounds.size.width.0 <= settings_bounds.origin.x.0,
+            "update button must sit to the left of Settings: update={update_bounds:?}, settings={settings_bounds:?}"
+        );
+        assert!(
+            (update_bounds.origin.y.0 - settings_bounds.origin.y.0).abs() < 1.0,
+            "update button must align vertically with Settings: update={update_bounds:?}, settings={settings_bounds:?}"
+        );
+        assert!(
+            settings_bounds.origin.y.0 + settings_bounds.size.height.0 <= switch_bounds.origin.y.0,
+            "top-right controls must not overlap page actions: settings={settings_bounds:?}, switch={switch_bounds:?}"
+        );
+
+        // Settings must work while still connecting.
+        app.press("role:button[Settings]").unwrap();
+        app.wait_for("settings-opens=1").unwrap();
+
+        // Transition to Offline and confirm Settings stays accessible.
+        app.press("role:button[Switch runtime]").unwrap();
+        app.wait_for("Desktop is unavailable").unwrap();
+        app.press("role:button[Settings]").unwrap();
+        app.wait_for("settings-opens=2").unwrap();
+
+        // Tapping the floating update button queues the install URL.
+        app.press("role:button[Install update]").unwrap();
+        app.wait_for("text:https://example.com/vibex-9.9.9.apk")
+            .unwrap();
+    }
 }
