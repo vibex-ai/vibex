@@ -124,7 +124,7 @@ impl SidebarSessionMirror {
 
     fn stripped_for_cache(&self) -> Self {
         let stable_state = match self.state.as_str() {
-            "closed" | "archived" => self.state.clone(),
+            "error" | "closed" | "archived" => self.state.clone(),
             _ => "idle".to_string(),
         };
         Self {
@@ -614,20 +614,23 @@ impl RuntimeSidebarMirror {
 
 /// Parses a serialized mirrored session state string plus transient flags into
 /// an [`AgentSessionState`].
+///
+/// Mirrors the focal row precedence in `sidebar_session_row_state`: an active
+/// user-input / approval wait (`needs_attention` with non-error state) outranks
+/// a still-open running turn (`is_running`).
 pub fn parse_mirrored_session_state(
     state: &str,
     is_running: bool,
     needs_attention: bool,
 ) -> AgentSessionState {
+    if needs_attention && state != "error" {
+        return AgentSessionState::NeedsInput;
+    }
     if is_running {
         return AgentSessionState::Running;
     }
     if needs_attention {
-        return if state == "error" {
-            AgentSessionState::Error
-        } else {
-            AgentSessionState::NeedsInput
-        };
+        return AgentSessionState::Error;
     }
     match state {
         "initializing" => AgentSessionState::Initializing,
@@ -1671,5 +1674,47 @@ mod tests {
         let mut mutable = cached.clone();
         assert!(mutable.remove_session_optimistic(&created_released));
         assert!(!mutable.bot_created_session_ids.contains(&created_released));
+    }
+
+    #[test]
+    fn mirrored_state_precedence_and_error_cache_preservation() {
+        // An active approval / user-input wait outranks a still-open running turn,
+        // matching focal `sidebar_session_row_state`.
+        assert_eq!(
+            parse_mirrored_session_state("needs_input", true, true),
+            AgentSessionState::NeedsInput
+        );
+        assert_eq!(
+            parse_mirrored_session_state("running", true, true),
+            AgentSessionState::NeedsInput
+        );
+        assert_eq!(
+            parse_mirrored_session_state("running", true, false),
+            AgentSessionState::Running
+        );
+        assert_eq!(
+            parse_mirrored_session_state("error", false, true),
+            AgentSessionState::Error
+        );
+
+        // Durable failed sessions remain `error` in offline cache while clearing
+        // live `needs_attention` / `is_running` flags so they still match the
+        // Failed filter without raising live attention alerts.
+        let mut errored = sample_session("failed", 700, false, true);
+        errored.state = "error".to_string();
+        let mirror = sample_mirror("remote-offline", vec![errored]);
+        let stripped = mirror.strip_transient_for_cache();
+        assert_eq!(stripped.sessions[0].state, "error");
+        assert!(!stripped.sessions[0].needs_attention);
+        assert!(!stripped.sessions[0].is_running);
+        assert!(stripped.attention_session_ids.is_empty());
+        assert_eq!(
+            parse_mirrored_session_state(
+                &stripped.sessions[0].state,
+                stripped.sessions[0].is_running,
+                stripped.sessions[0].needs_attention,
+            ),
+            AgentSessionState::Error
+        );
     }
 }

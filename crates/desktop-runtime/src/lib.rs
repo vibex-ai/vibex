@@ -5832,6 +5832,7 @@ impl DesktopRuntime {
             self.ui_state_path(),
             self.agent.clone(),
             self.workspace.clone(),
+            self.bots.clone(),
             self.vibex_use.clone(),
             self.remote.gateway(),
             self.events.subscribe(),
