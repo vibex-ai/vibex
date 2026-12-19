@@ -10752,6 +10752,7 @@ version = "0.1.17"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
+ "libc",
  "percent-encoding",
  "semver",
  "serde",

@@ -231,105 +231,9 @@ pub fn detach_from_controlling_terminal(command: &mut Command) {
 #[cfg(not(unix))]
 pub fn detach_from_controlling_terminal(_command: &mut Command) {}
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const LINUX_PARENT_DEATH_SIGNAL: libc::c_int = libc::SIGTERM;
-
-/// Ask the Linux/Android kernel to deliver `signal` to the child if the thread
-/// that forked it exits, and close the fork-to-`prctl` race window by checking
-/// `getppid()` immediately afterward.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn attach_linux_parent_death_signal(
-    command: &mut Command,
-    parent_pid: libc::pid_t,
-    signal: libc::c_int,
-) {
-    use std::os::unix::process::CommandExt as _;
-
-    // SAFETY: the hook only performs async-signal-safe syscalls between fork
-    // and exec (`prctl`, `getppid`, `_exit`). It does not allocate, lock, or
-    // access shared Rust state.
-    unsafe {
-        command.pre_exec(move || {
-            // Best-effort under restrictive seccomp filters: if `prctl` fails
-            // we still check whether the parent already exited during the fork
-            // window without aborting normal process startup.
-            let _ = libc::prctl(
-                libc::PR_SET_PDEATHSIG,
-                signal as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            );
-            if libc::getppid() != parent_pid {
-                libc::_exit(128 + signal);
-            }
-            Ok(())
-        });
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-type SpawnerJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Dedicated process-lifetime OS thread used to fork ACP children on Linux and
-/// Android.
-///
-/// Linux delivers `PR_SET_PDEATHSIG` when the *thread* that called `fork()`
-/// exits, not when the parent process exits. Spawning directly from a Tokio
-/// `spawn_blocking` thread or any other short-lived worker thread would
-/// prematurely terminate long-lived ACP children as soon as that thread idles
-/// out. Funneling `spawn()` through a single immortal thread guarantees the
-/// kernel only sends `SIGTERM` when the entire parent process exits or is
-/// killed (`SIGKILL` / OOM / crash).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn pdeathsig_spawner_sender() -> Option<&'static std::sync::mpsc::Sender<SpawnerJob>> {
-    use std::sync::OnceLock;
-    use std::sync::mpsc;
-
-    static SPAWNER_TX: OnceLock<Option<mpsc::Sender<SpawnerJob>>> = OnceLock::new();
-    SPAWNER_TX
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<SpawnerJob>();
-            let spawned = std::thread::Builder::new()
-                .name("vibex-acp-pdeathsig-spawner".to_string())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                });
-            match spawned {
-                Ok(_) => Some(tx),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "failed to start dedicated ACP PR_SET_PDEATHSIG spawner thread; falling back to caller thread"
-                    );
-                    None
-                }
-            }
-        })
-        .as_ref()
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn run_on_pdeathsig_spawner_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
-    let Some(tx) = pdeathsig_spawner_sender() else {
-        return f();
-    };
-    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-    let job: SpawnerJob = Box::new(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        let _ = reply_tx.send(outcome);
-    });
-    if let Err(std::sync::mpsc::SendError(job)) = tx.send(job) {
-        job();
-    }
-    match reply_rx.recv() {
-        Ok(Ok(value)) => value,
-        Ok(Err(payload)) => std::panic::resume_unwind(payload),
-        Err(_) => panic!("ACP PR_SET_PDEATHSIG spawner thread exited unexpectedly"),
-    }
-}
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+const LINUX_PARENT_DEATH_SIGNAL: libc::c_int =
+    vibex_core::process_environment::LINUX_PARENT_DEATH_SIGNAL;
 
 /// Spawn an ACP child inside its own process group (`kill_on_drop(true)`).
 ///
@@ -339,43 +243,33 @@ fn run_on_pdeathsig_spawner_thread<R: Send + 'static>(f: impl FnOnce() -> R + Se
 ///   Windows also binds the child to a `KILL_ON_JOB_CLOSE` Job Object via
 ///   `kill_on_drop(true)`.
 /// - On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` (with a post-fork
-///   `getppid()` race check) and executes the spawn on a dedicated
-///   process-lifetime thread so short-lived caller threads exiting never
-///   trigger spurious parent-death signals.
+///   `getppid()` race check) and executes the spawn on the shared
+///   process-lifetime spawner thread in [`vibex_core::process_environment`] so
+///   short-lived caller threads exiting never trigger spurious parent-death
+///   signals.
 pub(crate) fn spawn_acp_command_group(
     mut command: tokio::process::Command,
 ) -> std::io::Result<command_group::AsyncGroupChild> {
     use command_group::AsyncCommandGroup as _;
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let tokio_handle = tokio::runtime::Handle::try_current().ok();
-        run_on_pdeathsig_spawner_thread(move || {
-            let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
-            // SAFETY: `getpid` is always safe to call.
-            let parent_pid = unsafe { libc::getpid() };
-            attach_linux_parent_death_signal(
-                command.as_std_mut(),
-                parent_pid,
-                LINUX_PARENT_DEATH_SIGNAL,
-            );
-            command.group().kill_on_drop(true).spawn()
-        })
-    }
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
         let mut process_group = command.group();
         #[cfg(windows)]
         process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);
         process_group.kill_on_drop(true).spawn()
-    }
+    })
 }
 
 /// Spawn a non-grouped async ACP helper child (for example a managed adapter
 /// health probe or bridge contract probe).
 ///
-/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the dedicated
+/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the shared
 /// process-lifetime spawner thread. On Windows, the caller's
 /// [`sanitize_inherited_appimage_environment`] has already applied
 /// [`WINDOWS_CREATE_NO_WINDOW`] to `command`, and `command.spawn()` preserves
@@ -384,53 +278,30 @@ pub(crate) fn spawn_acp_tokio_command(
     mut command: tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let tokio_handle = tokio::runtime::Handle::try_current().ok();
-        run_on_pdeathsig_spawner_thread(move || {
-            let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
-            // SAFETY: `getpid` is always safe to call.
-            let parent_pid = unsafe { libc::getpid() };
-            attach_linux_parent_death_signal(
-                command.as_std_mut(),
-                parent_pid,
-                LINUX_PARENT_DEATH_SIGNAL,
-            );
-            command.spawn()
-        })
-    }
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
         command.spawn()
-    }
+    })
 }
 
 /// Spawn a blocking `std::process::Command` ACP child.
 ///
-/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the dedicated
+/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the shared
 /// process-lifetime spawner thread. On Windows, the caller's
 /// [`sanitize_inherited_appimage_environment`] has already applied
 /// [`WINDOWS_CREATE_NO_WINDOW`] to `command`, and `command.spawn()` preserves
 /// those creation flags untouched.
-pub(crate) fn spawn_acp_std_command(mut command: Command) -> std::io::Result<std::process::Child> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        run_on_pdeathsig_spawner_thread(move || {
-            // SAFETY: `getpid` is always safe to call.
-            let parent_pid = unsafe { libc::getpid() };
-            attach_linux_parent_death_signal(&mut command, parent_pid, LINUX_PARENT_DEATH_SIGNAL);
-            command.spawn()
-        })
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        command.spawn()
-    }
+pub(crate) fn spawn_acp_std_command(command: Command) -> std::io::Result<std::process::Child> {
+    vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
 }
 
 #[cfg(windows)]
-pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 =
+    vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW;
 
 /// Configure ACP child processes without leaking AppImage paths or opening
 /// standalone Windows console windows.

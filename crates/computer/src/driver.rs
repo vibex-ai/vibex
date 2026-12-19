@@ -361,13 +361,22 @@ impl CuaDriverCli {
             // The daemon holds the desktop session; it must not outlive the
             // helper that owns it.
             .kill_on_drop(true);
-        let child = command.spawn().map_err(|error| {
-            ComputerError::process(
-                codes::HELPER_FAILED,
-                "the desktop driver daemon could not be started",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
+        let child =
+            vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+                vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+                command.spawn()
+            })
+            .map_err(|error| {
+                ComputerError::process(
+                    codes::HELPER_FAILED,
+                    "the desktop driver daemon could not be started",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
         *guard = Some(child);
         // Readiness is the daemon answering, not the process existing.
         for _ in 0..40 {

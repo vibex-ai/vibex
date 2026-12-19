@@ -62,7 +62,15 @@ pub fn spawn(plan: &SpawnPlan) -> VibexResult<SpawnedJob> {
         // A backstop for the leader if the engine itself is dropped; the
         // group teardown below is what normally ends the job.
         .kill_on_drop(true);
-    let child = command.spawn().map_err(|error| {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+    let child = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        command.spawn()
+    })
+    .map_err(|error| {
         VibexError::new(
             vibex_core::ErrorCategory::Process,
             compute_codes::SPAWN_FAILED,

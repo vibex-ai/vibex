@@ -20,5 +20,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys = "0.3"

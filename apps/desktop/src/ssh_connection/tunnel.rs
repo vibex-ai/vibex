@@ -141,12 +141,16 @@ impl TunnelProcess {
         #[cfg(test)]
         let _process_guard = crate::ssh_connection::test_support::process_guard();
         let command = spec.command()?;
-        let mut child = hidden_command(&command.program)
+        let mut process_command = hidden_command(&command.program);
+        process_command
             .args(&command.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child =
+            vibex_core::process_environment::spawn_std_command_with_parent_death_signal(
+                process_command,
+            )
             .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     TunnelError::new(

@@ -560,6 +560,8 @@ impl StreamMcpTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>
         env: &[(String, String)],
     ) -> VibexResult<Self> {
         let mut cmd = Command::new(command);
+        vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
+        vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -568,12 +570,21 @@ impl StreamMcpTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let mut child = cmd.spawn().map_err(|err| {
-            VibexError::process(
-                "mcp_app_stdio_spawn_failed",
-                format!("failed to launch MCP stdio server `{command}`: {err}"),
-            )
-        })?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let tokio_handle = tokio::runtime::Handle::try_current().ok();
+        let mut child =
+            vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+                vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
+                cmd.spawn()
+            })
+            .map_err(|err| {
+                VibexError::process(
+                    "mcp_app_stdio_spawn_failed",
+                    format!("failed to launch MCP stdio server `{command}`: {err}"),
+                )
+            })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             VibexError::process(
                 "mcp_app_stdio_missing_stdout",
@@ -925,5 +936,18 @@ mod tests {
             .expect("initialize succeeds");
         assert!(!init.ui_extension_advertised);
         assert!(!init.server_supports_ui);
+    }
+
+    #[test]
+    fn spawn_stdio_applies_windows_no_window_and_linux_pdeathsig_contract() {
+        let source = include_str!("mcp_apps.rs");
+        let body = source
+            .split("pub fn spawn_stdio(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#[async_trait]").next())
+            .expect("spawn_stdio body");
+        assert!(body.contains("apply_windows_no_window"));
+        assert!(body.contains("spawn_on_parent_death_signal_thread"));
+        assert!(body.contains("attach_parent_death_signal"));
     }
 }

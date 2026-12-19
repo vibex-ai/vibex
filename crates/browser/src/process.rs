@@ -274,7 +274,7 @@ async fn launch_with_pipe(config: &BrowserLaunchConfig) -> BrowserResult<Browser
         });
     }
 
-    let child = spawn_grouped(&mut command, &config.installation.label).await?;
+    let child = spawn_grouped(command, &config.installation.label).await?;
     // The parent must drop the child's ends, otherwise EOF never arrives.
     drop(child_read);
     drop(child_write);
@@ -350,7 +350,7 @@ async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<Browser
     apply_proxy_environment(&mut command);
     detach_from_controlling_terminal(command.as_std_mut());
 
-    let child = spawn_grouped(&mut command, &config.installation.label).await?;
+    let child = spawn_grouped(command, &config.installation.label).await?;
     let pid = child.id();
 
     let deadline = tokio::time::Instant::now() + BROWSER_START_TIMEOUT;
@@ -396,14 +396,23 @@ fn written_since(metadata: &std::fs::Metadata, since: SystemTime) -> bool {
         .unwrap_or(false)
 }
 
-async fn spawn_grouped(command: &mut Command, label: &str) -> BrowserResult<AsyncGroupChild> {
-    // `command-group` starts with `creation_flags = 0` and overwrites any flags
-    // previously set on the underlying `Command` when spawning on Windows, so
-    // `CREATE_NO_WINDOW` must be set on the group builder itself.
-    let mut process_group = command.group();
-    #[cfg(windows)]
-    process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    process_group.kill_on_drop(true).spawn().map_err(|error| {
+async fn spawn_grouped(mut command: Command, label: &str) -> BrowserResult<AsyncGroupChild> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        // `command-group` starts with `creation_flags = 0` and overwrites any flags
+        // previously set on the underlying `Command` when spawning on Windows, so
+        // `CREATE_NO_WINDOW` must be set on the group builder itself.
+        let mut process_group = command.group();
+        #[cfg(windows)]
+        process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
+    })
+    .map_err(|error| {
         BrowserError::process("browser_spawn_failed", format!("failed to start {label}"))
             .with_diagnostic("error", error.to_string())
             .with_recovery_hint(
@@ -745,6 +754,11 @@ mod tests {
         assert!(
             body.contains("process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW)"),
             "command-group overwrites inner Command creation_flags on Windows; spawn_grouped must set WINDOWS_CREATE_NO_WINDOW on process_group"
+        );
+        assert!(
+            body.contains("spawn_on_parent_death_signal_thread")
+                && body.contains("attach_parent_death_signal"),
+            "spawn_grouped must attach Linux PR_SET_PDEATHSIG on the shared spawner thread"
         );
     }
 }

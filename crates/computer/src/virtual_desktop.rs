@@ -385,7 +385,8 @@ mod linux_impl {
             .map_err(|error| format!("failed to prepare virtual desktop directory: {error}"))?;
         let display = format!(":{display_num}");
         let screen = format!("{VIRTUAL_DESKTOP_WIDTH}x{VIRTUAL_DESKTOP_HEIGHT}x24");
-        let mut xvfb = Command::new(&xvfb_path)
+        let mut xvfb_command = Command::new(&xvfb_path);
+        xvfb_command
             .args([
                 display.as_str(),
                 "-screen",
@@ -399,9 +400,11 @@ mod linux_impl {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| format!("failed to start Xvfb on {display}: {error}"))?;
+            .stderr(Stdio::null());
+        let mut xvfb = vibex_core::process_environment::spawn_std_command_with_parent_death_signal(
+            xvfb_command,
+        )
+        .map_err(|error| format!("failed to start Xvfb on {display}: {error}"))?;
 
         let x11_socket = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -434,14 +437,15 @@ mod linux_impl {
         // apps get decorations, stacking, and EWMH active-window tracking.
         let wm = LIGHTWEIGHT_WMS.iter().find_map(|name| {
             let path = lookup_on_path(name)?;
-            Command::new(path)
+            let mut wm_command = Command::new(path);
+            wm_command
                 .env("DISPLAY", &display)
                 .env("XDG_SESSION_TYPE", "x11")
                 .env_remove("WAYLAND_DISPLAY")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            vibex_core::process_environment::spawn_std_command_with_parent_death_signal(wm_command)
                 .ok()
         });
 
