@@ -4849,6 +4849,7 @@ impl BotService {
                 workers.push(BotWorkerSummary {
                     delegation_id: delegation.id.clone(),
                     bot_id: bot.id.clone(),
+                    parent_session_id: Some(link.session_id.clone()),
                     item_id: matched_item.map(|i| i.id.clone()),
                     item_number: matched_item.map(|i| i.number),
                     child_session_id: delegation.child_session_id.clone(),
@@ -20845,6 +20846,19 @@ mod tests {
             AgentDelegationRepository::reserve_or_get(&mut conn, &delegation, 16)
                 .expect("reserve worker delegation");
         }
+
+        let status_with_worker = bots
+            .get_bot_status(&bot.id)
+            .expect("get bot status with active worker");
+        assert_eq!(status_with_worker.active_workers.len(), 1);
+        assert_eq!(
+            status_with_worker.active_workers[0].parent_session_id,
+            Some(topic.id.clone())
+        );
+        assert_eq!(
+            status_with_worker.active_workers[0].child_session_id,
+            Some(worker_session.id.clone())
+        );
 
         let mut events_rx = bots.subscribe_events();
         let make_perm = |session: &AgentSession, title: &str| vibex_core::PermissionRequest {

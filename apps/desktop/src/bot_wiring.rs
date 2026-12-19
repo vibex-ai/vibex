@@ -6248,6 +6248,7 @@ mod tests {
         status.active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_id.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: None,
@@ -6805,6 +6806,7 @@ mod tests {
         status.active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_id.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: Some(worker_active_sid.clone()),
