@@ -11,8 +11,8 @@ use nsh_core::{
 };
 use vibex_core::{Prompt, PromptStatus};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, centered_stage, danger_btn, empty_state, icons, keycap, muted_pill,
-    primary_btn, search_bar, secondary_btn, status_badge, status_pill, text_field,
+    NshLocale, NshTheme, accent_cta_btn, centered_stage, danger_btn, empty_state, icons, keycap,
+    muted_pill, search_bar, secondary_btn, status_badge, status_pill, text_field,
 };
 
 use crate::{
@@ -137,9 +137,10 @@ pub fn render_prompts_sidebar(
                     (total_count > 0).then(|| muted_pill(total_count.to_string(), true, theme)),
                 ),
         )
-        .child(primary_btn(
+        .child(secondary_btn(
             locale.tr("New", "新建", "新增"),
             Some(icons::plus()),
+            false,
             false,
             28.0,
             theme,
@@ -185,7 +186,7 @@ pub fn render_prompts_sidebar(
             );
         }
 
-        let mut col = view().w_full().flex_col().gap(px(6.0));
+        let mut col = view().w_full().flex_col().gap(px(2.0));
         for prompt in filtered {
             let id = prompt.id.as_str().to_string();
             let is_selected = prompts.selected_id.as_deref() == Some(id.as_str());
@@ -390,7 +391,7 @@ pub fn render_prompts_detail(
             ));
     }
 
-    toolbar_actions = toolbar_actions.child(primary_btn(
+    toolbar_actions = toolbar_actions.child(accent_cta_btn(
         if is_editing {
             locale.tr("Save", "保存", "儲存")
         } else {

@@ -122,6 +122,171 @@ pub fn filter_chip_bar(
     row.into_element()
 }
 
+/// Borderless pill filter bar with crisp high-contrast inverted active pills.
+///
+/// Unselected pills stay quiet on the canvas (`fg_muted`, gentle hover wash),
+/// while the selected pill uses an inverted solid fill (`inverted_chip_bg` +
+/// `inverted_chip_fg`) for instant scannability without border clutter.
+pub fn pill_filter_bar(
+    items: Vec<FilterChipItem>,
+    active_id: &str,
+    theme: NshTheme,
+    on_select: impl Fn(String) + 'static,
+) -> AnyElement {
+    let on_select = Arc::new(on_select);
+    let mut row = view().flex_row().items_center().flex_wrap().gap(px(6.0));
+
+    for item in items {
+        let selected = item.id == active_id;
+        let cb = on_select.clone();
+        let id = item.id;
+        let bg = if selected {
+            theme.inverted_chip_bg()
+        } else {
+            rgba(0x00000000).into()
+        };
+        let hover = if selected {
+            theme.inverted_chip_bg()
+        } else {
+            theme.surface_hover
+        };
+        let fg = if selected {
+            theme.inverted_chip_fg()
+        } else {
+            theme.fg_muted
+        };
+        let count_fg = if selected {
+            with_alpha(theme.inverted_chip_fg(), 0.72)
+        } else {
+            theme.fg_muted
+        };
+
+        let mut pill = button()
+            .on_press(move || cb(id.clone()))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(11.0))
+            .rounded_full()
+            .bg(bg)
+            .transition_colors()
+            .duration(110.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover))
+            .child(
+                text(item.label)
+                    .text_size(px(12.5))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .truncate(),
+            );
+
+        if let Some(count) = item.count {
+            pill = pill.child(
+                text(count.to_string())
+                    .text_size(px(11.5))
+                    .tabular_nums()
+                    .text_color(count_fg),
+            );
+        }
+
+        row = row.child(pill);
+    }
+
+    row.into_element()
+}
+
+/// One column in a hairline-divided [`facts_strip`].
+pub struct FactItem {
+    pub label: String,
+    pub value: AnyElement,
+}
+
+impl FactItem {
+    pub fn text(
+        label: impl Into<String>,
+        value: impl Into<String>,
+        monospace: bool,
+        theme: NshTheme,
+    ) -> Self {
+        let mut t = text(value.into())
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums()
+            .text_color(theme.fg)
+            .truncate();
+        if monospace {
+            t = t.font_family(SharedString::from("monospace"));
+        }
+        Self {
+            label: label.into(),
+            value: t.into_element(),
+        }
+    }
+
+    pub fn custom(label: impl Into<String>, value: impl IntoElement) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into_element(),
+        }
+    }
+}
+
+/// Horizontal hairline-bounded metadata facts strip for detail pages.
+///
+/// Displays 3–5 concise key facts separated by subtle vertical hairlines
+/// directly on the canvas ground, avoiding outer card box clutter.
+pub fn facts_strip(items: Vec<FactItem>, theme: NshTheme) -> AnyElement {
+    let mut row = view()
+        .w_full()
+        .py(px(13.0))
+        .border_t_1()
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap(px(0.0));
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let mut cell = view()
+            .flex_1()
+            .min_w(px(132.0))
+            .overflow_hidden()
+            .flex_col()
+            .gap(px(4.0))
+            .pr(px(16.0));
+        if idx > 0 {
+            cell = cell
+                .pl(px(16.0))
+                .border_l_1()
+                .border_color(theme.divider_border);
+        }
+        cell = cell
+            .child(
+                text(item.label)
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(item.value),
+            );
+        row = row.child(cell);
+    }
+
+    row.into_element()
+}
+
 /// Compact borderless pagination bar (`Prev`, `Page X / Y`, `Next`, plus
 /// optional total-items summary).
 #[allow(clippy::too_many_arguments)]

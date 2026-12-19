@@ -2,10 +2,12 @@
 //! responsive 1-3 column grid, row, callout, empty-state, and skeleton
 //! primitives.
 
+use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
     controls::{attach_one_shot_reveal, take_pending_reveal},
+    icons,
     theme::{NshTheme, mix_hsla},
 };
 
@@ -43,14 +45,144 @@ pub fn workbench_card(theme: NshTheme) -> View {
         .flex_col()
         .w_full()
         .h_full()
-        .rounded(px(12.0))
+        .rounded(px(14.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
         .transition_colors()
-        .duration(130.0)
+        .duration(140.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+}
+
+/// Calm single-column grouped list container with inset hairline row dividers.
+///
+/// Ideal for installed resource management rows and settings-style option
+/// lists where every row shares one coherent surface rather than floating in
+/// separate bordered boxes.
+pub fn grouped_list_card(rows: Vec<AnyElement>, inset_divider_px: f32, theme: NshTheme) -> View {
+    let mut card = view()
+        .flex_col()
+        .w_full()
+        .rounded(px(13.0))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .overflow_hidden();
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(
+                view()
+                    .w_full()
+                    .pl(px(inset_divider_px))
+                    .child(view().w_full().h(px(1.0)).bg(theme.divider_border)),
+            );
+        }
+        card = card.child(row);
+    }
+
+    card
+}
+
+/// Clean section heading with inline muted tabular count, optional 1-line
+/// subtitle, and optional trailing action (such as `See all >`).
+pub fn section_heading(
+    title: impl Into<String>,
+    count: Option<String>,
+    subtitle: Option<String>,
+    trailing: Option<AnyElement>,
+    theme: NshTheme,
+) -> View {
+    let mut title_line = view()
+        .flex_row()
+        .items_baseline()
+        .gap(px(7.0))
+        .min_w(px(0.0))
+        .child(
+            text(title.into())
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if let Some(count_str) = count {
+        title_line = title_line.child(
+            text(count_str)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::NORMAL)
+                .tabular_nums()
+                .text_color(theme.fg_muted)
+                .flex_shrink_0(),
+        );
+    }
+
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(3.0))
+        .child(title_line);
+
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        left = left.child(
+            text(sub)
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(left);
+
+    if let Some(act) = trailing {
+        row = row.child(view().flex_shrink_0().child(act));
+    }
+
+    row
+}
+
+/// Quiet trailing `See all >` ghost button for section headers.
+pub fn see_all_btn(
+    label: impl Into<String>,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover = theme.surface_hover;
+    button()
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            text(label.into())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted)
+                .truncate(),
+        )
+        .child(
+            svg(icons::chevron_right())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .into_element()
 }
 
 /// Square Tier 2 icon tile with a subtle 1px inner hairline so both dark and

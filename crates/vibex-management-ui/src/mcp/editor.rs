@@ -6,8 +6,8 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{McpServerScopeKind, McpServerTransportKind};
 use vibex_nsh_ui::{
-    NshTheme, SegmentItem, breadcrumb_header, callout_banner, centered_stage, icons,
-    multiline_field, primary_btn, secondary_btn, section_card, segmented_control, text_field,
+    NshTheme, SegmentItem, accent_cta_btn, callout_banner, centered_stage, icons, multiline_field,
+    quiet_back_btn, secondary_btn, section_card, segmented_control, text_field,
 };
 
 use crate::{
@@ -59,24 +59,32 @@ pub fn render_mcp_editor(
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .pt(px(20.0))
-        .pb(px(12.0))
+        .pt(px(24.0))
+        .pb(px(14.0))
         .child(centered_stage(
             DETAIL_STAGE_MAX_WIDTH,
             STAGE_HORIZONTAL_PADDING,
-            breadcrumb_header(
-                vec![
-                    format!("← {}", locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器")),
-                    title.to_string(),
-                ],
-                None,
-                theme,
-                move |idx| {
-                    if idx == 0 {
-                        b_back.send(ManagementCommand::CloseMcpEditor);
-                    }
-                },
-            ),
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .child(quiet_back_btn(
+                            locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"),
+                            theme,
+                            move || b_back.send(ManagementCommand::CloseMcpEditor),
+                        )),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(22.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                ),
         ));
 
     let error_slot = dynamic(move || {
@@ -366,7 +374,7 @@ pub fn render_mcp_editor(
                     theme,
                     move || b_cancel.send(ManagementCommand::CloseMcpEditor),
                 ))
-                .child(primary_btn(
+                .child(accent_cta_btn(
                     locale.tr("Save", "保存", "儲存"),
                     None,
                     snap.mcp.busy_action.is_some(),

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{AgentManagedInstallStatus, AgentProgramPreference};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, callout_banner, danger_btn, icon_btn, icons, kv_row,
-    primary_btn, secondary_btn, section_card, segmented_control, spinning_icon_btn, status_badge,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, callout_banner, danger_btn, icon_btn, icons,
+    kv_row, secondary_btn, section_card, segmented_control, spinning_icon_btn, status_badge,
     tonal_tile, tonal_tooltip,
 };
 
@@ -35,12 +35,12 @@ pub fn render_agent_install_card(
         || install.probing;
 
     // ── Header Actions (accessible icon/tonal actions) ───────────────────────
-    let mut actions_row = view().flex_row().items_center().gap(px(6.0));
+    let mut actions_row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
 
     if install.can_install {
         let b = bridge.clone();
         let id = agent_id.clone();
-        actions_row = actions_row.child(primary_btn(
+        actions_row = actions_row.child(accent_cta_btn(
             locale.tr("Install", "安装", "安裝"),
             Some(icons::download()),
             any_busy,
@@ -76,7 +76,7 @@ pub fn render_agent_install_card(
     if install.can_upgrade {
         let b = bridge.clone();
         let id = agent_id.clone();
-        actions_row = actions_row.child(primary_btn(
+        actions_row = actions_row.child(accent_cta_btn(
             locale.tr("Upgrade", "升级", "升級"),
             Some(icons::arrow_up()),
             any_busy,

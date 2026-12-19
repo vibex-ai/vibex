@@ -27,7 +27,7 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
-    segmented_control, tonal_tile, tonal_tooltip, with_alpha,
+    segmented_control, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -726,7 +726,8 @@ pub fn token_window_label(window: GatewayTokenWindow, locale: NshLocale) -> &'st
     }
 }
 
-/// Borderless tonal KPI stat tile used across Provider, Route Group, and Gateway Overview.
+/// Flat, borderless KPI stat cell used inside [`ws_kpi_strip`] and
+/// [`ws_traffic_card`] across Provider, Route Group, and Gateway Overviews.
 pub fn ws_stat_tile(
     label: impl Into<String>,
     value: impl Into<String>,
@@ -735,21 +736,23 @@ pub fn ws_stat_tile(
     theme: NshTheme,
 ) -> AnyElement {
     let val_color = accent.unwrap_or(theme.fg);
-    tonal_tile(theme)
+    view()
         .flex_1()
-        .min_w(px(140.0))
-        .p(px(12.0))
+        .min_w(px(136.0))
+        .px(px(16.0))
+        .py(px(13.0))
+        .flex_col()
         .gap(px(4.0))
         .child(
             text(label.into())
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_muted)
                 .truncate(),
         )
         .child(
             text(value.into())
-                .text_size(px(18.0))
+                .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .tabular_nums()
                 .text_color(val_color)
@@ -757,11 +760,35 @@ pub fn ws_stat_tile(
         )
         .child(
             text(caption.into())
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
         )
         .into_element()
+}
+
+/// Hairline-divided horizontal KPI strip hosting 3–4 flat [`ws_stat_tile`] cells
+/// on one unified surface (zero nested bordered boxes).
+pub fn ws_kpi_strip(tiles: Vec<AnyElement>, theme: NshTheme) -> AnyElement {
+    let mut row = view()
+        .w_full()
+        .rounded(px(13.0))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .flex_row()
+        .flex_wrap()
+        .items_stretch();
+
+    for (idx, tile) in tiles.into_iter().enumerate() {
+        let mut cell = view().flex_1().min_w(px(140.0)).flex_col();
+        if idx > 0 {
+            cell = cell.border_l_1().border_color(theme.divider_border);
+        }
+        row = row.child(cell.child(tile));
+    }
+
+    row.into_element()
 }
 
 /// Shared Traffic section card (1h / 24h / 7d segmented control + 4 KPI tiles).
@@ -818,45 +845,56 @@ pub fn ws_traffic_card(
         .map(|(status, count)| format!("HTTP {status} × {count}"))
         .unwrap_or_else(|| locale.tr("No errors", "没有错误", "沒有錯誤").to_string());
 
-    let tiles = view()
-        .w_full()
-        .p(px(6.0))
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(ws_stat_tile(
+    let metric_cells = [
+        ws_stat_tile(
             locale.tr("Requests", "请求", "請求"),
             traffic.total.to_string(),
             success_caption,
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             locale.tr("Latency p50", "延迟 p50", "延遲 p50"),
             fmt_ms(traffic.p50_ms),
             format!("p95 {}", fmt_ms(traffic.p95_ms)),
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             "Token",
             format_compact_tokens(traffic.tokens),
             locale.tr("Counted by the gateway", "网关计数", "閘道計數"),
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             locale.tr("Errors", "错误", "錯誤"),
             errors.to_string(),
             error_caption,
             (errors > 0).then_some(theme.warning),
             theme,
-        ))
-        .into_element();
+        ),
+    ];
 
-    let mut rows = vec![tiles];
+    let mut tiles_row = view().w_full().flex_row().flex_wrap().items_stretch();
+    for (idx, cell) in metric_cells.into_iter().enumerate() {
+        let mut wrap = view().flex_1().min_w(px(140.0)).flex_col();
+        if idx > 0 {
+            wrap = wrap.border_l_1().border_color(theme.divider_border);
+        }
+        tiles_row = tiles_row.child(wrap.child(cell));
+    }
+
+    let mut rows = vec![tiles_row.into_element()];
     if let Some(extra) = extra_footer {
-        rows.push(extra);
+        rows.push(
+            view()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .child(extra)
+                .into_element(),
+        );
     }
 
     section_card(

@@ -1,6 +1,7 @@
-//! MCP centered single-canvas workbench: Installed 1–3 column engineering grid,
-//! embedded catalog view, centered detail sub-view with breadcrumb navigation,
-//! inline editor, native import, and install review.
+//! MCP single-canvas workspace: discovery-first catalog & calm grouped
+//! management list for installed servers, open-canvas detail hero with
+//! 4-column facts strip and asymmetric 2-column inspector, inline editor,
+//! native import, and install review.
 
 pub mod editor;
 pub mod market;
@@ -8,18 +9,16 @@ pub mod market;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{
     McpMarketTransportFilter, McpServer, McpServerScopeKind, McpServerStatus,
     McpServerTransportKind, ResourceDiscoveryStatus,
 };
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, UnderlineTabItem, breadcrumb_header, card_grid,
-    card_grid_columns, centered_stage, clamp_card_summary, danger_btn, empty_state,
-    filter_chip_bar, icons, kv_row, muted_pill, primary_btn, search_bar, secondary_btn,
-    section_card, skeleton_bar, status_pill, text_field_interactive, tonal_tooltip, workbench_card,
-    workbench_underline_tabs,
+    FactItem, FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid,
+    card_grid_columns, centered_stage, danger_btn, empty_state, facts_strip, grouped_list_card,
+    icons, kv_row, pill_filter_bar, quiet_back_btn, search_bar, search_bar_submit, secondary_btn,
+    section_card, segmented_control, status_pill, tonal_tooltip,
 };
 
 use crate::{
@@ -32,17 +31,21 @@ use crate::{
     shared::{
         DETAIL_STAGE_MAX_WIDTH, ImportCandidateRow, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
         WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card, agent_logo_cluster,
-        native_import_view, resource_mark_slot, validation_result_banner,
+        asymmetric_detail_columns, catalog_card_skeleton, catalog_identity_tile,
+        detail_hero_header, facts_agents_summary, inspector_card, inspector_note_row,
+        installed_list_row, native_import_view, validation_result_banner,
     },
 };
 
-/// Local NSH Signals owned by the MCP workbench so text editing, filtering,
-/// and drill-down detail state never round-trip across the GPUI bridge on every keystroke.
+/// Local NSH Signals owned by the MCP workspace so text editing, filtering,
+/// section expansion, and drill-down detail state never round-trip across the
+/// bridge on every keystroke.
 #[derive(Clone, Copy)]
 pub struct McpLocalState {
     pub installed_search: Signal<String>,
     pub installed_transport: Signal<Option<McpMarketTransportFilter>>,
     pub detail_id: Signal<Option<String>>,
+    pub market_expanded_group: Signal<Option<&'static str>>,
     // Editor draft
     pub editor_nonce: Signal<u64>,
     pub draft_editing_id: Signal<Option<String>>,
@@ -71,6 +74,7 @@ impl McpLocalState {
             installed_search: signal(String::new()),
             installed_transport: signal(None),
             detail_id: signal(None),
+            market_expanded_group: signal(None),
             editor_nonce: signal(0),
             draft_editing_id: signal(None),
             draft_transport: signal(McpServerTransportKind::Stdio),
@@ -115,6 +119,7 @@ impl McpLocalState {
         if self.market_query_nonce.get_untracked() != mcp.market_query_nonce {
             self.market_query_nonce.set(mcp.market_query_nonce);
             self.market_query.set(mcp.market_query_seed.clone());
+            self.market_expanded_group.set(None);
         }
 
         if self.install_nonce.get_untracked() != mcp.market_install_nonce {
@@ -201,7 +206,14 @@ pub fn render_mcp_workbench(
     if snap.mcp.market_open
         && let Some(target) = snap.mcp.market_install_target.clone()
     {
-        return market::render_mcp_install_review(&snap, target, local, theme, bridge);
+        return market::render_mcp_install_review(
+            &snap,
+            target,
+            local,
+            workbench_width,
+            theme,
+            bridge,
+        );
     }
 
     dynamic(move || {
@@ -218,6 +230,7 @@ pub fn render_mcp_workbench(
                 server,
                 local,
                 confirm_modal,
+                workbench_width,
                 theme,
                 bridge.clone(),
             );
@@ -243,34 +256,18 @@ fn render_mcp_canvas(
     let b_import = bridge.clone();
     let b_new = bridge.clone();
 
+    // Tier 1: Calm page header (title + quiet secondary toolbar commands)
     let header_row = view()
         .w_full()
         .flex_row()
-        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(16.0))
         .child(
-            view()
-                .flex_1()
-                .min_w(px(220.0))
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"))
-                        .text_size(px(19.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Connect local stdio processes or remote HTTP/SSE endpoints and assign them per agent.",
-                        "连接本地 stdio 与远程 HTTP/SSE 工具服务器，并按 Agent 精细分配启用范围。",
-                        "連接本地 stdio 與遠端 HTTP/SSE 工具伺服器，並依 Agent 精細分配啟用範圍。",
-                    ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_muted),
-                ),
+            text(locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"))
+                .text_size(px(24.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
         )
         .child(
             view()
@@ -286,7 +283,7 @@ fn render_mcp_canvas(
                         ))
                         .child(secondary_btn(
                             locale.tr("Import", "导入", "匯入"),
-                            None,
+                            Some(icons::import()),
                             false,
                             false,
                             30.0,
@@ -294,9 +291,10 @@ fn render_mcp_canvas(
                             move || b_import.send(ManagementCommand::OpenMcpImport),
                         )),
                 )
-                .child(primary_btn(
-                    locale.tr("New", "新建", "新增"),
+                .child(secondary_btn(
+                    locale.tr("Add", "添加", "新增"),
                     Some(icons::plus()),
+                    false,
                     false,
                     30.0,
                     theme,
@@ -304,22 +302,36 @@ fn render_mcp_canvas(
                 )),
         );
 
-    let active_tab = usize::from(in_catalog);
-    let b_tabs = bridge.clone();
-    let tabs = workbench_underline_tabs(
+    // Tier 2: Spring-sliding space switcher (Discover | Installed N) + Search
+    let installed_count = snap.mcp.servers.len();
+    let installed_label = if installed_count > 0 {
+        format!(
+            "{} {}",
+            locale.tr("Installed", "已安装", "已安裝"),
+            installed_count
+        )
+    } else {
+        locale.tr("Installed", "已安装", "已安裝").to_string()
+    };
+    let active_space = if in_catalog { 0 } else { 1 };
+    let b_space = bridge.clone();
+    let space_switcher = segmented_control(
         vec![
-            UnderlineTabItem::new(locale.tr("Installed", "已安装", "已安裝"))
-                .with_badge(snap.mcp.servers.len().to_string()),
-            UnderlineTabItem::new(locale.tr("Browse Catalog", "浏览目录", "瀏覽目錄")),
+            SegmentItem::text(locale.tr("Discover", "发现", "探索")),
+            SegmentItem::text(installed_label),
         ],
-        active_tab,
+        active_space,
+        false,
+        32.0,
+        false,
         theme,
-        move |tab_idx| {
+        move |idx| {
             local.detail_id.set(None);
-            if tab_idx == 1 {
-                b_tabs.send(ManagementCommand::OpenMcpMarket);
+            local.market_expanded_group.set(None);
+            if idx == 0 {
+                b_space.send(ManagementCommand::OpenMcpMarket);
             } else {
-                b_tabs.send(ManagementCommand::CloseMcpMarket);
+                b_space.send(ManagementCommand::CloseMcpMarket);
             }
         },
     );
@@ -328,27 +340,23 @@ fn render_mcp_canvas(
         let b_change = bridge.clone();
         let b_submit = bridge.clone();
         view()
-            .w(px(256.0))
+            .w(px(264.0))
             .flex_shrink_0()
-            .child(text_field_interactive(
-                move || local.market_query.get(),
-                locale.tr("Search catalog...", "搜索目录...", "搜尋目錄..."),
+            .child(search_bar_submit(
+                local.market_query,
+                locale.tr("Search MCP servers", "搜索 MCP 服务器", "搜尋 MCP 伺服器"),
                 false,
-                false,
-                false,
-                None,
-                false,
-                false,
+                32.0,
                 theme,
                 move |val| {
-                    local.market_query.set(val.clone());
+                    local.market_expanded_group.set(None);
                     b_change.send(ManagementCommand::McpMarketQueryChanged {
                         query: val,
                         immediate: false,
                     });
                 },
                 move |val| {
-                    local.market_query.set(val.clone());
+                    local.market_expanded_group.set(None);
                     b_submit.send(ManagementCommand::McpMarketQueryChanged {
                         query: val,
                         immediate: true,
@@ -358,15 +366,11 @@ fn render_mcp_canvas(
             .into_element()
     } else {
         view()
-            .w(px(256.0))
+            .w(px(264.0))
             .flex_shrink_0()
             .child(search_bar(
                 local.installed_search,
-                locale.tr(
-                    "Filter installed...",
-                    "筛选已安装服务器...",
-                    "篩選已安裝伺服器...",
-                ),
+                locale.tr("Filter installed", "筛选已安装", "篩選已安裝"),
                 false,
                 32.0,
                 theme,
@@ -375,14 +379,26 @@ fn render_mcp_canvas(
             .into_element()
     };
 
-    let transport_chips: AnyElement = if in_catalog {
+    let control_bar = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(space_switcher)
+        .child(search_control);
+
+    // Tier 3: Borderless inverted pill filter bar
+    let transport_pills: AnyElement = if in_catalog {
         let active_transport = mcp_transport_chip_id(snap.mcp.market_transport);
         let b_filter = bridge.clone();
-        filter_chip_bar(
+        pill_filter_bar(
             mcp_transport_chip_items(locale),
             active_transport,
             theme,
             move |id| {
+                local.market_expanded_group.set(None);
                 b_filter.send(ManagementCommand::SetMcpMarketTransport {
                     transport: parse_mcp_transport_chip(&id),
                 });
@@ -391,7 +407,7 @@ fn render_mcp_canvas(
     } else {
         dynamic(move || {
             let active_transport = mcp_transport_chip_id(local.installed_transport.get());
-            filter_chip_bar(
+            pill_filter_bar(
                 mcp_transport_chip_items(locale),
                 active_transport,
                 theme,
@@ -401,42 +417,22 @@ fn render_mcp_canvas(
         .into_element()
     };
 
-    let tool_band = view()
-        .w_full()
-        .border_b_1()
-        .border_b_color(theme.divider_border)
-        .flex_row()
-        .flex_wrap()
-        .items_end()
-        .justify_between()
-        .gap(px(12.0))
-        .child(tabs)
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .pb(px(8.0))
-                .child(search_control)
-                .child(transport_chips),
-        );
-
     let main_body = if in_catalog {
-        market::render_mcp_market_content(snap, columns, theme, bridge)
+        market::render_mcp_market_content(snap, local, columns, theme, bridge)
     } else {
-        render_mcp_installed_grid(snap, local, columns, theme, bridge)
+        render_mcp_installed_list(snap, local, columns, theme, bridge)
     };
 
     let stage_content = view()
         .w_full()
-        .pt(px(22.0))
-        .pb(px(32.0))
+        .pt(px(28.0))
+        .pb(px(56.0))
         .flex_col()
-        .gap(px(18.0))
+        .gap(px(16.0))
         .child(header_row)
-        .child(tool_band)
-        .child(main_body);
+        .child(control_bar)
+        .child(transport_pills)
+        .child(view().w_full().pt(px(4.0)).child(main_body));
 
     scroll()
         .size_full()
@@ -454,12 +450,12 @@ fn mcp_transport_chip_items(locale: NshLocale) -> Vec<FilterChipItem> {
     vec![
         FilterChipItem::new("all", locale.tr("All", "全部", "全部")),
         FilterChipItem::new(
-            "local",
-            locale.tr("Local (stdio)", "本地 (stdio)", "本地 (stdio)"),
-        ),
-        FilterChipItem::new(
             "remote",
             locale.tr("Remote (HTTP/SSE)", "远程 (HTTP/SSE)", "遠端 (HTTP/SSE)"),
+        ),
+        FilterChipItem::new(
+            "local",
+            locale.tr("Local (stdio)", "本地 (stdio)", "本地 (stdio)"),
         ),
     ]
 }
@@ -480,7 +476,7 @@ fn parse_mcp_transport_chip(id: &str) -> Option<McpMarketTransportFilter> {
     }
 }
 
-fn render_mcp_installed_grid(
+fn render_mcp_installed_list(
     snap: &ManagementSnapshot,
     local: McpLocalState,
     columns: usize,
@@ -496,34 +492,9 @@ fn render_mcp_installed_grid(
         let mcp = &snap.mcp;
 
         if mcp.loading && mcp.servers.is_empty() {
-            let mut skeletons = Vec::with_capacity(3);
-            for _ in 0..3 {
-                skeletons.push(
-                    workbench_card(theme)
-                        .p(px(14.0))
-                        .gap(px(12.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(skeleton_bar(Some(36.0), 36.0, theme))
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .child(skeleton_bar(Some(140.0), 13.0, theme))
-                                        .child(skeleton_bar(Some(90.0), 10.0, theme)),
-                                ),
-                        )
-                        .child(skeleton_bar(None, 11.0, theme))
-                        .into_element(),
-                );
-            }
-            return card_grid(skeletons, columns, 14.0).into_element();
+            let skeletons: Vec<AnyElement> =
+                (0..3).map(|_| catalog_card_skeleton(theme)).collect();
+            return card_grid(skeletons, columns, 12.0).into_element();
         }
 
         let filtered = filter_mcp_servers_with_transport(&mcp.servers, &query, transport);
@@ -535,20 +506,20 @@ fn render_mcp_installed_grid(
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(primary_btn(
-                        locale.tr("Browse Catalog", "浏览目录", "瀏覽目錄"),
+                    .child(accent_cta_btn(
+                        locale.tr("Browse directory", "浏览发现", "瀏覽探索"),
                         None,
                         false,
-                        30.0,
+                        32.0,
                         theme,
                         move || b_catalog.send(ManagementCommand::OpenMcpMarket),
                     ))
                     .child(secondary_btn(
-                        locale.tr("New MCP server", "新建 MCP 服务器", "新增 MCP 伺服器"),
+                        locale.tr("Add manually", "手动添加", "手動新增"),
                         Some(icons::plus()),
                         false,
                         false,
-                        30.0,
+                        32.0,
                         theme,
                         move || b_new.send(ManagementCommand::OpenMcpEditor { server_id: None }),
                     ))
@@ -560,9 +531,9 @@ fn render_mcp_installed_grid(
                     Some(
                         locale
                             .tr(
-                                "Install from the registry catalog, import from local agents, or add a custom stdio / HTTP server.",
-                                "可从目录一键安装、导入本地 Agent 已有配置，或手动新建自定义 MCP 服务器。",
-                                "可從目錄一鍵安裝、匯入本地 Agent 已有設定，或手動新增自訂 MCP 伺服器。",
+                                "Install from the registry, import from local agents, or add a custom stdio / HTTP server.",
+                                "可从发现页一键安装、导入本地 Agent 已有配置，或手动新建自定义 MCP 服务器。",
+                                "可從探索頁一鍵安裝、匯入本地 Agent 已有設定，或手動新增自訂 MCP 伺服器。",
                             )
                             .to_string(),
                     ),
@@ -604,9 +575,10 @@ fn render_mcp_installed_grid(
             );
         }
 
-        let mut cards = Vec::with_capacity(filtered.len());
+        // Calm single-column grouped management list
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
         for server in filtered {
-            cards.push(render_mcp_installed_card(
+            rows.push(render_mcp_installed_row(
                 &snap,
                 server,
                 local,
@@ -614,12 +586,13 @@ fn render_mcp_installed_grid(
                 bridge.clone(),
             ));
         }
-        card_grid(cards, columns, 14.0).into_element()
+
+        grouped_list_card(rows, 68.0, theme).into_element()
     })
     .into_element()
 }
 
-fn render_mcp_installed_card(
+fn render_mcp_installed_row(
     snap: &ManagementSnapshot,
     server: &McpServer,
     local: McpLocalState,
@@ -647,123 +620,57 @@ fn render_mcp_installed_card(
         McpServerStatus::Disabled => theme.fg_muted,
     };
 
-    let endpoint_summary = mcp_server_endpoint_summary(server);
-    let (desc_text, desc_color) = match server
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(d) => (clamp_card_summary(d, 84), theme.fg_secondary),
-        None if !endpoint_summary.is_empty() => {
-            (clamp_card_summary(&endpoint_summary, 76), theme.fg_muted)
-        }
-        None => (
-            locale
-                .tr(
-                    "Managed MCP server configuration",
-                    "由 Vibex 统一管理的 MCP 服务器配置",
-                    "由 Vibex 統一管理的 MCP 伺服器設定",
-                )
-                .to_string(),
-            theme.fg_muted,
-        ),
+    let endpoint = mcp_server_endpoint_summary(server);
+    let subtitle = if !endpoint.is_empty() {
+        format!(
+            "{} · {}",
+            i18n::mcp_transport_label(server.transport_kind),
+            endpoint
+        )
+    } else {
+        format!(
+            "{} · {}",
+            i18n::mcp_transport_label(server.transport_kind),
+            i18n::mcp_scope_label(server.scope_kind, locale)
+        )
     };
 
-    let footnote_left = format!(
-        "{} · {}",
-        i18n::mcp_transport_label(server.transport_kind),
-        i18n::mcp_scope_label(server.scope_kind, locale),
-    );
-    let agent_cluster = if enabled_agents.is_empty() {
-        text(locale.tr("0 agents", "未分配 Agent", "未分配 Agent"))
-            .text_size(px(10.5))
-            .text_color(theme.fg_muted)
-            .into_element()
-    } else {
-        agent_logo_cluster(&enabled_agents, &snap.agents, theme)
-    };
+    let trailing_meta = (!enabled_agents.is_empty())
+        .then(|| agent_logo_cluster(&enabled_agents, &snap.agents, theme));
+
+    let icon = catalog_identity_tile(
+        server.id.as_str(),
+        &server.display_name,
+        icon_uri,
+        icons::plug(),
+        40.0,
+        theme,
+    )
+    .into_element();
+
+    let status_el = status_pill(
+        i18n::mcp_status_label(server.status, locale),
+        status_tone,
+        true,
+        theme,
+    )
+    .into_element();
 
     let id_click = id;
-    let card_inner = workbench_card(theme)
-        .p(px(14.0))
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .child(resource_mark_slot(icon_uri, icons::plug(), 36.0, theme))
-                                .child(
-                                    text(server.display_name.clone())
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(status_pill(
-                            i18n::mcp_status_label(server.status, locale),
-                            status_tone,
-                            true,
-                            theme,
-                        )),
-                )
-                .child(
-                    view().w_full().min_h(px(40.0)).pb(px(2.0)).child(
-                        text(desc_text)
-                            .text_size(px(12.0))
-                            .line_height(px(19.0))
-                            .text_color(desc_color),
-                    ),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .pt(px(9.0))
-                .border_t_1()
-                .border_t_color(theme.divider_border)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(footnote_left)
-                        .text_size(px(11.0))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                )
-                .child(view().flex_shrink_0().child(agent_cluster)),
-        );
-
-    button()
-        .on_press(move || {
+    installed_list_row(
+        icon,
+        server.display_name.clone(),
+        subtitle,
+        trailing_meta,
+        status_el,
+        theme,
+        move || {
             local.detail_id.set(Some(id_click.clone()));
             bridge.send(ManagementCommand::SelectMcpServer {
                 id: id_click.clone(),
             });
-        })
-        .w_full()
-        .bg(rgba(0x00000000))
-        .child(card_inner)
-        .into_element()
+        },
+    )
 }
 
 fn render_mcp_import(
@@ -839,6 +746,7 @@ fn render_mcp_server_detail(
     server: &McpServer,
     local: McpLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
@@ -851,12 +759,22 @@ fn render_mcp_server_detail(
         McpServerStatus::Enabled => theme.success,
         McpServerStatus::Disabled => theme.fg_muted,
     };
+    let inner_width =
+        (workbench_width.min(DETAIL_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+
     let icon_uri = mcp_market_entry_id(&server.tags)
         .and_then(|id| snap.market_icons.get(id))
         .or_else(|| {
             resource_market_icon_url(&server.tags).and_then(|url| snap.market_icons.get(url))
         })
         .map(String::as_str);
+
+    let enabled_agent_ids: Vec<String> = server
+        .agent_matrix
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.agent_id.as_str().to_string())
+        .collect();
 
     let id_edit = server_id.clone();
     let b_edit = bridge.clone();
@@ -865,14 +783,10 @@ fn render_mcp_server_detail(
     let id_del = server_id.clone();
     let name_del = server.display_name.clone();
 
-    let actions = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .flex_shrink_0()
-        .child(secondary_btn(
+    let actions = vec![
+        secondary_btn(
             locale.tr("Edit", "编辑", "編輯"),
-            None,
+            Some(icons::pencil()),
             busy,
             false,
             30.0,
@@ -882,23 +796,23 @@ fn render_mcp_server_detail(
                     server_id: Some(id_edit.clone()),
                 })
             },
-        ))
-        .child(secondary_btn(
+        ),
+        secondary_btn(
             if validating {
                 locale.tr("Validating", "验证中", "驗證中")
             } else {
                 locale.tr("Validate", "验证", "驗證")
             },
-            None,
+            Some(icons::activity()),
             busy,
             false,
             30.0,
             theme,
             move || b_val.send(ManagementCommand::ValidateMcpServer { id: id_val.clone() }),
-        ))
-        .child(danger_btn(
+        ),
+        danger_btn(
             locale.tr("Delete", "删除", "刪除"),
-            None,
+            Some(icons::trash()),
             false,
             busy,
             30.0,
@@ -909,129 +823,85 @@ fn render_mcp_server_detail(
                     name: name_del.clone(),
                 }));
             },
-        ))
-        .into_element();
+        ),
+    ];
 
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(20.0))
-        .pb(px(12.0))
-        .bg(theme.canvas_bg)
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            breadcrumb_header(
-                vec![
-                    format!("← {}", locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器")),
-                    server.display_name.clone(),
-                ],
-                Some(actions),
+    let icon = catalog_identity_tile(
+        server.id.as_str(),
+        &server.display_name,
+        icon_uri,
+        icons::plug(),
+        56.0,
+        theme,
+    )
+    .into_element();
+
+    let meta_line = format!(
+        "{} · {}",
+        i18n::mcp_transport_label(server.transport_kind),
+        i18n::mcp_scope_label(server.scope_kind, locale),
+    );
+    let hero = detail_hero_header(
+        icon,
+        server.display_name.clone(),
+        Some(
+            status_pill(
+                i18n::mcp_status_label(server.status, locale),
+                status_tone,
+                true,
                 theme,
-                move |idx| {
-                    if idx == 0 {
-                        local.detail_id.set(None);
-                    }
-                },
+            )
+            .into_element(),
+        ),
+        Some(meta_line),
+        server.description.clone(),
+        actions,
+        theme,
+    );
+
+    let endpoint = mcp_server_endpoint_summary(server);
+    let facts = facts_strip(
+        vec![
+            FactItem::custom(
+                locale.tr("Works with", "适用 Agent", "適用 Agent"),
+                facts_agents_summary(&enabled_agent_ids, &snap.agents, locale, theme),
             ),
-        ));
+            FactItem::text(
+                locale.tr("Transport", "传输方式", "傳輸方式"),
+                i18n::mcp_transport_label(server.transport_kind),
+                true,
+                theme,
+            ),
+            FactItem::text(
+                locale.tr("Scope", "作用域", "作用域"),
+                i18n::mcp_scope_label(server.scope_kind, locale),
+                false,
+                theme,
+            ),
+            FactItem::text(
+                locale.tr("Parameters", "环境变量 / 请求头", "環境變數 / 請求標頭"),
+                format!("{}", server.env.len() + server.headers.len()),
+                true,
+                theme,
+            ),
+        ],
+        theme,
+    );
 
-    let identity_card = view()
-        .w_full()
-        .p(px(16.0))
-        .rounded(px(12.0))
-        .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
-        .flex_row()
-        .items_center()
-        .gap(px(14.0))
-        .child(resource_mark_slot(icon_uri, icons::plug(), 42.0, theme))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .child(
-                            text(server.display_name.clone())
-                                .text_size(px(16.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(status_pill(
-                            i18n::mcp_status_label(server.status, locale),
-                            status_tone,
-                            true,
-                            theme,
-                        ))
-                        .child(muted_pill(
-                            i18n::mcp_transport_label(server.transport_kind),
-                            true,
-                            theme,
-                        ))
-                        .child(muted_pill(
-                            i18n::mcp_scope_label(server.scope_kind, locale),
-                            false,
-                            theme,
-                        )),
-                )
-                .child(
-                    text(
-                        server
-                            .description
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                locale.tr(
-                                    "Managed MCP server configuration",
-                                    "由 Vibex 统一管理的 MCP 服务器配置",
-                                    "由 Vibex 統一管理的 MCP 伺服器設定",
-                                )
-                            })
-                            .to_string(),
-                    )
-                    .text_size(px(12.5))
-                    .line_height(px(18.5))
-                    .text_color(theme.fg_secondary),
-                ),
-        );
-
-    let mut content = view()
-        .w_full()
-        .pb(px(28.0))
-        .flex_col()
-        .gap(px(14.0))
-        .child(identity_card);
+    let mut main_col = view().w_full().flex_col().gap(px(20.0));
 
     if let Some((val_id, msg, failed)) = &snap.mcp.validation
         && val_id == &server_id
     {
-        content = content.child(validation_result_banner(msg, *failed, locale, theme));
+        main_col = main_col.child(validation_result_banner(msg, *failed, locale, theme));
     }
 
-    let endpoint = mcp_server_endpoint_summary(server);
-    let mut cfg_rows: Vec<AnyElement> = vec![
-        kv_row(
-            locale.tr("Transport", "传输方式", "傳輸方式"),
-            i18n::mcp_transport_label(server.transport_kind),
-            true,
-            theme,
-        ),
-        kv_row(
-            locale.tr("Scope", "作用域", "作用域"),
-            i18n::mcp_scope_label(server.scope_kind, locale),
-            false,
-            theme,
-        ),
-    ];
-
+    let mut cfg_rows: Vec<AnyElement> = vec![kv_row(
+        locale.tr("Transport", "传输方式", "傳輸方式"),
+        i18n::mcp_transport_label(server.transport_kind),
+        true,
+        theme,
+    )];
     if !endpoint.is_empty() {
         cfg_rows.push(kv_row(
             if server.transport_kind == McpServerTransportKind::Stdio {
@@ -1044,7 +914,6 @@ fn render_mcp_server_detail(
             theme,
         ));
     }
-
     if !server.env.is_empty() {
         let keys = server
             .env
@@ -1059,7 +928,6 @@ fn render_mcp_server_detail(
             theme,
         ));
     }
-
     if !server.headers.is_empty() {
         let keys = server
             .headers
@@ -1075,8 +943,8 @@ fn render_mcp_server_detail(
         ));
     }
 
-    content = content.child(section_card(
-        Some(locale.tr("Configuration", "连接配置", "連線設定")),
+    main_col = main_col.child(section_card(
+        Some(locale.tr("Connection", "连接配置", "連線設定")),
         None,
         None,
         cfg_rows,
@@ -1107,7 +975,7 @@ fn render_mcp_server_detail(
     let id_all = server_id;
     let b_all = bridge;
 
-    content = content.child(agent_enablement_matrix_card(
+    main_col = main_col.child(agent_enablement_matrix_card(
         matrix_rows,
         busy,
         locale,
@@ -1127,22 +995,92 @@ fn render_mcp_server_detail(
         },
     ));
 
-    view()
-        .size_full()
+    let runtime_note = if server.transport_kind == McpServerTransportKind::Stdio {
+        inspector_note_row(
+            icons::terminal(),
+            theme.fg_muted,
+            locale.tr("Runs locally", "在本机运行", "在本機執行"),
+            locale.tr(
+                "Launched as a local stdio subprocess when an enabled agent connects.",
+                "由已启用的 Agent 按需作为本机 stdio 子进程启动。",
+                "由已啟用的 Agent 依需求作為本機 stdio 子處理程序啟動。",
+            ),
+            theme,
+        )
+    } else {
+        inspector_note_row(
+            icons::globe(),
+            theme.info,
+            locale.tr(
+                "Remote endpoint",
+                "远程 HTTP/SSE 服务",
+                "遠端 HTTP/SSE 服務",
+            ),
+            locale.tr(
+                "Connects over network transport; no local server process is spawned.",
+                "通过网络协议连接远程端点，无需在本机运行服务进程。",
+                "透過網路協定連接遠端端點，無需在本機執行服務處理程序。",
+            ),
+            theme,
+        )
+    };
+
+    let side_col = inspector_card(
+        locale.tr("Runtime notes", "运行说明", "執行說明"),
+        vec![
+            runtime_note,
+            inspector_note_row(
+                icons::shield_check(),
+                theme.success,
+                locale.tr(
+                    "Per-agent isolation",
+                    "按 Agent 精细生效",
+                    "依 Agent 精細生效",
+                ),
+                locale.tr(
+                    "Only agents enabled in the matrix receive this MCP configuration.",
+                    "仅在启用范围中开启的 Agent 会加载此 MCP 服务器配置。",
+                    "僅在啟用範圍中開啟的 Agent 會載入此 MCP 伺服器設定。",
+                ),
+                theme,
+            ),
+        ],
+        theme,
+    );
+
+    let stage = view()
+        .w_full()
+        .pt(px(24.0))
+        .pb(px(56.0))
         .flex_col()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .child(header)
+        .gap(px(20.0))
         .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
+            view()
                 .w_full()
-                .child(centered_stage(
-                    DETAIL_STAGE_MAX_WIDTH,
-                    STAGE_HORIZONTAL_PADDING,
-                    content,
+                .flex_row()
+                .items_center()
+                .child(quiet_back_btn(
+                    locale.tr("Installed", "已安装", "已安裝"),
+                    theme,
+                    move || local.detail_id.set(None),
                 )),
         )
+        .child(hero)
+        .child(facts)
+        .child(asymmetric_detail_columns(
+            inner_width,
+            main_col.into_element(),
+            side_col,
+        ));
+
+    scroll()
+        .size_full()
+        .min_h(px(0.0))
+        .w_full()
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            stage,
+        ))
         .into_element()
 }

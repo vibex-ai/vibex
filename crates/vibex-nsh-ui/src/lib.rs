@@ -19,19 +19,20 @@ pub mod theme;
 
 pub use bridge::{NshBridge, use_bridge_snapshot};
 pub use controls::{
-    DropdownOption, FilterChipItem, SegmentItem, SegmentedSlideState, SortDirection, TableColumn,
-    UnderlineTabItem, agent_capsule, anchored_menu_overlay, attach_one_shot_reveal,
-    begin_page_render, bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner,
-    card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
-    clear_pending_segment_slide, danger_btn, empty_state, filter_chip_bar, ghost_btn, icon_btn,
-    icon_tile, inline_confirm_strip, keycap, kv_row, markdown_view, modal_dialog,
-    multi_select_chips, multiline_field, muted_pill, nav_rail_item, number_stepper,
-    outline_action_btn, pagination_bar, primary_btn, reorder_controls, search_bar, secondary_btn,
-    secret_field, section_card, segment_labels_fingerprint, segmented_control, select_dropdown,
-    setting_row, side_drawer, skeleton_bar, slider_control, sortable_table_header,
-    spinning_icon_btn, status_badge, status_pill, text_field, text_field_interactive,
-    toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs, workbench_card,
-    workbench_underline_tabs,
+    DropdownOption, FactItem, FilterChipItem, SegmentItem, SegmentedSlideState, SortDirection,
+    TableColumn, UnderlineTabItem, accent_cta_btn, agent_capsule, anchored_menu_overlay,
+    attach_one_shot_reveal, begin_page_render, bottom_sheet_drawer, brand_mark_slot,
+    breadcrumb_header, callout_banner, card_block, card_grid, card_grid_columns, centered_stage,
+    clamp_card_summary, clear_pending_segment_slide, danger_btn, empty_state, facts_strip,
+    filter_chip_bar, ghost_btn, grouped_list_card, icon_btn, icon_tile, inline_confirm_strip,
+    keycap, kv_row, markdown_view, modal_dialog, multi_select_chips, multiline_field, muted_pill,
+    nav_rail_item, number_stepper, outline_action_btn, pagination_bar, pill_filter_bar,
+    primary_btn, quiet_back_btn, reorder_controls, search_bar, search_bar_submit, secondary_btn,
+    secret_field, section_card, section_heading, see_all_btn, segment_labels_fingerprint,
+    segmented_control, select_dropdown, setting_row, side_drawer, skeleton_bar, slider_control,
+    sortable_table_header, spinning_icon_btn, status_badge, status_pill, text_field,
+    text_field_interactive, toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs,
+    workbench_card, workbench_underline_tabs,
 };
 pub use format::{
     format_bytes, format_compact_number, format_duration_ms, format_latency_ms,

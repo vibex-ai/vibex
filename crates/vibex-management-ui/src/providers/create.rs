@@ -10,8 +10,8 @@ use std::time::Duration;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, callout_banner, centered_stage, ghost_btn, icon_btn, icons, muted_pill,
-    primary_btn, search_bar, secondary_btn, status_badge, tonal_card, with_alpha,
+    NshLocale, NshTheme, accent_cta_btn, callout_banner, centered_stage, ghost_btn, icon_btn,
+    icons, muted_pill, search_bar, secondary_btn, status_badge, tonal_card, with_alpha,
 };
 
 use crate::{
@@ -805,7 +805,7 @@ fn render_step_two(
                             theme,
                             move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
                         ))
-                        .child(primary_btn(
+                        .child(accent_cta_btn(
                             locale.tr("Create Provider", "创建供应商", "建立供應商"),
                             None,
                             p.busy,

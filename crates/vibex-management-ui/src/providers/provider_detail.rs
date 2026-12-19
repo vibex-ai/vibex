@@ -31,7 +31,8 @@ use crate::{
         provider_form::{
             build_provider_form_submit, field_pair, labeled_field, render_provider_form_sections,
         },
-        strategy_label, ws_agent_bindings_section, ws_page_header, ws_stat_tile, ws_traffic_card,
+        strategy_label, ws_agent_bindings_section, ws_kpi_strip, ws_page_header, ws_stat_tile,
+        ws_traffic_card,
     },
     shared::{PROVIDERS_STAGE_MAX_WIDTH, centered_full_height_stage},
 };
@@ -400,53 +401,53 @@ fn render_overview_tab(
     let bound_agents = detail.agent_bindings.iter().filter(|b| b.bound).count();
     let health_color = health_tone_color(detail.health_tone, theme);
 
-    let kpi_row = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(ws_stat_tile(
-            locale.tr("Models", "模型", "模型"),
-            detail.enabled_model_count.to_string(),
-            locale.tr_fmt(
-                "{total} configured",
-                "共 {total} 个已配置",
-                "共 {total} 個已設定",
-                &[("total", detail.model_count.to_string())],
+    let kpi_row = ws_kpi_strip(
+        vec![
+            ws_stat_tile(
+                locale.tr("Models", "模型", "模型"),
+                detail.enabled_model_count.to_string(),
+                locale.tr_fmt(
+                    "{total} configured",
+                    "共 {total} 个已配置",
+                    "共 {total} 個已設定",
+                    &[("total", detail.model_count.to_string())],
+                ),
+                None,
+                theme,
             ),
-            None,
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Keys", "密钥", "金鑰"),
-            detail.ready_key_count.to_string(),
-            locale.tr_fmt(
-                "{total} stored",
-                "共 {total} 把密钥",
-                "共 {total} 把金鑰",
-                &[("total", detail.key_count.to_string())],
+            ws_stat_tile(
+                locale.tr("Keys", "密钥", "金鑰"),
+                detail.ready_key_count.to_string(),
+                locale.tr_fmt(
+                    "{total} stored",
+                    "共 {total} 把密钥",
+                    "共 {total} 把金鑰",
+                    &[("total", detail.key_count.to_string())],
+                ),
+                (detail.key_count == 0).then_some(theme.warning),
+                theme,
             ),
-            (detail.key_count == 0).then_some(theme.warning),
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Health", "健康状态", "健康狀態"),
-            detail.health_label.clone(),
-            locale.tr("Latest check", "最近一次检测", "最近一次偵測"),
-            Some(health_color),
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Agents", "绑定 Agent", "綁定 Agent"),
-            bound_agents.to_string(),
-            locale.tr(
-                "Can select this Provider",
-                "可使用此供应商",
-                "可使用此供應商",
+            ws_stat_tile(
+                locale.tr("Health", "健康状态", "健康狀態"),
+                detail.health_label.clone(),
+                locale.tr("Latest check", "最近一次检测", "最近一次偵測"),
+                Some(health_color),
+                theme,
             ),
-            None,
-            theme,
-        ));
+            ws_stat_tile(
+                locale.tr("Agents", "绑定 Agent", "綁定 Agent"),
+                bound_agents.to_string(),
+                locale.tr(
+                    "Can select this Provider",
+                    "可使用此供应商",
+                    "可使用此供應商",
+                ),
+                None,
+                theme,
+            ),
+        ],
+        theme,
+    );
 
     let traffic_card = ws_traffic_card(
         &detail.traffic,

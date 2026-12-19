@@ -143,6 +143,7 @@ pub fn render_sidebar(
         },
     );
 
+    let new_hover = theme.accent_cta_hover_bg();
     let new_trigger = button()
         .element_ref(&new_anchor)
         .on_press(move || {
@@ -151,9 +152,11 @@ pub fn render_sidebar(
                 .set(!local.new_menu_open.get_untracked());
         })
         .h(px(30.0))
-        .px(px(9.0))
+        .px(px(10.0))
         .rounded(px(8.0))
-        .bg(theme.primary)
+        .bg(theme.accent_cta_bg())
+        .border_1()
+        .border_color(theme.accent_cta_border())
         .flex_row()
         .items_center()
         .gap(px(4.0))
@@ -161,16 +164,17 @@ pub fn render_sidebar(
         .transition_all()
         .duration(120.0)
         .ease_out()
+        .hover(move |s| s.bg(new_hover))
         .child(
             svg(icons::plus())
                 .size(px(13.0))
-                .text_color(vibex_nsh_ui::contrast_fg(theme.primary)),
+                .text_color(theme.accent_cta_fg()),
         )
         .child(
             text(locale.tr("New", "新建", "新增"))
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(vibex_nsh_ui::contrast_fg(theme.primary)),
+                .text_color(theme.accent_cta_fg()),
         );
 
     let b_new_prov = bridge.clone();
@@ -513,7 +517,7 @@ pub fn render_sidebar(
                 .child(filter_popover),
         );
 
-    let mut providers_list = view().w_full().flex_col().gap(px(4.0));
+    let mut providers_list = view().w_full().flex_col().gap(px(2.0));
     if !providers_folded {
         if total_providers == 0 {
             let b_add = bridge.clone();
@@ -651,7 +655,7 @@ pub fn render_sidebar(
         )
         .children(rec_trigger);
 
-    let mut routes_list = view().w_full().flex_col().gap(px(4.0));
+    let mut routes_list = view().w_full().flex_col().gap(px(2.0));
     if !routes_folded {
         if total_routes == 0 {
             let b_add = bridge.clone();
@@ -1017,25 +1021,15 @@ fn render_provider_sidebar_row(
     on_press: impl Fn() + 'static,
     on_toggle_check: impl Fn() + 'static,
 ) -> AnyElement {
-    let base_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.10 })
+    let base_bg: Hsla = if selected {
+        theme.surface_active
     } else {
-        theme.card_surface
+        rgba(0x00000000).into()
     };
     let hover_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.15 })
+        theme.surface_active
     } else {
-        theme.card_hover_bg
-    };
-    let base_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
-    } else {
-        theme.card_border
-    };
-    let hover_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
-    } else {
-        theme.card_hover_border
+        theme.surface_hover
     };
 
     let status_dot_color = if !item.enabled {
@@ -1049,25 +1043,28 @@ fn render_provider_sidebar_row(
     let mut title_col = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(2.0))
         .child(
             view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .child(
                     text(item.display_name.clone())
-                        .flex_1()
+                        .flex_shrink(1.0)
                         .min_w(px(0.0))
                         .text_size(px(12.5))
                         .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
                             FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
                         })
-                        .text_color(if selected { theme.primary } else { theme.fg })
+                        .text_color(theme.fg)
                         .truncate(),
                 ),
         );
@@ -1117,19 +1114,17 @@ fn render_provider_sidebar_row(
         .flex_1()
         .min_w(px(0.0))
         .px(px(10.0))
-        .py(px(8.5))
-        .rounded(px(9.0))
+        .py(px(7.5))
+        .rounded(px(8.0))
         .bg(base_bg)
-        .border_1()
-        .border_color(base_border)
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-        .child(ws_bare_provider_mark(&item.brand_identity, 18.0, theme))
+        .hover(move |s| s.bg(hover_bg))
+        .child(ws_bare_provider_mark(&item.brand_identity, 17.0, theme))
         .child(title_col)
         .child(trailing);
 
@@ -1158,25 +1153,15 @@ fn render_route_sidebar_row(
     on_press: impl Fn() + 'static,
     on_toggle_check: impl Fn() + 'static,
 ) -> AnyElement {
-    let base_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.10 })
+    let base_bg: Hsla = if selected {
+        theme.surface_active
     } else {
-        theme.card_surface
+        rgba(0x00000000).into()
     };
     let hover_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.15 })
+        theme.surface_active
     } else {
-        theme.card_hover_bg
-    };
-    let base_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
-    } else {
-        theme.card_border
-    };
-    let hover_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
-    } else {
-        theme.card_hover_border
+        theme.surface_hover
     };
 
     let mut trailing = view()
@@ -1209,27 +1194,21 @@ fn render_route_sidebar_row(
         .flex_1()
         .min_w(px(0.0))
         .px(px(10.0))
-        .py(px(8.5))
-        .rounded(px(9.0))
+        .py(px(7.5))
+        .rounded(px(8.0))
         .bg(base_bg)
-        .border_1()
-        .border_color(base_border)
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .hover(move |s| s.bg(hover_bg))
         .child(
             svg(icons::route())
-                .size(px(16.0))
+                .size(px(15.0))
                 .flex_shrink_0()
-                .text_color(if selected {
-                    theme.primary
-                } else {
-                    theme.fg_secondary
-                }),
+                .text_color(if selected { theme.fg } else { theme.fg_muted }),
         )
         .child(
             text(item.display_name.clone())
@@ -1237,11 +1216,11 @@ fn render_route_sidebar_row(
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
                     FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
                 })
-                .text_color(if selected { theme.primary } else { theme.fg })
+                .text_color(theme.fg)
                 .truncate(),
         )
         .child(trailing);

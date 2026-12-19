@@ -62,9 +62,7 @@ pub use bridge::{
 use crate::{
     agents::AgentsLocalState,
     mcp::McpLocalState,
-    nav::{
-        COMPACT_LAYOUT_MAX_WIDTH, NAV_RAIL_WIDE_MIN_WIDTH, render_compact_top_nav, render_nav_rail,
-    },
+    nav::{COMPACT_LAYOUT_MAX_WIDTH, render_top_nav_bar},
     overlays::{
         ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
         render_native_import_modal,
@@ -116,11 +114,19 @@ impl Component for ManagementRoot {
 
             let theme = NshTheme::from_palette(snap.theme);
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
-            let icon_rail_only = !compact_stacked && width < NAV_RAIL_WIDE_MIN_WIDTH;
-            let master_width = if icon_rail_only { 272.0 } else { 296.0 };
+            let master_width = if width < 1040.0 { 252.0 } else { 272.0 };
             let workbench_width = compute_workbench_width(width);
 
-            let body = if is_single_canvas_section(snap.active_section) {
+            let top_nav = render_top_nav_bar(
+                &snap,
+                compact_stacked,
+                prompts_local.dirty,
+                confirm_modal,
+                theme,
+                b_main.clone(),
+            );
+
+            let workspace = if is_single_canvas_section(snap.active_section) {
                 let canvas_view = match snap.active_section {
                     ManagementSection::Agents => agents::render_agents_workbench(
                         snap.clone(),
@@ -149,52 +155,13 @@ impl Component for ManagementRoot {
                     _ => view().size(px(0.0)).into_element(),
                 };
 
-                if compact_stacked {
-                    view()
-                        .size_full()
-                        .flex_col()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_compact_top_nav(
-                            &snap,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(canvas_view),
-                        )
-                } else {
-                    view()
-                        .size_full()
-                        .flex_row()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_nav_rail(
-                            &snap,
-                            icon_rail_only,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(canvas_view),
-                        )
-                }
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .bg(theme.canvas_bg)
+                    .overflow_hidden()
+                    .child(canvas_view)
             } else {
                 let (master_view, detail_view) = match snap.active_section {
                     ManagementSection::Providers | ManagementSection::Gateway => (
@@ -236,21 +203,15 @@ impl Component for ManagementRoot {
 
                 if compact_stacked {
                     view()
-                        .size_full()
-                        .flex_col()
+                        .flex_1()
                         .min_h(px(0.0))
+                        .w_full()
+                        .flex_col()
                         .min_w(px(0.0))
-                        .child(render_compact_top_nav(
-                            &snap,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
                         .child(
                             view()
                                 .w_full()
-                                .h(px(230.0))
+                                .h(px(220.0))
                                 .flex_shrink_0()
                                 .overflow_hidden()
                                 .child(master_view),
@@ -266,18 +227,11 @@ impl Component for ManagementRoot {
                         )
                 } else {
                     view()
-                        .size_full()
-                        .flex_row()
+                        .flex_1()
                         .min_h(px(0.0))
+                        .w_full()
+                        .flex_row()
                         .min_w(px(0.0))
-                        .child(render_nav_rail(
-                            &snap,
-                            icon_rail_only,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
                         .child(
                             view()
                                 .w(px(master_width))
@@ -297,6 +251,14 @@ impl Component for ManagementRoot {
                         )
                 }
             };
+
+            let body = view()
+                .size_full()
+                .flex_col()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(top_nav)
+                .child(workspace);
 
             let container = apply_ui_font(
                 view()
@@ -358,15 +320,9 @@ pub fn is_single_canvas_section(section: ManagementSection) -> bool {
 }
 
 /// Computes the available horizontal width for a single-canvas workbench pane
-/// after subtracting the active primary navigation rail.
+/// inside the top-bar shell.
 pub fn compute_workbench_width(root_width: f32) -> f32 {
-    if root_width < COMPACT_LAYOUT_MAX_WIDTH {
-        root_width.max(0.0)
-    } else if root_width < NAV_RAIL_WIDE_MIN_WIDTH {
-        (root_width - 56.0).max(0.0)
-    } else {
-        (root_width - 184.0).max(0.0)
-    }
+    root_width.max(0.0)
 }
 
 #[cfg(test)]
@@ -387,13 +343,11 @@ mod tests {
         assert!(!is_single_canvas_section(ManagementSection::Providers));
         assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
 
-        // Compact stacked: full width available to workbench
+        // Top-bar shell gives single-canvas sections full viewport width
         assert_eq!(compute_workbench_width(700.0), 700.0);
-        // Icon-only rail (56px)
-        assert_eq!(compute_workbench_width(960.0), 904.0);
-        // Wide rail (184px)
-        assert_eq!(compute_workbench_width(1440.0), 1256.0);
-        // Ultra-wide 4K viewport still clamps inside 1120px stage → strictly 3 columns max
+        assert_eq!(compute_workbench_width(960.0), 960.0);
+        assert_eq!(compute_workbench_width(1440.0), 1440.0);
+        // Ultra-wide 4K viewport still clamps inside 1024px stage (960px inner) → strictly 3 columns max
         let ultrawide_stage = (compute_workbench_width(3840.0)
             .min(shared::WORKBENCH_STAGE_MAX_WIDTH)
             - shared::STAGE_HORIZONTAL_PADDING * 2.0)
@@ -1071,14 +1025,14 @@ mod tests {
 
     #[test]
     fn config_center_stage_widths_preserve_reading_and_workbench_hierarchy() {
-        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1120.0);
-        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1160.0);
-        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 920.0);
-        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 880.0);
-        // Writing canvas stays narrower than detail pages, which stay narrower than multi-column workbenches
+        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1024.0);
+        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 1024.0);
+        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1080.0);
+        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 860.0);
+        // Writing canvas stays narrower than unified workbench/detail stage, which stays narrower than providers routing stage
         const {
             assert!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH < shared::DETAIL_STAGE_MAX_WIDTH);
-            assert!(shared::DETAIL_STAGE_MAX_WIDTH < shared::WORKBENCH_STAGE_MAX_WIDTH);
+            assert!(shared::DETAIL_STAGE_MAX_WIDTH == shared::WORKBENCH_STAGE_MAX_WIDTH);
             assert!(shared::WORKBENCH_STAGE_MAX_WIDTH < shared::PROVIDERS_STAGE_MAX_WIDTH);
         }
     }
@@ -1135,11 +1089,14 @@ mod tests {
     }
 
     #[test]
-    fn all_five_config_center_modules_share_three_tier_hairline_chrome() {
+    fn all_five_config_center_modules_share_unified_surface_architecture() {
         let nav_src = include_str!("nav.rs");
+        let shared_src = include_str!("shared.rs");
         let agents_src = include_str!("agents/mod.rs");
         let mcp_src = include_str!("mcp/mod.rs");
+        let mcp_market = include_str!("mcp/market.rs");
         let skills_src = include_str!("skills/mod.rs");
+        let skills_market = include_str!("skills/market.rs");
         let providers_sidebar = include_str!("providers/sidebar.rs");
         let providers_detail = include_str!("providers/provider_detail.rs");
         let providers_gateway = include_str!("providers/gateway.rs");
@@ -1147,19 +1104,34 @@ mod tests {
         let providers_create = include_str!("providers/create.rs");
         let prompts_src = include_str!("prompts/mod.rs");
 
-        // Primary nav rail has consistent 1px hairline separation
-        assert!(nav_src.contains("border_r_1()"));
+        // Top navigation bar uses subtle bottom hairline (zero double-sidebar rail)
+        assert!(nav_src.contains("render_top_nav_bar"));
         assert!(nav_src.contains("border_b_1()"));
 
-        // Single-canvas workbenches (Agents, MCP, Skills) use 1120px centered grids
+        // Shared card frame enforces strict flex shrink + clipping so titles never overlap actions
+        assert!(shared_src.contains("pub fn catalog_card_frame("));
+        assert!(shared_src.contains(".overflow_hidden()"));
+        assert!(shared_src.contains(".flex_shrink(1.0)"));
+
+        // Single-canvas workbenches (Agents, MCP, Skills) share 1024px stage,
+        // calm card frames, 4-column facts strips, and asymmetric 2-column details
         for src in [agents_src, mcp_src, skills_src] {
             assert!(src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
-            assert!(src.contains("workbench_card(theme)"));
+            assert!(src.contains("facts_strip("));
+            assert!(src.contains("asymmetric_detail_columns("));
         }
+        for src in [agents_src, mcp_market, skills_market] {
+            assert!(src.contains("catalog_card_frame("));
+        }
+        // Installed MCP & Skills use calm grouped list rows rather than heavy catalog cards
+        assert!(mcp_src.contains("grouped_list_card("));
+        assert!(skills_src.contains("grouped_list_card("));
 
-        // Providers & Gateway master-detail uses 1px hairline sidebar + 1160px centered stages
+        // Providers & Gateway master-detail uses single hairline sidebar + hairline KPI strips
         assert!(providers_sidebar.contains("border_r_1()"));
-        assert!(providers_sidebar.contains("card_border"));
+        assert!(providers_gateway.contains("ws_kpi_strip("));
+        assert!(providers_detail.contains("ws_kpi_strip("));
+        assert!(providers_route_group.contains("ws_kpi_strip("));
         for src in [
             providers_detail,
             providers_gateway,
@@ -1170,7 +1142,7 @@ mod tests {
             assert!(src.contains("centered_stage("));
         }
 
-        // Prompts master-detail uses 1px hairline sidebar + 880px centered writing canvas
+        // Prompts master-detail uses single hairline sidebar + centered writing canvas
         assert!(prompts_src.contains("border_r_1()"));
         assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
     }
