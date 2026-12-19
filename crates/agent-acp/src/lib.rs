@@ -1233,16 +1233,17 @@ impl OpenCodeAcpStdioSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         process_environment::sanitize_inherited_appimage_environment(&mut command_builder);
-        let mut child = command_builder.spawn().map_err(|err| {
-            VibexError::process(
-                "process/acp_opencode_spawn_failed",
-                "OpenCode ACP runtime process could not be started",
-            )
-            .with_diagnostic("command", command.display().to_string())
-            .with_diagnostic("args", display_args_summary(&args))
-            .with_diagnostic("cwd", workspace_path.display().to_string())
-            .with_diagnostic("error", err.to_string())
-        })?;
+        let mut child =
+            process_environment::spawn_acp_std_command(command_builder).map_err(|err| {
+                VibexError::process(
+                    "process/acp_opencode_spawn_failed",
+                    "OpenCode ACP runtime process could not be started",
+                )
+                .with_diagnostic("command", command.display().to_string())
+                .with_diagnostic("args", display_args_summary(&args))
+                .with_diagnostic("cwd", workspace_path.display().to_string())
+                .with_diagnostic("error", err.to_string())
+            })?;
 
         let stdin = child.stdin.take().ok_or_else(|| {
             VibexError::process(

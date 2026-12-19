@@ -33,7 +33,6 @@ use agent_client_protocol_schema::v1::{
     StringFormat as AcpStringFormat,
 };
 use async_trait::async_trait;
-use command_group::AsyncCommandGroup;
 use command_group::AsyncGroupChild;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -16425,16 +16424,14 @@ impl AcpRuntimeClient {
             }
         }
 
-        let mut process_group = command.group();
-        #[cfg(windows)]
-        process_group.creation_flags(crate::process_environment::WINDOWS_CREATE_NO_WINDOW);
-        let mut child = process_group.kill_on_drop(true).spawn().map_err(|err| {
-            VibexError::process("acp_spawn_failed", "ACP agent process could not be started")
-                .with_diagnostic("command", config.command.clone())
-                .with_diagnostic("args", display_args_summary(&process_args))
-                .with_diagnostic("cwd", cwd.display().to_string())
-                .with_diagnostic("error", err.to_string())
-        })?;
+        let mut child =
+            crate::process_environment::spawn_acp_command_group(command).map_err(|err| {
+                VibexError::process("acp_spawn_failed", "ACP agent process could not be started")
+                    .with_diagnostic("command", config.command.clone())
+                    .with_diagnostic("args", display_args_summary(&process_args))
+                    .with_diagnostic("cwd", cwd.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
 
         let stdin = child.inner().stdin.take().ok_or_else(|| {
             VibexError::process("acp_stdio_unavailable", "ACP agent stdin was not available")
@@ -29562,7 +29559,7 @@ mod tests {
         if let Some(pid_file) = pid_file {
             command.env("VIBEX_TEST_PID_FILE", pid_file);
         }
-        let mut child = command.group().kill_on_drop(true).spawn().unwrap();
+        let mut child = crate::process_environment::spawn_acp_command_group(command).unwrap();
         let leader_pid = child.id().unwrap();
         let mut stdin = child.inner().stdin.take().unwrap();
         let (outbound, mut outbound_rx) = mpsc::unbounded_channel::<String>();

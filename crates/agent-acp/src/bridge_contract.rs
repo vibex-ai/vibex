@@ -642,13 +642,14 @@ impl BridgeConnection {
         for (key, value) in PROBE_ENV {
             command.env(key, value);
         }
-        let mut child = command.spawn().map_err(|error| {
-            VibexError::process(
-                "acp_bridge_contract_spawn_failed",
-                "ACP bridge contract adapter process could not be started",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        let mut child =
+            crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+                VibexError::process(
+                    "acp_bridge_contract_spawn_failed",
+                    "ACP bridge contract adapter process could not be started",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
         let stdin = Arc::new(AsyncMutex::new(child.stdin.take().ok_or_else(|| {
             VibexError::process(
                 "acp_bridge_contract_stdio_unavailable",

@@ -508,13 +508,14 @@ async fn probe_initialize(
     for (key, value) in PROBE_ENV {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|error| {
-        VibexError::process(
-            "acp_health_probe_spawn_failed",
-            "Managed ACP adapter health probe could not be started",
-        )
-        .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
-    })?;
+    let mut child =
+        crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+            VibexError::process(
+                "acp_health_probe_spawn_failed",
+                "Managed ACP adapter health probe could not be started",
+            )
+            .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+        })?;
     let Some(mut stdin) = child.stdin.take() else {
         terminate_child(&mut child).await;
         return Err(probe_stdio_unavailable());
