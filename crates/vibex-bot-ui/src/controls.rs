@@ -169,14 +169,64 @@ pub fn gradient_button(
     )
 }
 
-/// Compact borderless solid-fill segmented control (e.g., Details | Library | Computer).
+/// Compact borderless solid-fill segmented control (e.g., Details | Library | Computer)
+/// with a spring-animated sliding thumb behind the tab labels.
 pub fn segmented_tabs(
     items: &[(&'static str, usize)],
     active: usize,
     theme: SpaceTheme,
     on_select: impl Fn(usize) + Clone + 'static,
 ) -> impl IntoElement {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use nsh_core::{
+        animation::{KeyframeTiming, MotionChannel, MotionSpec},
+        geometry::Points,
+    };
+
+    type PendingBotSlide = (u64, usize, f32, f32, Instant);
+    type SegmentRects = Rc<RefCell<Vec<Option<(f32, f32)>>>>;
+
+    const SLIDE_WINDOW: Duration = Duration::from_millis(500);
+
+    thread_local! {
+        static LAST_BOT_SEGMENT_SLIDE: RefCell<Option<PendingBotSlide>> =
+            const { RefCell::new(None) };
+    }
+
+    let mut key_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(label, idx) in items {
+        for byte in label.as_bytes() {
+            key_hash ^= u64::from(*byte);
+            key_hash = key_hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        key_hash ^= idx as u64;
+        key_hash = key_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let active_pos = items.iter().position(|&(_, idx)| idx == active);
+    let entering = LAST_BOT_SEGMENT_SLIDE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let &(recorded_key, to_idx, delta_x, scale_x, at) = guard.as_ref()?;
+        if at.elapsed() > SLIDE_WINDOW {
+            *guard = None;
+            return None;
+        }
+        if recorded_key == key_hash && to_idx == active {
+            *guard = None;
+            return Some((delta_x, scale_x));
+        }
+        None
+    });
+
+    let active_ref = element_ref();
+    let rects: SegmentRects = Rc::new(RefCell::new(vec![None; items.len()]));
+
     let mut track = view()
+        .role(AccessibilityRole::Tablist)
+        .relative()
         .w_full()
         .flex_row()
         .items_center()
@@ -185,26 +235,86 @@ pub fn segmented_tabs(
         .rounded(px(10.0))
         .bg(theme.pill_track);
 
-    for &(label, idx) in items {
+    if active_pos.is_some() {
+        let mut indicator = view()
+            .absolute()
+            .top(px(3.0))
+            .h(px(26.0))
+            .rounded(px(7.5))
+            .bg(theme.surface_elevated)
+            .shadow_xs()
+            .pointer_events(PointerEvents::None)
+            .accessibility_elements_hidden(true)
+            .follow(Some(active_ref));
+
+        if let Some((delta_x, scale_x)) = entering
+            && !reduce_motion()
+        {
+            let mut spec = MotionSpec::new(KeyframeTiming::new(280.0))
+                .spring(Spring::new(280.0).damping_ratio(0.85))
+                .values(MotionChannel::TranslateX, [delta_x, 0.0]);
+            if (scale_x - 1.0).abs() > 0.005 {
+                spec = spec.values(MotionChannel::ScaleX, [scale_x, 1.0]);
+            }
+            let slide_motion = motion().entering(spec);
+            indicator = indicator.bind_motion(&slide_motion);
+        }
+        track = track.child(indicator);
+    }
+
+    for (pos, &(label, idx)) in items.iter().enumerate() {
         let is_active = idx == active;
         let on_sel = on_select.clone();
+        let rects_layout = rects.clone();
+        let rects_press = rects.clone();
+
         let mut tab = button()
-            .on_press(move || on_sel(idx))
+            .role(AccessibilityRole::Tab)
+            .selected(is_active)
+            .on_layout(move |bounds: &Bounds<Points>| {
+                if let Some(slot) = rects_layout.borrow_mut().get_mut(pos) {
+                    *slot = Some((bounds.origin.x.0, bounds.size.width.0));
+                }
+            })
+            .on_press(move || {
+                if let Some(old_pos) = active_pos
+                    && old_pos != pos
+                {
+                    let rects = rects_press.borrow();
+                    if let (Some(Some((ox, ow))), Some(Some((nx, nw)))) =
+                        (rects.get(old_pos), rects.get(pos))
+                        && *ow > 0.5
+                        && *nw > 0.5
+                    {
+                        let delta_x = (ox + ow * 0.5) - (nx + nw * 0.5);
+                        let scale_x = (ow / nw).clamp(0.25, 4.0);
+                        if delta_x.abs() > 0.5 || (scale_x - 1.0).abs() > 0.005 {
+                            LAST_BOT_SEGMENT_SLIDE.with(|slot| {
+                                *slot.borrow_mut() =
+                                    Some((key_hash, idx, delta_x, scale_x, Instant::now()));
+                            });
+                        }
+                    }
+                }
+                on_sel(idx);
+            })
             .flex_1()
             .h(px(26.0))
             .rounded(px(7.5))
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .transition_all()
-            .duration(160.0)
-            .ease_out()
-            .active(|s| s.scale(0.97));
+            .bg(rgba(0x00000000));
 
         if is_active {
-            tab = tab.bg(theme.surface_elevated).shadow_xs();
+            tab = tab.element_ref(&active_ref);
         } else {
-            tab = tab.hover(move |s| s.bg(theme.surface_hover));
+            tab = tab
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .active(|s| s.scale(0.97));
         }
 
         tab = tab.child(

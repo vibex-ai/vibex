@@ -25932,47 +25932,39 @@ impl CodeRightRail {
                     .child(summary),
             )
             .when_some(merge_strategy, |this, strategy| {
+                let selected_index = match strategy {
+                    GitWorktreeMergeStrategy::NoFfMerge | GitWorktreeMergeStrategy::Unknown => 0,
+                    GitWorktreeMergeStrategy::RebaseAndMerge => 1,
+                };
                 this.child(
-                    h_flex()
+                    TabBar::new("worktree-merge-strategy")
                         .w_full()
-                        .rounded(px(7.0))
-                        .bg(cx.theme().muted.opacity(0.55))
-                        .p(px(2.0))
+                        .segmented()
+                        .small()
+                        .selected_index(selected_index)
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            let next = match *index {
+                                0 => GitWorktreeMergeStrategy::NoFfMerge,
+                                1 => GitWorktreeMergeStrategy::RebaseAndMerge,
+                                _ => return,
+                            };
+                            this.update_workbench(cx, |workbench, cx| {
+                                workbench.set_worktree_merge_strategy(next, cx)
+                            });
+                        }))
                         .child(
-                            Button::new("worktree-merge-strategy-merge")
-                                .small()
-                                .ghost()
+                            Tab::new()
                                 .flex_1()
-                                .justify_center()
-                                .selected(strategy == GitWorktreeMergeStrategy::NoFfMerge)
                                 .label(locale::text("Merge", "合并", "合併"))
                                 .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.set_worktree_merge_strategy(
-                                            GitWorktreeMergeStrategy::NoFfMerge,
-                                            cx,
-                                        )
-                                    })
-                                })),
+                                .debug_selector(|| "worktree-merge-strategy-merge".to_string()),
                         )
                         .child(
-                            Button::new("worktree-merge-strategy-rebase")
-                                .small()
-                                .ghost()
+                            Tab::new()
                                 .flex_1()
-                                .justify_center()
-                                .selected(strategy == GitWorktreeMergeStrategy::RebaseAndMerge)
                                 .label(locale::text("Rebase", "Rebase", "Rebase"))
                                 .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.set_worktree_merge_strategy(
-                                            GitWorktreeMergeStrategy::RebaseAndMerge,
-                                            cx,
-                                        )
-                                    })
-                                })),
+                                .debug_selector(|| "worktree-merge-strategy-rebase".to_string()),
                         ),
                 )
             })

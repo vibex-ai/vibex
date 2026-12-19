@@ -33,6 +33,7 @@ use gpui_component::{
     notification::NotificationType,
     scroll::ScrollbarAxis,
     switch::Switch,
+    tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
 };
@@ -2852,84 +2853,53 @@ fn render_welcome_surface_switcher(
     active_surface: WelcomeShowcaseSurface,
     cx: &mut Context<VibexWorkbench>,
 ) -> AnyElement {
-    let is_dark = cx.theme().is_dark();
-    let active_mode = if is_dark {
-        GpuiThemeMode::Dark
-    } else {
-        GpuiThemeMode::Light
-    };
-    let palette = theme::active_theme(active_mode);
-    let card = theme::semantic_color_for(palette, "card");
-    let border = theme::semantic_color_for(palette, "border");
-    let fg = cx.theme().foreground;
-    let muted_fg = cx.theme().muted_foreground;
+    let selected_index = WelcomeShowcaseSurface::ALL
+        .iter()
+        .position(|surface| *surface == active_surface)
+        .unwrap_or(0);
 
-    h_flex()
-        .id("onboarding-welcome-surface-switcher")
+    TabBar::new("onboarding-welcome-surface-switcher")
         .w_full()
-        .items_center()
-        .gap(px(3.0))
-        .p(px(3.0))
-        .rounded(px(10.0))
-        .bg(fg.opacity(if is_dark { 0.06 } else { 0.055 }))
-        .border_1()
-        .border_color(border.opacity(if is_dark { 0.30 } else { 0.42 }))
+        .segmented()
+        .selected_index(selected_index)
+        .on_click(cx.listener(|this, index: &usize, _, cx| {
+            if let Some(&surface) = WelcomeShowcaseSurface::ALL.get(*index) {
+                this.onboarding_select_welcome_surface(surface, cx);
+            }
+        }))
         .children(WelcomeShowcaseSurface::ALL.into_iter().map(|surface| {
             let active = surface == active_surface;
             let label = SharedString::from(surface.label());
-            let content_color = if active { fg } else { muted_fg };
-            let active_border = border.opacity(if is_dark { 0.62 } else { 0.72 });
-            let hover_bg = fg.opacity(if is_dark { 0.05 } else { 0.04 });
+            let debug_id = format!("onboarding-welcome-surface-{}", surface.id());
 
-            h_flex()
-                .id(SharedString::from(format!(
-                    "onboarding-welcome-surface-{}",
-                    surface.id()
-                )))
+            Tab::new()
                 .flex_1()
-                .min_w_0()
-                .h(px(30.0))
-                .px(px(6.0))
-                .gap(px(5.0))
-                .rounded(px(7.5))
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
                 .aria_label(label.clone())
-                .when(active, |this| {
-                    this.bg(card)
-                        .border_1()
-                        .border_color(active_border)
-                        .shadow_xs()
-                })
-                .when(!active, |this| {
-                    this.border_1()
-                        .border_color(border.opacity(0.0))
-                        .hover(move |style| style.bg(hover_bg))
-                })
+                .debug_selector(move || debug_id.clone())
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                     this.onboarding_hover_welcome_surface(surface, *hovered, cx);
                 }))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.onboarding_select_welcome_surface(surface, cx);
-                }))
                 .child(
-                    Icon::default()
-                        .path(surface.icon_path())
-                        .size(px(13.5))
-                        .flex_none()
-                        .text_color(content_color),
-                )
-                .child(
-                    div()
+                    h_flex()
                         .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .when(active, |this| this.font_medium())
-                        .text_color(content_color)
-                        .child(label),
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .child(
+                            Icon::default()
+                                .path(surface.icon_path())
+                                .size(px(13.5))
+                                .flex_none(),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .when(active, |this| this.font_medium())
+                                .child(label),
+                        ),
                 )
-                .into_any_element()
         }))
         .into_any_element()
 }

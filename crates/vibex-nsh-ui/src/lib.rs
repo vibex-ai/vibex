@@ -19,17 +19,19 @@ pub mod theme;
 
 pub use bridge::{NshBridge, use_bridge_snapshot};
 pub use controls::{
-    DropdownOption, FilterChipItem, SegmentItem, SortDirection, TableColumn, UnderlineTabItem,
-    agent_capsule, anchored_menu_overlay, attach_one_shot_reveal, begin_page_render,
-    bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner, card_block, card_grid,
-    card_grid_columns, centered_stage, clamp_card_summary, danger_btn, empty_state,
-    filter_chip_bar, ghost_btn, icon_btn, icon_tile, inline_confirm_strip, keycap, kv_row,
-    markdown_view, modal_dialog, multi_select_chips, multiline_field, muted_pill, nav_rail_item,
-    number_stepper, outline_action_btn, pagination_bar, primary_btn, reorder_controls, search_bar,
-    secondary_btn, secret_field, section_card, segmented_control, select_dropdown, setting_row,
-    side_drawer, skeleton_bar, slider_control, sortable_table_header, spinning_icon_btn,
-    status_badge, status_pill, text_field, text_field_interactive, toggle_switch, tonal_card,
-    tonal_tile, tonal_tooltip, underline_tabs, workbench_card, workbench_underline_tabs,
+    DropdownOption, FilterChipItem, SegmentItem, SegmentedSlideState, SortDirection, TableColumn,
+    UnderlineTabItem, agent_capsule, anchored_menu_overlay, attach_one_shot_reveal,
+    begin_page_render, bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner,
+    card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
+    clear_pending_segment_slide, danger_btn, empty_state, filter_chip_bar, ghost_btn, icon_btn,
+    icon_tile, inline_confirm_strip, keycap, kv_row, markdown_view, modal_dialog,
+    multi_select_chips, multiline_field, muted_pill, nav_rail_item, number_stepper,
+    outline_action_btn, pagination_bar, primary_btn, reorder_controls, search_bar, secondary_btn,
+    secret_field, section_card, segment_labels_fingerprint, segmented_control, select_dropdown,
+    setting_row, side_drawer, skeleton_bar, slider_control, sortable_table_header,
+    spinning_icon_btn, status_badge, status_pill, text_field, text_field_interactive,
+    toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs, workbench_card,
+    workbench_underline_tabs,
 };
 pub use format::{
     format_bytes, format_compact_number, format_duration_ms, format_latency_ms,
@@ -38,7 +40,8 @@ pub use format::{
 pub use locale::NshLocale;
 pub use motion::{
     bottom_sheet_enter_motion_spec, modal_card_motion_spec, modal_scrim_motion_spec,
-    page_enter_motion_spec, popover_enter_motion_spec, side_drawer_enter_motion_spec,
+    page_enter_motion_spec, popover_enter_motion_spec, segmented_thumb_motion_spec,
+    side_drawer_enter_motion_spec,
 };
 pub use theme::{
     NshTheme, NshThemePalette, NshUiAppearance, ThemeRgba, apply_ui_font, contrast_fg, mix_hsla,

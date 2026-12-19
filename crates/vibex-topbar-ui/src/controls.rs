@@ -384,7 +384,7 @@ pub struct SegmentOption {
     pub icon: Option<ImageSrc>,
 }
 
-/// Borderless tonal segmented control (recessed track with raised solid thumb).
+/// Borderless tonal segmented control (recessed track with spring-animated sliding thumb).
 ///
 /// Works reliably even when `disabled = true` (no broken disabled tab visuals).
 #[allow(clippy::too_many_arguments)]
@@ -400,8 +400,20 @@ pub fn segmented_control(
 ) -> View {
     let on_select = Arc::new(on_select);
     let inner_h = (height_px - 4.0).max(20.0);
+    let count = options.len();
+    let fingerprint =
+        vibex_nsh_ui::segment_labels_fingerprint(options.iter().map(|opt| opt.label.as_str()));
+    let slide = vibex_nsh_ui::SegmentedSlideState::new(
+        format!("topbar:seg:{fingerprint}"),
+        count,
+        active_index,
+    );
+    let active_idx = slide.active_idx();
+    let active_ref = slide.active_ref();
 
     let mut track = view()
+        .role(AccessibilityRole::Tablist)
+        .relative()
         .flex_row()
         .items_center()
         .gap(px(2.0))
@@ -417,25 +429,24 @@ pub fn segmented_control(
         track = track.flex_shrink_0();
     }
 
+    if let Some(indicator) = slide.indicator(2.0, inner_h, 7.0, theme.tile_bg()) {
+        track = track.child(indicator.shadow_sm());
+    }
+
     for (idx, opt) in options.into_iter().enumerate() {
-        let selected = idx == active_index;
+        let selected = idx == active_idx;
         let on_select = on_select.clone();
-        let bg = if selected {
-            theme.tile_bg()
-        } else {
-            rgba(0x00000000).into()
-        };
-        let hover_bg = if selected || disabled {
-            bg
-        } else {
-            theme.surface_hover
-        };
+        let record_press = slide.press_recorder(idx);
         let fg = if selected { theme.fg } else { theme.fg_muted };
 
         let mut seg = button()
+            .role(AccessibilityRole::Tab)
+            .selected(selected)
             .disabled(disabled)
+            .on_layout(slide.layout_recorder(idx))
             .on_press(move || {
                 if !disabled {
+                    record_press();
                     on_select(idx);
                 }
             })
@@ -446,12 +457,7 @@ pub fn segmented_control(
             .h(px(inner_h))
             .px(px(10.0))
             .rounded(px(7.0))
-            .bg(bg)
-            .transition_all()
-            .duration(120.0)
-            .ease_out()
-            .hover(move |s| s.bg(hover_bg))
-            .active(|s| s.opacity(0.86));
+            .bg(rgba(0x00000000));
 
         if full_width {
             seg = seg.flex_1().min_w(px(0.0));
@@ -460,7 +466,15 @@ pub fn segmented_control(
         }
 
         if selected {
-            seg = seg.shadow_sm();
+            seg = seg.element_ref(&active_ref);
+        } else if !disabled {
+            let hover_bg = theme.surface_hover;
+            seg = seg
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.opacity(0.86));
         }
 
         if let Some(ic) = opt.icon {

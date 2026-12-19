@@ -13,6 +13,7 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    tab::{Tab, TabBar},
     v_flex,
 };
 use vibex_backend::MutationRequest;
@@ -3063,34 +3064,31 @@ impl VibexWorkbench {
                             .or_else(|| tabs.first().map(|t| t.id.clone()))
                             .unwrap_or_default()
                     });
+                let active_idx = tabs.iter().position(|tab| tab.id == active_id).unwrap_or(0);
                 let sid = surface_id.to_string();
                 let nid = node.id.clone();
-                let tab_buttons: Vec<_> = tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, tab)| {
-                        let is_active = tab.id == active_id;
-                        let sid = sid.clone();
-                        let nid = nid.clone();
-                        let tid = tab.id.clone();
-                        let btn =
-                            Button::new(format!("ui-surface-tab:{surface_id}:{}:{idx}", node.id))
-                                .xsmall()
-                                .max_w_full()
-                                .label(tab.label.clone());
-                        let btn = if is_active {
-                            btn.primary()
-                        } else {
-                            btn.secondary()
-                        };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                let tab_ids: Vec<String> = tabs.iter().map(|tab| tab.id.clone()).collect();
+                let tab_bar = (!tabs.is_empty()).then(|| {
+                    TabBar::new(format!("ui-surface-tabs:{surface_id}:{}", node.id))
+                        .segmented()
+                        .small()
+                        .selected_index(active_idx)
+                        .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                            let Some(tid) = tab_ids.get(*index).cloned() else {
+                                return;
+                            };
                             let form = this.ui_surface_forms.entry(sid.clone()).or_default();
-                            form.set_active_tab(nid.clone(), tid.clone());
+                            form.set_active_tab(nid.clone(), tid);
                             this.invalidate_ui_surface_turn_measurement(&sid);
                             cx.notify();
                         }))
-                    })
-                    .collect();
+                        .children(tabs.iter().enumerate().map(|(idx, tab)| {
+                            let debug_id = format!("ui-surface-tab:{surface_id}:{}:{idx}", node.id);
+                            Tab::new()
+                                .label(tab.label.clone())
+                                .debug_selector(move || debug_id.clone())
+                        }))
+                });
                 let active_children: Vec<AnyElement> = tabs
                     .iter()
                     .find(|tab| tab.id == active_id)
@@ -3115,17 +3113,17 @@ impl VibexWorkbench {
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_wrap()
-                            .gap_1()
-                            .pb_1()
-                            .border_b_1()
-                            .border_color(cx.theme().border.opacity(0.65))
-                            .children(tab_buttons),
-                    )
+                    .when_some(tab_bar, |this, tab_bar| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .pb_1()
+                                .border_b_1()
+                                .border_color(cx.theme().border.opacity(0.65))
+                                .child(tab_bar),
+                        )
+                    })
                     .children(active_children)
                     .into_any_element()
             }

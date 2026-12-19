@@ -44,7 +44,8 @@ pub use surfaces::{
     tonal_tile, workbench_card,
 };
 pub use tabs::{
-    SegmentItem, UnderlineTabItem, breadcrumb_header, nav_rail_item, segmented_control,
+    SegmentItem, SegmentedSlideState, UnderlineTabItem, breadcrumb_header,
+    clear_pending_segment_slide, nav_rail_item, segment_labels_fingerprint, segmented_control,
     underline_tabs, workbench_underline_tabs,
 };
 
@@ -67,6 +68,7 @@ pub fn begin_page_render(section_scope: u32, reveal_highlighted: bool) {
     let prev_scope = CONTROL_KEY_SCOPE.with(|s| s.replace(section_scope));
     if prev_scope != section_scope {
         LAST_TOGGLED_SWITCH.with(|slot| *slot.borrow_mut() = None);
+        clear_pending_segment_slide();
     }
     CONTROL_KEY_SEQ.with(|n| n.set(0));
     PENDING_HIGHLIGHT_REVEAL.with(|r| r.set(reveal_highlighted));
