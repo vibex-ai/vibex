@@ -1517,6 +1517,20 @@ const AGENT_SESSION_CONTENT_MIN_WIDTH_PX: f32 = 360.0;
 const USER_MESSAGE_COLUMN_WIDTH_RATIO: f32 = 0.78;
 /// The pill's horizontal padding (`px(14)`) plus its 1px library border.
 const USER_MESSAGE_PILL_HORIZONTAL_INSET_PX: f32 = 30.0;
+/// Bot-delegated bubbles add `pl(10)` + `pr(14)` + 1px border on each side +
+/// a `2.5px` left accent bar + `10px` flex gap (`38.5px` total), rounded up so
+/// the body cap never exceeds the delegated bubble's content box.
+const BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX: f32 = 40.0;
+/// Long user messages past these thresholds fold to a compact preview with an
+/// explicit expand/collapse control inside the bubble.
+const USER_MESSAGE_FOLD_TRIGGER_LINES: usize = 12;
+const USER_MESSAGE_FOLD_PREVIEW_LINES: usize = 8;
+const USER_MESSAGE_FOLD_TRIGGER_CHARS: usize = 700;
+const USER_MESSAGE_FOLD_PREVIEW_CHARS: usize = 460;
+const USER_MESSAGE_FOLD_MIN_HIDDEN_LINES: usize = 3;
+const USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS: usize = 120;
+const USER_MESSAGE_FOLD_TOGGLE_HEIGHT_PX: f32 = 34.0;
+const BOT_DELEGATED_EYEBROW_HEIGHT_PX: f32 = 24.0;
 /// Narrower timelines than this stay uncapped: the pill is unusable there
 /// anyway, and a cap would only wrap its text one character per line.
 const USER_MESSAGE_BODY_MIN_MAX_WIDTH_PX: f32 = 80.0;
@@ -6857,10 +6871,11 @@ fn timeline_content_width(
 /// `None` means the width is unknown — the timeline has not reported its first
 /// layout yet, or the child-agent panel owns its own width — and the body stays
 /// unconstrained, exactly as it was before the cap existed.
-fn user_message_body_max_width(
+fn user_message_body_max_width_for_inset(
     timeline_width: f32,
     content_max_width: Option<f32>,
     inset: f32,
+    pill_horizontal_inset: f32,
 ) -> Option<f32> {
     if !timeline_width.is_finite() || timeline_width <= 0.0 {
         return None;
@@ -6868,9 +6883,141 @@ fn user_message_body_max_width(
     let row_width = (timeline_width - inset * 2.0).min(content_max_width.unwrap_or(f32::INFINITY));
     // One pixel of slack keeps the cap inside the content box once taffy
     // rounds the fractional percentage widths on the way down.
-    let body_width =
-        row_width * USER_MESSAGE_COLUMN_WIDTH_RATIO - USER_MESSAGE_PILL_HORIZONTAL_INSET_PX - 1.0;
+    let body_width = row_width * USER_MESSAGE_COLUMN_WIDTH_RATIO - pill_horizontal_inset - 1.0;
     (body_width >= USER_MESSAGE_BODY_MIN_MAX_WIDTH_PX).then_some(body_width)
+}
+
+fn user_message_body_max_width(
+    timeline_width: f32,
+    content_max_width: Option<f32>,
+    inset: f32,
+) -> Option<f32> {
+    user_message_body_max_width_for_inset(
+        timeline_width,
+        content_max_width,
+        inset,
+        USER_MESSAGE_PILL_HORIZONTAL_INSET_PX,
+    )
+}
+
+fn bot_delegated_user_message_body_max_width(
+    timeline_width: f32,
+    content_max_width: Option<f32>,
+    inset: f32,
+) -> Option<f32> {
+    user_message_body_max_width_for_inset(
+        timeline_width,
+        content_max_width,
+        inset,
+        BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldedUserMessageBody<'a> {
+    preview: &'a str,
+    hidden_lines: usize,
+    hidden_chars: usize,
+}
+
+/// Splits a long user message into its collapsed preview and hidden counts.
+///
+/// Short messages return `None` so ordinary prompts never render a fold toggle.
+fn folded_user_message_body(body: &str) -> Option<FoldedUserMessageBody<'_>> {
+    let trimmed_end = body.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let total_lines = trimmed_end.lines().count();
+    let total_chars = trimmed_end.chars().count();
+    if total_lines <= USER_MESSAGE_FOLD_TRIGGER_LINES
+        && total_chars <= USER_MESSAGE_FOLD_TRIGGER_CHARS
+    {
+        return None;
+    }
+
+    let mut line_breaks = 0usize;
+    let mut char_count = 0usize;
+    let mut cut_byte = trimmed_end.len();
+    let mut stopped_by_chars = false;
+    for (byte_idx, ch) in trimmed_end.char_indices() {
+        if ch == '\n' {
+            line_breaks += 1;
+            if line_breaks >= USER_MESSAGE_FOLD_PREVIEW_LINES {
+                cut_byte = byte_idx;
+                break;
+            }
+        }
+        char_count += 1;
+        if char_count >= USER_MESSAGE_FOLD_PREVIEW_CHARS {
+            cut_byte = byte_idx + ch.len_utf8();
+            stopped_by_chars = true;
+            break;
+        }
+    }
+
+    if cut_byte >= trimmed_end.len() {
+        return None;
+    }
+
+    if stopped_by_chars {
+        let prefix = &trimmed_end[..cut_byte];
+        let min_line_break_chars = USER_MESSAGE_FOLD_PREVIEW_CHARS / 2;
+        if let Some(newline_idx) = prefix.rfind('\n')
+            && prefix[..newline_idx].chars().count() >= min_line_break_chars
+        {
+            cut_byte = newline_idx;
+        } else if let Some(ws_idx) = prefix.rfind(char::is_whitespace)
+            && prefix[..ws_idx].chars().count() >= (USER_MESSAGE_FOLD_PREVIEW_CHARS * 3) / 4
+        {
+            cut_byte = ws_idx;
+        }
+    }
+
+    let preview = trimmed_end[..cut_byte].trim_end();
+    if preview.is_empty() {
+        return None;
+    }
+    let tail = trimmed_end[cut_byte..].trim_start_matches(['\r', '\n']);
+    let hidden_chars = tail.trim().chars().count();
+    if hidden_chars == 0 {
+        return None;
+    }
+    let hidden_lines = tail.lines().count();
+    if hidden_lines < USER_MESSAGE_FOLD_MIN_HIDDEN_LINES
+        && hidden_chars < USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS
+    {
+        return None;
+    }
+
+    Some(FoldedUserMessageBody {
+        preview,
+        hidden_lines,
+        hidden_chars,
+    })
+}
+
+fn user_message_fold_toggle_label(
+    revealed: bool,
+    hidden_lines: usize,
+    hidden_chars: usize,
+) -> SharedString {
+    if revealed {
+        return locale::text("Show less", "收起", "收起").into();
+    }
+    if hidden_lines >= 2 {
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("展开全部 · 还有 {hidden_lines} 行").into(),
+            locale::ResolvedLocale::ZhTw => format!("展開全部 · 還有 {hidden_lines} 行").into(),
+            _ => format!("Show more · {hidden_lines} more lines").into(),
+        }
+    } else {
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("展开全部 · 还有 {hidden_chars} 字").into(),
+            locale::ResolvedLocale::ZhTw => format!("展開全部 · 還有 {hidden_chars} 字").into(),
+            _ => format!("Show more · {hidden_chars} more chars").into(),
+        }
+    }
 }
 
 fn sidebar_panel_max_width(viewport_width: u32) -> f32 {
@@ -10315,6 +10462,7 @@ struct UserMessageMenuContext {
     attachments: Vec<MessageAttachment>,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
+    foldable: bool,
 }
 
 #[derive(Clone)]
@@ -13479,6 +13627,23 @@ impl NewSessionLogoSwap {
     }
 }
 
+/// Per-runtime snapshot of new-session state preserved across focal instance
+/// switches so switching between visited instances does not flash an empty
+/// initial new-session page while the fresh overview is in flight.
+#[derive(Clone)]
+struct CachedAuthorityNewSessionState {
+    agent_snapshots: Vec<AgentSnapshotEntry>,
+    runtime_provider_profiles: Vec<ProviderProfileSummary>,
+    runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    agent_auth_contexts: BTreeMap<String, AgentAuthContext>,
+    agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
+    new_session_agent_id: Option<AgentId>,
+    new_session_runtime_selection: Option<SessionRuntimeSelection>,
+    new_session_workspace: NewSessionWorkspaceState,
+    new_session_folder_id: Option<String>,
+    new_session_group_id: Option<String>,
+}
+
 #[derive(Clone)]
 struct ComposerTerminalDrag {
     terminal_id: String,
@@ -14927,6 +15092,7 @@ pub struct VibexWorkbench {
     session_removal_new_session_pending: bool,
     pub(crate) onboarding: onboarding::OnboardingState,
     agent_snapshots: Vec<AgentSnapshotEntry>,
+    authority_new_session_caches: HashMap<String, CachedAuthorityNewSessionState>,
     new_session_agent_id: Option<AgentId>,
     /// The Agent mark the new-session sentence was wearing, and the one it is
     /// changing to.
@@ -14971,6 +15137,7 @@ pub struct VibexWorkbench {
     new_session_instance_menu_open: bool,
     pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
     pending_new_session_open_project_menu: bool,
+    new_session_workspace_needs_inferred_target: bool,
     new_session_workspace_mode_menu_open: bool,
     new_session_worktree_input_syncing: bool,
     new_session_eligibility_error: Option<String>,
@@ -17192,6 +17359,7 @@ impl VibexWorkbench {
             session_removal_new_session_pending: false,
             onboarding,
             agent_snapshots: Vec::new(),
+            authority_new_session_caches: HashMap::new(),
             new_session_agent_id: None,
             new_session_logo_swap: None,
             new_session_runtime_selection: None,
@@ -17207,6 +17375,7 @@ impl VibexWorkbench {
             new_session_instance_menu_open: false,
             pending_new_session_workspace_setup: None,
             pending_new_session_open_project_menu: false,
+            new_session_workspace_needs_inferred_target: false,
             new_session_workspace_mode_menu_open: false,
             new_session_worktree_input_syncing: false,
             new_session_eligibility_error: None,
@@ -19859,8 +20028,10 @@ impl VibexWorkbench {
                     })
             })
             .collect();
-        self.unread_agent_message_counts
-            .retain(|session_id, _| self.unread_agent_completion_session_ids.contains(session_id));
+        self.unread_agent_message_counts.retain(|session_id, _| {
+            self.unread_agent_completion_session_ids
+                .contains(session_id)
+        });
         for session_id in &self.unread_agent_completion_session_ids {
             self.unread_agent_message_counts
                 .entry(session_id.clone())
@@ -27017,6 +27188,9 @@ impl VibexWorkbench {
         let remote_ui_browser_transport = self.ensure_remote_ui_browser_transport(tokio_runtime);
         self.new_session_workspace
             .clear(RequestId::new().to_string(), PathBuf::new());
+        if !self.restore_authority_new_session_state(&sidebar_authority, &runtime_id) {
+            self.new_session_workspace_needs_inferred_target = true;
+        }
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_local_authority(false, cx);
             workbench.set_backend(facade.clone(), cx);
@@ -29566,6 +29740,14 @@ impl VibexWorkbench {
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+        if leaving_remote
+            && !self.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            )
+        {
+            self.new_session_workspace_needs_inferred_target = true;
+        }
         self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
         match self.runtime.clone() {
             Some(runtime) => self.install_local_runtime(runtime, cx),
@@ -29577,6 +29759,8 @@ impl VibexWorkbench {
     /// runtimes never mixes sessions, workspaces, catalogs, or local-only
     /// computer state across authorities.
     fn reset_authority_state(&mut self, cx: &mut Context<Self>) {
+        let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        self.cache_active_authority_new_session_state(&active_authority);
         // Invalidate and cancel every in-flight authority-scoped read before
         // switching sidebar arrangements: a slow `workspace_context_task` or
         // `agent_overview_task` from the authority we are leaving must never
@@ -29638,7 +29822,6 @@ impl VibexWorkbench {
         // in memory only, so it ends with that authority.
         self.dissolve_ad_hoc_pane_layout();
         self.pending_new_session = None;
-        let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
         // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
@@ -29647,6 +29830,11 @@ impl VibexWorkbench {
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
         self.pending_new_session_open_project_menu = false;
+        self.new_session_workspace_needs_inferred_target = false;
+        self.new_session_agent_id = None;
+        self.new_session_runtime_selection = None;
+        self.new_session_folder_id = None;
+        self.new_session_group_id = None;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -29708,6 +29896,82 @@ impl VibexWorkbench {
         self.agent_auth_contexts_loading = false;
         self.invalidate_sidebar_projection_cache();
         self.bot_shell.reset_for_backend_switch();
+    }
+
+    /// Snapshots the outgoing authority's new-session agents, runtime catalog,
+    /// and workspace draft so returning to it paints immediately without a
+    /// blank-agent or temporary-workspace flash while the fresh overview loads.
+    fn cache_active_authority_new_session_state(&mut self, authority: &str) {
+        if !self.sessions_loaded
+            && self.agent_snapshots.is_empty()
+            && self.runtime_catalog.is_none()
+        {
+            return;
+        }
+        let mut new_session_workspace = self.new_session_workspace.clone();
+        new_session_workspace.submission = vibex_desktop_model::NewSessionSubmissionState {
+            idempotency_key: new_session_workspace.submission.idempotency_key.clone(),
+            ..Default::default()
+        };
+        self.authority_new_session_caches.insert(
+            authority.to_string(),
+            CachedAuthorityNewSessionState {
+                agent_snapshots: self.agent_snapshots.clone(),
+                runtime_provider_profiles: self.runtime_provider_profiles.clone(),
+                runtime_catalog: self.runtime_catalog.clone(),
+                agent_auth_contexts: self.agent_auth_contexts.clone(),
+                agent_subscription_quotas: self.agent_subscription_quotas.clone(),
+                new_session_agent_id: self.new_session_agent_id.clone(),
+                new_session_runtime_selection: self.new_session_runtime_selection.clone(),
+                new_session_workspace,
+                new_session_folder_id: self.new_session_folder_id.clone(),
+                new_session_group_id: self.new_session_group_id.clone(),
+            },
+        );
+    }
+
+    /// Restores the incoming authority's cached new-session agents, catalog,
+    /// and workspace draft if this authority was previously loaded.
+    fn restore_authority_new_session_state(&mut self, authority: &str, runtime_id: &str) -> bool {
+        let explicit_project_id = (self.pending_scoped_new_session_runtime.as_deref()
+            == Some(runtime_id))
+        .then(|| self.pending_scoped_new_session_project.clone())
+        .flatten();
+        let Some(cached) = self.authority_new_session_caches.get(authority).cloned() else {
+            if let Some(project_id) = explicit_project_id.or_else(|| {
+                self.sidebar_mirrors.get(runtime_id).and_then(|mirror| {
+                    mirror
+                        .workspaces
+                        .iter()
+                        .find(|workspace| !workspace.is_worktree)
+                        .map(|workspace| workspace.project_id.clone())
+                        .or_else(|| mirror.projects.first().map(|project| project.id.clone()))
+                })
+            }) {
+                self.new_session_workspace.project_id = Some(project_id);
+            }
+            return false;
+        };
+        self.agent_snapshots = cached.agent_snapshots;
+        self.runtime_provider_profiles = cached.runtime_provider_profiles;
+        self.runtime_catalog = cached.runtime_catalog;
+        self.agent_auth_contexts = cached.agent_auth_contexts;
+        self.agent_subscription_quotas = cached.agent_subscription_quotas;
+        self.new_session_agent_id = cached.new_session_agent_id;
+        self.new_session_runtime_selection = cached.new_session_runtime_selection;
+        self.new_session_workspace = cached.new_session_workspace;
+        self.new_session_folder_id = cached.new_session_folder_id;
+        self.new_session_group_id = cached.new_session_group_id;
+        self.new_session_workspace_needs_inferred_target = false;
+        if let Some(explicit_project_id) = explicit_project_id
+            && self.new_session_workspace.project_id.as_ref() != Some(&explicit_project_id)
+        {
+            self.new_session_workspace.project_id = Some(explicit_project_id);
+            self.new_session_workspace.origin_workspace_id = None;
+            self.new_session_workspace.fixed_workspace = None;
+            self.new_session_workspace.eligibility = None;
+        }
+        true
     }
 
     /// The single entry point for changing the authoritative runtime. Every
@@ -29922,6 +30186,7 @@ impl VibexWorkbench {
             cx.notify();
         }
         if let Some(authority) = removed_authority {
+            self.authority_new_session_caches.remove(&authority);
             self.parked_composer_queues.remove(&authority);
             self.parked_unread_states.remove(&authority);
             if let Some(parked) = self.parked_optimistic_submissions.remove(&authority) {
@@ -32854,29 +33119,28 @@ impl VibexWorkbench {
             .filter(|session| session.is_visible_on_sidebar())
             .map(|session| &session.id)
             .collect();
-        let bot_managed_sessions = if self.bot_shell.statuses.is_empty()
-            && self.bot_shell.sync_task.is_some()
-        {
-            self.sidebar_mirrors
-                .get(&active_id)
-                .map(|existing| {
-                    existing
-                        .bot_managed_sessions
+        let bot_managed_sessions =
+            if self.bot_shell.statuses.is_empty() && self.bot_shell.sync_task.is_some() {
+                self.sidebar_mirrors
+                    .get(&active_id)
+                    .map(|existing| {
+                        existing
+                            .bot_managed_sessions
+                            .iter()
+                            .filter(|(session_id, _)| visible_session_ids.contains(session_id))
+                            .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                collect_bot_managed_session_mirrors(
+                    self.bot_shell
+                        .statuses
                         .iter()
-                        .filter(|(session_id, _)| visible_session_ids.contains(session_id))
-                        .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            collect_bot_managed_session_mirrors(
-                self.bot_shell
-                    .statuses
-                    .iter()
-                    .flat_map(|status| status.managed_sessions.iter()),
-                &visible_session_ids,
-            )
-        };
+                        .flat_map(|status| status.managed_sessions.iter()),
+                    &visible_session_ids,
+                )
+            };
 
         RuntimeSidebarMirror {
             runtime_id: active_id,
@@ -32931,7 +33195,9 @@ impl VibexWorkbench {
             let mut last_refresh = std::time::Instant::now();
             loop {
                 enum LocalPumpWake {
-                    Desktop(Result<DesktopEvent, vibex_desktop_runtime::DesktopEventReceiverClosed>),
+                    Desktop(
+                        Result<DesktopEvent, vibex_desktop_runtime::DesktopEventReceiverClosed>,
+                    ),
                     Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
                 }
                 let wake = tokio::select! {
@@ -36532,9 +36798,22 @@ impl VibexWorkbench {
                                 this.commit_session_catalog(token);
                             }
                             this.reconcile_sidebar_state();
+                            let valid_cached_project =
+                                this.new_session_workspace.project_id.clone().filter(
+                                    |project_id| {
+                                        this.workspaces.iter().any(|(project, workspace)| {
+                                            project.id == *project_id
+                                                && !this.is_bot_home_workspace_record(workspace)
+                                        })
+                                    },
+                                );
                             if let Some(explicit_project_id) = scoped_new_session_target {
+                                this.new_session_workspace_needs_inferred_target = false;
                                 let target = explicit_project_id
                                     .map(NewSessionOpenTarget::Project)
+                                    .or_else(|| {
+                                        valid_cached_project.map(NewSessionOpenTarget::Project)
+                                    })
                                     .or_else(|| this.inferred_new_session_target());
                                 if let Some(target) = target {
                                     if let NewSessionOpenTarget::Project(project_id) = &target
@@ -36546,9 +36825,41 @@ impl VibexWorkbench {
                                         this.queue_ui_state();
                                     }
                                     this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
                                 }
                                 if scoped_open_project_menu {
                                     this.pending_new_session_open_project_menu = true;
+                                }
+                            } else if std::mem::take(
+                                &mut this.new_session_workspace_needs_inferred_target,
+                            ) && this.new_session_open
+                            {
+                                let target = valid_cached_project
+                                    .map(NewSessionOpenTarget::Project)
+                                    .or_else(|| this.inferred_new_session_target());
+                                if let Some(target) = target {
+                                    this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
+                                }
+                            } else if this.new_session_open
+                                && this.new_session_workspace.project_id.is_some()
+                                && valid_cached_project.is_none()
+                            {
+                                if let Some(target) = this.inferred_new_session_target() {
+                                    this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
@@ -44830,6 +45141,20 @@ impl VibexWorkbench {
 
     fn agent_usage_counts(&self) -> BTreeMap<String, u64> {
         let mut counts = BTreeMap::new();
+        if self.sessions.is_empty() && !self.sessions_loaded {
+            if let Some(mirror) = self
+                .sidebar_mirrors
+                .get(self.runtime_registry.active_runtime_id())
+            {
+                for session in &mirror.sessions {
+                    if session.deleted_at_ms.is_some() {
+                        continue;
+                    }
+                    *counts.entry(session.agent_id.clone()).or_insert(0) += 1;
+                }
+            }
+            return counts;
+        }
         for session in &self.sessions {
             if session.deleted_at_ms.is_some() {
                 continue;
@@ -49154,9 +49479,7 @@ impl VibexWorkbench {
             active_project_session_id.as_ref(),
             &project_events,
         );
-        if project_unread_changed
-            && let Some(previous) = previous_unread_ids
-        {
+        if project_unread_changed && let Some(previous) = previous_unread_ids {
             let newly_unread = self.collect_unsynced_remote_unread_additions(&previous);
             self.sync_remote_sessions_unread(newly_unread, true, cx);
         }
@@ -49747,9 +50070,7 @@ impl VibexWorkbench {
                     .then(|| self.unread_agent_completion_session_ids.clone());
                 let terminal_unread_changed = !hidden
                     && self.mark_terminal_completions_unread(std::slice::from_ref(&session));
-                if terminal_unread_changed
-                    && let Some(previous) = previous_unread_ids
-                {
+                if terminal_unread_changed && let Some(previous) = previous_unread_ids {
                     let newly_unread = self.collect_unsynced_remote_unread_additions(&previous);
                     self.sync_remote_sessions_unread(newly_unread, true, cx);
                 }
@@ -50835,6 +51156,10 @@ impl VibexWorkbench {
         turn.pending_permission.hash(&mut hasher);
         timeline_turn_process_expanded(turn, process_expansion).hash(&mut hasher);
         turn.user_row.is_some().hash(&mut hasher);
+        turn.user_row
+            .as_ref()
+            .and_then(|row| self.timeline_command_expansion.get(&row.id).copied())
+            .hash(&mut hasher);
         turn.live_status
             .as_ref()
             .map(|body| body.is_empty())
@@ -72062,216 +72387,6 @@ impl VibexWorkbench {
         )
     }
 
-    fn render_zero_agent_onboarding(
-        &self,
-        empty_subtitle: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let locale = locale::current_locale().shared();
-        let offers = vibex_ui::recommended_zero_agent_install_offers();
-        let rows: Vec<_> = offers
-            .chunks(2)
-            .enumerate()
-            .map(|(row_index, chunk)| {
-                h_flex()
-                    .id(SharedString::from(format!("zero-agent-row-{row_index}")))
-                    .w_full()
-                    .min_w_0()
-                    .gap_2p5()
-                    .children(chunk.iter().map(|offer| {
-                        let agent_id = offer.agent_id.to_string();
-                        let installing = self
-                            .onboarding
-                            .installing_agent_ids
-                            .contains(offer.agent_id);
-                        let install_error = self
-                            .onboarding
-                            .agent_install_errors
-                            .get(offer.agent_id)
-                            .cloned();
-                        let copy_cmd = offer.official_install_command;
-                        let copied_notice = locale.text_filled(
-                            "Copied install command for {agent}",
-                            "已复制 {agent} 安装命令",
-                            "已複製 {agent} 安裝指令",
-                            &[("agent", offer.label.to_string())],
-                        );
-
-                        v_flex()
-                            .id(SharedString::from(format!(
-                                "zero-agent-card-{}",
-                                offer.agent_id
-                            )))
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.65))
-                            .bg(cx.theme().background)
-                            .p_3()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
-                                            .child(offer.label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(offer.managed_hint(locale)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(offer.tagline(locale)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().muted.opacity(0.6))
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(offer.official_install_command),
-                            )
-                            .when_some(install_error, |this, error| {
-                                this.child(
-                                    div().text_xs().text_color(cx.theme().danger).child(error),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pt_0p5()
-                                    .when(offer.supports_managed_install, |this| {
-                                        let install_id = agent_id.clone();
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "zero-agent-install-{}",
-                                                offer.agent_id
-                                            )))
-                                            .xsmall()
-                                            .primary()
-                                            .loading(installing)
-                                            .disabled(installing)
-                                            .label(if installing {
-                                                locale.text("Installing", "安装中", "安裝中")
-                                            } else {
-                                                locale.text("Install", "一键安装", "一鍵安裝")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.onboarding_install_managed_agent(
-                                                    install_id.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "zero-agent-copy-{}",
-                                            offer.agent_id
-                                        )))
-                                        .xsmall()
-                                        .outline()
-                                        .label(locale.text("Copy command", "复制命令", "複製指令"))
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_cmd.to_string(),
-                                                ));
-                                                hint_layer::push(
-                                                    window,
-                                                    hint_notification(
-                                                        NotificationType::Success,
-                                                        copied_notice.clone(),
-                                                    ),
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    ),
-                            )
-                    }))
-            })
-            .collect();
-
-        v_flex()
-            .id("zero-agent-onboarding")
-            .w_full()
-            .min_w_0()
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.72))
-            .bg(cx.theme().secondary.opacity(0.35))
-            .p_4()
-            .gap_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(locale.text(
-                                        "Add your first Agent",
-                                        "安装或添加第一个 Agent",
-                                        "安裝或新增第一個 Agent",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(empty_subtitle),
-                            ),
-                    )
-                    .child(
-                        Button::new("zero-agent-open-config-center")
-                            .xsmall()
-                            .ghost()
-                            .label(locale.text(
-                                "Open Config Center",
-                                "打开配置中心",
-                                "開啟設定中心",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_management_and_discover_agents(cx);
-                            })),
-                    ),
-            )
-            .children(rows)
-            .into_any_element()
-    }
-
     fn open_management_and_discover_agents(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
         self.management_view.update(cx, |management, cx| {
@@ -84196,52 +84311,52 @@ impl VibexWorkbench {
         });
         let (has_unread_completion, awaiting_user, turn_pending) =
             if is_focal && self.sessions_loaded {
-            let session_belongs_to_workspace = |session: &AgentSession| {
-                session.workspace_id == workspace.id
-                    || (session.project_id == workspace.project_id
-                        && session.workspace_root == workspace.root_path
-                        && session.workspace_mode == workspace.mode)
+                let session_belongs_to_workspace = |session: &AgentSession| {
+                    session.workspace_id == workspace.id
+                        || (session.project_id == workspace.project_id
+                            && session.workspace_root == workspace.root_path
+                            && session.workspace_mode == workspace.mode)
+                };
+                let has_unread = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && !session_display_state_suppresses_unread(session.display_state())
+                        && self
+                            .unread_agent_completion_session_ids
+                            .contains(session.id.as_str())
+                        && session_belongs_to_workspace(session)
+                });
+                let awaiting = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && session_awaits_user_input(
+                            session.display_state(),
+                            &self.pending_user_request_ids,
+                            session.id.as_str(),
+                        )
+                        && session_belongs_to_workspace(session)
+                });
+                // A locally dispatched turn keeps the workspace busy while its runtime
+                // is still being prepared, even though the authoritative summary has
+                // not counted the session as running yet.
+                let pending = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && self
+                            .pending_agent_turn_session_ids
+                            .contains(session.id.as_str())
+                        && session_belongs_to_workspace(session)
+                });
+                (has_unread, awaiting, pending)
+            } else {
+                let has_unread = projection.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && !session_display_state_suppresses_unread(session.display_state())
+                        && rt.org_view.unread_session_ids.contains(session.id.as_str())
+                });
+                let awaiting = projection.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && session.display_state() == AgentSessionState::NeedsInput
+                });
+                (has_unread, awaiting, false)
             };
-            let has_unread = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && !session_display_state_suppresses_unread(session.display_state())
-                    && self
-                        .unread_agent_completion_session_ids
-                        .contains(session.id.as_str())
-                    && session_belongs_to_workspace(session)
-            });
-            let awaiting = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && session_awaits_user_input(
-                        session.display_state(),
-                        &self.pending_user_request_ids,
-                        session.id.as_str(),
-                    )
-                    && session_belongs_to_workspace(session)
-            });
-            // A locally dispatched turn keeps the workspace busy while its runtime
-            // is still being prepared, even though the authoritative summary has
-            // not counted the session as running yet.
-            let pending = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && self
-                        .pending_agent_turn_session_ids
-                        .contains(session.id.as_str())
-                    && session_belongs_to_workspace(session)
-            });
-            (has_unread, awaiting, pending)
-        } else {
-            let has_unread = projection.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && !session_display_state_suppresses_unread(session.display_state())
-                    && rt.org_view.unread_session_ids.contains(session.id.as_str())
-            });
-            let awaiting = projection.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && session.display_state() == AgentSessionState::NeedsInput
-            });
-            (has_unread, awaiting, false)
-        };
         let workspace_status = sidebar_workspace_status(
             projection.agent_summary,
             lifecycle_running,
@@ -84703,10 +84818,7 @@ impl VibexWorkbench {
         false
     }
 
-    fn collect_unsynced_remote_unread_additions(
-        &self,
-        previous: &BTreeSet<String>,
-    ) -> Vec<String> {
+    fn collect_unsynced_remote_unread_additions(&self, previous: &BTreeSet<String>) -> Vec<String> {
         let Some(runtime_id) = self.active_remote_runtime_id() else {
             return Vec::new();
         };
@@ -86865,11 +86977,9 @@ impl VibexWorkbench {
                         "由 @{bot} 新建 · 托管中",
                         "由 @{bot} 新建 · 託管中",
                     ),
-                    vibex_core::BotManagedSessionOrigin::HandedOver => locale::text(
-                        "Managed by @{bot}",
-                        "由 @{bot} 托管中",
-                        "由 @{bot} 託管中",
-                    ),
+                    vibex_core::BotManagedSessionOrigin::HandedOver => {
+                        locale::text("Managed by @{bot}", "由 @{bot} 托管中", "由 @{bot} 託管中")
+                    }
                 };
                 (bot_accent, template.replace("{bot}", &managed.bot_name))
             }
@@ -86887,10 +86997,7 @@ impl VibexWorkbench {
 
         Some(
             h_flex()
-                .id(rt.scoped_raw_id(format!(
-                    "sidebar-session-bot-badge-{}",
-                    session_id.as_str()
-                )))
+                .id(rt.scoped_raw_id(format!("sidebar-session-bot-badge-{}", session_id.as_str())))
                 .flex_none()
                 .items_center()
                 .gap(px(3.0))
@@ -89235,6 +89342,10 @@ impl VibexWorkbench {
             cx.has_active_drag(),
         );
         let has_agent_choices = !agent_choices.is_empty();
+        let agents_loading = agent_choices.is_empty()
+            && ((!self.sessions_loaded && self.agent_error.is_none())
+                || self.runtime_switch_pending.is_some()
+                || self.agent_catalog_retry_pending);
         let creation_pending = self.pending_new_session.is_some();
         let card_color = theme::semantic_color("card", is_dark);
         let muted_color = theme::semantic_color("muted", is_dark);
@@ -89243,7 +89354,26 @@ impl VibexWorkbench {
         let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
         let border_color = theme::semantic_color("border", is_dark);
         let input_color = theme::semantic_color("input", is_dark);
-        let agent_tabs = if agent_choices.is_empty() {
+        let agent_tabs = if agents_loading {
+            vec![
+                h_flex()
+                    .id("new-session-agents-loading")
+                    .h(px(36.0))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(18.0))
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(
+                        ActivityIndicator::sidebar("new-session-agents-loading-indicator")
+                            .size(px(NEW_SESSION_AGENT_CHIP_MARK_SIZE))
+                            .color(muted_foreground),
+                    )
+                    .child(strings.loading_runtime)
+                    .into_any_element(),
+            ]
+        } else if agent_choices.is_empty() {
             vec![
                 Button::new("new-session-add-agent")
                     .small()
@@ -89500,6 +89630,26 @@ impl VibexWorkbench {
                         project.id == *project_id && !self.is_bot_home_workspace_record(workspace)
                     })
                     .map(|(project, _)| self.sidebar_project_display_name(project))
+                    .or_else(|| {
+                        self.sidebar_mirrors
+                            .get(self.runtime_registry.active_runtime_id())
+                            .and_then(|mirror| {
+                                mirror
+                                    .projects
+                                    .iter()
+                                    .find(|project| project.id == *project_id)
+                            })
+                            .map(|project| {
+                                let record = ProjectRecord {
+                                    id: project.id.clone(),
+                                    name: project.name.clone(),
+                                    root_path: project.root_path.clone(),
+                                    created_at_ms: 0,
+                                    updated_at_ms: 0,
+                                };
+                                self.sidebar_project_display_name(&record)
+                            })
+                    })
             })
             .unwrap_or_else(|| strings.new_session_working_in.to_string());
         let project_query = self
@@ -90851,12 +91001,6 @@ impl VibexWorkbench {
                                         this.child(agent_sort_control)
                                     }),
                             )
-                            .when(!has_agent_choices, |this| {
-                                this.child(self.render_zero_agent_onboarding(
-                                    strings.new_session_no_agents,
-                                    cx,
-                                ))
-                            })
                             .when_some(new_session_rephrase_undo, |this, undo| {
                                 this.child(
                                     div()
@@ -98817,6 +98961,27 @@ impl VibexWorkbench {
             );
         }
 
+        if context.foldable {
+            let toggle_entity = entity.clone();
+            let toggle_row_id = context.row.id.clone();
+            let toggle_turn_id = context.turn_id.clone();
+            let revealed = self.is_user_message_expanded(&context.row.id);
+            menu = menu.separator().item(
+                PopupMenuItem::new(if revealed {
+                    locale::text("Collapse Message", "收起消息", "收合訊息")
+                } else {
+                    locale::text("Expand Message", "展开消息", "展開訊息")
+                })
+                .on_click(move |_, _, cx| {
+                    let row_id = toggle_row_id.clone();
+                    let turn_id = toggle_turn_id.clone();
+                    let _ = toggle_entity.update(cx, |this, cx| {
+                        this.toggle_user_message_expansion(row_id, turn_id, cx);
+                    });
+                }),
+            );
+        }
+
         let fork_disabled = self.agent_action_pending
             || self.fork_session_pending
             || self.timeline.needs_authoritative_refetch
@@ -100380,14 +100545,35 @@ impl VibexWorkbench {
         }
         match row.kind {
             TimelineRowKind::UserMessage => {
-                let lines = estimated_wrapped_lines(&row.body, bubble_chars_per_line) as f32;
-                // bubble padding + text + gap + always-reserved hover action row
-                let base_height = lines * 24.0 + 20.0 + 4.0 + 26.0;
-                if self
+                let editing = self
                     .inline_user_message_edit
                     .as_ref()
-                    .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()))
-                {
+                    .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()));
+                let folded = (!editing)
+                    .then(|| folded_user_message_body(&row.body))
+                    .flatten();
+                let revealed = self.is_user_message_expanded(&row.id);
+                let visible_body = match folded {
+                    Some(folded) if !revealed => folded.preview,
+                    _ => row.body.as_str(),
+                };
+                let delegated = !editing
+                    && matches!(
+                        payload,
+                        Some(vibex_core::TimelinePayload::UserMessage(message))
+                            if bot_wiring::bot_delegated_input_attribution(Some(&message.provenance))
+                                .is_some()
+                    );
+                let lines = estimated_wrapped_lines(visible_body, bubble_chars_per_line) as f32;
+                // bubble padding + text + gap + always-reserved hover action row
+                let mut base_height = lines * 24.0 + 20.0 + 4.0 + 26.0;
+                if folded.is_some() {
+                    base_height += USER_MESSAGE_FOLD_TOGGLE_HEIGHT_PX;
+                }
+                if delegated {
+                    base_height += BOT_DELEGATED_EYEBROW_HEIGHT_PX;
+                }
+                if editing {
                     base_height + 40.0
                 } else {
                     base_height + self.estimated_user_message_attachment_strip_height(row)
@@ -101334,6 +101520,23 @@ impl VibexWorkbench {
             .as_ref()
             .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()));
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
+        let search_highlight_active = search_highlight.is_some();
+        let delegated = (!editing)
+            .then(|| bot_wiring::bot_delegated_input_attribution(provenance.as_ref()))
+            .flatten();
+        let folded = (!editing)
+            .then(|| folded_user_message_body(&row.body))
+            .flatten();
+        let expanded = self.is_user_message_expanded(&row.id) || search_highlight_active;
+        let visible_body = match folded {
+            Some(folded) if !expanded => folded.preview.to_string(),
+            _ => row.body.clone(),
+        };
+        let body_max_width = if delegated.is_some() {
+            self.bot_delegated_user_message_body_max_width()
+        } else {
+            self.user_message_body_max_width()
+        };
         let attachment_strip = if editing {
             None
         } else {
@@ -101349,15 +101552,30 @@ impl VibexWorkbench {
         let inline_content = if editing {
             self.render_inline_user_message_editor(&row.id, cx)
         } else {
-            self.render_user_message_inline_content(
+            let body_el = self.render_user_message_inline_content(
                 &row.id,
-                row.body.clone(),
+                visible_body,
                 attachments,
                 &mentions,
                 search_highlight,
-                self.user_message_body_max_width(),
+                body_max_width,
                 cx,
-            )
+            );
+            if let Some(folded) = folded
+                && !search_highlight_active
+            {
+                let fold_toggle =
+                    self.render_user_message_fold_toggle(&row.id, turn_id, folded, expanded, cx);
+                v_flex()
+                    .min_w_0()
+                    .max_w_full()
+                    .when_some(body_max_width, |this, width| this.max_w(px(width)))
+                    .child(body_el)
+                    .child(fold_toggle)
+                    .into_any_element()
+            } else {
+                body_el
+            }
         };
         // A `/goal` prompt is an ordinary message with a badge. The badge and
         // the delivery mark share the bubble's lower-edge reaction region, so
@@ -101410,11 +101628,9 @@ impl VibexWorkbench {
             attachments: edit_attachments.clone(),
             mentions: mentions.clone(),
             timestamp,
+            foldable: folded.is_some(),
         };
-        let user_bubble: AnyElement = if !editing
-            && let Some((actor_bot_id, actor_bot_name)) =
-                bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
-        {
+        let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) = delegated {
             self.render_bot_delegated_user_message(
                 &row.id,
                 actor_bot_id,
@@ -101550,17 +101766,43 @@ impl VibexWorkbench {
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
+        let search_highlight_active = search_highlight.is_some();
+        let folded = folded_user_message_body(&row.body);
+        let expanded = self.is_user_message_expanded(&row.id) || search_highlight_active;
+        let visible_body = match folded {
+            Some(folded) if !expanded => folded.preview.to_string(),
+            _ => row.body.clone(),
+        };
         let attachment_strip =
             self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx);
-        let inline_content = self.render_user_message_inline_content(
+        let body_el = self.render_user_message_inline_content(
             &row.id,
-            row.body.clone(),
+            visible_body,
             attachments.clone(),
             &mentions,
             search_highlight,
             None,
             cx,
         );
+        let inline_content = if let Some(folded) = folded
+            && !search_highlight_active
+        {
+            let fold_toggle = self.render_user_message_fold_toggle(
+                &row.id,
+                row.turn_id.as_deref(),
+                folded,
+                expanded,
+                cx,
+            );
+            v_flex()
+                .min_w_0()
+                .max_w_full()
+                .child(body_el)
+                .child(fold_toggle)
+                .into_any_element()
+        } else {
+            body_el
+        };
         let menu_entity = cx.weak_entity();
         let menu_context = UserMessageMenuContext {
             row: row.clone(),
@@ -101585,6 +101827,7 @@ impl VibexWorkbench {
             attachments,
             mentions,
             timestamp,
+            foldable: folded.is_some(),
         };
         let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) =
             bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
@@ -101789,6 +102032,100 @@ impl VibexWorkbench {
             session_content_max_width(self.ui_state.session.content_width),
             self.session_content_insets().horizontal,
         )
+    }
+
+    /// The definite width a bot-delegated user message body may wrap at.
+    ///
+    /// Delegated bubbles reserve horizontal space for the left accent bar and
+    /// its flex gap, so they wrap slightly narrower than regular user pills.
+    fn bot_delegated_user_message_body_max_width(&self) -> Option<f32> {
+        if self.rendering_child_agent_timeline() {
+            return None;
+        }
+        bot_delegated_user_message_body_max_width(
+            self.timeline_layout_width?,
+            session_content_max_width(self.ui_state.session.content_width),
+            self.session_content_insets().horizontal,
+        )
+    }
+
+    /// Whether a foldable user message row is currently expanded to show its
+    /// full body.
+    fn is_user_message_expanded(&self, row_id: &str) -> bool {
+        self.timeline_command_expansion
+            .get(row_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Expand or collapse a long user message bubble.
+    ///
+    /// Shares [`Self::timeline_command_expansion`] with the other timeline
+    /// disclosures, so the turn's layout signature and height estimate both
+    /// invalidate without jumping the scroll position.
+    fn toggle_user_message_expansion(
+        &mut self,
+        row_id: String,
+        turn_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = self.is_user_message_expanded(&row_id);
+        self.set_timeline_disclosure(row_id, turn_id.as_deref(), !expanded);
+        cx.notify();
+    }
+
+    /// The disclosure footer inside a long user message bubble that reveals
+    /// the folded tail or collapses it back to its preview.
+    fn render_user_message_fold_toggle(
+        &self,
+        row_id: &str,
+        turn_id: Option<&str>,
+        folded: FoldedUserMessageBody<'_>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label =
+            user_message_fold_toggle_label(expanded, folded.hidden_lines, folded.hidden_chars);
+        let selector = format!("user-message-fold-toggle:{row_id}");
+        let debug_selector = selector.clone();
+        let toggle_id = row_id.to_string();
+        let toggle_turn_id = turn_id.map(str::to_string);
+        h_flex()
+            .id(selector)
+            .debug_selector(move || debug_selector.clone())
+            .w_full()
+            .min_w_0()
+            .mt_2()
+            .pt_1p5()
+            .border_t_1()
+            .border_color(cx.theme().border.opacity(0.45))
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .hover(|style| style.text_color(cx.theme().foreground))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // Keep a toggle press from starting a window-level text
+                // selection across the bubble that is about to change height.
+                gpui_base::GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+            })
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(12.0))
+                .flex_none(),
+            )
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_user_message_expansion(toggle_id.clone(), toggle_turn_id.clone(), cx);
+            }))
+            .into_any_element()
     }
 
     fn render_agent_message_row(
@@ -105938,11 +106275,7 @@ impl VibexWorkbench {
                 .px_3()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(h_flex().min_w_0().h_full().items_center().gap_3().children(
-                    tabs.iter().map(|tab| {
-                        self.composer_suggestion_tab_button(target, *tab, active_tab == *tab, cx)
-                    }),
-                ))
+                .child(self.composer_suggestion_tab_bar(target, tabs, active_tab, cx))
                 .child(
                     div()
                         .flex_none()
@@ -106094,63 +106427,53 @@ impl VibexWorkbench {
         motion::fade_quick("composer-command-menu-enter", menu).into_any_element()
     }
 
-    /// One tab of the `/` popup header.
+    /// Header tab bar of the `/` popup.
     ///
-    /// The active tab keeps a persistent selected treatment — a foreground
-    /// label over an accent underline — because the popup's selected row
-    /// already spends the accent fill that a segmented control would use.
-    fn composer_suggestion_tab_button(
+    /// Renders the suggestion popup's header tabs with a sliding segmented
+    /// indicator while preventing mouse-down from stealing composer focus.
+    fn composer_suggestion_tab_bar(
         &mut self,
         target: ComposerTarget,
-        tab: ComposerSuggestionTab,
-        active: bool,
+        tabs: &'static [ComposerSuggestionTab],
+        active_tab: ComposerSuggestionTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = match tab {
-            ComposerSuggestionTab::Commands => locale::text("Commands", "命令", "命令"),
-            ComposerSuggestionTab::Phrases => locale::text("Quick phrases", "快捷短语", "快捷短語"),
-            ComposerSuggestionTab::Files => {
-                locale::text("Workspace files", "工作区文件", "工作區檔案")
-            }
-            ComposerSuggestionTab::Delegation => {
-                locale::text("Agent delegation", "Agent 委派", "Agent 委派")
-            }
-            ComposerSuggestionTab::Sessions => {
-                locale::text("Referenced conversations", "引用会话", "引用會話")
-            }
-        };
-        h_flex()
-            .id(format!(
-                "composer-suggestion-tab:{}:{}",
-                target.id(),
-                tab.id()
-            ))
-            .role(Role::Button)
-            .aria_label(label)
-            .aria_selected(active)
-            .h_full()
-            .items_center()
-            .border_b_2()
-            .border_color(if active {
-                cx.theme().accent
-            } else {
-                cx.theme().border.opacity(0.0)
-            })
-            .text_sm()
-            .when(active, |this| {
-                this.font_medium().text_color(cx.theme().popover_foreground)
-            })
-            .when(!active, |this| {
-                this.text_color(cx.theme().muted_foreground)
-                    .hover(|this| this.text_color(cx.theme().popover_foreground))
-            })
-            .child(label)
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_composer_suggestion_tab(target, tab, cx)
+        let selected_index = tabs.iter().position(|tab| *tab == active_tab).unwrap_or(0);
+
+        TabBar::new(format!("composer-suggestion-tabs:{}", target.id()))
+            .segmented()
+            .small()
+            .selected_index(selected_index)
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(&tab) = tabs.get(*index) {
+                    this.select_composer_suggestion_tab(target, tab, cx);
+                }
+            }))
+            .children(tabs.iter().map(|&tab| {
+                let label = match tab {
+                    ComposerSuggestionTab::Commands => locale::text("Commands", "命令", "命令"),
+                    ComposerSuggestionTab::Phrases => {
+                        locale::text("Quick phrases", "快捷短语", "快捷短語")
+                    }
+                    ComposerSuggestionTab::Files => {
+                        locale::text("Workspace files", "工作区文件", "工作區檔案")
+                    }
+                    ComposerSuggestionTab::Delegation => {
+                        locale::text("Agent delegation", "Agent 委派", "Agent 委派")
+                    }
+                    ComposerSuggestionTab::Sessions => {
+                        locale::text("Referenced conversations", "引用会话", "引用會話")
+                    }
+                };
+                let debug_id = format!("composer-suggestion-tab:{}:{}", target.id(), tab.id());
+                Tab::new()
+                    .label(label)
+                    .aria_label(label)
+                    .debug_selector(move || debug_id.clone())
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
             }))
             .into_any_element()
     }
@@ -137352,6 +137675,160 @@ mod tests {
                     // Ground truth for the wrapped height: the same body as a
                     // plain text element at a definite width, with the Markdown
                     // root's own typography.
+                    div()
+                        .w(px(reference_width))
+                        .min_w_0()
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .whitespace_normal()
+                        .on_prepaint(move |bounds, _, _| {
+                            measured_reference.set(f32::from(bounds.size.height));
+                        })
+                        .child(gpui::Text::new_inaccessible(self.body.clone().into())),
+                )
+        }
+    }
+
+    struct BotDelegatedUserMessageBubbleTextFitProbe {
+        body: String,
+        list_width: f32,
+        row_height: f32,
+        content_max_width: Option<f32>,
+        body_max_width: Option<f32>,
+        measured_bubble: Rc<Cell<(f32, f32, f32)>>,
+        measured_column_width: Rc<Cell<f32>>,
+        measured_reference: Rc<Cell<f32>>,
+    }
+
+    impl Render for BotDelegatedUserMessageBubbleTextFitProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let list_width = self.list_width;
+            let row_height = self.row_height;
+            let content_max_width = self.content_max_width;
+            let body_max_width = self.body_max_width;
+            let row_body = self.body.clone();
+            let measured_bubble = self.measured_bubble.clone();
+            let measured_column_width = self.measured_column_width.clone();
+            let measured_reference = self.measured_reference.clone();
+            let column_width = self.measured_column_width.get();
+            let reference_width = body_max_width.unwrap_or_else(|| {
+                (column_width - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX).max(40.0)
+            });
+            let row_sizes = Rc::new(vec![size(px(list_width), px(row_height))]);
+            v_flex()
+                .w(px(list_width))
+                .child(
+                    gpui_base::v_virtual_list(
+                        cx.entity(),
+                        "bot-delegated-user-message-fit-list",
+                        row_sizes,
+                        move |_this, _range, window, cx| {
+                            let body_el = probe_user_message_text(
+                                "bot-delegated-user-message-fit-probe",
+                                row_body.clone(),
+                                body_max_width,
+                                window,
+                                cx,
+                            );
+                            let bubble_slot = measured_bubble.clone();
+                            let col_slot = measured_column_width.clone();
+                            let delegated = v_flex()
+                                .min_w_0()
+                                .items_end()
+                                .gap(px(4.0))
+                                .max_w_full()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .child(div().text_xs().child("Sent by @Bot")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink(1.0)
+                                        .max_w_full()
+                                        .on_prepaint(move |bounds, _, _| {
+                                            bubble_slot.set((
+                                                f32::from(bounds.origin.y),
+                                                f32::from(bounds.origin.y + bounds.size.height),
+                                                f32::from(bounds.size.width),
+                                            ));
+                                        })
+                                        .child(
+                                            Bubble::new()
+                                                .alignment(MessageAlignment::End)
+                                                .flex_shrink(1.0)
+                                                .max_w_full()
+                                                .content(
+                                                    BubbleContent::new()
+                                                        .border_1()
+                                                        .rounded(px(12.0))
+                                                        .pl(px(10.0))
+                                                        .pr(px(14.0))
+                                                        .py(px(10.0))
+                                                        .text_sm()
+                                                        .line_height(relative(1.5))
+                                                        .child(
+                                                            h_flex()
+                                                                .min_w_0()
+                                                                .max_w_full()
+                                                                .items_stretch()
+                                                                .gap(px(10.0))
+                                                                .child(div().w(px(2.5)).flex_none())
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .child(body_el),
+                                                                ),
+                                                        ),
+                                                ),
+                                        ),
+                                );
+                            let row = div().flex().w_full().justify_end().child(
+                                v_flex()
+                                    .min_w_0()
+                                    .w(relative(USER_MESSAGE_COLUMN_WIDTH_RATIO))
+                                    .items_end()
+                                    .gap_1()
+                                    .on_prepaint(move |bounds, _, _| {
+                                        col_slot.set(f32::from(bounds.size.width));
+                                    })
+                                    .child(delegated)
+                                    .child(
+                                        h_flex()
+                                            .h(px(USER_MESSAGE_FIT_PROBE_ACTIONS_HEIGHT))
+                                            .w(px(132.0)),
+                                    ),
+                            );
+                            vec![
+                                h_flex()
+                                    .w_full()
+                                    .h(px(row_height))
+                                    .justify_center()
+                                    .items_start()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .when_some(content_max_width, |this, max_width| {
+                                                this.max_w(px(max_width))
+                                            })
+                                            .child(v_flex().w_full().min_w_0().gap_3().child(row)),
+                                    )
+                                    .into_any_element(),
+                            ]
+                        },
+                    )
+                    .w_full()
+                    .h(px(row_height + 32.0))
+                    .px_4()
+                    .py_4(),
+                )
+                .child(
                     div()
                         .w(px(reference_width))
                         .min_w_0()
@@ -168686,6 +169163,150 @@ Intro paragraph.
         );
     }
 
+    #[test]
+    fn bot_delegated_user_message_body_cap_reserves_accent_bar_inset() {
+        let regular = user_message_body_max_width(1013.0, None, AGENT_TIMELINE_LIST_PADDING_X_PX)
+            .expect("regular cap");
+        let delegated = bot_delegated_user_message_body_max_width(
+            1013.0,
+            None,
+            AGENT_TIMELINE_LIST_PADDING_X_PX,
+        )
+        .expect("delegated cap");
+        let expected_delta = BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX
+            - USER_MESSAGE_PILL_HORIZONTAL_INSET_PX;
+        assert!(
+            ((regular - delegated) - expected_delta).abs() < 0.01,
+            "delegated cap {delegated} should be {expected_delta}px narrower than regular cap {regular}"
+        );
+        let column =
+            (1013.0 - AGENT_TIMELINE_LIST_PADDING_X_PX * 2.0) * USER_MESSAGE_COLUMN_WIDTH_RATIO;
+        assert!(delegated <= column - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX);
+        assert_eq!(
+            bot_delegated_user_message_body_max_width(0.0, None, AGENT_TIMELINE_LIST_PADDING_X_PX),
+            None
+        );
+        assert_eq!(
+            bot_delegated_user_message_body_max_width(
+                f32::NAN,
+                None,
+                AGENT_TIMELINE_LIST_PADDING_X_PX
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn folded_user_message_body_folds_only_long_messages() {
+        // Short messages and messages right at the line threshold stay unfolded.
+        assert!(folded_user_message_body("Fix the user bubble clipping.").is_none());
+        let twelve_lines = (1..=USER_MESSAGE_FOLD_TRIGGER_LINES)
+            .map(|idx| format!("line {idx}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(folded_user_message_body(&twelve_lines).is_none());
+
+        // Multi-line messages past the threshold fold to the preview line count
+        // and report the hidden line count accurately.
+        let sixteen_lines = (1..=16)
+            .map(|idx| format!("line {idx}: payload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let folded_lines =
+            folded_user_message_body(&sixteen_lines).expect("16-line message should fold");
+        assert_eq!(
+            folded_lines.preview.lines().count(),
+            USER_MESSAGE_FOLD_PREVIEW_LINES
+        );
+        assert_eq!(
+            folded_lines.hidden_lines,
+            16 - USER_MESSAGE_FOLD_PREVIEW_LINES
+        );
+        assert!(folded_lines.hidden_chars > 0);
+
+        // Long single-paragraph prose (> trigger chars) folds cleanly near the
+        // char budget without splitting mid-word when whitespace is available.
+        let long_prose = "word ".repeat(200);
+        let folded_prose =
+            folded_user_message_body(&long_prose).expect("1000-char prose should fold");
+        assert!(folded_prose.preview.chars().count() <= USER_MESSAGE_FOLD_PREVIEW_CHARS);
+        assert!(!folded_prose.preview.ends_with("wo"));
+        assert!(folded_prose.hidden_chars >= USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS);
+
+        // Long CJK text without ASCII spaces folds safely on a UTF-8 char boundary.
+        let long_cjk = "测试用户气泡长文本折叠边界是否安全不会切坏字符。".repeat(40);
+        let folded_cjk = folded_user_message_body(&long_cjk).expect("long CJK message should fold");
+        assert!(folded_cjk.preview.chars().count() <= USER_MESSAGE_FOLD_PREVIEW_CHARS);
+        assert!(folded_cjk.hidden_chars >= USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS);
+
+        // A message whose tail after the preview cut is tiny does not waste
+        // vertical space on a fold toggle.
+        let tiny_tail = format!(
+            "{}\nshort tail",
+            "x".repeat(USER_MESSAGE_FOLD_PREVIEW_CHARS + 20)
+        );
+        assert!(folded_user_message_body(&tiny_tail).is_none());
+    }
+
+    #[gpui::test]
+    fn bot_delegated_user_message_bubble_covers_its_wrapped_text(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let body = "先帮我检查一下今天在飞书群里同步的排查日志，特别是 bot 代发长消息在气泡里右侧和底部是否会出现文字裁切的问题，如果出现换行高度不足，请一并确认折叠展开逻辑以及虚拟列表估算高度。".repeat(3);
+
+        for (list_width, content_max_width) in [
+            (1013.0, None),
+            (1013.0, Some(AGENT_CONTENT_NARROW_MAX_WIDTH)),
+            (1400.0, None),
+        ] {
+            let measured_bubble = Rc::new(Cell::new((0.0, 0.0, 0.0)));
+            let measured_column_width = Rc::new(Cell::new(0.0));
+            let measured_reference = Rc::new(Cell::new(0.0));
+            let observed_bubble = measured_bubble.clone();
+            let observed_column = measured_column_width.clone();
+            let observed_reference = measured_reference.clone();
+            let body_max_width = bot_delegated_user_message_body_max_width(
+                list_width,
+                content_max_width,
+                AGENT_TIMELINE_LIST_PADDING_X_PX,
+            );
+            let (_, window_cx) =
+                cx.add_window_view(|_, _| BotDelegatedUserMessageBubbleTextFitProbe {
+                    body: body.clone(),
+                    list_width,
+                    row_height: 800.0,
+                    content_max_width,
+                    body_max_width,
+                    measured_bubble,
+                    measured_column_width,
+                    measured_reference,
+                });
+            window_cx.run_until_parked();
+            for _ in 0..3 {
+                window_cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+            let (top, bottom, bubble_width) = observed_bubble.get();
+            let column_width = observed_column.get();
+            let reference = observed_reference.get();
+            let pill_height = bottom - top;
+            let body_max_width = body_max_width.expect("delegated body cap");
+            assert!(
+                body_max_width
+                    <= column_width - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX + 0.5,
+                "delegated body cap {body_max_width} exceeded available content width in column {column_width}"
+            );
+            assert!(
+                bubble_width <= column_width + 0.5,
+                "delegated bubble width {bubble_width} overflowed column {column_width}"
+            );
+            assert!(
+                pill_height >= reference + 20.0 - 0.5,
+                "delegated pill height {pill_height} at list_width={list_width} clipped wrapped text height {reference}"
+            );
+        }
+    }
+
     /// The session gutters answer to the pane, not to the content cap: every
     /// width mode keeps them, and only a pane too narrow for the minimum column
     /// gives them back. A rail-enabled pane pins the preview rail inside the
@@ -172408,6 +173029,30 @@ mod route_picker_tests {
                 "{label} should clear new_session_agent_tabs_revealed so the next frame re-reveals the selected tab"
             );
         }
+    }
+
+    #[test]
+    fn new_session_empty_agents_shows_loading_or_add_agent_without_onboarding_card() {
+        let source = include_str!("app.rs");
+
+        let panel = source
+            .split_once("    fn render_new_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn show_turn_preview_rail("))
+            .map(|(body, _)| body)
+            .expect("render_new_session_panel should remain inspectable");
+        assert!(
+            !panel.contains("render_zero_agent_onboarding"),
+            "new-session home page must not render the zero-agent onboarding card"
+        );
+        assert!(
+            panel.contains("new-session-agents-loading"),
+            "new-session agent bar must show a quiet loading state while agent choices are loading or switching runtimes"
+        );
+        assert!(
+            panel.contains("new-session-add-agent")
+                && panel.contains("open_management_and_discover_agents"),
+            "new-session agent bar must offer an Add Agent button when loaded with zero agents"
+        );
     }
 
     #[test]
@@ -177154,6 +177799,176 @@ mod route_picker_tests {
                 this.render_mirrored_sidebar_bot_session_badge(&remote_rt, &managed_session_id, cx)
                     .is_none(),
                 "mirrored Bot custody badge must respect the vibex_bot_beta flag"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn authority_new_session_cache_preserves_agents_and_workspace_across_runtime_switches(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let local_project = ProjectId::parse("project_local_cached").unwrap();
+            let local_workspace = vibex_core::WorkspaceId::parse("workspace_local_cached").unwrap();
+            let remote_project_a = ProjectId::parse("project_remote_mirror_a").unwrap();
+            let remote_project_b = ProjectId::parse("project_remote_mirror_b").unwrap();
+            let remote_workspace_a =
+                vibex_core::WorkspaceId::parse("workspace_remote_mirror_a").unwrap();
+            let agent_entry: vibex_core::AgentSnapshotEntry =
+                serde_json::from_value(serde_json::json!({
+                    "id": "codex",
+                    "label": "Codex",
+                    "runtimeKind": "acp",
+                    "sourceKind": "builtin",
+                    "added": true,
+                    "enabled": true,
+                    "orderIndex": 0,
+                    "installed": true,
+                    "configured": true,
+                    "installStatus": "installed",
+                    "managedInstall": {"managed": true, "status": "installed"},
+                    "configStatus": "configured",
+                    "runtimeStatus": "ready",
+                    "models": ["gpt-5.4"],
+                    "modes": [],
+                    "capabilityHints": [],
+                    "env": {},
+                    "params": {},
+                    "diagnostics": [],
+                    "nativeConfigPaths": []
+                }))
+                .expect("agent fixture");
+
+            // Populate local new-session state with agents, selected agent, and project draft.
+            this.sessions_loaded = true;
+            this.agent_snapshots = vec![agent_entry.clone()];
+            this.new_session_agent_id = Some(AgentId::parse("codex").unwrap());
+            this.new_session_workspace.project_id = Some(local_project.clone());
+            this.new_session_workspace.origin_workspace_id = Some(local_workspace.clone());
+            this.new_session_workspace.submission.stage =
+                NewSessionSubmissionStage::CreatingSession;
+            this.new_session_workspace.submission.error_code = Some("stale_error".to_string());
+
+            // Seed a mirror for an unvisited remote runtime.
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-a".to_string(),
+                display_name: "Remote A".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![
+                    SidebarProjectMirror {
+                        id: remote_project_a.clone(),
+                        name: "Remote Repo A".to_string(),
+                        root_path: "/srv/repo-a".to_string(),
+                    },
+                    SidebarProjectMirror {
+                        id: remote_project_b.clone(),
+                        name: "Remote Repo B".to_string(),
+                        root_path: "/srv/repo-b".to_string(),
+                    },
+                ],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: remote_workspace_a.clone(),
+                    project_id: remote_project_a.clone(),
+                    root_path: "/srv/repo-a".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: Vec::new(),
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+            });
+
+            // Switch from local to unvisited remote-a: local gets cached, remote-a misses cache
+            // and immediately seeds its workspace project from the mirror without flashing empty.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-a", cx);
+            this.new_session_workspace
+                .clear(RequestId::new().to_string(), PathBuf::new());
+            let restored_remote =
+                this.restore_authority_new_session_state("server:remote-a", "remote-a");
+            assert!(
+                !restored_remote,
+                "first switch to unvisited remote authority should report cache miss"
+            );
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&remote_project_a),
+                "cache miss must seed new_session_workspace.project_id from sidebar mirror"
+            );
+
+            // Switch back to local: cache hit restores agents, selected agent, and project draft
+            // immediately while stripping transient submission state.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            let restored_local = this.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            );
+            assert!(
+                restored_local,
+                "returning to previously loaded local authority must hit the new-session cache"
+            );
+            assert_eq!(this.agent_snapshots.len(), 1);
+            assert_eq!(
+                this.new_session_agent_id.as_ref().map(|id| id.as_str()),
+                Some("codex")
+            );
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&local_project)
+            );
+            assert_eq!(
+                this.new_session_workspace.origin_workspace_id.as_ref(),
+                Some(&local_workspace)
+            );
+            assert_eq!(
+                this.new_session_workspace.submission.stage,
+                NewSessionSubmissionStage::Idle
+            );
+            assert!(this.new_session_workspace.submission.error_code.is_none());
+            assert!(!this.new_session_workspace_needs_inferred_target);
+
+            // Explicit scoped new-session project overrides a cached project cleanly.
+            this.pending_scoped_new_session_runtime = Some(LOCAL_RUNTIME_ID.to_string());
+            this.pending_scoped_new_session_project = Some(remote_project_b.clone());
+            assert!(this.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            ));
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&remote_project_b)
+            );
+            assert!(
+                this.new_session_workspace.origin_workspace_id.is_none(),
+                "explicit scoped project override must clear stale origin_workspace_id"
             );
         });
     }

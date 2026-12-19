@@ -5831,6 +5831,8 @@ impl VibexWorkbench {
                     .shadow_sm()
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .items_stretch()
                             .gap(px(10.0))
                             .child(div().w(px(2.5)).flex_none().rounded_full().bg(accent_color))
@@ -5839,6 +5841,7 @@ impl VibexWorkbench {
             );
 
         v_flex()
+            .min_w_0()
             .items_end()
             .gap(px(4.0))
             .max_w_full()
