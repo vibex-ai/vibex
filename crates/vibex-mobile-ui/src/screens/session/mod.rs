@@ -1215,6 +1215,7 @@ pub fn session(host: SessionHost) -> impl IntoElement {
     let on_retry = host.on_retry.clone();
     let on_switch_runtime = host.on_switch_runtime.clone();
     let on_disconnect = host.on_disconnect.clone();
+    let on_open_settings = host.on_open_settings.clone();
     let shell_host = host.clone();
     let established = signal(false);
     effect(move || {
@@ -1236,6 +1237,7 @@ pub fn session(host: SessionHost) -> impl IntoElement {
                     on_retry: on_retry.clone(),
                     on_switch_runtime: on_switch_runtime.clone(),
                     on_disconnect: on_disconnect.clone(),
+                    on_open_settings: on_open_settings.clone(),
                 })
             },
         )

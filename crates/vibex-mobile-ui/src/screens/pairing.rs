@@ -481,34 +481,31 @@ pub fn pairing(host: PairingHost) -> impl IntoElement {
                 move || details_page(host.clone())
             },
         ))
-        .child(
+        .child({
+            let open_settings = on_open_settings.clone();
+            let busy = host.busy;
             view()
                 .absolute()
                 .top_0()
                 .right(px(8.0))
                 .pt_safe_area()
-                .child(when(move || !switcher.get(), {
-                    let open_settings = on_open_settings.clone();
-                    let busy = host.busy;
-                    move || {
-                        let open_settings = open_settings.clone();
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme::SPACING_SM))
-                            .child(update::floating_button())
-                            .child(
-                                action::floating_icon(
-                                    icon(include_str!("../../assets/icons/settings.svg")),
-                                    copy::text("Settings", "设置", "設定"),
-                                    move || open_settings.as_ref()(),
-                                )
-                                .disabled(move || busy.get())
-                                .disabled_style(|style| style.opacity(0.4)),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_SM))
+                        .child(update::floating_button())
+                        .child(
+                            action::floating_icon(
+                                icon(include_str!("../../assets/icons/settings.svg")),
+                                copy::text("Settings", "设置", "設定"),
+                                move || open_settings.as_ref()(),
                             )
-                    }
-                })),
-        )
+                            .disabled(move || busy.get())
+                            .disabled_style(|style| style.opacity(0.4)),
+                        ),
+                )
+        })
         .child(when(move || switcher.get(), {
             let on_close = host.on_close_switcher.clone();
             let busy = host.busy;
@@ -2363,4 +2360,149 @@ fn activity_indicator(phase: Signal<u32>, color: Hsla) -> impl IntoElement {
 /// An SVG from this crate's assets, drawn inline.
 fn icon(markup: &'static str) -> ImageSrc {
     ImageSrc::svg_markup(markup)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use nsh_core::prelude::*;
+    use nsh_engine::{EngineConfig, Root};
+    use nsh_testing::Headless;
+
+    use super::{NearbyPhase, PairingHost, pairing};
+    use crate::update::{self, Availability};
+
+    #[component]
+    fn SwitcherWithUpdate() -> impl IntoElement {
+        let settings_opens = signal(0u32);
+        let back_presses = signal(0u32);
+        let installed = signal(None::<SharedString>);
+        update::status().set(Availability::Available {
+            version: "9.9.9".to_owned(),
+            download: Some("https://example.com/vibex-9.9.9.apk".to_owned()),
+        });
+        spawn(async move {
+            loop {
+                timer(std::time::Duration::from_millis(20)).await;
+                if let Some(url) = update::take_install() {
+                    installed.set(Some(url.into()));
+                    break;
+                }
+            }
+        });
+        type PairFn = Rc<dyn Fn(&str, &str)>;
+        let noop: Rc<dyn Fn()> = Rc::new(|| {});
+        let noop_pick: Rc<dyn Fn(&str)> = Rc::new(|_| {});
+        let noop_pair: PairFn = Rc::new(|_, _| {});
+        let host = PairingHost {
+            saved: signal(Vec::new()),
+            nearby: signal(Vec::new()),
+            nearby_phase: signal(NearbyPhase::Searching),
+            on_stop_nearby: noop.clone(),
+            on_retry_nearby: noop.clone(),
+            busy: signal(false),
+            error: signal(None),
+            on_scan: noop.clone(),
+            on_connect: noop_pair.clone(),
+            on_paste: Rc::new(|_| {}),
+            on_find: noop.clone(),
+            on_pick_saved: noop_pick.clone(),
+            on_pick_route: noop_pair.clone(),
+            actions_id: signal(None),
+            dialog_id: signal(None),
+            rename_open: signal(false),
+            remove_open: signal(false),
+            on_show_actions: noop_pick.clone(),
+            on_close_actions: noop.clone(),
+            on_open_rename: noop_pick.clone(),
+            on_close_rename: noop.clone(),
+            on_open_remove: noop_pick.clone(),
+            on_close_remove: noop.clone(),
+            on_show_details: noop_pick.clone(),
+            on_remove_saved: noop_pick.clone(),
+            on_rename_saved: noop_pair,
+            rename_draft: signal(String::new()),
+            switcher: signal(true),
+            on_close_switcher: Rc::new(move || back_presses.update(|count| *count += 1)),
+            connected_label: signal(None),
+            active_id: signal(None),
+            on_disconnect: noop.clone(),
+            on_clear_runtimes: noop.clone(),
+            details: signal(None),
+            on_close_details: noop.clone(),
+            on_pick_nearby: noop_pick,
+            on_open_settings: Rc::new(move || settings_opens.update(|count| *count += 1)),
+            on_open_platform_settings: noop,
+        };
+        view()
+            .size_full()
+            .child(pairing(host))
+            .child(text(move || {
+                format!(
+                    "settings-opens={} back-presses={}",
+                    settings_opens.get(),
+                    back_presses.get()
+                )
+            }))
+            .child(when(
+                move || installed.get().is_some(),
+                move || text(move || installed.get().unwrap_or_default()),
+            ))
+    }
+
+    #[test]
+    fn switcher_mode_keeps_top_right_update_and_settings_without_overlapping_back() {
+        let config = EngineConfig::new(Root::of::<SwitcherWithUpdate>());
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("role:button[Back]").unwrap();
+        app.wait_for("role:button[Install update]").unwrap();
+        app.wait_for("role:button[Settings]").unwrap();
+
+        let back_bounds = app
+            .screen()
+            .layout("role:button[Back]")
+            .unwrap()
+            .expect("back button in switcher mode")
+            .bounds;
+        let update_bounds = app
+            .screen()
+            .layout("role:button[Install update]")
+            .unwrap()
+            .expect("update button in switcher mode")
+            .bounds;
+        let settings_bounds = app
+            .screen()
+            .layout("role:button[Settings]")
+            .unwrap()
+            .expect("settings button in switcher mode")
+            .bounds;
+
+        assert!(
+            back_bounds.origin.x.0 + back_bounds.size.width.0 < update_bounds.origin.x.0,
+            "Back button must not overlap update button: back={back_bounds:?}, update={update_bounds:?}"
+        );
+        assert!(
+            update_bounds.origin.x.0 + update_bounds.size.width.0 <= settings_bounds.origin.x.0,
+            "update button must sit to the left of Settings: update={update_bounds:?}, settings={settings_bounds:?}"
+        );
+        assert!(
+            (back_bounds.origin.y.0 - settings_bounds.origin.y.0).abs() < 1.0,
+            "Back and Settings must share the top bar alignment: back={back_bounds:?}, settings={settings_bounds:?}"
+        );
+        assert!(
+            (update_bounds.origin.y.0 - settings_bounds.origin.y.0).abs() < 1.0,
+            "update button must align vertically with Settings: update={update_bounds:?}, settings={settings_bounds:?}"
+        );
+
+        app.press("role:button[Settings]").unwrap();
+        app.wait_for("settings-opens=1 back-presses=0").unwrap();
+
+        app.press("role:button[Back]").unwrap();
+        app.wait_for("settings-opens=1 back-presses=1").unwrap();
+
+        app.press("role:button[Install update]").unwrap();
+        app.wait_for("text:https://example.com/vibex-9.9.9.apk")
+            .unwrap();
+    }
 }
