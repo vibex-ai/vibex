@@ -31,15 +31,15 @@ use vibex_core::{
     AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar,
     BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
     BotHomeSessionSummary, BotId, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
-    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
-    BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
-    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, BotWaitKind,
-    ForgetBotMemoryRequest, HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest,
-    MessageAttachment, ProjectId, ProjectRecord, ScheduledTask, ScheduledTaskId,
-    SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent, TimelinePayload,
-    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
+    BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
+    BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
+    BotPeerCollaborationRequest, BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord,
+    BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
+    BotSuggestionStatus, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
+    BotWaitKind, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverTarget,
+    HandOverWorkspaceRequest, MessageAttachment, ProjectId, ProjectRecord, ScheduledTask,
+    ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent,
+    TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -47,7 +47,7 @@ use vibex_remote_client::RemoteConnectionState;
 use crate::locale::text;
 
 use super::{
-    COMPOSER_GOAL_BAR_HEIGHT, COMPOSER_SURFACE_RADIUS, TimelineModel,
+    COMPOSER_GOAL_BAR_HEIGHT, COMPOSER_SURFACE_RADIUS, SidebarSessionControlKind, TimelineModel,
     USER_MESSAGE_EDGE_REACTION_HANG, VibexWorkbench, composer_queue_surface_background,
     inline_tokens, sidebar_icon, timeline_live_event_is_well_formed,
 };
@@ -372,6 +372,18 @@ pub(super) struct BotShellState {
     pub dismissed_idle_bot_ids: HashSet<BotId>,
     pub bot_owned_workspace_ids: HashSet<WorkspaceId>,
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
+    /// All Bot-managed project sessions across active Bots (including released
+    /// custody records) so sidebar filters recognize Bot-created sessions even
+    /// after custody is released.
+    pub all_managed_sessions: Vec<BotManagedSessionSummary>,
+    /// Cached project session IDs created by any Bot, derived from
+    /// `all_managed_sessions`, `statuses`, and live `ManagedSessionUpdated`
+    /// events for O(1) sidebar filtering.
+    pub bot_created_session_ids: HashSet<VibexSessionId>,
+    /// Cached project session IDs currently under active Bot write control,
+    /// derived from `all_managed_sessions`, `statuses`, and live
+    /// `ManagedSessionUpdated` events for O(1) sidebar filtering.
+    pub bot_controlled_session_ids: HashSet<VibexSessionId>,
     /// Optimistically suppressed or patched cards while their mutation RPC is
     /// in flight or awaiting a post-mutation snapshot.
     suppressed_cards: HashMap<BotCardSuppressionKey, CardSuppression>,
@@ -901,6 +913,124 @@ impl BotShellState {
         self.home_sessions_refresh_task = None;
         self.btw_tasks.clear();
         self.topic_mutation_task = None;
+        self.all_managed_sessions.clear();
+        self.bot_created_session_ids.clear();
+        self.bot_controlled_session_ids.clear();
+    }
+
+    /// Recomputes `bot_created_session_ids` and `bot_controlled_session_ids`
+    /// from the latest `all_managed_sessions` and `statuses` snapshots.
+    ///
+    /// Returns `true` when either cached set changed.
+    pub(super) fn rebuild_session_control_sets(&mut self) -> bool {
+        let mut managed_pairs: HashMap<
+            (BotId, VibexSessionId),
+            (BotManagedSessionOrigin, BotManagedSessionState),
+        > = HashMap::new();
+        for managed in &self.all_managed_sessions {
+            managed_pairs.insert(
+                (managed.bot_id.clone(), managed.session_id.clone()),
+                (managed.origin, managed.custody_state),
+            );
+        }
+        // Active status snapshots override `all_managed_sessions` for the same
+        // `(bot_id, session_id)` pair so freshly applied status state wins.
+        for status in &self.statuses {
+            for managed in &status.managed_sessions {
+                managed_pairs.insert(
+                    (status.bot.id.clone(), managed.session_id.clone()),
+                    (managed.origin, managed.custody_state),
+                );
+            }
+        }
+
+        let mut next_created = HashSet::new();
+        let mut next_controlled = HashSet::new();
+        let mut managed_sessions_seen = HashSet::new();
+
+        for ((_, sid), (origin, state)) in managed_pairs {
+            managed_sessions_seen.insert(sid.clone());
+            if origin == BotManagedSessionOrigin::Created {
+                next_created.insert(sid.clone());
+            }
+            if state == BotManagedSessionState::Controlled {
+                next_controlled.insert(sid);
+            }
+        }
+
+        for status in &self.statuses {
+            for worker in &status.active_workers {
+                let Some(sid) = worker.child_session_id.as_ref() else {
+                    continue;
+                };
+                next_created.insert(sid.clone());
+                if !managed_sessions_seen.contains(sid) && !worker.human_controlled {
+                    next_controlled.insert(sid.clone());
+                }
+            }
+        }
+
+        let changed = self.bot_created_session_ids != next_created
+            || self.bot_controlled_session_ids != next_controlled;
+        self.bot_created_session_ids = next_created;
+        self.bot_controlled_session_ids = next_controlled;
+        changed
+    }
+
+    /// Applies an incremental `BotEvent::ManagedSessionUpdated` record locally
+    /// before the debounced full snapshot refresh lands.
+    pub(super) fn apply_managed_session_event(&mut self, record: &BotManagedSessionRecord) -> bool {
+        let mut patched_all = false;
+        for managed in &mut self.all_managed_sessions {
+            if managed.bot_id == record.bot_id && managed.session_id == record.session_id {
+                managed.origin = record.origin;
+                managed.custody_state = record.state;
+                managed.updated_at_ms = managed.updated_at_ms.max(record.updated_at_ms);
+                patched_all = true;
+            }
+        }
+        let mut patched_status = false;
+        for status in &mut self.statuses {
+            if status.bot.id != record.bot_id {
+                continue;
+            }
+            for managed in &mut status.managed_sessions {
+                if managed.session_id == record.session_id {
+                    managed.origin = record.origin;
+                    managed.custody_state = record.state;
+                    managed.updated_at_ms = managed.updated_at_ms.max(record.updated_at_ms);
+                    patched_status = true;
+                }
+            }
+        }
+        let mut changed = self.rebuild_session_control_sets();
+        if !patched_all && !patched_status {
+            if record.origin == BotManagedSessionOrigin::Created {
+                changed |= self
+                    .bot_created_session_ids
+                    .insert(record.session_id.clone());
+            }
+            if record.state == BotManagedSessionState::Controlled {
+                changed |= self
+                    .bot_controlled_session_ids
+                    .insert(record.session_id.clone());
+            }
+        }
+        changed
+    }
+
+    pub(super) fn session_control_kind(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> SidebarSessionControlKind {
+        SidebarSessionControlKind::from_bot_flags(
+            self.bot_created_session_ids.contains(session_id),
+            self.bot_controlled_session_ids.contains(session_id),
+        )
+    }
+
+    pub(super) fn has_any_bot_linked_sessions(&self) -> bool {
+        !self.bot_created_session_ids.is_empty() || !self.bot_controlled_session_ids.is_empty()
     }
 
     pub(super) fn is_card_action_in_flight(&self, key: &BotCardSuppressionKey) -> bool {
@@ -1457,14 +1587,16 @@ impl VibexWorkbench {
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let bot_api = backend.bot();
-            let (bots_res, statuses_res, rooms_res) = tokio::join!(
+            let (bots_res, statuses_res, rooms_res, all_managed_res) = tokio::join!(
                 bot_api.list_bots(true),
                 bot_api.list_bot_statuses(),
                 bot_api.list_bot_rooms(),
+                bot_api.list_managed_sessions(None, true),
             );
             let bots = bots_res?;
             let statuses = statuses_res?;
             let rooms = rooms_res.unwrap_or_default();
+            let all_managed = all_managed_res.unwrap_or_default();
             let topic_futs = bots
                 .iter()
                 .filter(|bot| bot.archived_at_ms.is_none())
@@ -1499,6 +1631,7 @@ impl VibexWorkbench {
                 needs_you,
                 rooms,
                 home_sessions_by_bot,
+                all_managed,
             ))
         });
         self.bot_shell.sync_task = Some(cx.spawn(async move |this, cx| {
@@ -1508,13 +1641,21 @@ impl VibexWorkbench {
                     return;
                 }
                 match result {
-                    Ok(Ok((bots, statuses, needs_you, rooms, home_sessions_by_bot))) => {
+                    Ok(Ok((
+                        bots,
+                        statuses,
+                        needs_you,
+                        rooms,
+                        home_sessions_by_bot,
+                        all_managed,
+                    ))) => {
                         this.apply_bots_snapshot(
                             bots,
                             statuses,
                             needs_you,
                             rooms,
                             home_sessions_by_bot,
+                            all_managed,
                             generation,
                             cx,
                         );
@@ -1544,6 +1685,7 @@ impl VibexWorkbench {
         mut needs_you: Vec<BotNeedsYouEntry>,
         rooms: Vec<BotRoomRecord>,
         home_sessions_by_bot: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+        all_managed_sessions: Vec<BotManagedSessionSummary>,
         snapshot_generation: u64,
         cx: &mut Context<Self>,
     ) {
@@ -1640,10 +1782,12 @@ impl VibexWorkbench {
                     .is_some_and(|bot| bot.default_runtime.as_ref() != Some(opt))
             });
         self.bot_shell.statuses = statuses;
+        self.bot_shell.all_managed_sessions = all_managed_sessions;
         self.bot_shell.needs_you = needs_you;
         self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
+        let control_sets_changed = self.bot_shell.rebuild_session_control_sets();
         if let Some(created_id) = self.bot_shell.creating_bot_created_id.as_ref()
             && self
                 .bot_shell
@@ -1656,6 +1800,9 @@ impl VibexWorkbench {
         }
         if workspace_sets_changed {
             self.invalidate_sidebar_projection_cache();
+        }
+        if control_sets_changed && self.sidebar_session_filter.narrowed() {
+            self.publish_sidebar_invalidation();
         }
 
         if self.bot_shell.bot_mode {
@@ -1824,7 +1971,12 @@ impl VibexWorkbench {
                         }
                         this.schedule_bot_event_refresh(true, cx);
                     }
-                    BotEvent::ManagedSessionUpdated { .. } => {
+                    BotEvent::ManagedSessionUpdated { record } => {
+                        if this.bot_shell.apply_managed_session_event(&record)
+                            && this.sidebar_session_filter.narrowed()
+                        {
+                            this.publish_sidebar_invalidation();
+                        }
                         this.notify_sidebar_surface(cx);
                         this.schedule_bot_event_refresh(true, cx);
                     }
@@ -6468,5 +6620,158 @@ mod tests {
         // Outdated generation 3 completion is ignored after backend switch.
         assert!(!shell.complete_snapshot_sync(3));
         assert_eq!(shell.begin_snapshot_sync(), Some(5));
+    }
+
+    #[test]
+    fn bot_session_control_sets_track_origins_custody_and_live_events() {
+        let bot_id = BotId::new();
+        let project_id = ProjectId::parse("project_bot_ctrl").expect("project id");
+        let workspace_id = WorkspaceId::new();
+        let worker_active_sid = VibexSessionId::parse("session_worker_active").expect("worker sid");
+        let bot_active_sid = VibexSessionId::parse("session_bot_active").expect("active sid");
+        let bot_paused_sid = VibexSessionId::parse("session_bot_paused").expect("paused sid");
+        let user_handed_sid = VibexSessionId::parse("session_user_handed").expect("handed sid");
+        let plain_user_sid = VibexSessionId::parse("session_plain_user").expect("plain sid");
+
+        let bot = sample_bot(bot_id.clone(), false);
+        let mut status = sample_status(bot, BotExpressionState::Idle, Vec::new(), Vec::new());
+
+        let make_summary =
+            |sid: &VibexSessionId,
+             origin: BotManagedSessionOrigin,
+             state: BotManagedSessionState| BotManagedSessionSummary {
+                bot_id: bot_id.clone(),
+                bot_name: "Bot".to_string(),
+                bot_avatar: BotAvatar::default(),
+                session_id: sid.clone(),
+                project_id: project_id.clone(),
+                project_name: "Repo".to_string(),
+                workspace_id: workspace_id.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                branch_name: None,
+                title: "Task".to_string(),
+                session_state: AgentSessionState::Idle,
+                origin,
+                custody_state: state,
+                keep_open: false,
+                needs_attention: false,
+                item_id: None,
+                item_number: None,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            };
+
+        status.managed_sessions = vec![
+            make_summary(
+                &bot_active_sid,
+                BotManagedSessionOrigin::Created,
+                BotManagedSessionState::Controlled,
+            ),
+            make_summary(
+                &bot_paused_sid,
+                BotManagedSessionOrigin::Created,
+                BotManagedSessionState::PausedByHuman,
+            ),
+            make_summary(
+                &user_handed_sid,
+                BotManagedSessionOrigin::HandedOver,
+                BotManagedSessionState::Controlled,
+            ),
+        ];
+        status.active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(worker_active_sid.clone()),
+            project_id: Some(project_id.clone()),
+            workspace_id: Some(workspace_id.clone()),
+            title: "Worker".to_string(),
+            status: "running".to_string(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2,
+        });
+
+        let mut shell = BotShellState {
+            statuses: vec![status],
+            ..Default::default()
+        };
+        assert!(shell.rebuild_session_control_sets());
+        assert!(!shell.rebuild_session_control_sets());
+
+        assert!(shell.has_any_bot_linked_sessions());
+        // Active delegated worker session is Bot-created and Bot-controlled.
+        assert_eq!(
+            shell.session_control_kind(&worker_active_sid),
+            SidebarSessionControlKind::from_bot_flags(true, true),
+        );
+        // Bot-created controlled session is Bot-created and Bot-controlled.
+        assert_eq!(
+            shell.session_control_kind(&bot_active_sid),
+            SidebarSessionControlKind::from_bot_flags(true, true),
+        );
+        // Bot-created paused session stays Bot-created, and returns to user control.
+        assert_eq!(
+            shell.session_control_kind(&bot_paused_sid),
+            SidebarSessionControlKind::from_bot_flags(true, false),
+        );
+        // User-created handed-over controlled session is NOT Bot-created, IS Bot-controlled.
+        assert_eq!(
+            shell.session_control_kind(&user_handed_sid),
+            SidebarSessionControlKind::from_bot_flags(false, true),
+        );
+        // Unrelated user session is plain user-controlled.
+        assert_eq!(
+            shell.session_control_kind(&plain_user_sid),
+            SidebarSessionControlKind::user_only(),
+        );
+
+        let make_record =
+            |sid: &VibexSessionId,
+             origin: BotManagedSessionOrigin,
+             state: BotManagedSessionState| BotManagedSessionRecord {
+                bot_id: bot_id.clone(),
+                session_id: sid.clone(),
+                project_id: project_id.clone(),
+                workspace_id: workspace_id.clone(),
+                origin,
+                state,
+                keep_open: false,
+                item_id: None,
+                note: None,
+                created_at_ms: 1,
+                updated_at_ms: 3,
+            };
+
+        // Live event: user reclaims the handed-over session (Released) -> plain user session again.
+        assert!(shell.apply_managed_session_event(&make_record(
+            &user_handed_sid,
+            BotManagedSessionOrigin::HandedOver,
+            BotManagedSessionState::Released,
+        )));
+        assert_eq!(
+            shell.session_control_kind(&user_handed_sid),
+            SidebarSessionControlKind::user_only(),
+        );
+
+        // Live event: Bot resumes the paused Bot-created session -> Bot-controlled again.
+        assert!(shell.apply_managed_session_event(&make_record(
+            &bot_paused_sid,
+            BotManagedSessionOrigin::Created,
+            BotManagedSessionState::Controlled,
+        )));
+        assert_eq!(
+            shell.session_control_kind(&bot_paused_sid),
+            SidebarSessionControlKind::from_bot_flags(true, true),
+        );
+
+        // Backend switch clears the cached sets.
+        shell.reset_for_backend_switch();
+        assert!(!shell.has_any_bot_linked_sessions());
+        assert_eq!(
+            shell.session_control_kind(&bot_active_sid),
+            SidebarSessionControlKind::user_only(),
+        );
     }
 }

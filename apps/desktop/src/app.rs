@@ -13714,6 +13714,8 @@ enum SidebarMoveSelectionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarSessionFilter {
     Today,
+    UserSessions,
+    BotSessions,
     Running,
     WaitingForYou,
     Unread,
@@ -13723,8 +13725,10 @@ enum SidebarSessionFilter {
 
 impl SidebarSessionFilter {
     /// The selectable filters, in the order the filter surface lists them.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Today,
+        Self::UserSessions,
+        Self::BotSessions,
         Self::Running,
         Self::WaitingForYou,
         Self::Unread,
@@ -13732,9 +13736,15 @@ impl SidebarSessionFilter {
         Self::Pinned,
     ];
 
+    fn is_control_scope(self) -> bool {
+        matches!(self, Self::UserSessions | Self::BotSessions)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Today => locale::text("Today's sessions", "今日会话", "今日會話"),
+            Self::UserSessions => locale::text("User sessions", "用户会话", "使用者會話"),
+            Self::BotSessions => locale::text("Bot sessions", "Bot 会话", "Bot 會話"),
             Self::Running => locale::text("Running", "运行中", "執行中"),
             Self::WaitingForYou => locale::text("Waiting for you", "等待你处理", "等待你處理"),
             Self::Unread => locale::text("Unread", "未读", "未讀"),
@@ -13751,6 +13761,35 @@ impl SidebarSessionFilter {
             Self::Failed => 1 << 3,
             Self::Pinned => 1 << 4,
             Self::Today => 1 << 5,
+            Self::UserSessions => 1 << 6,
+            Self::BotSessions => 1 << 7,
+        }
+    }
+}
+
+/// Control and origin classification of one project session for the sidebar's
+/// `User sessions` and `Bot sessions` filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SidebarSessionControlKind {
+    /// Whether the user currently controls this session (no Bot holds active
+    /// write control over it).
+    pub(super) user_controlled: bool,
+    /// Whether a Bot created this session or currently holds write control over it.
+    pub(super) bot_created_or_controllable: bool,
+}
+
+impl SidebarSessionControlKind {
+    pub(super) const fn user_only() -> Self {
+        Self {
+            user_controlled: true,
+            bot_created_or_controllable: false,
+        }
+    }
+
+    pub(super) const fn from_bot_flags(bot_created: bool, bot_controlled: bool) -> Self {
+        Self {
+            user_controlled: !bot_controlled,
+            bot_created_or_controllable: bot_created || bot_controlled,
         }
     }
 }
@@ -13763,7 +13802,9 @@ impl SidebarSessionFilter {
 /// intersection: a session is kept when it matches any one of them, so checking
 /// a second posture widens the column instead of leaving it empty.
 /// [`SidebarSessionFilter::Today`] restricts visible sessions to today's local
-/// calendar day and intersects with any checked posture filters.
+/// calendar day, and [`SidebarSessionFilter::UserSessions`] /
+/// [`SidebarSessionFilter::BotSessions`] form a mutually exclusive control-scope
+/// axis; both intersect with any checked posture filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct SidebarSessionFilters {
     bits: u8,
@@ -13786,6 +13827,15 @@ impl SidebarSessionFilters {
 
     fn toggle(&mut self, filter: SidebarSessionFilter, checked: bool) {
         if checked {
+            match filter {
+                SidebarSessionFilter::UserSessions => {
+                    self.bits &= !SidebarSessionFilter::BotSessions.bit();
+                }
+                SidebarSessionFilter::BotSessions => {
+                    self.bits &= !SidebarSessionFilter::UserSessions.bit();
+                }
+                _ => {}
+            }
             self.bits |= filter.bit();
         } else {
             self.bits &= !filter.bit();
@@ -38795,6 +38845,7 @@ impl VibexWorkbench {
         let pinned = &self.sidebar_state.pinned_ids;
         let pending_user_request_ids = &self.pending_user_request_ids;
         let turn_pending = &self.pending_agent_turn_session_ids;
+        let bot_shell = &self.bot_shell;
         let today = chrono::Local::now().date_naive();
         let filtered = groups
             .iter()
@@ -38818,7 +38869,13 @@ impl VibexWorkbench {
                         state
                     };
                     sidebar_session_matches_filter_on_date(
-                        session, filter, state, unread, pinned, today,
+                        session,
+                        filter,
+                        state,
+                        unread,
+                        pinned,
+                        bot_shell.session_control_kind(&session.id),
+                        today,
                     )
                 };
                 // A worktree whose band the filter emptied leaves the column
@@ -38951,6 +39008,8 @@ impl VibexWorkbench {
         if !filter.narrowed() {
             return groups;
         }
+        let is_active_runtime = runtime_id == self.active_sidebar_runtime_id();
+        let bot_shell = &self.bot_shell;
         let org_view = self.sidebar_organization_view_for_runtime(runtime_id);
         let unread = &org_view.unread_session_ids;
         let pinned = &org_view.pinned_session_ids;
@@ -38959,12 +39018,18 @@ impl VibexWorkbench {
             .iter()
             .filter_map(|group| {
                 let keep = |session: &AgentSession| {
+                    let control = if is_active_runtime {
+                        bot_shell.session_control_kind(&session.id)
+                    } else {
+                        SidebarSessionControlKind::user_only()
+                    };
                     sidebar_session_matches_filter_on_date(
                         session,
                         filter,
                         session.display_state(),
                         unread,
                         pinned,
+                        control,
                         today,
                     )
                 };
@@ -40193,6 +40258,7 @@ impl VibexWorkbench {
             state,
             &self.unread_agent_completion_session_ids,
             &self.sidebar_state.pinned_ids,
+            self.bot_shell.session_control_kind(&session.id),
         )
     }
 
@@ -76173,8 +76239,25 @@ impl VibexWorkbench {
                 let _ = all_entity.update(cx, |this, cx| this.clear_sidebar_session_filters(cx));
             });
 
-        let mut rows = Vec::with_capacity(SidebarSessionFilter::ALL.len());
+        let show_control_scope_filters = self.ui_state.developer.vibex_bot_beta
+            || self.bot_shell.has_any_bot_linked_sessions()
+            || filters.contains(SidebarSessionFilter::UserSessions)
+            || filters.contains(SidebarSessionFilter::BotSessions);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(SidebarSessionFilter::ALL.len() + 1);
         for filter in SidebarSessionFilter::ALL {
+            if filter.is_control_scope() && !show_control_scope_filters {
+                continue;
+            }
+            if show_control_scope_filters && filter == SidebarSessionFilter::Running {
+                rows.push(
+                    div()
+                        .mx_1()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(cx.theme().border.opacity(0.60))
+                        .into_any_element(),
+                );
+            }
             let entity = entity.clone();
             rows.push(
                 Checkbox::new(SharedString::from(format!(
@@ -76192,7 +76275,8 @@ impl VibexWorkbench {
                     let _ = entity.update(cx, |this, cx| {
                         this.toggle_sidebar_session_filter(filter, *checked, cx)
                     });
-                }),
+                })
+                .into_any_element(),
             );
         }
 
@@ -120714,21 +120798,24 @@ fn sidebar_session_is_today(session: &AgentSession, today: chrono::NaiveDate) ->
 ///
 /// Checked posture filters form a union: a session stays visible when it
 /// matches any one of them. [`SidebarSessionFilter::Today`] narrows the column
-/// to sessions from today's local calendar day and intersects with any checked
-/// posture filters. No checked filter is the "All sessions" state and keeps
-/// every row.
+/// to sessions from today's local calendar day, and
+/// [`SidebarSessionFilter::UserSessions`] / [`SidebarSessionFilter::BotSessions`]
+/// narrow by Bot control & origin; both intersect with any checked posture
+/// filters. No checked filter is the "All sessions" state and keeps every row.
 ///
 /// `display_state` is resolved by the caller the way
 /// [`VibexWorkbench::sidebar_session_row_state`] resolves it, so the filter and
 /// the row can never disagree about whether a session is running, parked on the
-/// reader or failed. `unread` and `pinned` are passed in because the status
-/// column draws both from sets only the shell holds in front of the projection.
+/// reader or failed. `unread`, `pinned`, and `control` are passed in because
+/// the status column draws them from sets only the shell holds in front of the
+/// projection.
 fn sidebar_session_matches_filter(
     session: &AgentSession,
     filters: SidebarSessionFilters,
     display_state: AgentSessionState,
     unread: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
+    control: SidebarSessionControlKind,
 ) -> bool {
     sidebar_session_matches_filter_on_date(
         session,
@@ -120736,6 +120823,7 @@ fn sidebar_session_matches_filter(
         display_state,
         unread,
         pinned,
+        control,
         chrono::Local::now().date_naive(),
     )
 }
@@ -120756,6 +120844,7 @@ fn sidebar_session_matches_filter_on_date(
     display_state: AgentSessionState,
     unread: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
+    control: SidebarSessionControlKind,
     today: chrono::NaiveDate,
 ) -> bool {
     if !filters.narrowed() {
@@ -120764,7 +120853,16 @@ fn sidebar_session_matches_filter_on_date(
     if filters.contains(SidebarSessionFilter::Today) && !sidebar_session_is_today(session, today) {
         return false;
     }
-    let posture_filters = filters.without(SidebarSessionFilter::Today);
+    if filters.contains(SidebarSessionFilter::UserSessions) && !control.user_controlled {
+        return false;
+    }
+    if filters.contains(SidebarSessionFilter::BotSessions) && !control.bot_created_or_controllable {
+        return false;
+    }
+    let posture_filters = filters
+        .without(SidebarSessionFilter::Today)
+        .without(SidebarSessionFilter::UserSessions)
+        .without(SidebarSessionFilter::BotSessions);
     if !posture_filters.narrowed() {
         return true;
     }
@@ -145658,7 +145756,14 @@ mod tests {
             filters
         };
         let keeps = |state: AgentSessionState, filters: SidebarSessionFilters| {
-            sidebar_session_matches_filter(&session, filters, state, &unread, &pinned)
+            sidebar_session_matches_filter(
+                &session,
+                filters,
+                state,
+                &unread,
+                &pinned,
+                SidebarSessionControlKind::user_only(),
+            )
         };
 
         // No checked posture is the "All sessions" state.
@@ -145717,14 +145822,16 @@ mod tests {
             filters(&[SidebarSessionFilter::Unread]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
         assert!(sidebar_session_matches_filter(
             &session,
             filters(&[SidebarSessionFilter::Pinned]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
         // The reader facts are independent toggles too.
         assert!(sidebar_session_matches_filter(
@@ -145732,7 +145839,8 @@ mod tests {
             filters(&[SidebarSessionFilter::Unread, SidebarSessionFilter::Pinned,]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
 
         // A narrowed filter is what makes an empty column say "nothing matches"
@@ -145859,6 +145967,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145867,6 +145976,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145875,6 +145985,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145883,6 +145994,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
 
@@ -145898,6 +146010,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145906,6 +146019,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145914,6 +146028,7 @@ mod tests {
             AgentSessionState::Error,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145922,6 +146037,173 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
+            today,
+        ));
+    }
+
+    /// "User sessions" and "Bot sessions" are mutually exclusive control-scope
+    /// toggles that intersect with `Today` and checked posture filters, and
+    /// classify sessions by active Bot control vs. Bot creation/control.
+    #[test]
+    fn the_user_and_bot_session_filters_classify_control_and_origin() {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let today_ms = now.timestamp_millis();
+        let empty = BTreeSet::new();
+
+        let session = AgentSession {
+            id: VibexSessionId::parse("session_control_scope").expect("session id"),
+            title: "Control scope".into(),
+            project_id: ProjectId::parse("project_filter").expect("project id"),
+            workspace_id: WorkspaceId::new(),
+            workspace_root: "/tmp/vibex-filter".into(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: today_ms,
+            updated_at_ms: today_ms,
+            last_message_at_ms: today_ms,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        // Checking one control-scope filter clears the other while keeping postures intact.
+        let mut scope = SidebarSessionFilters::default();
+        scope.toggle(SidebarSessionFilter::Running, true);
+        scope.toggle(SidebarSessionFilter::UserSessions, true);
+        assert!(scope.contains(SidebarSessionFilter::UserSessions));
+        assert!(!scope.contains(SidebarSessionFilter::BotSessions));
+        assert!(scope.contains(SidebarSessionFilter::Running));
+
+        scope.toggle(SidebarSessionFilter::BotSessions, true);
+        assert!(scope.contains(SidebarSessionFilter::BotSessions));
+        assert!(!scope.contains(SidebarSessionFilter::UserSessions));
+        assert!(scope.contains(SidebarSessionFilter::Running));
+
+        let mut user_only_filter = SidebarSessionFilters::default();
+        user_only_filter.toggle(SidebarSessionFilter::UserSessions, true);
+        let mut bot_only_filter = SidebarSessionFilters::default();
+        bot_only_filter.toggle(SidebarSessionFilter::BotSessions, true);
+
+        // 1. Plain user session (not Bot-created, not Bot-controlled).
+        let plain_user = SidebarSessionControlKind::from_bot_flags(false, false);
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            plain_user,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            plain_user,
+            today,
+        ));
+
+        // 2. Bot-created & actively Bot-controlled session.
+        let bot_active = SidebarSessionControlKind::from_bot_flags(true, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+
+        // 3. User-created session currently handed over to a Bot (actively Bot-controlled).
+        let user_handed_to_bot = SidebarSessionControlKind::from_bot_flags(false, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            user_handed_to_bot,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            user_handed_to_bot,
+            today,
+        ));
+
+        // 4. Bot-created session whose control was returned to the user (paused/released).
+        // Appears in User sessions (currently user-controlled) AND Bot sessions (Bot-created).
+        let bot_created_user_controlled = SidebarSessionControlKind::from_bot_flags(true, false);
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_created_user_controlled,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_created_user_controlled,
+            today,
+        ));
+
+        // 5. Control scope intersects with checked posture filters.
+        let mut bot_running = SidebarSessionFilters::default();
+        bot_running.toggle(SidebarSessionFilter::BotSessions, true);
+        bot_running.toggle(SidebarSessionFilter::Running, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            plain_user,
             today,
         ));
     }
