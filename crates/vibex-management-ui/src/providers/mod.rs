@@ -27,7 +27,7 @@ use vibex_core::{
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
+    NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, secondary_btn, section_card,
     segmented_control, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
@@ -72,7 +72,7 @@ pub struct ProvidersLocalState {
     // ── Create Provider (Step 1 & Step 2) ────────────────────────────────
     pub create_step_two: Signal<bool>,
     pub preset_search: Signal<String>,
-    pub preset_categories: Signal<BTreeSet<PresetCategoryKind>>,
+    pub preset_category_filter: Signal<Option<PresetCategoryKind>>,
     pub create_synced_nonce: Signal<u64>,
     pub create_form: ProviderFormSignals,
     pub create_api_key: Signal<String>,
@@ -312,12 +312,6 @@ impl RouteGroupFormSignals {
 
 impl ProvidersLocalState {
     pub fn init() -> Self {
-        let mut default_categories = BTreeSet::new();
-        default_categories.insert(PresetCategoryKind::Vendor);
-        default_categories.insert(PresetCategoryKind::Relay);
-        default_categories.insert(PresetCategoryKind::Local);
-        default_categories.insert(PresetCategoryKind::UserDefined);
-
         Self {
             detail_open: signal(false),
             overview_view: signal(0),
@@ -338,7 +332,7 @@ impl ProvidersLocalState {
 
             create_step_two: signal(false),
             preset_search: signal(String::new()),
-            preset_categories: signal(default_categories),
+            preset_category_filter: signal(None),
             create_synced_nonce: signal(0),
             create_form: ProviderFormSignals::init(),
             create_api_key: signal(String::new()),
@@ -522,6 +516,8 @@ impl ProvidersLocalState {
 
         if p.create_nonce != self.create_synced_nonce.get_untracked() {
             self.create_synced_nonce.set(p.create_nonce);
+            self.preset_search.set(String::new());
+            self.preset_category_filter.set(None);
             self.create_form.load_seed(&p.create_seed);
             self.create_api_key.set(String::new());
             self.create_api_key_revealed.set(false);
@@ -681,6 +677,7 @@ pub fn render_providers_workbench(
                 snap.clone(),
                 local,
                 confirm_modal,
+                workbench_width,
                 theme,
                 bridge.clone(),
             );
@@ -701,11 +698,14 @@ fn render_providers_detail_with_bar(
     snap: ManagementSnapshot,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let p = &snap.providers_section;
+    let in_preset_gallery = matches!(p.selection, ProviderWorkspaceSelection::CreateProvider)
+        && !local.create_step_two.get();
 
     let current_label: String = match &p.selection {
         ProviderWorkspaceSelection::CreateProvider => locale
@@ -727,14 +727,50 @@ fn render_providers_detail_with_bar(
         ProviderWorkspaceSelection::Gateway => p.gateway_display_name.clone(),
     };
 
+    let mut bar_actions: Vec<AnyElement> = Vec::new();
+    if in_preset_gallery {
+        if p.dismissed_user_presets_count > 0 {
+            let b_res = bridge.clone();
+            bar_actions.push(ghost_btn(
+                locale.tr(
+                    "Restore removed templates",
+                    "恢复已移除模板",
+                    "還原已移除範本",
+                ),
+                Some(icons::rotate_ccw()),
+                false,
+                false,
+                28.0,
+                theme,
+                move || b_res.send(ManagementCommand::RestoreDismissedPresets),
+            ));
+        }
+        let b_imp = bridge.clone();
+        bar_actions.push(secondary_btn(
+            locale.tr("Import configuration", "导入已有配置", "匯入既有設定"),
+            Some(icons::import()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || b_imp.send(ManagementCommand::ImportSharedProviders),
+        ));
+    }
+
+    let stage_max_width = if in_preset_gallery {
+        create::PRESET_GALLERY_STAGE_MAX_WIDTH
+    } else {
+        PROVIDERS_STAGE_MAX_WIDTH
+    };
+
     let sel_for_back = p.selection.clone();
     let b_back = bridge.clone();
     let bar = workbench_breadcrumb_bar(
-        locale.tr("Providers", "供应商", "供應商"),
+        "Provider",
         current_label,
         None,
-        Vec::new(),
-        PROVIDERS_STAGE_MAX_WIDTH,
+        bar_actions,
+        stage_max_width,
         STAGE_HORIZONTAL_PADDING,
         theme,
         move || {
@@ -751,7 +787,14 @@ fn render_providers_detail_with_bar(
         },
     );
 
-    let body = render_providers_detail(snap, local, confirm_modal, theme, bridge);
+    let body = render_providers_detail_with_width(
+        snap,
+        local,
+        confirm_modal,
+        workbench_width,
+        theme,
+        bridge,
+    );
 
     view()
         .size_full()
@@ -789,10 +832,26 @@ pub fn render_providers_detail(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    render_providers_detail_with_width(snap, local, confirm_modal, 1280.0, theme, bridge)
+}
+
+fn render_providers_detail_with_width(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
     match &snap.providers_section.selection {
-        ProviderWorkspaceSelection::CreateProvider => {
-            create::render_create_provider(snap, local, confirm_modal, theme, bridge)
-        }
+        ProviderWorkspaceSelection::CreateProvider => create::render_create_provider_with_width(
+            snap,
+            local,
+            confirm_modal,
+            workbench_width,
+            theme,
+            bridge,
+        ),
         ProviderWorkspaceSelection::CreateRouteGroup => {
             route_group::render_create_route_group(snap, local, theme, bridge)
         }

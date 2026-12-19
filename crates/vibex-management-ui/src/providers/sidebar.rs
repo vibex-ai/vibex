@@ -316,6 +316,7 @@ pub fn render_sidebar_with_width(
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
+        .cursor_pointer()
         .flex_row()
         .flex_wrap()
         .items_center()

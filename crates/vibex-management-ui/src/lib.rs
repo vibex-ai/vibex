@@ -1157,6 +1157,52 @@ mod tests {
 
         // Skill catalog cards only show loading skeletons while summary fetch is pending
         assert!(skills_market.contains("market_summary_pending.contains("));
+
+        // Full-card clickability: root workbench card handles on_press with cursor_pointer
+        assert!(shared_src.contains(".cursor_pointer()\n        .on_press(on_open)"));
+
+        // Create Provider gallery groups presets into horizontal compact multi-column sections
+        assert!(providers_create.contains("PRESET_GALLERY_STAGE_MAX_WIDTH"));
+        assert!(providers_create.contains("pub fn preset_gallery_columns("));
+        assert!(providers_create.contains("pub fn compact_preset_host("));
+    }
+
+    #[test]
+    fn provider_preset_gallery_columns_and_host_formatting_are_consistent() {
+        use crate::providers::create::{compact_preset_host, preset_gallery_columns};
+
+        assert_eq!(preset_gallery_columns(400.0), 1);
+        assert_eq!(preset_gallery_columns(500.0), 2);
+        assert_eq!(preset_gallery_columns(800.0), 3);
+        assert_eq!(preset_gallery_columns(1060.0), 4);
+        assert_eq!(preset_gallery_columns(1300.0), 5);
+        assert_eq!(preset_gallery_columns(2200.0), 6);
+
+        let preset = ProviderPresetView {
+            id: "anthropic".into(),
+            display_name: "Anthropic".into(),
+            brand_identity: "anthropic".into(),
+            category: PresetCategoryKind::Vendor,
+            is_user_defined: false,
+            no_key: false,
+            plan_note: None,
+            website: Some("https://www.anthropic.com/claude".into()),
+            signup_url: None,
+            wire_api: vibex_core::ProviderModelWireApi::AnthropicMessages,
+            base_url: "https://api.anthropic.com/v1".into(),
+            endpoints: Vec::new(),
+            models_url: None,
+            catalog_id: None,
+            icon: None,
+            models: vec![],
+            default_model: None,
+            regions: vec![],
+        };
+        assert_eq!(compact_preset_host(&preset), "www.anthropic.com");
+
+        let mut fallback = preset;
+        fallback.website = None;
+        assert_eq!(compact_preset_host(&fallback), "api.anthropic.com");
     }
 
     #[test]

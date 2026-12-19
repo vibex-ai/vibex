@@ -459,11 +459,6 @@ pub fn catalog_card_frame(
     theme: NshTheme,
     on_open: impl Fn() + 'static,
 ) -> AnyElement {
-    let on_open = Arc::new(on_open);
-    let on_open_head = on_open.clone();
-    let on_open_body = on_open.clone();
-    let on_open_meta = on_open;
-
     let mut title_row = view()
         .w_full()
         .min_w(px(0.0))
@@ -504,12 +499,10 @@ pub fn catalog_card_frame(
         );
     }
 
-    let head_trigger = button()
-        .on_press(move || on_open_head())
+    let head_group = view()
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
-        .bg(rgba(0x00000000))
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -523,18 +516,21 @@ pub fn catalog_card_frame(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(head_trigger);
+        .child(head_group);
 
     if let Some(util) = top_trailing {
-        top_row = top_row.child(view().flex_shrink_0().child(util));
+        top_row = top_row.child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(util),
+        );
     }
 
-    let body_trigger = button()
-        .on_press(move || on_open_body())
+    let body_block = view()
         .w_full()
         .min_w(px(0.0))
         .overflow_hidden()
-        .bg(rgba(0x00000000))
         .flex_col()
         .items_start()
         .child(body_element);
@@ -545,14 +541,12 @@ pub fn catalog_card_frame(
         .flex_col()
         .gap(px(10.0))
         .child(top_row)
-        .child(body_trigger);
+        .child(body_block);
 
-    let footer_meta_trigger = button()
-        .on_press(move || on_open_meta())
+    let footer_meta_block = view()
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
-        .bg(rgba(0x00000000))
         .flex_row()
         .items_center()
         .child(footer_meta);
@@ -565,14 +559,21 @@ pub fn catalog_card_frame(
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .child(footer_meta_trigger)
-        .child(view().flex_shrink_0().child(trailing_action));
+        .child(footer_meta_block)
+        .child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(trailing_action),
+        );
 
     workbench_card(theme)
         .p(px(17.0))
         .gap(px(12.0))
         .justify_between()
         .overflow_hidden()
+        .cursor_pointer()
+        .on_press(on_open)
         .child(top_content)
         .child(footer_rail)
         .into_element()

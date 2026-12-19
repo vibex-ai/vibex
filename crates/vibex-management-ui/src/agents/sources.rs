@@ -465,13 +465,14 @@ fn render_route_group_row(
         .duration(110.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .on_press(move || {
+            b_select.send(ManagementCommand::SelectAgentRouteGroup {
+                route_id: rid_select.clone(),
+            });
+        })
         .child(
-            button()
-                .on_press(move || {
-                    b_select.send(ManagementCommand::SelectAgentRouteGroup {
-                        route_id: rid_select.clone(),
-                    });
-                })
+            view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -521,7 +522,12 @@ fn render_route_group_row(
                         .child(model_line),
                 ),
         )
-        .child(actions)
+        .child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(actions),
+        )
         .into_element()
 }
 
@@ -884,13 +890,14 @@ fn render_provider_profile_row(
         .duration(110.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .on_press(move || {
+            b_select.send(ManagementCommand::SelectAgentProviderProfile {
+                profile_id: pid_select.clone(),
+            });
+        })
         .child(
-            button()
-                .on_press(move || {
-                    b_select.send(ManagementCommand::SelectAgentProviderProfile {
-                        profile_id: pid_select.clone(),
-                    });
-                })
+            view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -905,7 +912,12 @@ fn render_provider_profile_row(
                 ))
                 .child(info_col),
         )
-        .child(actions)
+        .child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(actions),
+        )
         .into_element()
 }
 
