@@ -8742,6 +8742,7 @@ pub fn render_direct_chat_stage(
                             .child(render_runtime_popover_card(
                                 snap.runtime_catalog.as_ref(),
                                 effective_runtime.as_ref(),
+                                &snap.saved_runtime_selections_by_agent,
                                 &snap.runtime_agent_icons,
                                 &snap.runtime_model_icons,
                                 &snap.runtime_source_icons,
