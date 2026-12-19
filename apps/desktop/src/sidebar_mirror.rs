@@ -19,9 +19,10 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendFacade, BackendResult};
 use vibex_core::{
-    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ProjectId, ProjectRecord,
-    RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId, WorkspaceId,
-    WorkspaceMode, WorkspaceRecord,
+    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotAvatar, BotId,
+    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, ProjectId,
+    ProjectRecord, RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId,
+    WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::WorkspaceContextProjection;
 
@@ -152,7 +153,58 @@ pub struct SidebarSessionGroupMirror {
     pub session_ids: Vec<VibexSessionId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarBotManagedSessionMirror {
+    pub bot_id: BotId,
+    pub bot_name: String,
+    pub bot_avatar: BotAvatar,
+    pub origin: BotManagedSessionOrigin,
+    pub custody_state: BotManagedSessionState,
+}
+
+/// Collects active Bot custody metadata (`Controlled` taking precedence over
+/// `PausedByHuman`; `Released` excluded) for the provided visible session IDs.
+pub fn collect_bot_managed_session_mirrors<'a>(
+    managed_sessions: impl IntoIterator<Item = &'a BotManagedSessionSummary>,
+    visible_session_ids: &BTreeSet<&VibexSessionId>,
+) -> BTreeMap<VibexSessionId, SidebarBotManagedSessionMirror> {
+    let mut by_session = BTreeMap::<VibexSessionId, SidebarBotManagedSessionMirror>::new();
+    for managed in managed_sessions {
+        if !visible_session_ids.contains(&managed.session_id) {
+            continue;
+        }
+        match managed.custody_state {
+            BotManagedSessionState::Controlled => {
+                by_session.insert(
+                    managed.session_id.clone(),
+                    SidebarBotManagedSessionMirror {
+                        bot_id: managed.bot_id.clone(),
+                        bot_name: managed.bot_name.clone(),
+                        bot_avatar: managed.bot_avatar.clone(),
+                        origin: managed.origin,
+                        custody_state: managed.custody_state,
+                    },
+                );
+            }
+            BotManagedSessionState::PausedByHuman => {
+                by_session
+                    .entry(managed.session_id.clone())
+                    .or_insert_with(|| SidebarBotManagedSessionMirror {
+                        bot_id: managed.bot_id.clone(),
+                        bot_name: managed.bot_name.clone(),
+                        bot_avatar: managed.bot_avatar.clone(),
+                        origin: managed.origin,
+                        custody_state: managed.custody_state,
+                    });
+            }
+            BotManagedSessionState::Released => {}
+        }
+    }
+    by_session
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSidebarMirror {
     pub runtime_id: String,
@@ -175,6 +227,8 @@ pub struct RuntimeSidebarMirror {
     pub attention_session_ids: BTreeSet<VibexSessionId>,
     #[serde(default)]
     pub running_session_count: usize,
+    #[serde(default)]
+    pub bot_managed_sessions: BTreeMap<VibexSessionId, SidebarBotManagedSessionMirror>,
 }
 
 impl RuntimeSidebarMirror {
@@ -201,6 +255,15 @@ impl RuntimeSidebarMirror {
         });
         sessions.truncate(MAX_CACHED_SESSIONS_PER_RUNTIME);
 
+        let kept_session_ids: BTreeSet<&VibexSessionId> =
+            sessions.iter().map(|session| &session.id).collect();
+        let bot_managed_sessions = self
+            .bot_managed_sessions
+            .iter()
+            .filter(|(session_id, _)| kept_session_ids.contains(session_id))
+            .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
+            .collect();
+
         let organization = self.organization.as_ref().map(|org| {
             let mut stripped = org.clone();
             stripped.revision = 0;
@@ -223,6 +286,7 @@ impl RuntimeSidebarMirror {
             organization,
             attention_session_ids: BTreeSet::new(),
             running_session_count: 0,
+            bot_managed_sessions,
         }
     }
 
@@ -260,6 +324,8 @@ impl RuntimeSidebarMirror {
             self.sessions.iter().map(|s| &s.id).collect();
         self.attention_session_ids
             .retain(|id| remaining_session_ids.contains(id));
+        self.bot_managed_sessions
+            .retain(|id, _| remaining_session_ids.contains(id));
         self.running_session_count = self
             .sessions
             .iter()
@@ -281,6 +347,7 @@ impl RuntimeSidebarMirror {
             && self.organization == other.organization
             && self.attention_session_ids == other.attention_session_ids
             && self.running_session_count == other.running_session_count
+            && self.bot_managed_sessions == other.bot_managed_sessions
     }
 
     /// Compares only durable cached fields so transient running-state churn
@@ -457,6 +524,7 @@ impl RuntimeSidebarMirror {
         let removed = self.sessions.len() != before;
         if removed {
             self.attention_session_ids.remove(session_id);
+            self.bot_managed_sessions.remove(session_id);
             self.running_session_count = self
                 .sessions
                 .iter()
@@ -481,6 +549,8 @@ impl RuntimeSidebarMirror {
                 .collect::<BTreeSet<_>>();
             self.attention_session_ids
                 .retain(|id| live_ids.contains(id));
+            self.bot_managed_sessions
+                .retain(|id, _| live_ids.contains(id));
             self.running_session_count = self
                 .sessions
                 .iter()
@@ -549,7 +619,12 @@ pub async fn fetch_runtime_sidebar_mirror(
     let raw_sessions = facade.agent().list_sessions(false).await?;
     let org_snapshot: Option<RemoteSidebarOrganizationSnapshot> =
         facade.sidebar().sidebar_organization().await.ok();
-    let bots = facade.bot().list_bots(true).await.unwrap_or_default();
+    let (bots_result, managed_sessions_result) = tokio::join!(
+        facade.bot().list_bots(true),
+        facade.bot().list_managed_sessions(None, false),
+    );
+    let bots = bots_result.unwrap_or_default();
+    let managed_sessions = managed_sessions_result.unwrap_or_default();
     let mut bot_home_workspace_ids: BTreeSet<WorkspaceId> = BTreeSet::new();
     let mut bot_session_ids: BTreeSet<VibexSessionId> = BTreeSet::new();
     for bot in &bots {
@@ -613,6 +688,14 @@ pub async fn fetch_runtime_sidebar_mirror(
         sessions.push(mirror);
     }
 
+    let visible_session_ids: BTreeSet<&VibexSessionId> = sessions
+        .iter()
+        .filter(|session| session.is_visible_on_sidebar())
+        .map(|session| &session.id)
+        .collect();
+    let bot_managed_sessions =
+        collect_bot_managed_session_mirrors(&managed_sessions, &visible_session_ids);
+
     let session_groups = org_snapshot
         .as_ref()
         .map(|snapshot| {
@@ -644,6 +727,7 @@ pub async fn fetch_runtime_sidebar_mirror(
         organization: org_snapshot,
         attention_session_ids,
         running_session_count,
+        bot_managed_sessions,
     })
 }
 
@@ -1000,6 +1084,7 @@ mod tests {
             organization: None,
             attention_session_ids,
             running_session_count,
+            bot_managed_sessions: BTreeMap::new(),
         }
     }
 
@@ -1230,5 +1315,115 @@ mod tests {
         assert_eq!(after_remove.sessions[0].id, s2_id);
         assert_eq!(after_remove.running_session_count, 0);
         assert!(after_remove.attention_session_ids.contains(&s2_id));
+    }
+
+    #[test]
+    fn bot_managed_session_mirrors_apply_precedence_round_trip_and_cleanup() {
+        let s1 = VibexSessionId::parse("session_s1").expect("session id");
+        let s2 = VibexSessionId::parse("session_s2").expect("session id");
+        let hidden = VibexSessionId::parse("session_hidden").expect("session id");
+        let proj = ProjectId::parse("project_1").expect("project id");
+        let ws = WorkspaceId::parse("workspace_1").expect("workspace id");
+        let bot_a = BotId::parse("bot_a").expect("bot id");
+        let bot_b = BotId::parse("bot_b").expect("bot id");
+
+        let make_summary = |bot_id: &BotId,
+                            bot_name: &str,
+                            session_id: &VibexSessionId,
+                            origin: BotManagedSessionOrigin,
+                            custody_state: BotManagedSessionState| {
+            BotManagedSessionSummary {
+                bot_id: bot_id.clone(),
+                bot_name: bot_name.to_string(),
+                bot_avatar: BotAvatar::default(),
+                session_id: session_id.clone(),
+                project_id: proj.clone(),
+                project_name: "vibex".to_string(),
+                workspace_id: ws.clone(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                branch_name: Some("main".to_string()),
+                title: "Task".to_string(),
+                session_state: AgentSessionState::Idle,
+                origin,
+                custody_state,
+                keep_open: false,
+                needs_attention: false,
+                item_id: None,
+                item_number: None,
+                created_at_ms: 100,
+                updated_at_ms: 200,
+            }
+        };
+
+        let summaries = vec![
+            make_summary(
+                &bot_a,
+                "PausedBot",
+                &s1,
+                BotManagedSessionOrigin::HandedOver,
+                BotManagedSessionState::PausedByHuman,
+            ),
+            make_summary(
+                &bot_b,
+                "ActiveBot",
+                &s1,
+                BotManagedSessionOrigin::Created,
+                BotManagedSessionState::Controlled,
+            ),
+            make_summary(
+                &bot_a,
+                "ReleasedBot",
+                &s2,
+                BotManagedSessionOrigin::Created,
+                BotManagedSessionState::Released,
+            ),
+            make_summary(
+                &bot_b,
+                "HiddenBot",
+                &hidden,
+                BotManagedSessionOrigin::Created,
+                BotManagedSessionState::Controlled,
+            ),
+        ];
+
+        let visible = BTreeSet::from([&s1, &s2]);
+        let collected = collect_bot_managed_session_mirrors(&summaries, &visible);
+        assert_eq!(collected.len(), 1);
+        let entry = collected.get(&s1).expect("s1 should be tracked");
+        assert_eq!(entry.bot_id, bot_b);
+        assert_eq!(entry.bot_name, "ActiveBot");
+        assert_eq!(entry.custody_state, BotManagedSessionState::Controlled);
+        assert_eq!(entry.origin, BotManagedSessionOrigin::Created);
+        assert!(!collected.contains_key(&s2));
+        assert!(!collected.contains_key(&hidden));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut registry = SidebarMirrorRegistry::new(Some(temp.path()));
+        let base = sample_mirror(
+            "remote-bot",
+            vec![
+                sample_session("s1", 500, false, false),
+                sample_session("s2", 600, false, false),
+            ],
+        );
+        let mut with_bot = base.clone();
+        with_bot.bot_managed_sessions = collected;
+        assert!(!base.visually_equivalent_to(&with_bot));
+        assert!(registry.upsert(with_bot));
+        registry.flush_now();
+
+        let reloaded = SidebarMirrorRegistry::new(Some(temp.path()));
+        let cached = reloaded.get("remote-bot").expect("cached mirror");
+        assert_eq!(
+            cached
+                .bot_managed_sessions
+                .get(&s1)
+                .map(|m| m.bot_name.as_str()),
+            Some("ActiveBot")
+        );
+
+        let mut mutable = cached.clone();
+        assert!(mutable.remove_session_optimistic(&s1));
+        assert!(!mutable.bot_managed_sessions.contains_key(&s1));
     }
 }

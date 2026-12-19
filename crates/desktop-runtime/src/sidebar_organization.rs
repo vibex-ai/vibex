@@ -103,6 +103,7 @@ struct HeadlessQueueState {
     manual_initialized: bool,
     manual_session_ids: BTreeSet<String>,
     paused_session_ids: BTreeSet<String>,
+    unread_session_ids: BTreeSet<String>,
     in_flight_sessions: BTreeSet<String>,
     steering_dispatches: BTreeMap<String, u64>,
     interrupting_for_steer: BTreeSet<String>,
@@ -128,6 +129,7 @@ impl HeadlessQueueState {
             .retain(|session_id| queued_sessions.contains(session_id.as_str()));
         view.manual_queue_session_ids = self.manual_session_ids.clone();
         view.paused_queue_session_ids = self.paused_session_ids.clone();
+        view.unread_session_ids = self.unread_session_ids.clone();
         view.refresh_revision();
     }
 
@@ -135,6 +137,7 @@ impl HeadlessQueueState {
         self.manual_initialized = true;
         self.manual_session_ids = view.manual_queue_session_ids.clone();
         self.paused_session_ids = view.paused_queue_session_ids.clone();
+        self.unread_session_ids = view.unread_session_ids.clone();
     }
 
     fn clear_empty_pause(&mut self, queue: &[ComposerQueueEntry], session_id: &str) {
@@ -335,7 +338,8 @@ async fn apply_headless_sidebar_mutation(
         | RemoteSidebarOrganizationMutation::EnqueueQueuedSend { .. }
         | RemoteSidebarOrganizationMutation::EnqueueScheduledSend { .. }
         | RemoteSidebarOrganizationMutation::MoveQueuedSend { .. }
-        | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. } => Vec::new(),
+        | RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. }
+        | RemoteSidebarOrganizationMutation::SetSessionsUnread { .. } => Vec::new(),
         _ => agent.list_sessions(false).await?,
     };
     if matches!(
@@ -548,8 +552,13 @@ async fn apply_headless_sidebar_mutation(
         _ => {}
     }
     queue_state.apply_view_flags(&view);
-    view.apply_to_desktop_ui_state(&mut state);
-    store.save(&state).map_err(sidebar_state_error)?;
+    if !matches!(
+        mutation,
+        RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
+    ) {
+        view.apply_to_desktop_ui_state(&mut state);
+        store.save(&state).map_err(sidebar_state_error)?;
+    }
     let _ = gateway.publish_sidebar_invalidation();
     let (_, refreshed) = load_headless_sidebar_view(&store, &workspaces, queue_state)?;
     Ok((refreshed.to_remote(), follow_up))
@@ -1036,6 +1045,11 @@ pub(crate) fn spawn_headless_sidebar_organization_bridge(
                             }
                         }
                         Ok(DesktopEvent::SessionUpdated(session)) => {
+                            if session.display_state() == AgentSessionState::Running
+                                && queue_state.unread_session_ids.remove(session.id.as_str())
+                            {
+                                let _ = gateway.publish_sidebar_invalidation();
+                            }
                             if !matches!(
                                 session.state,
                                 AgentSessionState::Running | AgentSessionState::NeedsInput
@@ -1049,6 +1063,17 @@ pub(crate) fn spawn_headless_sidebar_organization_bridge(
                                     &done_tx,
                                 )
                                 .await;
+                            }
+                        }
+                        Ok(DesktopEvent::SessionsRemoved(session_ids)) => {
+                            let mut removed_any = false;
+                            for session_id in session_ids {
+                                if queue_state.unread_session_ids.remove(session_id.as_str()) {
+                                    removed_any = true;
+                                }
+                            }
+                            if removed_any {
+                                let _ = gateway.publish_sidebar_invalidation();
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1353,6 +1378,75 @@ mod tests {
                 project_a.id.as_str().to_string(),
                 project_b.id.as_str().to_string(),
             ]
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_tracks_unread_session_ids_across_snapshots() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+        runtime.start_headless_sidebar_organization_bridge();
+
+        let initial = runtime
+            .sidebar_organization_bridge()
+            .sidebar_organization()
+            .await
+            .expect("initial snapshot");
+        assert!(initial.unread_session_ids.is_empty());
+
+        let marked = runtime
+            .sidebar_organization_bridge()
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                    session_ids: vec!["session_a".to_string(), "session_b".to_string()],
+                    unread: true,
+                },
+                None,
+            )
+            .await
+            .expect("mark unread should succeed");
+        assert_eq!(
+            marked.unread_session_ids,
+            vec!["session_a".to_string(), "session_b".to_string()]
+        );
+
+        let after_mark = runtime
+            .sidebar_organization_bridge()
+            .sidebar_organization()
+            .await
+            .expect("snapshot after marking unread");
+        assert_eq!(
+            after_mark.unread_session_ids,
+            vec!["session_a".to_string(), "session_b".to_string()]
+        );
+
+        let cleared = runtime
+            .sidebar_organization_bridge()
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                    session_ids: vec!["session_a".to_string()],
+                    unread: false,
+                },
+                None,
+            )
+            .await
+            .expect("clear one unread should succeed");
+        assert_eq!(cleared.unread_session_ids, vec!["session_b".to_string()]);
+
+        let after_clear = runtime
+            .sidebar_organization_bridge()
+            .sidebar_organization()
+            .await
+            .expect("snapshot after clearing unread");
+        assert_eq!(
+            after_clear.unread_session_ids,
+            vec!["session_b".to_string()]
         );
 
         let _ = runtime.shutdown().await;
