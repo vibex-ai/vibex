@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 use vibex_agent::AgentManager;
@@ -30,6 +30,128 @@ use crate::AgentAuthCatalogService;
 use crate::agent_auth_browser_bridge::{BrowserHandoffRegistry, BrowserLaunchInterceptor};
 use vibex_config_switch::ProviderConfigService;
 
+const INCOMPLETE_CATALOG_RETRY_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Default)]
+struct BackgroundCatalogRefreshState {
+    in_flight: bool,
+    pending_rerun: bool,
+}
+
+#[derive(Debug, Default)]
+struct BackgroundCatalogRefreshGate {
+    state: Mutex<BackgroundCatalogRefreshState>,
+}
+
+impl BackgroundCatalogRefreshGate {
+    fn try_begin(self: &Arc<Self>) -> Option<BackgroundCatalogRefreshLease> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.in_flight {
+            state.pending_rerun = true;
+            return None;
+        }
+        state.in_flight = true;
+        state.pending_rerun = false;
+        Some(BackgroundCatalogRefreshLease {
+            gate: Arc::clone(self),
+            active: true,
+        })
+    }
+}
+
+pub(crate) struct BackgroundCatalogRefreshLease {
+    gate: Arc<BackgroundCatalogRefreshGate>,
+    active: bool,
+}
+
+impl BackgroundCatalogRefreshLease {
+    pub(crate) fn finish_or_take_rerun(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.pending_rerun {
+            state.pending_rerun = false;
+            return true;
+        }
+        state.in_flight = false;
+        self.active = false;
+        false
+    }
+}
+
+impl Drop for BackgroundCatalogRefreshLease {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.in_flight = false;
+        state.pending_rerun = false;
+        self.active = false;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogRefreshAttemptKey {
+    auth_context_id: AgentAuthContextId,
+    auth_context_revision: i64,
+    runtime_fingerprint: String,
+}
+
+#[derive(Debug, Default)]
+struct CatalogRefreshCooldown {
+    attempts: Mutex<BTreeMap<CatalogRefreshAttemptKey, Instant>>,
+}
+
+impl CatalogRefreshCooldown {
+    fn is_cooling_down(&self, key: &CatalogRefreshAttemptKey) -> bool {
+        self.is_cooling_down_at(key, Instant::now())
+    }
+
+    fn is_cooling_down_at(&self, key: &CatalogRefreshAttemptKey, now: Instant) -> bool {
+        let attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.get(key).is_some_and(|recorded_at| {
+            now.saturating_duration_since(*recorded_at) < INCOMPLETE_CATALOG_RETRY_COOLDOWN
+        })
+    }
+
+    fn record_attempt(&self, key: CatalogRefreshAttemptKey) {
+        self.record_attempt_at(key, Instant::now());
+    }
+
+    fn record_attempt_at(&self, key: CatalogRefreshAttemptKey, now: Instant) {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.retain(|existing, _| existing.auth_context_id != key.auth_context_id);
+        attempts.insert(key, now);
+    }
+
+    fn clear_context(&self, auth_context_id: &AgentAuthContextId) {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.retain(|existing, _| existing.auth_context_id != *auth_context_id);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentAuthContextChanged {
     pub agent_id: vibex_core::AgentId,
@@ -45,6 +167,8 @@ pub struct AgentAuthContextService {
     auth_catalog: Arc<AgentAuthCatalogService>,
     provider_config: ProviderConfigService,
     operation_locks: Arc<Mutex<BTreeMap<AgentAuthContextId, Arc<tokio::sync::Mutex<()>>>>>,
+    background_catalog_refresh: Arc<BackgroundCatalogRefreshGate>,
+    catalog_refresh_cooldown: Arc<CatalogRefreshCooldown>,
     browser_handoffs: Arc<BrowserHandoffRegistry>,
     changes: broadcast::Sender<AgentAuthContextChanged>,
 }
@@ -70,6 +194,8 @@ impl AgentAuthContextService {
             auth_catalog,
             provider_config,
             operation_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            background_catalog_refresh: Arc::new(BackgroundCatalogRefreshGate::default()),
+            catalog_refresh_cooldown: Arc::new(CatalogRefreshCooldown::default()),
             browser_handoffs: Arc::new(BrowserHandoffRegistry::new()),
             changes,
         })
@@ -216,6 +342,15 @@ impl AgentAuthContextService {
         AgentAuthContextRepository::list(&conn)
     }
 
+    /// Acquires the single-flight lease for background incomplete-catalog
+    /// refreshes. If a background refresh is already running, coalesces this
+    /// request into at most one follow-up pass and returns `None`.
+    pub(crate) fn try_begin_background_catalog_refresh(
+        &self,
+    ) -> Option<BackgroundCatalogRefreshLease> {
+        self.background_catalog_refresh.try_begin()
+    }
+
     /// Refreshes authenticated account catalogs that are missing, incomplete,
     /// or keyed by a launch identity the Agent no longer has.
     ///
@@ -224,7 +359,7 @@ impl AgentAuthContextService {
     /// completeness alone would keep serving a catalog that no longer matches
     /// the launch; the fingerprint check is what makes an update re-discover.
     pub(crate) async fn refresh_incomplete_model_catalogs(&self) -> VibexResult<usize> {
-        self.refresh_stale_model_catalogs(None).await
+        self.refresh_stale_model_catalogs(None, true).await
     }
 
     /// Re-discovers one Agent's account catalog after its managed installation
@@ -233,12 +368,14 @@ impl AgentAuthContextService {
         &self,
         agent_id: &vibex_core::AgentId,
     ) -> VibexResult<usize> {
-        self.refresh_stale_model_catalogs(Some(agent_id)).await
+        self.refresh_stale_model_catalogs(Some(agent_id), false)
+            .await
     }
 
     async fn refresh_stale_model_catalogs(
         &self,
         agent_id: Option<&vibex_core::AgentId>,
+        respect_cooldown: bool,
     ) -> VibexResult<usize> {
         let contexts = self.list()?;
         let conn = open_database(&self.db_path)?;
@@ -281,6 +418,15 @@ impl AgentAuthContextService {
                 snapshots_by_context.get(&context.id).map(Vec::as_slice),
                 &current_fingerprint,
             ) {
+                self.catalog_refresh_cooldown.clear_context(&context.id);
+                continue;
+            }
+            let attempt_key = CatalogRefreshAttemptKey {
+                auth_context_id: context.id.clone(),
+                auth_context_revision: context.revision,
+                runtime_fingerprint: current_fingerprint,
+            };
+            if respect_cooldown && self.catalog_refresh_cooldown.is_cooling_down(&attempt_key) {
                 continue;
             }
             let operation_lock = match self.operation_lock(&context.id) {
@@ -311,11 +457,47 @@ impl AgentAuthContextService {
             if current.status != AgentAuthContextStatus::Authenticated {
                 continue;
             }
+            let locked_fingerprint = match self
+                .acp_runtime
+                .current_agent_account_catalog_fingerprint(&current)
+            {
+                Ok(fingerprint) => fingerprint,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vibex_desktop",
+                        agent_id = %context.agent_id,
+                        error_code = %error.code,
+                        "Agent account model catalog identity could not be read under lock"
+                    );
+                    continue;
+                }
+            };
+            let locked_key = CatalogRefreshAttemptKey {
+                auth_context_id: current.id.clone(),
+                auth_context_revision: current.revision,
+                runtime_fingerprint: locked_fingerprint.clone(),
+            };
+            // Re-check freshness and cooldown after acquiring the per-context
+            // operation lock so concurrent callers (startup bootstrap + readiness
+            // reconciliation) never re-probe an already refreshed or cooling-down
+            // catalog.
+            let conn = open_database(&self.db_path)?;
+            let locked_snapshots = AgentAuthModelCatalogRepository::list_current(
+                &conn,
+                std::slice::from_ref(&current),
+            )?;
+            if catalog_snapshot_is_current(Some(locked_snapshots.as_slice()), &locked_fingerprint) {
+                self.catalog_refresh_cooldown.clear_context(&current.id);
+                continue;
+            }
+            if respect_cooldown && self.catalog_refresh_cooldown.is_cooling_down(&locked_key) {
+                continue;
+            }
             // Read the last usable catalogue under the lock so a concurrent
             // install/refresh cannot make the snapshot we preserve older than
             // the one already stored.
             let previous_usable = match AgentAuthModelCatalogRepository::latest_usable(
-                &open_database(&self.db_path)?,
+                &conn,
                 &current.id,
                 current.revision,
             ) {
@@ -330,6 +512,7 @@ impl AgentAuthContextService {
                     None
                 }
             };
+            drop(conn);
             let mut snapshot = match self
                 .acp_runtime
                 .discover_agent_auth_model_catalog(&current)
@@ -338,8 +521,10 @@ impl AgentAuthContextService {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     // One unreachable Agent must not keep every other Agent on
-                    // its old catalogue. The next launch retries this one, and
-                    // the last usable snapshot still serves its sessions.
+                    // its old catalogue. Cool down this (context, revision,
+                    // fingerprint) so background refreshes do not hammer it,
+                    // while the last usable snapshot still serves its sessions.
+                    self.catalog_refresh_cooldown.record_attempt(locked_key);
                     tracing::warn!(
                         target: "vibex_desktop",
                         agent_id = %context.agent_id,
@@ -352,6 +537,7 @@ impl AgentAuthContextService {
             preserve_usable_catalog_models(&mut snapshot, previous_usable.as_ref());
             let conn = open_database(&self.db_path)?;
             if let Err(error) = AgentAuthModelCatalogRepository::upsert(&conn, &snapshot) {
+                self.catalog_refresh_cooldown.record_attempt(locked_key);
                 tracing::warn!(
                     target: "vibex_desktop",
                     agent_id = %context.agent_id,
@@ -359,6 +545,14 @@ impl AgentAuthContextService {
                     "Agent account model catalog refresh could not be stored"
                 );
                 continue;
+            }
+            if snapshot.runtime_fingerprint == locked_fingerprint
+                && snapshot.runtime_options_complete
+                && snapshot.model_names_complete
+            {
+                self.catalog_refresh_cooldown.clear_context(&current.id);
+            } else {
+                self.catalog_refresh_cooldown.record_attempt(locked_key);
             }
             self.notify_changed(&current);
             refreshed += 1;
@@ -1976,5 +2170,102 @@ mod tests {
         assert_eq!(handoff.url, oauth_url);
         assert_eq!(handoff.callback_port, Some(53333));
         drop(interceptor);
+    }
+
+    #[test]
+    fn background_catalog_refresh_gate_coalesces_concurrent_triggers_and_recovers_on_drop() {
+        let gate = Arc::new(BackgroundCatalogRefreshGate::default());
+
+        let mut lease = gate
+            .try_begin()
+            .expect("first caller should acquire single-flight lease");
+        // Multiple concurrent triggers while in flight must all be denied and
+        // coalesce into at most a single follow-up rerun.
+        assert!(gate.try_begin().is_none());
+        assert!(gate.try_begin().is_none());
+        assert!(gate.try_begin().is_none());
+
+        assert!(
+            lease.finish_or_take_rerun(),
+            "coalesced triggers should schedule one rerun"
+        );
+        assert!(
+            gate.try_begin().is_none(),
+            "gate must stay occupied while rerun is executing"
+        );
+        // The second try_begin above requested another rerun; consume it, then
+        // complete with no pending triggers left.
+        assert!(lease.finish_or_take_rerun());
+        assert!(!lease.finish_or_take_rerun());
+
+        // Gate is now free again; dropping a lease early must also release it.
+        let early_drop_lease = gate
+            .try_begin()
+            .expect("gate should be free after completion");
+        assert!(gate.try_begin().is_none());
+        drop(early_drop_lease);
+
+        let mut recovered = gate
+            .try_begin()
+            .expect("dropping a lease early must release the gate");
+        assert!(!recovered.finish_or_take_rerun());
+    }
+
+    #[test]
+    fn catalog_refresh_cooldown_skips_unchanged_key_and_retries_on_change_or_expiry() {
+        let cooldown = CatalogRefreshCooldown::default();
+        let context_id = AgentAuthContextId::new();
+        let other_context_id = AgentAuthContextId::new();
+        let t0 = Instant::now();
+
+        let key_v1 = CatalogRefreshAttemptKey {
+            auth_context_id: context_id.clone(),
+            auth_context_revision: 1,
+            runtime_fingerprint: "fp-v1".to_string(),
+        };
+        assert!(!cooldown.is_cooling_down_at(&key_v1, t0));
+
+        cooldown.record_attempt_at(key_v1.clone(), t0);
+        assert!(cooldown.is_cooling_down_at(&key_v1, t0 + Duration::from_secs(1)));
+        assert!(cooldown.is_cooling_down_at(
+            &key_v1,
+            t0 + INCOMPLETE_CATALOG_RETRY_COOLDOWN - Duration::from_secs(1),
+        ));
+        assert!(
+            !cooldown.is_cooling_down_at(&key_v1, t0 + INCOMPLETE_CATALOG_RETRY_COOLDOWN),
+            "cooldown should expire after INCOMPLETE_CATALOG_RETRY_COOLDOWN"
+        );
+
+        // Changing fingerprint or auth revision immediately bypasses cooldown.
+        let key_v2_fp = CatalogRefreshAttemptKey {
+            auth_context_id: context_id.clone(),
+            auth_context_revision: 1,
+            runtime_fingerprint: "fp-v2".to_string(),
+        };
+        let key_v2_rev = CatalogRefreshAttemptKey {
+            auth_context_id: context_id.clone(),
+            auth_context_revision: 2,
+            runtime_fingerprint: "fp-v1".to_string(),
+        };
+        assert!(!cooldown.is_cooling_down_at(&key_v2_fp, t0 + Duration::from_secs(1)));
+        assert!(!cooldown.is_cooling_down_at(&key_v2_rev, t0 + Duration::from_secs(1)));
+
+        // Recording a newer key for the same context replaces the older entry
+        // without affecting other contexts.
+        let other_key = CatalogRefreshAttemptKey {
+            auth_context_id: other_context_id,
+            auth_context_revision: 1,
+            runtime_fingerprint: "fp-other".to_string(),
+        };
+        cooldown.record_attempt_at(other_key.clone(), t0);
+        cooldown.record_attempt_at(key_v2_fp.clone(), t0 + Duration::from_secs(5));
+        assert!(!cooldown.is_cooling_down_at(&key_v1, t0 + Duration::from_secs(6)));
+        assert!(cooldown.is_cooling_down_at(&key_v2_fp, t0 + Duration::from_secs(6)));
+        assert!(cooldown.is_cooling_down_at(&other_key, t0 + Duration::from_secs(6)));
+
+        // Clearing context removes only that context's cooldown.
+        cooldown.clear_context(&context_id);
+        assert!(!cooldown.is_cooling_down_at(&key_v2_fp, t0 + Duration::from_secs(6)));
+        assert!(cooldown.is_cooling_down_at(&other_key, t0 + Duration::from_secs(6)));
     }
 }

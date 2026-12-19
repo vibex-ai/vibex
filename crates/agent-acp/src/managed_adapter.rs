@@ -1090,15 +1090,29 @@ fn validate_relative_package_path(path: &Path) -> VibexResult<()> {
     Ok(())
 }
 
+const HASH_FILE_BUFFER_BYTES: usize = 64 * 1024;
+
 fn hash_file(path: &Path) -> VibexResult<String> {
-    let bytes = fs::read(path).map_err(|error| {
+    use std::io::Read as _;
+
+    let map_read_err = |error| {
         managed_storage_error(
             "acp_managed_adapter_bin_read_failed",
             "Managed ACP adapter bin could not be read",
             error,
         )
-    })?;
-    let digest = Sha256::digest(bytes);
+    };
+    let mut file = fs::File::open(path).map_err(map_read_err)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; HASH_FILE_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer).map_err(map_read_err)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
     Ok(format!("sha256:{digest:x}"))
 }
 
@@ -1775,5 +1789,18 @@ rl.once('line', (line) => {{
         assert_eq!(err.code, "acp_managed_adapter_id_path_invalid");
         assert_eq!(installer.calls.load(Ordering::Relaxed), 0);
         assert!(!temp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn hash_file_streams_multi_chunk_files_accurately() {
+        let temp = TempDir::new().unwrap();
+        let file_path = temp.path().join("adapter-bin");
+        let payload: Vec<u8> = (0..(HASH_FILE_BUFFER_BYTES * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let expected = format!("sha256:{:x}", Sha256::digest(&payload));
+        assert_eq!(hash_file(&file_path).unwrap(), expected);
     }
 }

@@ -21432,26 +21432,136 @@ fn extract_codex_model_catalog_json_path(
     })
 }
 
+const BINARY_IDENTITY_HASH_BUFFER_BYTES: usize = 64 * 1024;
+const BINARY_IDENTITY_CACHE_MAX_ENTRIES: usize = 256;
+const BINARY_IDENTITY_CACHE_SETTLE_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryIdentityCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_secs: i64,
+    #[cfg(unix)]
+    ctime_nanos: i64,
+}
+
+impl BinaryIdentityCacheKey {
+    fn from_path_and_metadata(path: &Path, metadata: &fs::Metadata) -> Self {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Self {
+                path: canonical,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime_secs: metadata.ctime(),
+                ctime_nanos: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                path: canonical,
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+
+    fn is_settled(&self, now: std::time::SystemTime) -> bool {
+        self.modified.is_some_and(|mtime| {
+            now.duration_since(mtime)
+                .is_ok_and(|age| age >= BINARY_IDENTITY_CACHE_SETTLE_WINDOW)
+        })
+    }
+}
+
+fn binary_identity_cache() -> &'static Mutex<HashMap<BinaryIdentityCacheKey, String>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<BinaryIdentityCacheKey, String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stream_sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; BINARY_IDENTITY_HASH_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!(
+        "sha256:{}",
+        hex_digest(hasher.finalize().as_slice())
+    ))
+}
+
+fn cached_binary_file_identity_with_hasher<F>(
+    cache: &Mutex<HashMap<BinaryIdentityCacheKey, String>>,
+    path: &Path,
+    now: std::time::SystemTime,
+    hash_fn: F,
+) -> Option<String>
+where
+    F: FnOnce(&Path) -> std::io::Result<String>,
+{
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let key = BinaryIdentityCacheKey::from_path_and_metadata(path, &metadata);
+    let cacheable = key.is_settled(now);
+    if cacheable
+        && let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return Some(cached.clone());
+    }
+    let digest = hash_fn(path).ok()?;
+    if cacheable && let Ok(mut guard) = cache.lock() {
+        if guard.len() >= BINARY_IDENTITY_CACHE_MAX_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, digest.clone());
+    }
+    Some(digest)
+}
+
 fn binary_identity(command: &str) -> String {
     let resolved = vibex_config_switch::resolve_binary_path(command);
     let path = resolved
         .as_deref()
         .map(Path::new)
         .unwrap_or_else(|| Path::new(command));
-    match fs::read(path) {
-        Ok(bytes) if path.is_file() => {
-            format!("sha256:{}", hex_digest(Sha256::digest(bytes).as_slice()))
-        }
-        _ => {
-            let mut hasher = Sha256::new();
-            hash_component(&mut hasher, b"vibex/acp/command-identity/v1");
-            hash_component(&mut hasher, command.as_bytes());
-            format!(
-                "command:sha256:{}",
-                hex_digest(hasher.finalize().as_slice())
-            )
-        }
+    if let Some(digest) = cached_binary_file_identity_with_hasher(
+        binary_identity_cache(),
+        path,
+        std::time::SystemTime::now(),
+        stream_sha256_file,
+    ) {
+        return digest;
     }
+    let mut hasher = Sha256::new();
+    hash_component(&mut hasher, b"vibex/acp/command-identity/v1");
+    hash_component(&mut hasher, command.as_bytes());
+    format!(
+        "command:sha256:{}",
+        hex_digest(hasher.finalize().as_slice())
+    )
 }
 
 /// Launch inputs that describe the machine, not the durable Agent configuration.
@@ -50839,5 +50949,91 @@ for line in sys.stdin:
                 "{agent_id} must declare native host env fingerprint keys"
             );
         }
+    }
+
+    #[test]
+    fn stream_sha256_file_matches_whole_buffer_digest_across_multiple_chunks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fake-agent-binary");
+        let payload: Vec<u8> = (0..(BINARY_IDENTITY_HASH_BUFFER_BYTES * 2 + 37))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8)
+            .collect();
+        std::fs::write(&path, &payload).expect("write payload");
+
+        let streamed = stream_sha256_file(&path).expect("stream hash");
+        let expected = format!("sha256:{}", hex_digest(Sha256::digest(&payload).as_slice()));
+        assert_eq!(streamed, expected);
+    }
+
+    #[test]
+    fn binary_identity_cache_reuses_settled_digest_and_invalidates_on_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent-bin");
+        std::fs::write(&path, b"binary-v1").expect("write v1");
+
+        let cache = Mutex::new(HashMap::new());
+        let hash_calls = AtomicUsize::new(0);
+        let mtime = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+
+        let counting_hash = |target: &Path| {
+            hash_calls.fetch_add(1, Ordering::Relaxed);
+            stream_sha256_file(target)
+        };
+
+        // Inside the settle window, bypass caching so rapid in-place writes
+        // within the same filesystem timestamp tick cannot return stale digests.
+        let first_unsettled =
+            cached_binary_file_identity_with_hasher(&cache, &path, mtime, counting_hash)
+                .expect("digest");
+        let second_unsettled =
+            cached_binary_file_identity_with_hasher(&cache, &path, mtime, counting_hash)
+                .expect("digest");
+        assert_eq!(first_unsettled, second_unsettled);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 2);
+
+        // Once settled past the settle window, repeated lookups reuse the cached digest.
+        let settled_now = mtime + BINARY_IDENTITY_CACHE_SETTLE_WINDOW + Duration::from_secs(1);
+        let first_settled =
+            cached_binary_file_identity_with_hasher(&cache, &path, settled_now, counting_hash)
+                .expect("digest");
+        let second_settled =
+            cached_binary_file_identity_with_hasher(&cache, &path, settled_now, counting_hash)
+                .expect("digest");
+        assert_eq!(first_settled, first_unsettled);
+        assert_eq!(second_settled, first_settled);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 3);
+
+        // Replacing or updating the binary invalidates the cache key.
+        std::fs::write(&path, b"binary-v2-longer").expect("write v2");
+        let updated_mtime = std::fs::metadata(&path)
+            .expect("metadata v2")
+            .modified()
+            .expect("mtime v2");
+        let updated_settled_now =
+            updated_mtime + BINARY_IDENTITY_CACHE_SETTLE_WINDOW + Duration::from_secs(1);
+        let updated = cached_binary_file_identity_with_hasher(
+            &cache,
+            &path,
+            updated_settled_now,
+            counting_hash,
+        )
+        .expect("updated digest");
+        assert_ne!(updated, first_settled);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 4);
+
+        let updated_cached = cached_binary_file_identity_with_hasher(
+            &cache,
+            &path,
+            updated_settled_now,
+            counting_hash,
+        )
+        .expect("cached updated digest");
+        assert_eq!(updated_cached, updated);
+        assert_eq!(hash_calls.load(Ordering::Relaxed), 4);
     }
 }

@@ -18,7 +18,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode, MetadataKind, ModifyKind};
+use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
 use crate::DesktopRuntime;
@@ -358,6 +359,38 @@ pub(crate) fn is_relevant_native_config_path(
     })
 }
 
+/// Watcher configuration that subscribes only to mutating filesystem events
+/// (`CREATE`, `MODIFY`, `REMOVE`, and renames).
+///
+/// On Linux, `notify::Config::default()` includes `EventKindMask::ACCESS_OPEN`
+/// (`IN_OPEN`) and `EventKindMask::ACCESS_CLOSE`, which causes any read of a
+/// watched CLI config file — including our own `reconcile_agent_readiness` pass
+/// — to re-trigger the watcher in an infinite self-feeding loop.
+pub(crate) fn native_config_watcher_config() -> Config {
+    Config::default().with_event_kinds(EventKindMask::CORE)
+}
+
+/// Returns `true` when `event` represents a content/existence mutation on one
+/// of the watched native CLI config or credential files.
+///
+/// Read-only access events (`Open`, `Read`, `Close(Read)`, `AccessTime`) are
+/// explicitly ignored as defense-in-depth against watcher backends that emit
+/// access notifications.
+pub(crate) fn is_relevant_native_config_event(event: &Event, targets: &[WatchTargetDir]) -> bool {
+    let is_mutation = match event.kind {
+        EventKind::Create(_) | EventKind::Remove(_) => true,
+        EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)) => false,
+        EventKind::Modify(_) => true,
+        EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+        EventKind::Access(_) | EventKind::Any | EventKind::Other => false,
+    };
+    is_mutation
+        && event
+            .paths
+            .iter()
+            .any(|path| is_relevant_native_config_path(path, targets))
+}
+
 /// Spawns the background native-config file watcher task for `weak_runtime`.
 ///
 /// Never fails runtime startup if the OS watcher cannot be initialized or if
@@ -386,22 +419,20 @@ pub(crate) fn spawn_native_config_watcher(
         let targets_for_cb = Arc::clone(&shared_targets);
 
         let (tx, mut rx) = mpsc::channel::<()>(16);
-        let watcher_result: notify::Result<RecommendedWatcher> =
-            notify::recommended_watcher(move |event_res: notify::Result<Event>| {
+        let watcher_result: notify::Result<RecommendedWatcher> = RecommendedWatcher::new(
+            move |event_res: notify::Result<Event>| {
                 let Ok(event) = event_res else {
                     return;
                 };
                 let Ok(targets) = targets_for_cb.read() else {
                     return;
                 };
-                if event
-                    .paths
-                    .iter()
-                    .any(|path| is_relevant_native_config_path(path, &targets))
-                {
+                if is_relevant_native_config_event(&event, &targets) {
                     let _ = tx.try_send(());
                 }
-            });
+            },
+            native_config_watcher_config(),
+        );
 
         let mut watcher = match watcher_result {
             Ok(watcher) => watcher,
@@ -651,5 +682,96 @@ mod tests {
             &codex_dir.join("magpie-models.json"),
             &refreshed_targets
         ));
+    }
+
+    #[test]
+    fn ignores_read_only_access_events_and_accepts_mutating_events() {
+        use notify::event::{CreateKind, DataChange, RemoveKind, RenameMode};
+
+        let home = Path::new("/home/alice");
+        let targets = native_config_watch_targets_with_overrides(
+            home,
+            &NativeConfigWatchEnvOverrides::default(),
+        );
+        let watched = PathBuf::from("/home/alice/.codex/config.toml");
+
+        let make_event = |kind: EventKind| Event::new(kind).add_path(watched.clone());
+
+        for non_mutating in [
+            EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Read),
+            EventKind::Access(AccessKind::Close(AccessMode::Read)),
+            EventKind::Access(AccessKind::Close(AccessMode::Any)),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime)),
+            EventKind::Any,
+            EventKind::Other,
+        ] {
+            assert!(
+                !is_relevant_native_config_event(&make_event(non_mutating), &targets),
+                "non-mutating event {non_mutating:?} must not trigger readiness reconciliation"
+            );
+        }
+
+        for mutating in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+        ] {
+            assert!(
+                is_relevant_native_config_event(&make_event(mutating), &targets),
+                "mutating event {mutating:?} should trigger readiness reconciliation"
+            );
+        }
+    }
+
+    #[test]
+    fn os_watcher_does_not_fire_on_config_reads_but_fires_on_writes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+        let codex_dir = home.join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("create .codex");
+        let config_path = codex_dir.join("config.toml");
+        std::fs::write(&config_path, "model_provider = \"openai\"\n").expect("seed config.toml");
+
+        let targets = native_config_watch_targets_with_overrides(
+            home,
+            &NativeConfigWatchEnvOverrides::default(),
+        );
+        let targets_for_cb = targets.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<EventKind>();
+
+        let mut watcher = RecommendedWatcher::new(
+            move |event_res: notify::Result<Event>| {
+                if let Ok(event) = event_res
+                    && is_relevant_native_config_event(&event, &targets_for_cb)
+                {
+                    let _ = tx.send(event.kind);
+                }
+            },
+            native_config_watcher_config(),
+        )
+        .expect("create watcher");
+        watcher
+            .watch(&codex_dir, RecursiveMode::NonRecursive)
+            .expect("watch .codex");
+
+        // Repeatedly reading the watched config file must NOT emit any event.
+        for _ in 0..5 {
+            let _ = std::fs::read_to_string(&config_path).expect("read config.toml");
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "reading a watched config file must not trigger the native config watcher"
+        );
+
+        // Writing the watched config file MUST still emit a mutating event.
+        std::fs::write(&config_path, "model_provider = \"magpie\"\n").expect("write config.toml");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "modifying a watched config file must still trigger the native config watcher"
+        );
     }
 }
