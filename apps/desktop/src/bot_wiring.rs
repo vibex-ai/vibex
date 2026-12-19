@@ -22,6 +22,7 @@ use gpui_component::{
     h_flex,
     menu::{PopupMenu, PopupMenuItem},
     message::MessageAlignment,
+    tab::{Tab, TabBar},
     tooltip::Tooltip,
     v_flex,
 };
@@ -3650,110 +3651,88 @@ impl VibexWorkbench {
         })
     }
 
-    /// Renders the borderless solid-fill segmented mode switch at the top of the
-    /// desktop left sidebar (`Projects | Bots`) with a subtle, low-glare unread
-    /// indicator pill on whichever side has unseen messages.
+    /// Renders the segmented "Filling Space" mode switch at the top of the
+    /// desktop left sidebar (`Projects | Bots`) using `gpui-component`'s
+    /// [`TabBar`] so switching modes plays the kit's spring-sliding active pill
+    /// indicator, with a subtle unread count pill on whichever side has unseen
+    /// messages.
     pub(super) fn render_sidebar_mode_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let projects_label = text("Projects", "项目", "專案");
         let bots_label = bot_text("Bots", "Bots", "Bots");
         let bot_mode = self.bot_shell.bot_mode;
+        let selected_index = usize::from(bot_mode);
         let projects_unread = self.projects_unread_count();
         let bots_unread = self.bot_shell.total_unread_count();
         let theme = cx.theme();
-        let is_dark = theme.is_dark();
-        let track_bg = crate::theme::tab_strip_plate(theme);
-        let active_bg = theme.background;
-        let hover_bg = crate::theme::hover_wash(is_dark);
-        let active_fg = theme.foreground;
-        let inactive_fg = theme.muted_foreground;
 
         let projects_unread_badge =
             Self::render_mode_tab_unread_badge(projects_unread, !bot_mode, theme);
         let bots_unread_badge = Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme);
 
-        let mut projects_tab = h_flex()
-            .id("sidebar-mode-tab-projects")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .px(px(8.0))
-            .rounded(px(6.5))
+        let projects_content = h_flex()
             .items_center()
             .justify_center()
             .gap_1p5()
-            .cursor_pointer()
             .text_size(crate::typography::ui_rems(12.5))
             .font_weight(if !bot_mode {
                 FontWeight::MEDIUM
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(if !bot_mode { active_fg } else { inactive_fg })
             .child(
                 Icon::default()
                     .path("icons/vibex/message-lines-fill.svg")
                     .small(),
             )
             .child(projects_label)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.exit_bot_mode(cx);
-            }));
-        if let Some(badge) = projects_unread_badge {
-            projects_tab = projects_tab.child(badge);
-        }
-        if !bot_mode {
-            projects_tab = projects_tab.bg(active_bg).shadow_2xs();
-        } else {
-            projects_tab = projects_tab.hover(move |s| s.bg(hover_bg));
-        }
+            .children(projects_unread_badge);
 
-        let mut bots_tab = h_flex()
-            .id("sidebar-mode-tab-bots")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .px(px(8.0))
-            .rounded(px(6.5))
+        let bots_content = h_flex()
             .items_center()
             .justify_center()
             .gap_1p5()
-            .cursor_pointer()
             .text_size(crate::typography::ui_rems(12.5))
             .font_weight(if bot_mode {
                 FontWeight::MEDIUM
             } else {
                 FontWeight::NORMAL
             })
-            .text_color(if bot_mode { active_fg } else { inactive_fg })
             .child(
                 Icon::default()
                     .path("icons/vibex/bot-circle-fill.svg")
                     .small(),
             )
             .child(bots_label)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.enter_bot_mode(cx);
-            }));
-        if let Some(badge) = bots_unread_badge {
-            bots_tab = bots_tab.child(badge);
-        }
-        if bot_mode {
-            bots_tab = bots_tab.bg(active_bg).shadow_2xs();
-        } else {
-            bots_tab = bots_tab.hover(move |s| s.bg(hover_bg));
-        }
+            .children(bots_unread_badge);
 
-        h_flex()
-            .id("sidebar-mode-tabs")
+        // The kit's "Filling Space" recipe: a full-width segmented `TabBar`
+        // whose `flex_1()` tabs split the track evenly and inherit the spring
+        // sliding indicator painted by `TabBar::render_indicator`. Keeping the
+        // icon, label, and unread pill inside each tab's child keeps them one
+        // centered group rather than pinning the icon to the leading edge.
+        TabBar::new("sidebar-mode-tabs")
             .w_full()
-            .h(px(30.0))
-            .p(px(2.5))
-            .gap(px(2.0))
-            .rounded(px(9.0))
-            .bg(track_bg)
-            .items_center()
-            .child(projects_tab)
-            .child(bots_tab)
+            .segmented()
+            .selected_index(selected_index)
+            .child(
+                Tab::new()
+                    .flex_1()
+                    .aria_label(projects_label)
+                    .debug_selector(|| "sidebar-mode-tab-projects".into())
+                    .child(projects_content),
+            )
+            .child(
+                Tab::new()
+                    .flex_1()
+                    .aria_label(bots_label)
+                    .debug_selector(|| "sidebar-mode-tab-bots".into())
+                    .child(bots_content),
+            )
+            .on_click(cx.listener(|this, index: &usize, _, cx| match *index {
+                0 => this.exit_bot_mode(cx),
+                1 => this.enter_bot_mode(cx),
+                _ => {}
+            }))
             .into_any_element()
     }
 
@@ -6416,6 +6395,26 @@ mod tests {
         assert!(
             shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::NeedsYou)
         );
+    }
+
+    #[test]
+    fn sidebar_mode_tabs_uses_filling_space_segmented_tab_bar() {
+        let source = include_str!("bot_wiring.rs");
+        let tabs = source
+            .split_once("    pub(super) fn render_sidebar_mode_tabs(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Switches the workbench into the `Bots` tab.")
+            })
+            .map(|(body, _)| body)
+            .expect("render_sidebar_mode_tabs should remain inspectable");
+        assert!(tabs.contains("TabBar::new(\"sidebar-mode-tabs\")"));
+        assert!(tabs.contains(".w_full()"));
+        assert!(tabs.contains(".segmented()"));
+        assert!(tabs.contains(".selected_index(selected_index)"));
+        assert!(tabs.contains(".flex_1()"));
+        assert!(tabs.contains("this.exit_bot_mode(cx)"));
+        assert!(tabs.contains("this.enter_bot_mode(cx)"));
+        assert!(!tabs.contains(".prefix("));
     }
 
     #[test]
