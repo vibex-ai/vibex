@@ -4428,6 +4428,7 @@ impl VibexWorkbench {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toggle_bot_remote_instance_grant_from_nsh(
         &mut self,
         bot_id: BotId,

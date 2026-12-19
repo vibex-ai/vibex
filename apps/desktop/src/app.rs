@@ -139519,7 +139519,7 @@ mod tests {
         let source = include_str!("app.rs");
         let popup = source
             .split_once("    fn render_composer_suggestions(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// One tab of the `/` popup header."))
+            .and_then(|(_, tail)| tail.split_once("\n    /// Header tab bar of the `/` popup."))
             .map(|(body, _)| body)
             .expect("the suggestion popup should remain inspectable");
         assert!(popup.contains("composer_suggestion_scroll("));
@@ -161374,26 +161374,50 @@ mod tests {
         assert!(teardown.contains("remove_runtime(runtime_id, cx)"));
     }
 
-    /// The Settings NSH palette builder paints its status inks from the
-    /// framework theme and authored semantic tokens. Every semantic role it
-    /// looks up must be one the shared token source actually authors.
+    /// The Settings NSH palette builder delegates to the shared NSH host
+    /// palette builder and also resolves swatch tokens directly. Every semantic
+    /// role read by either file must be one the shared token source actually
+    /// authors.
     #[test]
     fn connections_page_only_reads_authored_semantic_roles() {
-        let host = include_str!("settings_nsh_host.rs");
+        let settings_host = include_str!("settings_nsh_host.rs");
+        let nsh_host = include_str!("nsh_host.rs");
         let authored: BTreeSet<&str> = vibex_ui::default_theme(GpuiThemeMode::Dark)
             .tokens
             .iter()
             .map(|token| token.name)
             .collect();
         let mut checked = 0;
-        for (index, _) in host.match_indices("semantic_color(\"") {
-            let remainder = &host[index + "semantic_color(\"".len()..];
+        for (source_name, source) in [("settings_nsh_host", settings_host), ("nsh_host", nsh_host)]
+        {
+            for (index, _) in source.match_indices("semantic_color(") {
+                let remainder = source[index + "semantic_color(".len()..].trim_start();
+                let Some(after_quote) = remainder.strip_prefix('"') else {
+                    continue;
+                };
+                let (role, _) = after_quote
+                    .split_once('"')
+                    .expect("a semantic role name ends its literal");
+                assert!(
+                    authored.contains(role),
+                    "{source_name} reads unknown semantic role {role:?}"
+                );
+                checked += 1;
+            }
+        }
+        let swatch = settings_host
+            .split_once("pub(crate) fn swatch_for_definition(")
+            .and_then(|(_, tail)| tail.split_once("\npub(crate) fn build_theme_palette_cards("))
+            .map(|(body, _)| body)
+            .expect("swatch_for_definition should remain inspectable");
+        for (index, _) in swatch.match_indices("tok(\"") {
+            let remainder = &swatch[index + "tok(\"".len()..];
             let (role, _) = remainder
                 .split_once('"')
-                .expect("a semantic role name ends its literal");
+                .expect("a swatch semantic role name ends its literal");
             assert!(
                 authored.contains(role),
-                "settings_nsh_host reads unknown semantic role {role:?}"
+                "swatch_for_definition reads unknown semantic role {role:?}"
             );
             checked += 1;
         }
@@ -165122,7 +165146,8 @@ Intro paragraph.
             "settings search icon {search_icon} is not in the asset bundle"
         );
 
-        let nsh_icons = include_str!("../../../crates/vibex-settings-ui/src/icons.rs");
+        let settings_nsh_icons = include_str!("../../../crates/vibex-settings-ui/src/icons.rs");
+        let shared_nsh_icons = include_str!("../../../crates/vibex-nsh-ui/src/icons.rs");
         let nsh_lib = include_str!("../../../crates/vibex-settings-ui/src/lib.rs");
         let sections = [
             (SettingsSection::General, IconName::Settings2.path()),
@@ -165174,7 +165199,8 @@ Intro paragraph.
                 "NSH settings navigation must include SettingsSection::{section:?}"
             );
         }
-        assert!(nsh_icons.contains("ImageSrc::svg_markup("));
+        assert!(settings_nsh_icons.contains("pub use vibex_nsh_ui::icons::*;"));
+        assert!(shared_nsh_icons.contains("ImageSrc::svg_markup("));
     }
 
     /// `Popover` toggles its panel from a mouse-down handler that also stops
