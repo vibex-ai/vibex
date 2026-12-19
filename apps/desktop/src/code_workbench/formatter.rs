@@ -104,43 +104,105 @@ pub fn format_code_content(
     Err(last_error)
 }
 
+const FORMATTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const FORMATTER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+
 fn run_stdin_formatter(program: &str, args: &[String], input: &str) -> Result<String, String> {
+    use std::io::Read as _;
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("Formatter `{program}` unavailable: {error}"))?;
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+    vibex_core::process_environment::apply_windows_no_window(&mut cmd);
+    let mut child =
+        vibex_core::process_environment::spawn_std_command_with_parent_death_signal(cmd)
+            .map_err(|error| format!("Formatter `{program}` unavailable: {error}"))?;
     let stdin = child.stdin.take();
-    let output = std::thread::scope(|scope| {
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = std::thread::scope(|scope| {
         let writer = stdin.map(|mut stdin| {
             scope.spawn(move || {
                 let _ = stdin.write_all(input.as_bytes());
             })
         });
-        let output = child.wait_with_output();
+        let stdout_reader = stdout.map(|mut stdout| {
+            scope.spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stdout.read_to_end(&mut bytes);
+                bytes
+            })
+        });
+        let stderr_reader = stderr.map(|mut stderr| {
+            scope.spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stderr.read_to_end(&mut bytes);
+                bytes
+            })
+        });
+
+        let started = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {
+                    if started.elapsed() >= FORMATTER_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!(
+                            "Formatter `{program}` timed out after {}s",
+                            FORMATTER_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(FORMATTER_POLL_INTERVAL);
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(format!("Formatter `{program}` failed: {error}"));
+                }
+            }
+        };
+
         if let Some(handle) = writer {
             let _ = handle.join();
         }
-        output
-    })
-    .map_err(|error| format!("Formatter `{program}` failed: {error}"))?;
-    if output.status.success() {
-        String::from_utf8(output.stdout)
+        let stdout_bytes = stdout_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        status.map(|exit_status| (exit_status, stdout_bytes, stderr_bytes))
+    })?;
+    if status.success() {
+        String::from_utf8(stdout_bytes)
             .map_err(|error| format!("Formatter `{program}` returned non-UTF-8 output: {error}"))
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         Err(if stderr.is_empty() {
-            format!("Formatter `{program}` exited with {}", output.status)
+            format!("Formatter `{program}` exited with {status}")
         } else {
             format!("`{program}`: {stderr}")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formatter_spawn_applies_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("formatter.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("formatter.rs test module boundary");
+        assert!(production.contains("sanitize_inherited_appimage_environment"));
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_std_command_with_parent_death_signal"));
+        assert!(!production.contains("cmd.spawn()"));
     }
 }

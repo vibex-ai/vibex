@@ -3642,6 +3642,15 @@ async fn run_node_probe(
     .await
 }
 
+fn spawn_agent_install_command(mut command: Command) -> std::io::Result<tokio::process::Child> {
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        command.spawn()
+    })
+}
+
 async fn run_process_probe(
     mut command: Command,
     probe_timeout: Duration,
@@ -3649,8 +3658,16 @@ async fn run_process_probe(
     failure_code: &str,
     message: &str,
 ) -> VibexResult<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let output = timeout(probe_timeout, command.output())
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let child = spawn_agent_install_command(command)
+        .map_err(|error| process_error(failure_code, message, error))?;
+    let output = timeout(probe_timeout, child.wait_with_output())
         .await
         .map_err(|_| VibexError::process(timeout_code, message))?
         .map_err(|error| process_error(failure_code, message, error))?;
@@ -3668,8 +3685,12 @@ async fn run_install_command(
     failure_code: &str,
     message: &str,
 ) -> VibexResult<()> {
+    command.kill_on_drop(true);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let status = timeout(INSTALL_TIMEOUT, command.status())
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let mut child = spawn_agent_install_command(command)
+        .map_err(|error| process_error(spawn_code, message, error))?;
+    let status = timeout(INSTALL_TIMEOUT, child.wait())
         .await
         .map_err(|_| VibexError::process(timeout_code, message))?
         .map_err(|error| process_error(spawn_code, message, error))?;
@@ -4032,7 +4053,8 @@ async fn run_trusted_npm_setup(
     }
     prepend_node_to_path(&mut command, &node.node);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let mut child = command.spawn().map_err(|error| {
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let mut child = spawn_agent_install_command(command).map_err(|error| {
         process_error(
             "agent_npm_setup_spawn_failed",
             "managed npm Agent setup failed",
@@ -8359,5 +8381,31 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         assert_eq!(launch.program, sibling_cli.to_string_lossy());
         assert!(launch.arguments.is_empty());
         assert_eq!(service.managed_acp_command(&claude), Some(acp_cmd));
+    }
+
+    #[test]
+    fn agent_install_subprocesses_apply_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("agent_install.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("agent_install.rs test module boundary");
+        assert!(production.contains("fn spawn_agent_install_command("));
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert_eq!(
+            production.matches("command.spawn()").count(),
+            1,
+            "every production subprocess in agent_install.rs must spawn through spawn_agent_install_command"
+        );
+        assert!(
+            !production.contains("command.output()"),
+            "production probes must not bypass spawn_agent_install_command via command.output()"
+        );
+        assert!(
+            !production.contains("command.status()"),
+            "production installers must not bypass spawn_agent_install_command via command.status()"
+        );
     }
 }

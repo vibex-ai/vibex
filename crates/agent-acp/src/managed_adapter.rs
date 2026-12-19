@@ -714,7 +714,14 @@ async fn run_bounded_output(
     for key in PARENT_SESSION_ENV_KEYS {
         command.env_remove(key);
     }
-    let output = timeout(command_timeout, command.output())
+    let child = crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+        VibexError::process(
+            "acp_health_probe_command_failed",
+            "Managed ACP adapter health command could not be started",
+        )
+        .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+    })?;
+    let output = timeout(command_timeout, child.wait_with_output())
         .await
         .map_err(|_| {
             VibexError::process(
@@ -1259,7 +1266,16 @@ impl NpmInstallExecutor for SystemNpmInstallExecutor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         sanitize_inherited_appimage_environment(command.as_std_mut());
-        let output = timeout(self.timeout, command.output())
+        let child =
+            crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+                VibexError::process(
+                    "acp_managed_install_spawn_failed",
+                    "Managed ACP adapter npm install could not be started",
+                )
+                .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
+                .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+            })?;
+        let output = timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 VibexError::process(
@@ -1803,5 +1819,23 @@ rl.once('line', (line) => {{
 
         let expected = format!("sha256:{:x}", Sha256::digest(&payload));
         assert_eq!(hash_file(&file_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn managed_adapter_subprocesses_use_shared_acp_tokio_spawner() {
+        let source = include_str!("managed_adapter.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("managed_adapter.rs test module boundary");
+        assert_eq!(
+            production
+                .matches("crate::process_environment::spawn_acp_tokio_command(")
+                .count(),
+            3,
+            "probe_initialize, run_bounded_output, and SystemNpmInstallExecutor::install must all use spawn_acp_tokio_command"
+        );
+        assert!(!production.contains("command.output()"));
+        assert!(!production.contains("command.spawn()"));
     }
 }

@@ -5,7 +5,7 @@
 //! is unchanged since the previous run, the routine is skipped at zero token cost.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{BotItem, BotItemStatus};
@@ -113,12 +113,19 @@ pub fn evaluate_precheck(
 }
 
 fn read_git_head(repo_path: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(repo_path)
         .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    let child =
+        vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
+            .ok()?;
+    let output = child.wait_with_output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -175,5 +182,17 @@ mod tests {
         };
         let detected = evaluate_precheck(&spec, None, &[overdue], now);
         assert!(matches!(detected, PrecheckDecision::RunRequired { .. }));
+    }
+
+    #[test]
+    fn read_git_head_applies_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("precheck.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("precheck.rs test module boundary");
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_std_command_with_parent_death_signal"));
+        assert!(!production.contains(".output()"));
     }
 }
