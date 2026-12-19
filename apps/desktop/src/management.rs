@@ -9485,42 +9485,47 @@ impl ManagementCenter {
         if wanted.is_empty() {
             return;
         }
-        let wanted_ids = wanted
-            .iter()
-            .map(|entry| entry.id.clone())
-            .collect::<Vec<_>>();
-        for id in &wanted_ids {
-            self.skill_market_summary_pending.insert(id.clone());
-        }
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .skill_market_summaries(vibex_core::SkillMarketSummaryRequest { entries: wanted })
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                for id in &wanted_ids {
-                    this.skill_market_summary_pending.remove(id);
-                }
-                if let Ok(Ok(response)) = outcome {
-                    for (id, summary) in response.summaries {
-                        this.skill_market_summaries.entry(id).or_insert(summary);
-                    }
-                    // An entry the catalog answered without a description is
-                    // remembered as empty, so paging back to it does not ask
-                    // the same question again. A failed request is not
-                    // remembered, so the next visit can retry it.
-                    for id in wanted_ids {
-                        this.skill_market_summaries.entry(id).or_default();
-                    }
-                }
-                cx.notify();
+        let wanted_chunks: Vec<Vec<vibex_core::SkillMarketEntry>> =
+            wanted.chunks(4).map(|chunk| chunk.to_vec()).collect();
+        for chunk in wanted_chunks {
+            let chunk_ids: Vec<String> = chunk.iter().map(|entry| entry.id.clone()).collect();
+            for id in &chunk_ids {
+                self.skill_market_summary_pending.insert(id.clone());
+            }
+            let backend = backend.clone();
+            let entity = cx.weak_entity();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .management()
+                    .skill_market_summaries(vibex_core::SkillMarketSummaryRequest {
+                        entries: chunk,
+                    })
+                    .await
+                    .map_err(crate::app::remote_error_into_vibex)
             });
-        }));
+            cx.spawn(async move |_, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    for id in &chunk_ids {
+                        this.skill_market_summary_pending.remove(id);
+                    }
+                    if let Ok(Ok(response)) = outcome {
+                        for (id, summary) in response.summaries {
+                            this.skill_market_summaries.entry(id).or_insert(summary);
+                        }
+                        // An entry the catalog answered without a description is
+                        // remembered as empty, so paging back to it does not ask
+                        // the same question again. A failed request is not
+                        // remembered, so the next visit can retry it.
+                        for id in chunk_ids {
+                            this.skill_market_summaries.entry(id).or_default();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Fetch the document before offering install.

@@ -30,8 +30,7 @@ use crate::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card,
         agent_logo_cluster, card_footer_meta_text, catalog_card_frame, catalog_card_skeleton,
         detail_identity_plate, facts_agents_summary, native_import_view, resource_mark_slot,
-        toolbar_divider, validation_result_banner, workbench_section_header,
-        workbench_toolbar_dock,
+        toolbar_divider, workbench_section_header, workbench_toolbar_dock,
     },
 };
 
@@ -820,12 +819,6 @@ fn render_skill_detail(
         .flex_col()
         .gap(px(18.0))
         .child(identity_plate);
-
-    if let Some((val_id, msg, failed)) = &snap.skills.validation
-        && val_id == &skill_id
-    {
-        stage = stage.child(validation_result_banner(msg, *failed, locale, theme));
-    }
 
     let matrix_rows: Vec<MatrixAgentRow> = snap
         .agents

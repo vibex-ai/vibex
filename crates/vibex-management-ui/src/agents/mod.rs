@@ -10,15 +10,16 @@ pub mod sources;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nsh_core::prelude::*;
 use vibex_core::{AgentBuiltinTool, AgentManagedInstallStatus};
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, brand_mark_slot,
-    callout_banner, card_grid, card_grid_columns, centered_stage, clamp_card_summary, danger_btn,
-    empty_state, grouped_list_card, icons, muted_pill, outline_action_btn, pill_filter_bar,
-    search_bar, secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge,
-    status_pill, toggle_switch, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, brand_mark_slot, card_grid,
+    card_grid_columns, centered_stage, clamp_card_summary, danger_btn, empty_state,
+    grouped_list_card, icons, muted_pill, outline_action_btn, pill_filter_bar, search_bar,
+    secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge, status_pill,
+    toggle_switch, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 
 use crate::{
@@ -30,8 +31,8 @@ use crate::{
     shared::{
         DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
         WORKBENCH_STAGE_MAX_WIDTH, card_footer_meta_text, card_summary_text, catalog_card_frame,
-        catalog_card_skeleton, detail_identity_plate, toolbar_divider, workbench_section_header,
-        workbench_toolbar_dock,
+        catalog_card_skeleton, detail_identity_plate_with_extras, toolbar_divider,
+        workbench_section_header, workbench_toolbar_dock,
     },
 };
 
@@ -86,6 +87,10 @@ pub struct AgentsLocalState {
     pub auth_env_values: Signal<BTreeMap<String, String>>,
     pub callback_nonce: Signal<u64>,
     pub callback_url: Signal<String>,
+    pub install_progress_key: Signal<Option<String>>,
+    pub install_progress_ticks: Signal<u32>,
+    pub install_timer_running: Signal<bool>,
+    pub install_track_width: Signal<f32>,
 }
 
 impl AgentsLocalState {
@@ -105,6 +110,10 @@ impl AgentsLocalState {
             auth_env_values: signal(BTreeMap::new()),
             callback_nonce: signal(0),
             callback_url: signal(String::new()),
+            install_progress_key: signal(None),
+            install_progress_ticks: signal(0),
+            install_timer_running: signal(false),
+            install_track_width: signal(640.0),
         }
     }
 
@@ -141,7 +150,53 @@ impl AgentsLocalState {
         {
             self.category_filter.set(AgentCategoryFilter::All);
         }
+
+        let active_install_key = agents
+            .selected_detail
+            .as_ref()
+            .filter(|d| agents.detail_open && d.installation_pending)
+            .map(|d| format!("{}:{}", d.id, d.installation_pending_title));
+
+        if self.install_progress_key.get_untracked() != active_install_key {
+            self.install_progress_key.set(active_install_key.clone());
+            self.install_progress_ticks.set(0);
+            if active_install_key.is_some() && !self.install_timer_running.get_untracked() {
+                self.install_timer_running.set(true);
+                let key_sig = self.install_progress_key;
+                let ticks_sig = self.install_progress_ticks;
+                let running_sig = self.install_timer_running;
+                spawn(async move {
+                    loop {
+                        timer(Duration::from_millis(250)).await;
+                        if key_sig.get_untracked().is_none() {
+                            break;
+                        }
+                        let next = ticks_sig.get_untracked().saturating_add(1);
+                        ticks_sig.set(next);
+                    }
+                    running_sig.set(false);
+                });
+            }
+        }
     }
+}
+
+/// Compute staged progress `(percentage, active_stage_idx, elapsed_secs)` for
+/// an active Agent install/upgrade operation driven by 250ms ticks.
+pub fn compute_agent_install_progress(ticks: u32) -> (u8, usize, u32) {
+    let elapsed_secs = (ticks as f32) * 0.25;
+    let raw = 8.0 + 87.0 * (1.0 - (-elapsed_secs / 14.0).exp());
+    let pct = (raw.round() as i32).clamp(8, 95) as u8;
+    let stage_idx = if pct < 20 {
+        0
+    } else if pct < 58 {
+        1
+    } else if pct < 82 {
+        2
+    } else {
+        3
+    };
+    (pct, stage_idx, ticks / 4)
 }
 
 /// Returns true when an Agent belongs to the pinned "Enabled" group on the
@@ -581,32 +636,12 @@ fn render_agents_overview(
         sections.into_element()
     });
 
-    let mut stage = view()
+    let stage = view()
         .w_full()
         .pt(px(22.0))
         .pb(px(48.0))
         .flex_col()
-        .gap(px(16.0));
-    if let Some(err) = agents.error.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::alert_triangle(),
-            err.to_string(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-    if let Some(notice) = agents.notice.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::check_circle(),
-            notice.to_string(),
-            theme.success,
-            None,
-            theme,
-        ));
-    }
-
-    stage = stage
+        .gap(px(16.0))
         .child(header_row)
         .child(toolbar_dock)
         .child(view().w_full().pt(px(2.0)).child(grid_body));
@@ -726,39 +761,19 @@ fn render_custom_agent_stage(
         move || b_back.send(ManagementCommand::CloseCustomAgentEditor),
     );
 
-    let mut stage = view()
+    let stage = view()
         .w_full()
         .pt(px(20.0))
         .pb(px(48.0))
         .flex_col()
-        .gap(px(16.0));
-
-    if let Some(err) = agents.error.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::alert_triangle(),
-            err.to_string(),
-            theme.danger,
-            None,
+        .gap(px(16.0))
+        .child(custom_agent::render_custom_agent_editor(
+            local,
+            agents.busy,
+            locale,
             theme,
+            bridge,
         ));
-    }
-    if let Some(notice) = agents.notice.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::check_circle(),
-            notice.to_string(),
-            theme.success,
-            None,
-            theme,
-        ));
-    }
-
-    stage = stage.child(custom_agent::render_custom_agent_editor(
-        local,
-        agents.busy,
-        locale,
-        theme,
-        bridge,
-    ));
 
     view()
         .size_full()
@@ -827,25 +842,6 @@ fn render_agent_detail_stage(
         .flex_col()
         .gap(px(18.0));
 
-    if let Some(err) = agents.error.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::alert_triangle(),
-            err.to_string(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-    if let Some(notice) = agents.notice.as_deref() {
-        stage = stage.child(callout_banner(
-            icons::check_circle(),
-            notice.to_string(),
-            theme.success,
-            None,
-            theme,
-        ));
-    }
-
     if agents.loading && !agents.details_ready {
         stage = stage.child(render_agent_detail_skeleton(theme));
         return wrap_detail_with_bar(bar, stage);
@@ -879,23 +875,21 @@ fn render_agent_detail_stage(
         return wrap_detail_with_bar(bar, stage);
     };
 
-    stage = stage.child(render_agent_identity_hero(detail, locale, theme));
+    stage = stage.child(render_agent_identity_hero(
+        detail,
+        confirm_modal,
+        locale,
+        theme,
+        bridge.clone(),
+    ));
 
     if detail.installation_pending {
-        stage = stage.child(render_install_loading_card(detail, theme));
+        stage = stage.child(render_install_loading_card(detail, local, locale, theme));
         return wrap_detail_with_bar(bar, stage);
     }
 
     if !detail.added {
-        if detail.managed {
-            stage = stage.child(install::render_agent_install_card(
-                detail,
-                confirm_modal,
-                locale,
-                theme,
-                bridge,
-            ));
-        } else {
+        if !detail.managed {
             let b = bridge;
             let id = detail.id.clone();
             stage = stage.child(empty_state(
@@ -925,6 +919,58 @@ fn render_agent_detail_stage(
                 )),
                 theme,
             ));
+        } else {
+            let b = bridge;
+            let id = detail.id.clone();
+            let can_install = detail.install.can_install;
+            let cta = if can_install {
+                accent_cta_btn(
+                    locale.tr("Install Agent", "安装 Agent", "安裝 Agent"),
+                    Some(icons::download()),
+                    agents.busy,
+                    32.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::InstallManagedAgent {
+                            agent_id: id.clone(),
+                            upgrading: false,
+                        });
+                    },
+                )
+            } else {
+                accent_cta_btn(
+                    locale.tr("Add Agent", "添加 Agent", "新增 Agent"),
+                    Some(icons::plus()),
+                    agents.busy,
+                    32.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::SetAgentAdded {
+                            agent_id: id.clone(),
+                            added: true,
+                        });
+                    },
+                )
+            };
+            stage = stage.child(empty_state(
+                icons::bot(),
+                if can_install {
+                    locale.tr("Agent not installed yet", "尚未安装此 Agent", "尚未安裝此 Agent")
+                } else {
+                    locale.tr("Agent not added yet", "尚未添加此 Agent", "尚未新增此 Agent")
+                },
+                Some(
+                    locale
+                        .tr(
+                            "Install and enable this Agent to configure native credentials, model sources, and built-in tools.",
+                            "安装并启用此 Agent 后即可配置原生凭证、模型来源与内置能力。",
+                            "安裝並啟用此 Agent 後即可設定原生憑證、模型來源與內建能力。",
+                        )
+                        .to_string(),
+                ),
+                Some(cta),
+                theme,
+            ));
         }
         return wrap_detail_with_bar(bar, stage);
     }
@@ -949,20 +995,9 @@ fn render_agent_detail_stage(
 
     if !detail.tools.is_empty() {
         stage = stage.child(render_agent_builtin_tools_section(
-            detail,
-            locale,
-            theme,
-            bridge.clone(),
+            detail, locale, theme, bridge,
         ));
     }
-
-    stage = stage.child(install::render_agent_install_card(
-        detail,
-        confirm_modal,
-        locale,
-        theme,
-        bridge,
-    ));
 
     wrap_detail_with_bar(bar, stage)
 }
@@ -1066,8 +1101,10 @@ fn agent_detail_header_actions(
 
 fn render_agent_identity_hero(
     detail: &SelectedAgentDetailView,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
     locale: NshLocale,
     theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let origin = if detail.is_custom {
         locale.tr("Custom ACP Agent", "自定义 ACP Agent", "自訂 ACP Agent")
@@ -1079,11 +1116,23 @@ fn render_agent_identity_hero(
 
     let title_badge = (detail.install.managed_status == AgentManagedInstallStatus::UpdateAvailable)
         .then(|| {
-            status_badge(
-                locale.tr("Update available", "可更新", "可更新"),
-                theme.success,
-            )
-            .into_element()
+            let label = match detail
+                .install
+                .latest_version
+                .as_deref()
+                .filter(|v| !v.is_empty() && v.len() <= 14)
+            {
+                Some(ver) => locale.tr_fmt(
+                    "Update v{ver}",
+                    "可更新 v{ver}",
+                    "可更新 v{ver}",
+                    &[("ver", ver.to_string())],
+                ),
+                None => locale
+                    .tr("Update available", "可更新", "可更新")
+                    .to_string(),
+            };
+            status_badge(label, theme.success).into_element()
         })
         .or_else(|| {
             detail.is_custom.then(|| {
@@ -1156,14 +1205,22 @@ fn render_agent_identity_hero(
         ),
     ];
 
+    let header_actions =
+        install::render_agent_install_actions(detail, confirm_modal, locale, theme, bridge.clone());
+
+    let footer_extra = (!detail.installation_pending && install::has_agent_install_footer(detail))
+        .then(|| install::render_agent_install_card(detail, confirm_modal, locale, theme, bridge));
+
     let icon = brand_mark_slot(&detail.id, false, 48.0, 26.0, theme).into_element();
-    detail_identity_plate(
+    detail_identity_plate_with_extras(
         icon,
         detail.label.clone(),
         title_badge,
         Some(origin.to_string()),
         detail.description.clone(),
         specs,
+        header_actions,
+        footer_extra,
         theme,
     )
 }
@@ -1295,49 +1352,203 @@ fn render_agent_builtin_tools_section(
         .into_element()
 }
 
-fn render_install_loading_card(detail: &SelectedAgentDetailView, theme: NshTheme) -> AnyElement {
-    tonal_card(theme)
-        .p(px(18.0))
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .size(px(32.0))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg(icons::download())
-                                .size(px(22.0))
-                                .text_color(theme.accent_cta_fg()),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            text(detail.installation_pending_title.clone())
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(
-                            text(detail.installation_pending_subtitle.clone())
-                                .text_size(px(12.0))
-                                .text_color(theme.fg_muted),
-                        ),
-                ),
-        )
-        .child(skeleton_bar(None, 6.0, theme))
-        .into_element()
+fn render_install_loading_card(
+    detail: &SelectedAgentDetailView,
+    local: AgentsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+) -> AnyElement {
+    let title = detail.installation_pending_title.clone();
+    let subtitle = detail.installation_pending_subtitle.clone();
+    let version_transition = match (
+        detail.install.current_version.as_deref(),
+        detail.install.latest_version.as_deref(),
+    ) {
+        (Some(cur), Some(latest)) if cur != latest => Some(format!("v{cur} → v{latest}")),
+        (None, Some(latest)) => Some(format!("v{latest}")),
+        _ => None,
+    };
+
+    let stages = [
+        locale.tr("Resolving release", "解析版本", "解析版本"),
+        locale.tr("Downloading package", "下载安装包", "下載安裝包"),
+        locale.tr("Extracting & verifying", "解压与校验", "解壓與校驗"),
+        locale.tr("Probing runtime", "探测运行时", "探測執行階段"),
+    ];
+
+    dynamic(move || {
+        let ticks = local.install_progress_ticks.get();
+        let track_w = local.install_track_width.get().max(120.0);
+        let (pct, active_stage, elapsed_secs) = compute_agent_install_progress(ticks);
+        let fill_w = (track_w * (pct as f32 / 100.0)).clamp(14.0, track_w);
+
+        let mut title_row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(
+                text(title.clone())
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            );
+        if let Some(ver) = version_transition.as_ref() {
+            title_row = title_row.child(muted_pill(ver.clone(), true, theme));
+        }
+
+        let header = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .size(px(28.0))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(svg(icons::download()).size(px(20.0)).text_color(theme.info)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(title_row)
+                            .child(
+                                text(subtitle.clone())
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(1.0))
+                    .child(
+                        text(format!("{pct}%"))
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tabular_nums()
+                            .text_color(theme.info),
+                    )
+                    .child(
+                        text(format!("{elapsed_secs}s"))
+                            .text_size(px(11.0))
+                            .tabular_nums()
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+
+        let progress_track = view()
+            .w_full()
+            .h(px(6.0))
+            .rounded_full()
+            .bg(theme.pill_track)
+            .overflow_hidden()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                let w = bounds.size.width.0;
+                if w.is_finite()
+                    && w > 0.0
+                    && (local.install_track_width.get_untracked() - w).abs() >= 2.0
+                {
+                    local.install_track_width.set(w);
+                }
+            })
+            .child(
+                view()
+                    .h_full()
+                    .w(px(fill_w))
+                    .rounded_full()
+                    .bg(theme.info)
+                    .transition_all()
+                    .duration(240.0),
+            );
+
+        let mut steps_row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(18.0))
+            .gap_y(px(6.0));
+
+        for (idx, stage_label) in stages.iter().enumerate() {
+            let done = idx < active_stage;
+            let active = idx == active_stage;
+            let indicator: AnyElement = if done {
+                svg(icons::check())
+                    .size(px(12.0))
+                    .text_color(theme.success)
+                    .flex_shrink_0()
+                    .into_element()
+            } else {
+                view()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(if active {
+                        theme.info
+                    } else {
+                        theme.divider_border
+                    })
+                    .into_element()
+            };
+            steps_row = steps_row.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(indicator)
+                    .child(
+                        text(*stage_label)
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                theme.fg
+                            } else if done {
+                                theme.fg_secondary
+                            } else {
+                                theme.fg_muted
+                            }),
+                    ),
+            );
+        }
+
+        tonal_card(theme)
+            .p(px(18.0))
+            .gap(px(13.0))
+            .child(header)
+            .child(progress_track)
+            .child(steps_row)
+            .into_element()
+    })
+    .into_element()
 }
 
 fn render_agents_grid_skeleton(columns: usize, theme: NshTheme) -> AnyElement {

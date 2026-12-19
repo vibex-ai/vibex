@@ -1,15 +1,16 @@
 //! Root-layer borderless confirmation dialogs for destructive resource actions
 //! and unsaved Prompt draft navigation guards.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, danger_btn, ghost_btn, icons, modal_dialog, primary_btn, secondary_btn,
-    status_badge, with_alpha,
+    NshLocale, NshTheme, danger_btn, ghost_btn, icon_btn, icons, modal_dialog, primary_btn,
+    secondary_btn, status_badge, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -908,4 +909,277 @@ pub fn render_native_import_modal(
         theme,
         move || b_backdrop.send(ManagementCommand::CloseNativeImportModal),
     )
+}
+
+/// Visual tone for a floating top toast notification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Error,
+    Info,
+}
+
+/// Active floating toast displayed at the top of the Config Center.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastEntry {
+    pub id: u64,
+    pub tone: ToastTone,
+    pub message: String,
+}
+
+/// Reactive state tracking transient status / error notifications across all
+/// Config Center sections so they render as a dismissible floating top toast
+/// rather than non-dismissible in-page banners.
+#[derive(Clone, Copy)]
+pub struct ToastLocalState {
+    pub active: Signal<Option<ToastEntry>>,
+    pub seen: Signal<BTreeMap<&'static str, String>>,
+    pub nonce: Signal<u64>,
+}
+
+impl ToastLocalState {
+    pub fn init() -> Self {
+        Self {
+            active: signal(None),
+            seen: signal(BTreeMap::new()),
+            nonce: signal(0),
+        }
+    }
+
+    pub fn dismiss(&self) {
+        self.active.set(None);
+    }
+
+    pub fn push(&self, tone: ToastTone, message: String) {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let id = self.nonce.get_untracked().wrapping_add(1);
+        self.nonce.set(id);
+        self.active.set(Some(ToastEntry {
+            id,
+            tone,
+            message: trimmed.to_string(),
+        }));
+        let active = self.active;
+        let duration_ms = match tone {
+            ToastTone::Error => 6500,
+            ToastTone::Success | ToastTone::Info => 4500,
+        };
+        spawn(async move {
+            timer(Duration::from_millis(duration_ms)).await;
+            if active.get_untracked().is_some_and(|e| e.id == id) {
+                active.set(None);
+            }
+        });
+    }
+
+    pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
+        let mut seen = self.seen.get_untracked();
+        let mut changed = false;
+        let mut pending_toast: Option<(ToastTone, String)> = None;
+
+        let mut observe = |slot: &'static str, candidate: Option<(String, ToastTone, String)>| {
+            if let Some((key, tone, msg)) = candidate {
+                if seen.get(slot).map(String::as_str) != Some(key.as_str()) {
+                    seen.insert(slot, key);
+                    changed = true;
+                    // Prefer surfacing errors if both an error and notice arrive in one frame.
+                    let replace = pending_toast.as_ref().is_none_or(|(prev_tone, _)| {
+                        *prev_tone != ToastTone::Error || tone == ToastTone::Error
+                    });
+                    if replace {
+                        pending_toast = Some((tone, msg));
+                    }
+                }
+            } else if seen.remove(slot).is_some() {
+                changed = true;
+            }
+        };
+
+        let locale = snap.locale;
+
+        let global_error = snap
+            .agents_section
+            .error
+            .as_deref()
+            .or(snap.providers_section.error.as_deref());
+        observe(
+            "global_error",
+            global_error.map(|e| (e.to_string(), ToastTone::Error, e.to_string())),
+        );
+
+        let global_notice = snap
+            .agents_section
+            .notice
+            .as_deref()
+            .or(snap.providers_section.notice.as_deref());
+        observe(
+            "global_notice",
+            global_notice.map(|n| (n.to_string(), ToastTone::Success, n.to_string())),
+        );
+
+        let agent_auth_error = snap.agents_section.selected_detail.as_ref().and_then(|d| {
+            d.auth
+                .error
+                .as_deref()
+                .map(|e| (format!("{}:{e}", d.id), ToastTone::Error, e.to_string()))
+        });
+        observe("agent_auth_error", agent_auth_error);
+
+        let agent_install_error = snap.agents_section.selected_detail.as_ref().and_then(|d| {
+            d.install
+                .last_error_message
+                .as_deref()
+                .map(|e| (format!("{}:{e}", d.id), ToastTone::Error, e.to_string()))
+        });
+        observe("agent_install_error", agent_install_error);
+
+        let provider_test = snap
+            .providers_section
+            .selected_provider
+            .as_ref()
+            .and_then(|d| {
+                d.test_result.as_ref().map(|(msg, failed)| {
+                    let tone = if *failed {
+                        ToastTone::Error
+                    } else {
+                        ToastTone::Success
+                    };
+                    (format!("{}:{failed}:{msg}", d.id), tone, msg.clone())
+                })
+            });
+        observe("provider_test", provider_test);
+
+        let mcp_validation = snap.mcp.validation.as_ref().map(|(id, msg, failed)| {
+            let prefix = if *failed {
+                locale.tr("Validation failed", "校验失败", "校驗失敗")
+            } else {
+                locale.tr("Validation passed", "校验通过", "校驗通過")
+            };
+            let tone = if *failed {
+                ToastTone::Error
+            } else {
+                ToastTone::Success
+            };
+            (
+                format!("{id}:{failed}:{msg}"),
+                tone,
+                format!("{prefix}: {msg}"),
+            )
+        });
+        observe("mcp_validation", mcp_validation);
+
+        observe(
+            "mcp_market_error",
+            snap.mcp
+                .market_error
+                .as_deref()
+                .map(|e| (e.to_string(), ToastTone::Error, e.to_string())),
+        );
+
+        let skill_validation = snap.skills.validation.as_ref().map(|(id, msg, failed)| {
+            let prefix = if *failed {
+                locale.tr("Validation failed", "校验失败", "校驗失敗")
+            } else {
+                locale.tr("Validation passed", "校验通过", "校驗通過")
+            };
+            let tone = if *failed {
+                ToastTone::Error
+            } else {
+                ToastTone::Success
+            };
+            (
+                format!("{id}:{failed}:{msg}"),
+                tone,
+                format!("{prefix}: {msg}"),
+            )
+        });
+        observe("skill_validation", skill_validation);
+
+        observe(
+            "skill_market_error",
+            snap.skills
+                .market_error
+                .as_deref()
+                .map(|e| (e.to_string(), ToastTone::Error, e.to_string())),
+        );
+
+        if changed {
+            self.seen.set(seen);
+        }
+        if let Some((tone, msg)) = pending_toast {
+            self.push(tone, msg);
+        }
+    }
+}
+
+/// Render the floating top-center toast notification (auto-dismiss + close button).
+pub fn render_top_toast(toast: ToastLocalState, locale: NshLocale, theme: NshTheme) -> AnyElement {
+    dynamic(move || {
+        let Some(entry) = toast.active.get() else {
+            return view().size(px(0.0)).into_element();
+        };
+
+        let (icon, accent) = match entry.tone {
+            ToastTone::Success => (icons::check_circle(), theme.success),
+            ToastTone::Error => (icons::alert_triangle(), theme.danger),
+            ToastTone::Info => (icons::info(), theme.info),
+        };
+
+        let border_col = with_alpha(accent, if theme.dark { 0.34 } else { 0.28 });
+        let dismiss_tip = locale.tr("Dismiss", "关闭", "關閉");
+
+        let pill = view()
+            .max_w(px(540.0))
+            .min_w(px(0.0))
+            .px(px(14.0))
+            .py(px(9.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(border_col)
+            .shadow_md()
+            .pointer_events(PointerEvents::Auto)
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(svg(icon).size(px(15.0)).text_color(accent).flex_shrink_0())
+            .child(
+                text(entry.message)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .tooltip(tonal_tooltip(dismiss_tip, theme))
+                    .child(icon_btn(
+                        icons::x_mark(),
+                        22.0,
+                        12.0,
+                        theme.fg_muted,
+                        false,
+                        theme,
+                        move || toast.dismiss(),
+                    )),
+            );
+
+        view()
+            .absolute()
+            .top(px(62.0))
+            .left(px(0.0))
+            .right(px(0.0))
+            .px(px(20.0))
+            .pointer_events(PointerEvents::BoxNone)
+            .flex_row()
+            .justify_center()
+            .child(pill)
+            .into_element()
+    })
+    .into_element()
 }

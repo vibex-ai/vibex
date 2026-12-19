@@ -40,16 +40,6 @@ pub fn render_mcp_market_content(
 
     let mut body_col = view().w_full().flex_col().gap(px(20.0));
 
-    if let Some(err) = &mcp.market_error {
-        body_col = body_col.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
     if mcp.market_loading && mcp.market_entries.is_empty() {
         let skeletons: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
         body_col = body_col.child(card_grid(skeletons, columns, 16.0));

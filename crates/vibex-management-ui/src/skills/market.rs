@@ -40,16 +40,6 @@ pub fn render_skills_market_content(
 
     let mut body_col = view().w_full().flex_col().gap(px(20.0));
 
-    if let Some(err) = &skills.market_error {
-        body_col = body_col.child(callout_banner(
-            icons::alert_triangle(),
-            err.clone(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
     let page_entries =
         market_page_slice(&skills.market_entries, skills.market_page, MARKET_PAGE_SIZE);
 
@@ -196,12 +186,18 @@ fn render_skill_catalog_card(
 
     let summary = if let Some(s) = entry.summary.as_deref().filter(|s| !s.trim().is_empty()) {
         SkillSummaryState::Loaded(s)
+    } else if let Some(s) = snap
+        .skills
+        .market_summaries
+        .get(&entry.id)
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        SkillSummaryState::Loaded(s)
+    } else if snap.skills.market_summary_pending.contains(&entry.id) {
+        SkillSummaryState::Loading
     } else {
-        match snap.skills.market_summaries.get(&entry.id) {
-            Some(s) if !s.trim().is_empty() => SkillSummaryState::Loaded(s.as_str()),
-            Some(_) => SkillSummaryState::Empty,
-            None => SkillSummaryState::Loading,
-        }
+        SkillSummaryState::Empty
     };
 
     let id_open = entry.id.clone();

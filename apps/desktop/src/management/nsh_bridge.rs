@@ -489,6 +489,7 @@ impl ManagementCenter {
             market_sort: self.skill_market_sort,
             market_entries: self.skill_market_entries.clone(),
             market_summaries: self.skill_market_summaries.clone(),
+            market_summary_pending: self.skill_market_summary_pending.clone(),
             market_page: self.skill_market_page,
             market_next_cursor: self.skill_market_next_cursor.clone(),
             market_loading: self.skill_market_loading,

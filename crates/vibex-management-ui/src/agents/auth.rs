@@ -191,17 +191,6 @@ pub fn render_agent_auth_card(
 
     col = col.child(status_col);
 
-    // Auth error banner
-    if let Some(err) = auth.error.as_deref() {
-        col = col.child(callout_banner(
-            icons::alert_triangle(),
-            err.to_string(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
-
     // Re-authentication warning callout
     if auth.reauthenticating {
         col = col.child(callout_banner(
@@ -260,7 +249,7 @@ pub fn render_agent_auth_card(
         );
     }
 
-    // Native credentials signed in via non-visible method
+    // Native credentials signed in via non-visible method (subtle inline note)
     if auth.native_authenticated && !auth.authenticated_method_visible {
         let msg = if auth.supports_logout {
             locale.tr(
@@ -275,28 +264,26 @@ pub fn render_agent_auth_card(
                 "原生憑證已登入；可透過重新驗證來更新憑證。",
             )
         };
-        col = col.child(callout_banner(
-            icons::check_circle(),
-            msg,
-            theme.success,
-            None,
-            theme,
-        ));
+        col = col.child(
+            text(msg)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(theme.fg_muted),
+        );
     }
 
-    // Externally managed credentials notice
+    // Externally managed credentials notice (subtle inline note)
     if auth.externally_managed_credentials {
-        col = col.child(callout_banner(
-            icons::info(),
-            locale.tr(
+        col = col.child(
+            text(locale.tr(
                 "This Agent manages its credentials outside Vibex, so they cannot be replaced here. Follow the method's own instructions on the external CLI.",
                 "此 Agent 的凭证在 Vibex 之外管理，无法在此重新认证。请按下面各方式自身的说明在外部 CLI 中配置。",
                 "此 Agent 的憑證在 Vibex 之外管理，無法在此重新驗證。請依下列各方式自身的說明在外部 CLI 中設定。",
-            ),
-            theme.fg_muted,
-            None,
-            theme,
-        ));
+            ))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(theme.fg_muted),
+        );
     }
 
     // Methods list

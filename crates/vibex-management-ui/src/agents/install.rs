@@ -1,13 +1,13 @@
-//! Borderless tonal Installation & Version card for an Agent detail view.
+//! Runtime management controls and compact version/path details embedded into
+//! the top Agent identity card.
 
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
-use vibex_core::{AgentManagedInstallStatus, AgentProgramPreference};
+use vibex_core::AgentProgramPreference;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, accent_cta_btn, callout_banner, danger_btn, icon_btn, icons,
-    kv_row, secondary_btn, section_card, segmented_control, spinning_icon_btn, status_badge,
-    tonal_tile, tonal_tooltip,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, danger_btn, icon_btn, icons, secondary_btn,
+    segmented_control, tonal_tile, tonal_tooltip,
 };
 
 use crate::{
@@ -15,36 +15,42 @@ use crate::{
     overlays::ConfirmModalState,
 };
 
-/// Render the borderless Installation & Version card for the selected Agent.
-pub fn render_agent_install_card(
-    detail: &SelectedAgentDetailView,
-    confirm_modal: Signal<Option<ConfirmModalState>>,
-    locale: NshLocale,
-    theme: NshTheme,
-    bridge: Arc<ManagementBridge>,
-) -> AnyElement {
+fn is_install_busy(detail: &SelectedAgentDetailView) -> bool {
     let install = &detail.install;
-    let agent_id = detail.id.clone();
-    let agent_label = detail.label.clone();
-    let any_busy = detail.mutating
+    detail.mutating
+        || detail.installation_pending
         || install.installing_or_upgrading
         || install.checking_update
         || install.rolling_back
         || install.uninstalling
         || install.preference_updating
-        || install.probing;
+        || install.probing
+}
 
-    // ── Header Actions (accessible icon/tonal actions) ───────────────────────
-    let mut actions_row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+/// Prominent Update / Rollback / Uninstall (and Install / Detect CLI) action
+/// buttons rendered in the top-right corner of the Agent identity card.
+pub fn render_agent_install_actions(
+    detail: &SelectedAgentDetailView,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> Vec<AnyElement> {
+    let install = &detail.install;
+    let agent_id = detail.id.clone();
+    let agent_label = detail.label.clone();
+    let any_busy = is_install_busy(detail);
+
+    let mut actions: Vec<AnyElement> = Vec::new();
 
     if install.can_install {
         let b = bridge.clone();
         let id = agent_id.clone();
-        actions_row = actions_row.child(accent_cta_btn(
+        actions.push(accent_cta_btn(
             locale.tr("Install", "安装", "安裝"),
             Some(icons::download()),
             any_busy,
-            28.0,
+            30.0,
             theme,
             move || {
                 b.send(ManagementCommand::InstallManagedAgent {
@@ -58,12 +64,12 @@ pub fn render_agent_install_card(
     if !install.managed && !install.installed {
         let b = bridge.clone();
         let id = agent_id.clone();
-        actions_row = actions_row.child(secondary_btn(
+        actions.push(secondary_btn(
             locale.tr("Detect CLI", "重新探测", "重新探測"),
             Some(icons::refresh()),
             any_busy,
             true,
-            28.0,
+            30.0,
             theme,
             move || {
                 b.send(ManagementCommand::ProbeAgent {
@@ -73,14 +79,28 @@ pub fn render_agent_install_card(
         ));
     }
 
+    // 1) Update / Check for updates entry
     if install.can_upgrade {
         let b = bridge.clone();
         let id = agent_id.clone();
-        actions_row = actions_row.child(accent_cta_btn(
-            locale.tr("Upgrade", "升级", "升級"),
+        let label = match install
+            .latest_version
+            .as_deref()
+            .filter(|v| !v.is_empty() && v.len() <= 14)
+        {
+            Some(ver) => locale.tr_fmt(
+                "Update v{ver}",
+                "更新 v{ver}",
+                "更新 v{ver}",
+                &[("ver", ver.to_string())],
+            ),
+            None => locale.tr("Update", "更新", "更新").to_string(),
+        };
+        actions.push(accent_cta_btn(
+            label,
             Some(icons::arrow_up()),
             any_busy,
-            28.0,
+            30.0,
             theme,
             move || {
                 b.send(ManagementCommand::InstallManagedAgent {
@@ -89,146 +109,218 @@ pub fn render_agent_install_card(
                 });
             },
         ));
-    }
-
-    if install.can_check_update {
+    } else if install.can_check_update {
         let b = bridge.clone();
         let id = agent_id.clone();
-        let tip = locale.tr("Check for updates", "检查更新", "檢查更新");
-        actions_row = actions_row.child(view().tooltip(tonal_tooltip(tip, theme)).child(
-            spinning_icon_btn(
-                icons::refresh(),
-                28.0,
-                14.0,
-                theme.fg_secondary,
-                install.checking_update,
-                any_busy,
-                theme,
-                move || {
-                    b.send(ManagementCommand::CheckManagedAgentUpdate {
-                        agent_id: id.clone(),
-                    });
-                },
-            ),
+        let label = if install.checking_update {
+            locale.tr("Checking…", "检查中…", "檢查中…")
+        } else {
+            locale.tr("Check updates", "检查更新", "檢查更新")
+        };
+        actions.push(secondary_btn(
+            label,
+            Some(icons::refresh()),
+            any_busy,
+            true,
+            30.0,
+            theme,
+            move || {
+                b.send(ManagementCommand::CheckManagedAgentUpdate {
+                    agent_id: id.clone(),
+                });
+            },
         ));
     }
 
+    // 2) Rollback entry (always surfaced alongside Update & Uninstall for installed managed runtimes)
     if install.can_rollback {
         let b = bridge.clone();
         let id = agent_id.clone();
+        let label = match install
+            .rollback_version
+            .as_deref()
+            .filter(|v| !v.is_empty() && v.len() <= 14)
+        {
+            Some(ver) => locale.tr_fmt(
+                "Rollback v{ver}",
+                "回滚 v{ver}",
+                "回滾 v{ver}",
+                &[("ver", ver.to_string())],
+            ),
+            None => locale.tr("Rollback", "回滚", "回滾").to_string(),
+        };
         let tip = if let Some(ver) = install.rollback_version.as_deref() {
             locale.tr_fmt(
-                "Rollback to {ver}",
-                "回滚至 {ver}",
-                "回滾至 {ver}",
+                "Rollback to v{ver}",
+                "回滚至 v{ver}",
+                "回滾至 v{ver}",
                 &[("ver", ver.to_string())],
             )
         } else {
             locale.tr("Rollback", "回滚", "回滾").to_string()
         };
-        actions_row = actions_row.child(view().tooltip(tonal_tooltip(tip, theme)).child(icon_btn(
-            icons::rotate_ccw(),
-            28.0,
-            14.0,
-            theme.fg_secondary,
-            any_busy,
-            theme,
-            move || {
-                b.send(ManagementCommand::RollbackManagedAgent {
-                    agent_id: id.clone(),
-                });
-            },
-        )));
+        actions.push(
+            view()
+                .tooltip(tonal_tooltip(tip, theme))
+                .child(secondary_btn(
+                    label,
+                    Some(icons::rotate_ccw()),
+                    any_busy,
+                    true,
+                    30.0,
+                    theme,
+                    move || {
+                        b.send(ManagementCommand::RollbackManagedAgent {
+                            agent_id: id.clone(),
+                        });
+                    },
+                ))
+                .into_element(),
+        );
+    } else if install.managed && install.installed {
+        let tip = locale.tr(
+            "No previous managed version available yet",
+            "暂无可回滚的旧版本（升级后可用）",
+            "尚無可回滾的舊版本（升級後可用）",
+        );
+        actions.push(
+            view()
+                .tooltip(tonal_tooltip(tip, theme))
+                .child(secondary_btn(
+                    locale.tr("Rollback", "回滚", "回滾"),
+                    Some(icons::rotate_ccw()),
+                    true,
+                    true,
+                    30.0,
+                    theme,
+                    || {},
+                ))
+                .into_element(),
+        );
     }
 
+    // 3) Uninstall entry
     if install.can_uninstall {
-        let id = agent_id.clone();
-        let name = agent_label.clone();
+        let id = agent_id;
+        let name = agent_label;
         let tip = locale.tr(
             "Uninstall managed runtime",
             "卸载托管运行时",
             "解除安裝託管執行階段",
         );
-        actions_row =
-            actions_row.child(view().tooltip(tonal_tooltip(tip, theme)).child(danger_btn(
-                locale.tr("Uninstall", "卸载", "解除安裝"),
-                Some(icons::trash()),
-                false,
-                any_busy,
-                28.0,
-                theme,
-                move || {
-                    confirm_modal.set(Some(ConfirmModalState::UninstallAgent {
-                        id: id.clone(),
-                        name: name.clone(),
-                    }));
-                },
-            )));
+        actions.push(
+            view()
+                .tooltip(tonal_tooltip(tip, theme))
+                .child(danger_btn(
+                    locale.tr("Uninstall", "卸载", "解除安裝"),
+                    Some(icons::trash()),
+                    false,
+                    any_busy,
+                    30.0,
+                    theme,
+                    move || {
+                        confirm_modal.set(Some(ConfirmModalState::UninstallAgent {
+                            id: id.clone(),
+                            name: name.clone(),
+                        }));
+                    },
+                ))
+                .into_element(),
+        );
     }
 
-    // ── Card Body Rows ───────────────────────────────────────────────────────
-    let mut rows: Vec<AnyElement> = Vec::new();
+    actions
+}
 
-    // Summary badges row (Runtime source + version badges)
-    let mut meta_bar = view()
-        .w_full()
-        .px(px(12.0))
-        .pt(px(10.0))
-        .pb(px(4.0))
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(8.0));
+/// Returns true when the top identity card has inline runtime/version footer
+/// details to display beneath the primary spec strip.
+pub fn has_agent_install_footer(detail: &SelectedAgentDetailView) -> bool {
+    let install = &detail.install;
+    !install.resolved_origin_summary.trim().is_empty()
+        || install.rollback_version.is_some()
+        || install.is_builtin
+        || install.user_cli_upgrade_command.is_some()
+}
 
-    let runtime_kind_label = if install.managed {
-        locale.tr("Vibex managed", "Vibex 托管", "Vibex 託管")
-    } else {
-        locale.tr("External CLI", "外部 CLI", "外部 CLI")
-    };
-    meta_bar = meta_bar.child(status_badge(
-        runtime_kind_label,
-        if install.managed {
-            theme.primary
-        } else {
-            theme.fg_muted
-        },
-    ));
+/// Render the compact inline runtime path, rollback target, startup preference,
+/// and external CLI upgrade command strip embedded inside the top Agent
+/// identity card.
+pub fn render_agent_install_card(
+    detail: &SelectedAgentDetailView,
+    _confirm_modal: Signal<Option<ConfirmModalState>>,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let install = &detail.install;
+    let agent_id = detail.id.clone();
+    let any_busy = is_install_busy(detail);
 
-    if let Some(cur) = install.current_version.as_deref() {
-        meta_bar = meta_bar.child(status_badge(format!("v{cur}"), theme.success));
+    let mut rows = view().w_full().min_w(px(0.0)).flex_col().gap(px(10.0));
+
+    // Active resolved runtime origin (zero-overflow inline metadata strip)
+    if !install.resolved_origin_summary.trim().is_empty() {
+        let origin_val = install.resolved_origin_summary.clone();
+        let origin_tip = origin_val.clone();
+        rows = rows.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .child(
+                    text(locale.tr("Active runtime", "当前运行时", "目前執行階段"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .tooltip(tonal_tooltip(origin_tip, theme))
+                        .child(
+                            text(origin_val)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        ),
+                ),
+        );
     }
 
-    if install.managed_status == AgentManagedInstallStatus::UpdateAvailable
-        && let Some(latest) = install.latest_version.as_deref()
-    {
-        meta_bar = meta_bar.child(status_badge(
-            locale.tr_fmt(
-                "Update v{ver} available",
-                "可升级至 v{ver}",
-                "可升級至 v{ver}",
-                &[("ver", latest.to_string())],
-            ),
-            theme.warning,
-        ));
-    }
-
-    rows.push(meta_bar.into_element());
-
-    // Active resolved origin row
-    rows.push(kv_row(
-        locale.tr("Active runtime", "当前运行时", "目前執行階段"),
-        install.resolved_origin_summary.clone(),
-        true,
-        theme,
-    ));
-
+    // Rollback target version when present
     if let Some(rollback) = install.rollback_version.as_deref() {
-        rows.push(kv_row(
-            locale.tr("Previous version", "可回滚版本", "可回滾版本"),
-            format!("v{rollback}"),
-            true,
-            theme,
-        ));
+        rows = rows.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .child(
+                    text(locale.tr("Previous version", "可回滚版本", "可回滾版本"))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    text(format!("v{rollback}"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg_secondary)
+                        .truncate(),
+                ),
+        );
     }
 
     // Runtime preference segmented control for built-in agents
@@ -238,7 +330,7 @@ pub fn render_agent_install_card(
             AgentProgramPreference::PreferManaged => 1,
         };
         let b_pref = bridge.clone();
-        let id_pref = agent_id.clone();
+        let id_pref = agent_id;
         let seg = segmented_control(
             vec![
                 SegmentItem::text(locale.tr("Prefer local", "优先本地", "優先本機")),
@@ -246,7 +338,7 @@ pub fn render_agent_install_card(
             ],
             active_idx,
             true,
-            28.0,
+            26.0,
             any_busy,
             theme,
             move |idx| {
@@ -262,47 +354,46 @@ pub fn render_agent_install_card(
             },
         );
 
-        let pref_row = view()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .flex_wrap()
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(160.0))
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        text(locale.tr("Runtime preference", "启动来源偏好", "啟動來源偏好"))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg),
-                    )
-                    .child(
-                        text(locale.tr(
-                            "Choose whether Vibex prefers your locally installed CLI or the Vibex-managed runtime.",
-                            "选择 Vibex 启动时优先使用本地已安装的 CLI 还是 Vibex 托管运行时。",
-                            "選擇 Vibex 啟動時優先使用本機已安裝的 CLI 還是 Vibex 託管執行階段。",
-                        ))
-                        .text_size(px(11.0))
-                        .text_color(theme.fg_muted),
-                    ),
-            )
-            .child(seg);
-
-        rows.push(pref_row.into_element());
+        rows = rows.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(locale.tr("Runtime preference", "启动来源偏好", "啟動來源偏好"))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Prefer your local CLI or the Vibex-managed runtime on launch.",
+                                "选择启动时优先使用本地 CLI 还是 Vibex 托管运行时。",
+                                "選擇啟動時優先使用本機 CLI 還是 Vibex 託管執行階段。",
+                            ))
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(view().flex_shrink_0().child(seg)),
+        );
     }
 
     // User CLI upgrade command copy tile (when external CLI has an update command)
     if let Some(cmd) = install.user_cli_upgrade_command.as_deref() {
         let cmd_text = cmd.to_string();
         let cmd_copy = cmd.to_string();
-        let b_copy = bridge.clone();
+        let b_copy = bridge;
         let copied_notice = locale
             .tr(
                 "Upgrade command copied to clipboard",
@@ -312,12 +403,12 @@ pub fn render_agent_install_card(
             .to_string();
         let copy_tip = locale.tr("Copy command", "复制命令", "複製指令");
 
-        let tile = view().w_full().px(px(12.0)).py(px(6.0)).child(
+        rows = rows.child(
             tonal_tile(theme)
                 .px(px(12.0))
-                .py(px(9.0))
+                .py(px(8.0))
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(5.0))
                 .child(
                     text(locale.tr(
                         "External CLI upgrade command",
@@ -341,17 +432,18 @@ pub fn render_agent_install_card(
                             text(cmd_text)
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .text_size(px(12.0))
+                                .text_size(px(11.5))
                                 .font_family(SharedString::from("monospace"))
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
                         .child(
                             view()
+                                .flex_shrink_0()
                                 .tooltip(tonal_tooltip(copy_tip, theme))
                                 .child(icon_btn(
                                     icons::copy(),
-                                    26.0,
+                                    24.0,
                                     13.0,
                                     theme.fg_secondary,
                                     false,
@@ -366,37 +458,7 @@ pub fn render_agent_install_card(
                         ),
                 ),
         );
-        rows.push(tile.into_element());
     }
 
-    // Install error callout
-    if let Some(err) = install.last_error_message.as_deref() {
-        rows.push(
-            view()
-                .w_full()
-                .px(px(12.0))
-                .pb(px(10.0))
-                .child(callout_banner(
-                    icons::alert_triangle(),
-                    err.to_string(),
-                    theme.danger,
-                    None,
-                    theme,
-                ))
-                .into_element(),
-        );
-    }
-
-    section_card(
-        Some(locale.tr("Installation and version", "安装与版本", "安裝與版本")),
-        Some(locale.tr(
-            "Manage the local CLI binary or Vibex-managed runtime version for this Agent.",
-            "管理此 Agent 的本地 CLI 或 Vibex 托管运行时版本。",
-            "管理此 Agent 的本機 CLI 或 Vibex 託管執行階段版本。",
-        )),
-        Some(actions_row.into_element()),
-        rows,
-        theme,
-    )
-    .into_element()
+    rows.into_element()
 }

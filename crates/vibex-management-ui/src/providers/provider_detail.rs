@@ -242,31 +242,6 @@ pub fn render_provider_detail(
         },
     );
 
-    // Optional test result or feedback banners
-    let test_banner = detail.test_result.as_ref().map(|(msg, failed)| {
-        callout_banner(
-            if *failed {
-                icons::alert_triangle()
-            } else {
-                icons::check_circle()
-            },
-            msg.clone(),
-            if *failed { theme.danger } else { theme.success },
-            None,
-            theme,
-        )
-    });
-
-    let err_banner = p.error.as_ref().map(|msg| {
-        callout_banner(
-            icons::alert_triangle(),
-            msg.clone(),
-            theme.danger,
-            None,
-            theme,
-        )
-    });
-
     // ── Body by Active Tab ───────────────────────────────────────────────
     let body: AnyElement = match active_tab {
         ProviderDetailTab::Overview => scroll()
@@ -282,8 +257,6 @@ pub fn render_provider_detail(
                     .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
-                    .children(test_banner)
-                    .children(err_banner)
                     .child(render_overview_tab(
                         &detail,
                         p.traffic_range,
@@ -308,8 +281,6 @@ pub fn render_provider_detail(
                     .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
-                    .children(test_banner)
-                    .children(err_banner)
                     .child(render_keys_tab(
                         &detail,
                         busy,
@@ -332,7 +303,6 @@ pub fn render_provider_detail(
                 .pb(px(18.0))
                 .flex_col()
                 .gap(px(12.0))
-                .children(err_banner)
                 .child(render_models_tab(
                     &detail, busy, local, locale, theme, bridge,
                 )),
@@ -351,7 +321,6 @@ pub fn render_provider_detail(
                     .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
-                    .children(err_banner)
                     .child(render_settings_tab(
                         &detail,
                         busy,

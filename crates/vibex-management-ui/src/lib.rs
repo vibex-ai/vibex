@@ -64,8 +64,8 @@ use crate::{
     mcp::McpLocalState,
     nav::{COMPACT_LAYOUT_MAX_WIDTH, render_top_nav_bar},
     overlays::{
-        ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
-        render_native_import_modal,
+        ConfirmModalState, NativeImportModalLocalState, ToastLocalState, render_confirm_modal,
+        render_native_import_modal, render_top_toast,
     },
     prompts::PromptsLocalState,
     providers::ProvidersLocalState,
@@ -87,6 +87,7 @@ impl Component for ManagementRoot {
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
         let native_import_local = NativeImportModalLocalState::init();
+        let toast_local = ToastLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
 
@@ -111,6 +112,7 @@ impl Component for ManagementRoot {
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
             native_import_local.sync_from_snapshot(&snap);
+            toast_local.sync_from_snapshot(&snap);
 
             let theme = NshTheme::from_palette(snap.theme);
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
@@ -252,12 +254,18 @@ impl Component for ManagementRoot {
                 theme,
                 b_modal.clone(),
             );
-            let provider_overlay =
-                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
+            let provider_overlay = providers::render_providers_overlays(
+                snap.clone(),
+                providers_local,
+                theme,
+                b_modal.clone(),
+            );
+            let top_toast = render_top_toast(toast_local, snap.locale, theme);
             view()
                 .absolute()
                 .inset(px(0.0))
                 .pointer_events(PointerEvents::BoxNone)
+                .child(top_toast)
                 .child(provider_overlay)
                 .child(native_import_overlay)
                 .child(confirm)
@@ -1131,5 +1139,51 @@ mod tests {
             assert!(src.contains("PROVIDERS_STAGE_MAX_WIDTH"));
             assert!(src.contains("centered_stage("));
         }
+
+        // Top floating toast replaces non-dismissible in-page notice banners
+        let overlays_src = include_str!("overlays.rs");
+        let agents_install = include_str!("agents/install.rs");
+        assert!(overlays_src.contains("pub fn render_top_toast("));
+        assert!(overlays_src.contains("pub struct ToastLocalState"));
+        assert!(!agents_src.contains("callout_banner("));
+        assert!(!agents_install.contains("callout_banner("));
+        assert!(!mcp_src.contains("validation_result_banner("));
+        assert!(!skills_src.contains("validation_result_banner("));
+
+        // Agent version controls integrate into the top identity plate with live upgrade progress
+        assert!(agents_src.contains("detail_identity_plate_with_extras("));
+        assert!(agents_install.contains("pub fn render_agent_install_actions("));
+        assert!(agents_src.contains("compute_agent_install_progress("));
+
+        // Skill catalog cards only show loading skeletons while summary fetch is pending
+        assert!(skills_market.contains("market_summary_pending.contains("));
+    }
+
+    #[test]
+    fn agent_install_progress_advances_monotonically_through_four_stages() {
+        let (p0, s0, t0) = agents::compute_agent_install_progress(0);
+        assert_eq!(p0, 8);
+        assert_eq!(s0, 0);
+        assert_eq!(t0, 0);
+
+        let (p1, s1, t1) = agents::compute_agent_install_progress(12); // 3s
+        assert!((20..58).contains(&p1));
+        assert_eq!(s1, 1);
+        assert_eq!(t1, 3);
+
+        let (p2, s2, t2) = agents::compute_agent_install_progress(52); // 13s
+        assert!((58..82).contains(&p2));
+        assert_eq!(s2, 2);
+        assert_eq!(t2, 13);
+
+        let (p3, s3, t3) = agents::compute_agent_install_progress(160); // 40s
+        assert!((82..=95).contains(&p3));
+        assert_eq!(s3, 3);
+        assert_eq!(t3, 40);
+
+        // Long stalls stay capped at 95% until backend signals completion
+        let (p_cap, s_cap, _) = agents::compute_agent_install_progress(10_000);
+        assert_eq!(p_cap, 95);
+        assert_eq!(s_cap, 3);
     }
 }

@@ -686,6 +686,33 @@ pub fn detail_identity_plate(
     specs: Vec<DetailSpecItem>,
     theme: NshTheme,
 ) -> AnyElement {
+    detail_identity_plate_with_extras(
+        icon_tile,
+        title,
+        title_badge,
+        meta_line,
+        summary,
+        specs,
+        Vec::new(),
+        None,
+        theme,
+    )
+}
+
+/// Framed identity banner plate with optional top-right action controls and an
+/// inline footer section separated by a hairline divider.
+#[allow(clippy::too_many_arguments)]
+pub fn detail_identity_plate_with_extras(
+    icon_tile: AnyElement,
+    title: String,
+    title_badge: Option<AnyElement>,
+    meta_line: Option<String>,
+    summary: Option<String>,
+    specs: Vec<DetailSpecItem>,
+    header_actions: Vec<AnyElement>,
+    footer_extra: Option<AnyElement>,
+    theme: NshTheme,
+) -> AnyElement {
     let mut title_row = view()
         .w_full()
         .min_w(px(0.0))
@@ -744,15 +771,39 @@ pub fn detail_identity_plate(
         );
     }
 
-    let top = view()
-        .w_full()
-        .min_w(px(0.0))
+    let identity_group = view()
+        .flex_1()
+        .min_w(px(260.0))
         .overflow_hidden()
         .flex_row()
         .items_start()
         .gap(px(14.0))
         .child(view().flex_shrink_0().child(icon_tile))
         .child(text_col);
+
+    let mut top = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .gap_x(px(16.0))
+        .gap_y(px(12.0))
+        .child(identity_group);
+
+    if !header_actions.is_empty() {
+        top = top.child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .children(header_actions),
+        );
+    }
 
     let mut plate = tonal_card(theme).p(px(18.0)).gap(px(14.0)).child(top);
 
@@ -793,6 +844,18 @@ pub fn detail_identity_plate(
         }
 
         plate = plate.child(spec_row);
+    }
+
+    if let Some(extra) = footer_extra {
+        plate = plate.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(12.0))
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .child(extra),
+        );
     }
 
     plate.into_element()
