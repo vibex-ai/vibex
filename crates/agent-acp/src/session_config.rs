@@ -405,7 +405,10 @@ impl SessionConfigPlanner {
     /// use ACP's typed `session/set_mode` request on the wire.
     pub fn reasoning_effort_value_is_advertised(&self, value: &str) -> bool {
         if self.antigravity_reasoning_model_bridge
-            && matches!(value, "minimal" | "low" | "medium" | "high" | "extra_high")
+            && matches!(
+                value,
+                "minimal" | "low" | "medium" | "high" | "xhigh" | "extra_high"
+            )
         {
             return true;
         }
@@ -568,7 +571,7 @@ impl SessionConfigPlanner {
                 if self.antigravity_reasoning_model_bridge
                     && matches!(
                         field.value.as_str(),
-                        "minimal" | "low" | "medium" | "high" | "extra_high"
+                        "minimal" | "low" | "medium" | "high" | "xhigh" | "extra_high"
                     ) =>
             {
                 config_evidence
@@ -4800,7 +4803,7 @@ mod direct_route_option_tests {
             SessionConfigPlanner::new("antigravity", 1, BTreeMap::new(), operations, Vec::new())
                 .with_antigravity_reasoning_model_bridge();
 
-        for level in ["minimal", "low", "medium", "high", "extra_high"] {
+        for level in ["minimal", "low", "medium", "high", "xhigh", "extra_high"] {
             assert!(
                 planner.reasoning_effort_value_is_advertised(level),
                 "{level} must be advertised by the Antigravity reasoning bridge"

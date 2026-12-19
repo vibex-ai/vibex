@@ -3774,11 +3774,12 @@ const ANTIGRAVITY_THINKING_SUFFIXES: [&str; 6] = [
     "-minimal",
 ];
 
-const ANTIGRAVITY_BUILTIN_THINKING_FAMILIES: [&str; 9] = [
+const ANTIGRAVITY_BUILTIN_THINKING_FAMILIES: [&str; 10] = [
     "gemini-4-carbon",
     "gemini-4-neon",
     "gemini-4-hydrogen",
     "gemini-4-argon",
+    "gemini-helium",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
     "gemini-3.6-flash",
@@ -3790,7 +3791,9 @@ const ANTIGRAVITY_BUILTIN_THINKING_FAMILIES: [&str; 9] = [
 /// `DEFAULT_MODEL_METADATA_MAP` for `model_id`, in ascending effort order.
 pub fn antigravity_thinking_levels(model_id: &str) -> &'static [&'static str] {
     match antigravity_thinking_family(model_id) {
-        Some("gemini-4-neon" | "gemini-4-hydrogen") => &["low", "medium", "high", "extra_high"],
+        Some("gemini-4-neon" | "gemini-4-hydrogen" | "gemini-helium") => {
+            &["low", "medium", "high", "extra_high"]
+        }
         Some("gemini-3.1-pro") => &["low", "high"],
         Some(_) => &["low", "medium", "high"],
         None => &[],
@@ -10695,6 +10698,20 @@ mod tests {
         assert_eq!(
             projected_runtime_model_id(&provider, &descriptor, &model),
             "gemini-4-hydrogen-xhigh"
+        );
+
+        model.agent_model_id = "gemini-helium-xhigh".to_string();
+        assert_eq!(
+            projected_runtime_model_id(&provider, &descriptor, &model),
+            "gemini-helium-xhigh"
+        );
+        assert_eq!(
+            antigravity_thinking_family("gemini-helium-xhigh"),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            antigravity_thinking_levels("gemini-helium-xhigh"),
+            &["low", "medium", "high", "extra_high"]
         );
 
         // Custom, namespaced, and route-group model ids are NOT in

@@ -18378,7 +18378,7 @@ impl AcpRuntimeClient {
             projected.value = field.value.as_deref().and_then(|effort| {
                 effective_model
                     .or(process.startup_model.as_deref())
-                    .map(|model| antigravity_runtime_model_id(model, effort))
+                    .map(|model| antigravity_runtime_model_id_for_process(process, model, effort))
             });
             Some(projected)
         } else {
@@ -19428,7 +19428,10 @@ fn add_dialect_session_config_aliases(
     agent_id: &AgentId,
     aliases: &mut BTreeMap<String, Vec<String>>,
 ) {
-    if matches!(agent_id.as_str(), PI_AGENT_ID | "codebuddy-code") {
+    if matches!(
+        agent_id.as_str(),
+        PI_AGENT_ID | "codebuddy-code" | ANTIGRAVITY_AGENT_ID
+    ) {
         let reasoning_aliases = aliases
             .entry(crate::session_config::CANONICAL_REASONING_EFFORT.to_string())
             .or_default();
@@ -19798,12 +19801,27 @@ struct RuntimeConfigSubstitutions<'a> {
     mode: Option<&'a str>,
 }
 
+fn antigravity_reasoning_effort_matches(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (left, right),
+            ("xhigh", "extra_high") | ("extra_high", "xhigh")
+        )
+}
+
+fn antigravity_thinking_levels_allow_effort(model_or_family: &str, effort: &str) -> bool {
+    vibex_config_switch::antigravity_thinking_levels(model_or_family)
+        .iter()
+        .any(|level| antigravity_reasoning_effort_matches(level, effort))
+}
+
 fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     if !vibex_config_switch::antigravity_supports_thinking_suffix(model) {
         return None;
     }
     [
         ("-extra_high", "extra_high"),
+        ("-xhigh", "xhigh"),
         ("-high", "high"),
         ("-medium", "medium"),
         ("-low", "low"),
@@ -19814,8 +19832,8 @@ fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
 }
 
 /// Reconciles Antigravity's model-suffixed reasoning effort (`-extra_high`,
-/// `-high`, etc.) when the server publishes no separate `reasoning_effort`
-/// config option.
+/// `-xhigh`, `-high`, etc.) when the server publishes no separate
+/// `reasoning_effort` config option.
 ///
 /// Without this, any `config_option_update` or `session/load` wipes
 /// `effective_reasoning_effort` to `None` (and leaves `effective_model`
@@ -19839,9 +19857,15 @@ fn reconcile_antigravity_model_and_reasoning_effort(
         return;
     };
     if let Some(effort) = antigravity_model_reasoning_effort(raw_model) {
-        state.effective_reasoning_effort = Some(effort.to_string());
+        let reconciled_effort = match state.preferred_reasoning_effort.as_deref() {
+            Some(preferred) if antigravity_reasoning_effort_matches(preferred, effort) => {
+                preferred.to_string()
+            }
+            _ => effort.to_string(),
+        };
+        state.effective_reasoning_effort = Some(reconciled_effort.clone());
         if mirror_preferred_effort && state.preferred_reasoning_effort.is_none() {
-            state.preferred_reasoning_effort = Some(effort.to_string());
+            state.preferred_reasoning_effort = Some(reconciled_effort);
         }
         if let Some(preferred_model) = state.preferred_model.clone()
             && state.effective_model.as_deref() != Some(preferred_model.as_str())
@@ -19849,7 +19873,9 @@ fn reconcile_antigravity_model_and_reasoning_effort(
             && state
                 .preferred_reasoning_effort
                 .as_deref()
-                .is_none_or(|preferred_effort| preferred_effort == effort)
+                .is_none_or(|preferred_effort| {
+                    antigravity_reasoning_effort_matches(preferred_effort, effort)
+                })
         {
             state.effective_model = Some(preferred_model);
         }
@@ -19860,7 +19886,7 @@ fn reconcile_antigravity_model_and_reasoning_effort(
             .as_deref()
             .and_then(vibex_config_switch::antigravity_thinking_family)
             == Some(reported_family)
-        && vibex_config_switch::antigravity_thinking_levels(reported_family).contains(&prev_effort)
+        && antigravity_thinking_levels_allow_effort(reported_family, prev_effort)
     {
         state.effective_reasoning_effort = Some(prev_effort.to_string());
     }
@@ -19873,6 +19899,21 @@ fn antigravity_runtime_model_id(model: &str, effort: &str) -> String {
     format!("{family}-{effort}")
 }
 
+fn antigravity_runtime_model_id_for_process(
+    process: &AcpProcess,
+    model: &str,
+    effort: &str,
+) -> String {
+    let normalized = if process.antigravity_unified_cli_acp && effort == "extra_high" {
+        "xhigh"
+    } else if !process.antigravity_unified_cli_acp && effort == "xhigh" {
+        "extra_high"
+    } else {
+        effort
+    };
+    antigravity_runtime_model_id(model, normalized)
+}
+
 fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffort> {
     let levels = model
         .map(vibex_config_switch::antigravity_thinking_levels)
@@ -19883,7 +19924,7 @@ fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffor
         .map(|value| AgentReasoningEffort {
             value: (*value).to_string(),
             description: Some(match *value {
-                "extra_high" => "Extra High".to_string(),
+                "extra_high" | "xhigh" => "Extra High".to_string(),
                 other => other[..1].to_uppercase() + &other[1..],
             }),
         })
@@ -20396,15 +20437,17 @@ fn runtime_config_model_matches(process: &AcpProcess, target: &str, reported: &s
         )
         && expected_family == actual_family
     {
-        let valid_levels = vibex_config_switch::antigravity_thinking_levels(expected_family);
         return match (
             antigravity_model_reasoning_effort(target),
             antigravity_model_reasoning_effort(reported),
         ) {
             (Some(expected_effort), Some(actual_effort)) => {
-                expected_effort == actual_effort && valid_levels.contains(&expected_effort)
+                antigravity_reasoning_effort_matches(expected_effort, actual_effort)
+                    && antigravity_thinking_levels_allow_effort(expected_family, expected_effort)
             }
-            (Some(effort), None) | (None, Some(effort)) => valid_levels.contains(&effort),
+            (Some(effort), None) | (None, Some(effort)) => {
+                antigravity_thinking_levels_allow_effort(expected_family, effort)
+            }
             (None, None) => true,
         };
     }
@@ -20493,19 +20536,19 @@ fn runtime_config_response_conflict(
     plan: &SessionConfigPlan,
 ) -> Option<&'static str> {
     let target = field.value.as_deref()?;
+    let is_antigravity_model_bridged_effort = field.kind == SessionConfigFieldKind::ReasoningEffort
+        && process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && matches!(
+            plan,
+            SessionConfigPlan::Live {
+                option_id: Some(id),
+                ..
+            } if id == "model"
+        );
     let explicit = match field.kind {
         SessionConfigFieldKind::Model => extract_current_model_id(response),
         SessionConfigFieldKind::Mode => extract_current_mode_id(response),
-        SessionConfigFieldKind::ReasoningEffort
-            if process.agent_id.as_str() == "antigravity"
-                && matches!(
-                    plan,
-                    SessionConfigPlan::Live {
-                        option_id: Some(id),
-                        ..
-                    } if id == "model"
-                ) =>
-        {
+        SessionConfigFieldKind::ReasoningEffort if is_antigravity_model_bridged_effort => {
             extract_current_model_id(response)
                 .and_then(|model| antigravity_model_reasoning_effort(&model).map(str::to_string))
         }
@@ -20538,6 +20581,8 @@ fn runtime_config_response_conflict(
         .filter(|value| {
             if field.kind == SessionConfigFieldKind::Model {
                 !runtime_config_model_matches(process, target, value)
+            } else if is_antigravity_model_bridged_effort {
+                !antigravity_reasoning_effort_matches(value, target)
             } else {
                 value != target
             }
@@ -28062,7 +28107,15 @@ mod tests {
             "gemini-4-neon-extra_high"
         );
         assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon", "xhigh"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
             antigravity_runtime_model_id("gemini-4-neon-extra_high", "medium"),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon-xhigh", "medium"),
             "gemini-4-neon-medium"
         );
         assert_eq!(
@@ -28072,6 +28125,14 @@ mod tests {
         assert_eq!(
             antigravity_model_reasoning_effort("gemini-4-neon-extra_high"),
             Some("extra_high")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-4-neon-xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-helium-xhigh"),
+            Some("xhigh")
         );
         // Custom/namespaced models do not belong to Antigravity's built-in
         // thinking families and must stay untouched.
@@ -29510,6 +29571,116 @@ mod tests {
         );
         assert_eq!(state.effective_reasoning_effort.as_deref(), Some("low"));
         assert!(!state.is_converged());
+
+        // 5. Antigravity 1.5.x `-xhigh` suffix reconciles cleanly with both
+        //    `preferred_reasoning_effort = "xhigh"` and persisted `"extra_high"`,
+        //    and preserves `"xhigh"` across bare-family updates.
+        let mut xhigh_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-xhigh".to_string()),
+            preferred_reasoning_effort: Some("xhigh".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-xhigh"),
+            None,
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        xhigh_state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        let mut migrated_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-helium".to_string()),
+            effective_model: Some("gemini-helium-xhigh".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-helium-xhigh"),
+            None,
+            &mut migrated_state,
+            false,
+        );
+        assert_eq!(
+            migrated_state.effective_model.as_deref(),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            migrated_state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(migrated_state.is_converged());
+
+        // 6. Model matching and process-aware runtime model projection respect
+        //    `-xhigh` <-> `-extra_high` equivalence without masking drift or
+        //    unsupported families.
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon",
+        ));
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-extra_high",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-low",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-3.1-pro-xhigh",
+            "gemini-3.1-pro",
+        ));
+
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(
+                &account_antigravity,
+                "gemini-4-neon",
+                "xhigh"
+            ),
+            "gemini-4-neon-extra_high"
+        );
+        let mut unified = Arc::try_unwrap(account_antigravity)
+            .ok()
+            .expect("unique process handle");
+        unified.antigravity_unified_cli_acp = true;
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-4-neon", "extra_high"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-helium", "extra_high"),
+            "gemini-helium-xhigh"
+        );
     }
 
     #[test]
