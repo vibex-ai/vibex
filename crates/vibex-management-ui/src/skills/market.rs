@@ -50,6 +50,15 @@ pub fn render_skills_market_content(
     }
 
     if page_entries.is_empty() {
+        let detail = skills.market_error.clone().unwrap_or_else(|| {
+            locale
+                .tr(
+                    "Try another search query or switch back to browse mode.",
+                    "请尝试更换搜索关键词或清空搜索浏览推荐列表。",
+                    "請嘗試更換搜尋關鍵字或清空搜尋瀏覽推薦列表。",
+                )
+                .to_string()
+        });
         body_col = body_col.child(empty_state(
             icons::sparkles(),
             locale.tr(
@@ -57,15 +66,7 @@ pub fn render_skills_market_content(
                 "未找到匹配的 Skill",
                 "未找到符合的 Skill",
             ),
-            Some(
-                locale
-                    .tr(
-                        "Try another search query or switch back to browse mode.",
-                        "请尝试更换搜索关键词或清空搜索浏览推荐列表。",
-                        "請嘗試更換搜尋關鍵字或清空搜尋瀏覽推薦列表。",
-                    )
-                    .to_string(),
-            ),
+            Some(detail),
             None,
             theme,
         ));

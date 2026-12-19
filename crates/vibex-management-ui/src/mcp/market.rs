@@ -59,6 +59,15 @@ pub fn render_mcp_market_content(
                 move || b_clear.send(ManagementCommand::SetMcpMarketTransport { transport: None }),
             )
         });
+        let detail = mcp.market_error.clone().unwrap_or_else(|| {
+            locale
+                .tr(
+                    "Try a different keyword or adjust the transport filter.",
+                    "请尝试更换搜索关键词或调整传输方式筛选。",
+                    "請嘗試更換搜尋關鍵字或調整傳輸方式篩選。",
+                )
+                .to_string()
+        });
         body_col = body_col.child(empty_state(
             icons::package(),
             locale.tr(
@@ -66,15 +75,7 @@ pub fn render_mcp_market_content(
                 "未找到匹配的 MCP 服务器",
                 "未找到符合的 MCP 伺服器",
             ),
-            Some(
-                locale
-                    .tr(
-                        "Try a different keyword or adjust the transport filter.",
-                        "请尝试更换搜索关键词或调整传输方式筛选。",
-                        "請嘗試更換搜尋關鍵字或調整傳輸方式篩選。",
-                    )
-                    .to_string(),
-            ),
+            Some(detail),
             clear_cta,
             theme,
         ));

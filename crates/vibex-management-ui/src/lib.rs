@@ -64,8 +64,8 @@ use crate::{
     mcp::McpLocalState,
     nav::{COMPACT_LAYOUT_MAX_WIDTH, render_top_nav_bar},
     overlays::{
-        ConfirmModalState, NativeImportModalLocalState, ToastLocalState, render_confirm_modal,
-        render_native_import_modal, render_top_toast,
+        ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
+        render_native_import_modal,
     },
     prompts::PromptsLocalState,
     providers::ProvidersLocalState,
@@ -87,7 +87,6 @@ impl Component for ManagementRoot {
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
         let native_import_local = NativeImportModalLocalState::init();
-        let toast_local = ToastLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
 
@@ -112,7 +111,6 @@ impl Component for ManagementRoot {
             skills_local.sync_from_snapshot(&snap);
             prompts_local.sync_from_snapshot(&snap);
             native_import_local.sync_from_snapshot(&snap);
-            toast_local.sync_from_snapshot(&snap);
 
             let theme = NshTheme::from_palette(snap.theme);
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
@@ -254,18 +252,12 @@ impl Component for ManagementRoot {
                 theme,
                 b_modal.clone(),
             );
-            let provider_overlay = providers::render_providers_overlays(
-                snap.clone(),
-                providers_local,
-                theme,
-                b_modal.clone(),
-            );
-            let top_toast = render_top_toast(toast_local, snap.locale, theme);
+            let provider_overlay =
+                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
             view()
                 .absolute()
                 .inset(px(0.0))
                 .pointer_events(PointerEvents::BoxNone)
-                .child(top_toast)
                 .child(provider_overlay)
                 .child(native_import_overlay)
                 .child(confirm)
@@ -1140,11 +1132,11 @@ mod tests {
             assert!(src.contains("centered_stage("));
         }
 
-        // Top floating toast replaces non-dismissible in-page notice banners
+        // Desktop system notification layer owns toast feedback; Config Center
+        // renders neither a duplicate toast overlay nor static notice banners.
         let overlays_src = include_str!("overlays.rs");
         let agents_install = include_str!("agents/install.rs");
-        assert!(overlays_src.contains("pub fn render_top_toast("));
-        assert!(overlays_src.contains("pub struct ToastLocalState"));
+        assert!(!overlays_src.contains("pub fn render_top_toast("));
         assert!(!agents_src.contains("callout_banner("));
         assert!(!agents_install.contains("callout_banner("));
         assert!(!mcp_src.contains("validation_result_banner("));
