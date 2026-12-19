@@ -744,19 +744,16 @@ fn strip_file_uri_prefix(uri: &str) -> Option<&str> {
     }
 }
 
-/// Resolves an image [`MessageAttachment`] to an NSH [`ImageSrc`] suitable for
-/// thumbnail painting. Normalizes `file://` URIs into plain local paths so
-/// filenames containing `#`, `?`, spaces, or CJK characters load reliably.
-pub fn attachment_preview_image_src(attachment: &MessageAttachment) -> Option<ImageSrc> {
+/// Resolves a local file path for an image [`MessageAttachment`], decoding
+/// `file://` URIs and percent-escapes so filenames containing `#`, `?`, spaces,
+/// or CJK characters open reliably. Returns `None` for `data:` or remote URIs.
+pub fn attachment_preview_local_path(attachment: &MessageAttachment) -> Option<String> {
     if !attachment_is_image(attachment) {
         return None;
     }
     let uri = attachment.uri.as_deref()?.trim();
-    if uri.is_empty() {
+    if uri.is_empty() || uri.to_ascii_lowercase().starts_with("data:image/") {
         return None;
-    }
-    if uri.to_ascii_lowercase().starts_with("data:image/") {
-        return Some(ImageSrc::from(uri.to_string()));
     }
     let local = if let Some(rest) = strip_file_uri_prefix(uri) {
         let decoded = decode_percent_escapes(rest);
@@ -780,10 +777,24 @@ pub fn attachment_preview_image_src(attachment: &MessageAttachment) -> Option<Im
     } else {
         return None;
     };
-    if local.is_empty() {
+    (!local.is_empty()).then_some(local)
+}
+
+/// Resolves an image [`MessageAttachment`] to an NSH [`ImageSrc`] suitable for
+/// thumbnail painting. Normalizes `file://` URIs into plain local paths so
+/// filenames containing `#`, `?`, spaces, or CJK characters load reliably.
+pub fn attachment_preview_image_src(attachment: &MessageAttachment) -> Option<ImageSrc> {
+    if !attachment_is_image(attachment) {
         return None;
     }
-    Some(ImageSrc::from(local))
+    let uri = attachment.uri.as_deref()?.trim();
+    if uri.is_empty() {
+        return None;
+    }
+    if uri.to_ascii_lowercase().starts_with("data:image/") {
+        return Some(ImageSrc::from(uri.to_string()));
+    }
+    attachment_preview_local_path(attachment).map(ImageSrc::from)
 }
 
 /// Formats a Group Room user message string by splicing `[label](uri)` links at
