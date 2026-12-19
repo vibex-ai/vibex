@@ -225,7 +225,8 @@ pub fn render_nav_rail(
             ))
             .into_element()
     } else {
-        let hover_bg = theme.surface_hover;
+        let hover_bg = theme.card_hover_bg;
+        let hover_border = theme.card_hover_border;
         button()
             .disabled(snap.refreshing)
             .on_press(move || b_refresh.send(ManagementCommand::RefreshAll))
@@ -233,14 +234,16 @@ pub fn render_nav_rail(
             .h(px(32.0))
             .px(px(10.0))
             .rounded(px(8.0))
-            .bg(theme.nested_tile_bg())
+            .bg(theme.card_surface)
+            .border_1()
+            .border_color(theme.card_border)
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .transition_colors()
             .duration(120.0)
             .ease_out()
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
             .child(
                 svg(icons::refresh())
                     .size(px(13.0))
@@ -265,6 +268,8 @@ pub fn render_nav_rail(
         .flex_col()
         .justify_between()
         .bg(theme.sidebar_bg)
+        .border_r_1()
+        .border_color(theme.divider_border)
         .px(px(if compact_icons { 8.0 } else { 10.0 }))
         .py(px(14.0))
         .child(top)
@@ -330,6 +335,8 @@ pub fn render_compact_top_nav(
         .w_full()
         .flex_shrink_0()
         .bg(theme.sidebar_bg)
+        .border_b_1()
+        .border_color(theme.divider_border)
         .px(px(10.0))
         .py(px(8.0))
         .flex_row()

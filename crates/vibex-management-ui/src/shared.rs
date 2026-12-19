@@ -11,20 +11,54 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{ResourceAgentMatrixSourceKind, ResourceDiscoveryStatus};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, agent_capsule, breadcrumb_header, callout_banner, centered_stage,
-    empty_state, ghost_btn, icons, mix_hsla, muted_pill, primary_btn, secondary_btn, section_card,
+    empty_state, ghost_btn, icons, muted_pill, primary_btn, secondary_btn, section_card,
     skeleton_bar, status_badge, tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{bridge::AgentTargetInfo, i18n};
 
-/// Centered single-canvas stage width for MCP & Skills workbench grids.
+/// Centered single-canvas stage width for Agents, MCP & Skills workbench grids.
 pub const WORKBENCH_STAGE_MAX_WIDTH: f32 = 1120.0;
+
+/// Centered detail & routing stage width for Providers & Gateway.
+pub const PROVIDERS_STAGE_MAX_WIDTH: f32 = 1160.0;
 
 /// Centered reading-width stage for detail, editor, import, and install review pages.
 pub const DETAIL_STAGE_MAX_WIDTH: f32 = 920.0;
 
+/// Centered editorial reading/writing canvas width for Prompts.
+pub const PROMPT_WRITING_STAGE_MAX_WIDTH: f32 = 880.0;
+
 /// Horizontal breathing room inside centered stages.
 pub const STAGE_HORIZONTAL_PADDING: f32 = 28.0;
+
+/// Full-height centered workbench stage (`flex_1`, `min_h(0)`) for split views
+/// whose inner editor or list fills the remaining viewport height.
+pub fn centered_full_height_stage(
+    max_width_px: f32,
+    horizontal_padding_px: f32,
+    child: impl IntoElement,
+) -> View {
+    view()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .flex_row()
+        .items_stretch()
+        .justify_center()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(max_width_px))
+                .h_full()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .px(px(horizontal_padding_px))
+                .flex_col()
+                .child(child),
+        )
+}
 
 /// Fixed-size Tier 2 leading mark slot (`box_px × box_px`) with crisp 1px
 /// inner hairline. Renders a runtime-fetched data-URI image when available,
@@ -180,7 +214,7 @@ pub fn agent_logo_cluster(
     row.into_element()
 }
 
-/// Borderless tonal sidebar card row for MCP servers, Skills, and Prompts.
+/// Precision hairline sidebar card row for Prompts and resource lists.
 #[allow(clippy::too_many_arguments)]
 pub fn resource_sidebar_row(
     title: String,
@@ -195,14 +229,24 @@ pub fn resource_sidebar_row(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let base_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.12 })
+        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.11 })
     } else {
-        theme.nested_tile_bg()
+        theme.card_surface
     };
     let hover_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.26 } else { 0.17 })
+        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.16 })
     } else {
-        mix_hsla(base_bg, theme.fg, if theme.dark { 0.08 } else { 0.045 })
+        theme.card_hover_bg
+    };
+    let base_border = if selected {
+        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
+    } else {
+        theme.card_border
+    };
+    let hover_border = if selected {
+        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
+    } else {
+        theme.card_hover_border
     };
     let dot_color = if enabled {
         theme.success
@@ -258,13 +302,15 @@ pub fn resource_sidebar_row(
         .p(px(10.0))
         .rounded(px(10.0))
         .bg(base_bg)
+        .border_1()
+        .border_color(base_border)
         .flex_row()
         .items_start()
         .gap(px(10.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .child(resource_mark_slot(icon_uri, fallback_icon, 36.0, theme))
         .child(text_col)
         .into_element()

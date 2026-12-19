@@ -1,6 +1,6 @@
 //! Prompts management workspace: Master sidebar with search & 2-line preview,
-//! full-height borderless Markdown editor, Cmd/Ctrl+S save shortcut, and live
-//! dirty-state tracking.
+//! 880px centered Markdown writing canvas with unified top toolbar,
+//! Cmd/Ctrl+S save shortcut, and live dirty-state tracking.
 
 use std::sync::Arc;
 
@@ -11,8 +11,8 @@ use nsh_core::{
 };
 use vibex_core::{Prompt, PromptStatus};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, danger_btn, empty_state, icons, keycap, muted_pill, primary_btn,
-    search_bar, secondary_btn, status_badge, status_pill, text_field,
+    NshLocale, NshTheme, centered_stage, danger_btn, empty_state, icons, keycap, muted_pill,
+    primary_btn, search_bar, secondary_btn, status_badge, status_pill, text_field,
 };
 
 use crate::{
@@ -22,7 +22,10 @@ use crate::{
     },
     i18n,
     overlays::ConfirmModalState,
-    shared::{resource_sidebar_row, resource_sidebar_skeleton},
+    shared::{
+        PROMPT_WRITING_STAGE_MAX_WIDTH, centered_full_height_stage, resource_sidebar_row,
+        resource_sidebar_skeleton,
+    },
 };
 
 /// Local NSH Signals owned by the Prompts editor so typing stays zero-latency
@@ -108,6 +111,7 @@ pub fn render_prompts_sidebar(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
+    let total_count = snap.prompts.prompts.len();
     let b_new = bridge.clone();
 
     let header = view()
@@ -117,15 +121,25 @@ pub fn render_prompts_sidebar(
         .justify_between()
         .gap(px(8.0))
         .child(
-            text(locale.tr("Prompt management", "提示词管理", "提示詞管理"))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .truncate(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w(px(0.0))
+                .child(
+                    text(locale.tr("Prompts", "提示词", "提示詞"))
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .truncate(),
+                )
+                .children(
+                    (total_count > 0).then(|| muted_pill(total_count.to_string(), true, theme)),
+                ),
         )
         .child(primary_btn(
             locale.tr("New", "新建", "新增"),
-            None,
+            Some(icons::plus()),
             false,
             28.0,
             theme,
@@ -206,7 +220,9 @@ pub fn render_prompts_sidebar(
         .size_full()
         .flex_col()
         .min_h(px(0.0))
-        .bg(theme.surface_card)
+        .bg(theme.sidebar_bg)
+        .border_r_1()
+        .border_color(theme.divider_border)
         .p(px(14.0))
         .gap(px(10.0))
         .child(header)
@@ -215,7 +231,7 @@ pub fn render_prompts_sidebar(
         .into_element()
 }
 
-/// Full-height borderless Markdown Prompt editor workbench.
+/// Full-height centered Markdown Prompt writing workbench with unified top toolbar.
 pub fn render_prompts_detail(
     snap: ManagementSnapshot,
     local: PromptsLocalState,
@@ -231,6 +247,7 @@ pub fn render_prompts_detail(
         .as_deref()
         .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
         .cloned();
+    let is_editing = selected.is_some();
 
     let saved_for_name = selected.clone();
     let saved_for_body = selected.clone();
@@ -297,9 +314,15 @@ pub fn render_prompts_detail(
     }
     meta_row = meta_row.child(dirty_badge);
 
-    let mut header_actions = view()
+    // Unified top toolbar consolidating status toggle, delete, cancel, and save/create
+    let b_cancel = bridge.clone();
+    let b_save = bridge.clone();
+    let b_shortcut = bridge.clone();
+
+    let mut toolbar_actions = view()
         .flex_row()
         .items_center()
+        .flex_wrap()
         .gap(px(6.0))
         .flex_shrink_0();
 
@@ -319,13 +342,13 @@ pub fn render_prompts_detail(
         let id_del = prompt.id.as_str().to_string();
         let name_del = prompt.display_name.clone();
 
-        header_actions = header_actions
+        toolbar_actions = toolbar_actions
             .child(secondary_btn(
                 toggle_label,
                 None,
                 busy,
                 false,
-                30.0,
+                28.0,
                 theme,
                 move || {
                     b_status.send(ManagementCommand::SetPromptStatus {
@@ -339,7 +362,7 @@ pub fn render_prompts_detail(
                 None,
                 false,
                 busy,
-                30.0,
+                28.0,
                 theme,
                 move || {
                     confirm_modal.set(Some(ConfirmModalState::DeletePrompt {
@@ -347,26 +370,71 @@ pub fn render_prompts_detail(
                         name: name_del.clone(),
                     }));
                 },
+            ))
+            .child(
+                view()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(2.0))
+                    .bg(theme.divider_border)
+                    .flex_shrink_0(),
+            )
+            .child(secondary_btn(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                busy,
+                false,
+                28.0,
+                theme,
+                move || b_cancel.send(ManagementCommand::NewPrompt),
             ));
     }
 
-    let header = view()
+    toolbar_actions = toolbar_actions.child(primary_btn(
+        if is_editing {
+            locale.tr("Save", "保存", "儲存")
+        } else {
+            locale.tr("Create", "创建", "建立")
+        },
+        None,
+        busy,
+        28.0,
+        theme,
+        move || {
+            b_save.send(ManagementCommand::SavePrompt {
+                selected_id: local.draft_selected_id.get_untracked(),
+                name: local.draft_name.get_untracked(),
+                body: local.draft_body.get_untracked(),
+            });
+        },
+    ));
+
+    let toolbar = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
-        .pb(px(12.0))
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
+        .bg(theme.canvas_bg)
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROMPT_WRITING_STAGE_MAX_WIDTH,
+            24.0,
             view()
-                .flex_1()
-                .min_w(px(0.0))
+                .w_full()
+                .pt(px(18.0))
+                .pb(px(14.0))
                 .flex_col()
-                .gap(px(4.0))
-                .child(meta_row)
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(12.0))
+                        .child(view().flex_1().min_w(px(220.0)).child(meta_row))
+                        .child(toolbar_actions),
+                )
                 .child(
                     text(locale.tr(
                         "Reusable prompts that the composer's / menu inserts as quick phrases.",
@@ -374,16 +442,16 @@ pub fn render_prompts_detail(
                         "可在對話輸入框中透過 / 選單快速插入的可重複使用提示詞。",
                     ))
                     .text_size(px(12.0))
+                    .line_height(px(17.0))
                     .text_color(theme.fg_muted),
                 ),
-        )
-        .child(header_actions);
+        ));
 
     let name_field = view()
         .w_full()
         .flex_shrink_0()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(
             text(locale.tr("Name", "名称", "名稱"))
                 .text_size(px(12.0))
@@ -405,13 +473,13 @@ pub fn render_prompts_detail(
             },
         ));
 
-    // Full remaining viewport height borderless Markdown editor
+    // Full remaining viewport height Markdown editor inside the 880px writing canvas
     let body_editor = view()
         .flex_1()
         .min_h(px(180.0))
         .w_full()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(
             view()
                 .w_full()
@@ -454,8 +522,10 @@ pub fn render_prompts_detail(
                 .min_h(px(160.0))
                 .w_full()
                 .rounded(px(10.0))
-                .bg(theme.field_bg(false))
-                .p(px(12.0))
+                .bg(theme.card_surface)
+                .border_1()
+                .border_color(theme.card_border)
+                .p(px(14.0))
                 .child(
                     input()
                         .multiline(true)
@@ -468,8 +538,8 @@ pub fn render_prompts_detail(
                         .placeholder_color(theme.fg_muted)
                         .caret_color(theme.primary)
                         .font_family(SharedString::from("monospace"))
-                        .text_size(px(12.5))
-                        .line_height(px(19.5))
+                        .text_size(px(13.0))
+                        .line_height(px(21.0))
                         .text_color(theme.fg)
                         .size_full()
                         .on_change(move |v: &str| {
@@ -480,51 +550,6 @@ pub fn render_prompts_detail(
                         }),
                 ),
         );
-
-    let b_cancel = bridge.clone();
-    let b_save = bridge.clone();
-    let b_shortcut = bridge;
-    let is_editing = selected.is_some();
-
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .children(is_editing.then(|| {
-            secondary_btn(
-                locale.tr("Cancel", "取消", "取消"),
-                None,
-                busy,
-                false,
-                32.0,
-                theme,
-                move || b_cancel.send(ManagementCommand::NewPrompt),
-            )
-        }))
-        .child(primary_btn(
-            if is_editing {
-                locale.tr("Save", "保存", "儲存")
-            } else {
-                locale.tr("Create", "创建", "建立")
-            },
-            None,
-            busy,
-            32.0,
-            theme,
-            move || {
-                b_save.send(ManagementCommand::SavePrompt {
-                    selected_id: local.draft_selected_id.get_untracked(),
-                    name: local.draft_name.get_untracked(),
-                    body: local.draft_body.get_untracked(),
-                });
-            },
-        ));
 
     // Scoped Cmd/Ctrl+S save shortcut active even while focused inside text inputs.
     let save_keybinding = dynamic(move || {
@@ -558,20 +583,22 @@ pub fn render_prompts_detail(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
+        .bg(theme.canvas_bg)
         .child(save_keybinding)
-        .child(header)
-        .child(
+        .child(toolbar)
+        .child(centered_full_height_stage(
+            PROMPT_WRITING_STAGE_MAX_WIDTH,
+            24.0,
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .px(px(24.0))
-                .pb(px(16.0))
+                .pt(px(18.0))
+                .pb(px(22.0))
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .child(name_field)
                 .child(body_editor),
-        )
-        .child(footer)
+        ))
         .into_element()
 }

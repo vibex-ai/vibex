@@ -22417,7 +22417,7 @@ fn save(cx: &mut Context<Self>) {
         let prompts_ui = include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
         let body_editor = prompts_ui
             .split_once("let body_editor = view()")
-            .and_then(|(_, tail)| tail.split_once("\n    let b_cancel = bridge.clone();"))
+            .and_then(|(_, tail)| tail.split_once("\n    // Scoped Cmd/Ctrl+S save shortcut"))
             .map(|(body, _)| body)
             .expect("the NSH prompt body editor should remain inspectable");
         assert!(body_editor.contains(".flex_1()"));
@@ -25474,12 +25474,12 @@ fn save(cx: &mut Context<Self>) {
         assert!(resource.contains(".flex_row()"));
         assert!(resource.contains("resource_mark_slot(icon_uri, fallback_icon, 36.0, theme)"));
         assert!(resource.contains(".hover("));
-        assert!(!resource.contains(".border"));
+        assert!(resource.contains("card_border"));
 
         let provider = include_str!("../../../crates/vibex-management-ui/src/providers/sidebar.rs");
         assert!(provider.contains("pub fn render_sidebar("));
         assert!(provider.contains(".hover("));
-        assert!(!provider.contains(".border"));
+        assert!(provider.contains("card_border"));
     }
 
     /// MCP and Skill cards name the Agents that enabled them the same way the
@@ -25490,7 +25490,7 @@ fn save(cx: &mut Context<Self>) {
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
         let cluster = shared
             .split_once("pub fn agent_logo_cluster(")
-            .and_then(|(_, tail)| tail.split_once("\n/// Borderless tonal sidebar card row"))
+            .and_then(|(_, tail)| tail.split_once("\n/// Precision hairline sidebar card row"))
             .map(|(body, _)| body)
             .expect("the NSH agent logo cluster should remain inspectable");
         assert!(cluster.contains("let max_visible = 5usize;"));
@@ -28875,11 +28875,9 @@ mod gateway_surface_tests {
             "Route Group Overview must scroll its body under the pinned header"
         );
         assert!(
-            !route_group_ui
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .any(|l| l.contains(".border")),
-            "NSH Route Group UI must remain borderless tonal"
+            route_group_ui.contains("PROVIDERS_STAGE_MAX_WIDTH")
+                && route_group_ui.contains("centered_stage("),
+            "Route Group detail must constrain and center its stage within 1160px"
         );
     }
 
@@ -28908,20 +28906,19 @@ mod gateway_surface_tests {
             "NSH gateway detail must scroll its tab body including the Routing surface"
         );
         assert!(
+            gateway_ui.contains("PROVIDERS_STAGE_MAX_WIDTH"),
+            "NSH gateway detail must constrain its content stage within 1160px"
+        );
+        assert!(
             canvas_ui.contains("canvas(move || {"),
             "NSH route stage must render through a single GPU canvas"
         );
-        for (name, src) in [
-            ("routes_table.rs", routes_ui),
-            ("route_stage_canvas.rs", canvas_ui),
-        ] {
-            assert!(
-                !src.lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .any(|l| l.contains(".border")),
-                "NSH gateway routing surface ({name}) must remain borderless tonal"
-            );
-        }
+        assert!(
+            canvas_ui.contains("compute_route_stage_geometry(")
+                && canvas_ui.contains("ROUTE_STAGE_MAX_WIDTH")
+                && canvas_ui.contains("tile_border"),
+            "NSH route stage must protect aspect ratio and frame nodes with 1px hairlines"
+        );
     }
 
     /// The NSH Models tab renders the inline model editor directly in natural

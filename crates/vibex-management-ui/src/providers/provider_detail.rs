@@ -1,4 +1,4 @@
-//! Shared Provider 4-Tab borderless detail workbench:
+//! Shared Provider 4-Tab detail workbench:
 //! `Overview`, `Keys`, `Models`, and `Settings` (`Advanced`).
 //!
 //! Domain invariants (`docs/specs/surfaces/provider-workbench.md`):
@@ -12,10 +12,10 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, UnderlineTabItem, brand_mark_slot,
-    callout_banner, danger_btn, filter_chip_bar, ghost_btn, icon_btn, icons, multiline_field,
-    muted_pill, primary_btn, search_bar, secondary_btn, secret_field, section_card,
-    segmented_control, status_badge, text_field, toggle_switch, tonal_tile, tonal_tooltip,
-    underline_tabs, with_alpha,
+    callout_banner, centered_stage, danger_btn, filter_chip_bar, ghost_btn, icon_btn, icons,
+    multiline_field, muted_pill, primary_btn, search_bar, secondary_btn, secret_field,
+    section_card, segmented_control, status_badge, text_field, toggle_switch, tonal_tile,
+    tonal_tooltip, underline_tabs, with_alpha,
 };
 
 use crate::{
@@ -33,6 +33,7 @@ use crate::{
         },
         strategy_label, ws_agent_bindings_section, ws_page_header, ws_stat_tile, ws_traffic_card,
     },
+    shared::{PROVIDERS_STAGE_MAX_WIDTH, centered_full_height_stage},
 };
 
 pub fn render_provider_detail(
@@ -265,11 +266,13 @@ pub fn render_provider_detail(
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(
+            .child(centered_stage(
+                PROVIDERS_STAGE_MAX_WIDTH,
+                24.0,
                 view()
                     .w_full()
-                    .px(px(24.0))
-                    .pb(px(24.0))
+                    .pt(px(14.0))
+                    .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
                     .children(test_banner)
@@ -283,17 +286,19 @@ pub fn render_provider_detail(
                         theme,
                         bridge,
                     )),
-            )
+            ))
             .into_element(),
         ProviderDetailTab::Keys => scroll()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(
+            .child(centered_stage(
+                PROVIDERS_STAGE_MAX_WIDTH,
+                24.0,
                 view()
                     .w_full()
-                    .px(px(24.0))
-                    .pb(px(24.0))
+                    .pt(px(14.0))
+                    .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
                     .children(test_banner)
@@ -307,30 +312,36 @@ pub fn render_provider_detail(
                         theme,
                         bridge,
                     )),
-            )
-            .into_element(),
-        ProviderDetailTab::Models => view()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .px(px(24.0))
-            .pb(px(18.0))
-            .flex_col()
-            .gap(px(12.0))
-            .children(err_banner)
-            .child(render_models_tab(
-                &detail, busy, local, locale, theme, bridge,
             ))
             .into_element(),
+        ProviderDetailTab::Models => centered_full_height_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .pt(px(14.0))
+                .pb(px(18.0))
+                .flex_col()
+                .gap(px(12.0))
+                .children(err_banner)
+                .child(render_models_tab(
+                    &detail, busy, local, locale, theme, bridge,
+                )),
+        )
+        .into_element(),
         ProviderDetailTab::Settings => scroll()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .child(
+            .child(centered_stage(
+                PROVIDERS_STAGE_MAX_WIDTH,
+                24.0,
                 view()
                     .w_full()
-                    .px(px(24.0))
-                    .pb(px(24.0))
+                    .pt(px(14.0))
+                    .pb(px(28.0))
                     .flex_col()
                     .gap(px(16.0))
                     .children(err_banner)
@@ -343,7 +354,7 @@ pub fn render_provider_detail(
                         theme,
                         bridge,
                     )),
-            )
+            ))
             .into_element(),
     };
 
@@ -352,17 +363,24 @@ pub fn render_provider_detail(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(20.0))
-                .pb(px(10.0))
-                .flex_col()
-                .gap(px(12.0))
-                .child(header)
-                .child(tabs),
+                .bg(theme.canvas_bg)
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view()
+                        .w_full()
+                        .pt(px(20.0))
+                        .pb(px(4.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(header)
+                        .child(tabs),
+                )),
         )
         .child(body)
         .into_element()

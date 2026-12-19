@@ -1068,4 +1068,110 @@ mod tests {
         assert_eq!(filter_skills(&skills, "vcs").len(), 1);
         assert_eq!(filter_skills(&skills, "missing").len(), 0);
     }
+
+    #[test]
+    fn config_center_stage_widths_preserve_reading_and_workbench_hierarchy() {
+        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1160.0);
+        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 920.0);
+        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 880.0);
+        // Writing canvas stays narrower than detail pages, which stay narrower than multi-column workbenches
+        const {
+            assert!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH < shared::DETAIL_STAGE_MAX_WIDTH);
+            assert!(shared::DETAIL_STAGE_MAX_WIDTH < shared::WORKBENCH_STAGE_MAX_WIDTH);
+            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH < shared::PROVIDERS_STAGE_MAX_WIDTH);
+        }
+    }
+
+    #[test]
+    fn route_stage_geometry_protects_aspect_ratio_and_wire_span_across_viewports() {
+        use crate::providers::route_stage_canvas::{
+            ROUTE_STAGE_MAX_WIDTH, ROUTE_STAGE_MIN_HEIGHT, compute_route_stage_geometry,
+        };
+
+        // Narrow viewport: no column overlap, positive wire span, minimum height floor respected
+        let narrow = compute_route_stage_geometry(360.0, 1, 1);
+        assert_eq!(narrow.stage_w, 360.0);
+        assert_eq!(narrow.origin_x, 0.0);
+        assert!(narrow.wire_span >= 24.0, "wire span: {}", narrow.wire_span);
+        assert!(narrow.agent_x + narrow.side_w < narrow.hub_x);
+        assert!(narrow.hub_x + narrow.hub_w < narrow.lane_x);
+        assert!(narrow.canvas_h >= ROUTE_STAGE_MIN_HEIGHT);
+
+        // Standard desktop inside 1160px stage
+        let desktop = compute_route_stage_geometry(1100.0, 2, 2);
+        assert_eq!(desktop.stage_w, ROUTE_STAGE_MAX_WIDTH);
+        assert!((desktop.origin_x - 70.0).abs() < 0.01);
+        assert!(desktop.wire_span >= 64.0 && desktop.wire_span <= 160.0);
+        let desktop_ratio = desktop.stage_w / desktop.canvas_h;
+        assert!(
+            desktop_ratio <= 4.5,
+            "sparse route stage should keep readable aspect ratio, got {desktop_ratio}"
+        );
+
+        // Ultra-wide 2K/4K viewport: active graph remains clamped and centered, identical wire span
+        let ultrawide = compute_route_stage_geometry(2560.0, 1, 1);
+        assert_eq!(ultrawide.stage_w, ROUTE_STAGE_MAX_WIDTH);
+        assert!((ultrawide.origin_x - (2560.0 - ROUTE_STAGE_MAX_WIDTH) * 0.5).abs() < 0.01);
+        assert!((ultrawide.wire_span - desktop.wire_span).abs() < 0.01);
+
+        // Dense lanes grow vertically up to the 360px cap
+        let dense = compute_route_stage_geometry(1100.0, 2, 8);
+        assert_eq!(dense.canvas_h, 360.0);
+    }
+
+    #[test]
+    fn prompts_writing_canvas_and_unified_toolbar_contract_holds() {
+        let prompts_src = include_str!("prompts/mod.rs");
+        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
+        assert!(prompts_src.contains("centered_full_height_stage("));
+        assert!(prompts_src.contains("border_r_1()"));
+        assert!(prompts_src.contains("border_b_1()"));
+        assert!(prompts_src.contains("let toolbar = view()"));
+        assert!(
+            !prompts_src.contains("let footer = view()"),
+            "Prompts actions must be unified in the top toolbar rather than a detached bottom footer"
+        );
+    }
+
+    #[test]
+    fn all_five_config_center_modules_share_three_tier_hairline_chrome() {
+        let nav_src = include_str!("nav.rs");
+        let agents_src = include_str!("agents/mod.rs");
+        let mcp_src = include_str!("mcp/mod.rs");
+        let skills_src = include_str!("skills/mod.rs");
+        let providers_sidebar = include_str!("providers/sidebar.rs");
+        let providers_detail = include_str!("providers/provider_detail.rs");
+        let providers_gateway = include_str!("providers/gateway.rs");
+        let providers_route_group = include_str!("providers/route_group.rs");
+        let providers_create = include_str!("providers/create.rs");
+        let prompts_src = include_str!("prompts/mod.rs");
+
+        // Primary nav rail has consistent 1px hairline separation
+        assert!(nav_src.contains("border_r_1()"));
+        assert!(nav_src.contains("border_b_1()"));
+
+        // Single-canvas workbenches (Agents, MCP, Skills) use 1120px centered grids
+        for src in [agents_src, mcp_src, skills_src] {
+            assert!(src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
+            assert!(src.contains("workbench_card(theme)"));
+        }
+
+        // Providers & Gateway master-detail uses 1px hairline sidebar + 1160px centered stages
+        assert!(providers_sidebar.contains("border_r_1()"));
+        assert!(providers_sidebar.contains("card_border"));
+        for src in [
+            providers_detail,
+            providers_gateway,
+            providers_route_group,
+            providers_create,
+        ] {
+            assert!(src.contains("PROVIDERS_STAGE_MAX_WIDTH"));
+            assert!(src.contains("centered_stage("));
+        }
+
+        // Prompts master-detail uses 1px hairline sidebar + 880px centered writing canvas
+        assert!(prompts_src.contains("border_r_1()"));
+        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
+    }
 }

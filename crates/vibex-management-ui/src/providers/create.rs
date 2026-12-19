@@ -1,4 +1,4 @@
-//! Two-step borderless Add Provider flow:
+//! Two-step Add Provider flow inside the 1160px centered workbench stage:
 //! - Step 1: Preset Gallery (multi-select Vendors / Relays / Local + Templates,
 //!   Custom tile, Import configuration, user-template delete & restore).
 //! - Step 2: Connection & Models form (Preset banner, Region selector, unified
@@ -10,7 +10,7 @@ use std::time::Duration;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, callout_banner, ghost_btn, icon_btn, icons, mix_hsla, muted_pill,
+    NshLocale, NshTheme, callout_banner, centered_stage, ghost_btn, icon_btn, icons, muted_pill,
     primary_btn, search_bar, secondary_btn, status_badge, tonal_card, with_alpha,
 };
 
@@ -25,6 +25,7 @@ use crate::{
         provider_form::{build_provider_form_submit, render_provider_form_sections},
         ws_bare_provider_mark,
     },
+    shared::PROVIDERS_STAGE_MAX_WIDTH,
 };
 
 pub fn render_create_provider(
@@ -114,26 +115,34 @@ fn render_step_one(
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(20.0))
-        .pb(px(12.0))
-        .flex_col()
-        .gap(px(4.0))
-        .child(
-            text(locale.tr("New Provider", "新建供应商", "新增供應商"))
-                .text_size(px(18.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        )
-        .child(
-            text(locale.tr(
-                "Pick a preset to fill endpoints and defaults, start from Custom, or import existing configuration.",
-                "选择一个预设以自动填入地址与默认模型，也可以从自定义开始或导入已有配置。",
-                "選擇一個預設以自動填入位址與預設模型，也可以從自訂開始或匯入既有設定。",
-            ))
-            .text_size(px(12.0))
-            .text_color(theme.fg_muted),
-        );
+        .bg(theme.canvas_bg)
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
+            view()
+                .w_full()
+                .pt(px(20.0))
+                .pb(px(14.0))
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    text(locale.tr("New Provider", "新建供应商", "新增供應商"))
+                        .text_size(px(18.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(
+                    text(locale.tr(
+                        "Pick a preset to fill endpoints and defaults, start from Custom, or import existing configuration.",
+                        "选择一个预设以自动填入地址与默认模型，也可以从自定义开始或导入已有配置。",
+                        "選擇一個預設以自動填入位址與預設模型，也可以從自訂開始或匯入既有設定。",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+                ),
+        ));
 
     // Search + multi-select category chips (Vendors / Relays / Local [+ Templates])
     let mut cat_list = vec![
@@ -321,21 +330,28 @@ fn render_step_one(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            true,
-            30.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
+            view()
+                .w_full()
+                .py(px(12.0))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    false,
+                    true,
+                    30.0,
+                    theme,
+                    move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
+                )),
         ));
 
     view()
@@ -343,19 +359,26 @@ fn render_step_one(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
+        .bg(theme.canvas_bg)
         .child(header)
         .child(
-            scroll().flex_1().min_h(px(0.0)).w_full().child(
-                view()
-                    .w_full()
-                    .px(px(24.0))
-                    .pb(px(20.0))
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(toolbar)
-                    .child(quick_row)
-                    .child(grid),
-            ),
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view()
+                        .w_full()
+                        .pt(px(16.0))
+                        .pb(px(24.0))
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(toolbar)
+                        .child(quick_row)
+                        .child(grid),
+                )),
         )
         .child(footer)
         .into_element()
@@ -368,30 +391,31 @@ fn quick_action_tile(
     theme: NshTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let hover = mix_hsla(
-        theme.surface_card,
-        theme.fg,
-        if theme.dark { 0.08 } else { 0.045 },
-    );
+    let hover = theme.card_hover_bg;
+    let hover_border = theme.card_hover_border;
     button()
         .on_press(on_press)
         .flex_1()
         .min_w(px(220.0))
         .p(px(14.0))
         .rounded(px(12.0))
-        .bg(theme.surface_card)
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
         .flex_row()
         .items_center()
         .gap(px(12.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover))
+        .hover(move |s| s.bg(hover).border_color(hover_border))
         .child(
             view()
                 .size(px(34.0))
                 .rounded(px(9.0))
-                .bg(theme.nested_tile_bg())
+                .bg(theme.tile_surface)
+                .border_1()
+                .border_color(theme.tile_border)
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
@@ -428,11 +452,8 @@ fn render_preset_tile(
     locale: NshLocale,
     theme: NshTheme,
 ) -> AnyElement {
-    let hover = mix_hsla(
-        theme.surface_card,
-        theme.fg,
-        if theme.dark { 0.08 } else { 0.045 },
-    );
+    let hover = theme.card_hover_bg;
+    let hover_border = theme.card_hover_border;
     let preset_click = preset.clone();
 
     // Spec (provider-workbench.md): each source tile carries one derived badge
@@ -493,7 +514,13 @@ fn render_preset_tile(
         .flex_1()
         .min_w(px(0.0))
         .rounded(px(12.0))
-        .bg(theme.surface_card)
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover).border_color(hover_border))
         .flex_col()
         .overflow_hidden()
         .child(
@@ -513,10 +540,6 @@ fn render_preset_tile(
                         .p(px(2.0))
                         .flex_col()
                         .gap(px(8.0))
-                        .transition_colors()
-                        .duration(110.0)
-                        .ease_out()
-                        .hover(move |s| s.bg(hover))
                         .child(
                             view()
                                 .w_full()
@@ -746,55 +769,63 @@ fn render_step_two(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(ghost_btn(
-            locale.tr("All presets", "全部预设", "全部預設"),
-            Some(icons::chevron_left()),
-            false,
-            false,
-            30.0,
-            theme,
-            move || local.create_step_two.set(false),
-        ))
-        .child(
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
             view()
+                .w_full()
+                .py(px(12.0))
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
+                .justify_between()
+                .gap(px(10.0))
+                .child(ghost_btn(
+                    locale.tr("All presets", "全部预设", "全部預設"),
+                    Some(icons::chevron_left()),
                     false,
-                    true,
+                    false,
                     30.0,
                     theme,
-                    move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
+                    move || local.create_step_two.set(false),
                 ))
-                .child(primary_btn(
-                    locale.tr("Create Provider", "创建供应商", "建立供應商"),
-                    None,
-                    p.busy,
-                    30.0,
-                    theme,
-                    move || match build_provider_form_submit(None, form, local, locale) {
-                        Ok(submit) => {
-                            local.create_form_error.set(None);
-                            b_submit.send(ManagementCommand::SaveProviderForm(Box::new(submit)));
-                        }
-                        Err(err) => local.create_form_error.set(Some(err)),
-                    },
-                )),
-        );
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(secondary_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            true,
+                            30.0,
+                            theme,
+                            move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
+                        ))
+                        .child(primary_btn(
+                            locale.tr("Create Provider", "创建供应商", "建立供應商"),
+                            None,
+                            p.busy,
+                            30.0,
+                            theme,
+                            move || match build_provider_form_submit(None, form, local, locale) {
+                                Ok(submit) => {
+                                    local.create_form_error.set(None);
+                                    b_submit.send(ManagementCommand::SaveProviderForm(Box::new(
+                                        submit,
+                                    )));
+                                }
+                                Err(err) => local.create_form_error.set(Some(err)),
+                            },
+                        )),
+                ),
+        ));
 
     let mut content = view()
         .w_full()
-        .px(px(24.0))
         .py(px(18.0))
         .flex_col()
         .gap(px(14.0))
@@ -810,7 +841,14 @@ fn render_step_two(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(content))
+        .bg(theme.canvas_bg)
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(PROVIDERS_STAGE_MAX_WIDTH, 24.0, content)),
+        )
         .child(footer)
         .into_element()
 }

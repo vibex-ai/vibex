@@ -1,8 +1,8 @@
-//! Borderless Native Shell (`nsh`) Providers, Route Groups & Model Gateway
-//! workspace (`vibex-management-ui`).
+//! Native Shell (`nsh`) Providers, Route Groups & Model Gateway workspace
+//! (`vibex-management-ui`) with three-tier surfaces, soft 1px hairlines, and a
+//! 1160px centered detail & routing stage.
 //!
 //! Strict domain invariants (`docs/specs/surfaces/provider-workbench.md`):
-//! - Zero `.border*` calls anywhere in production code (100% borderless tonal).
 //! - Zero price, cost, quota, balance, or remaining-% displays anywhere.
 //! - Shared Provider Delete lives ONLY in the Settings (Advanced) tab.
 //! - High-frequency Gateway live events flow through `snap.gateway_live`
@@ -27,7 +27,7 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
-    segmented_control, tonal_tile, tonal_tooltip,
+    segmented_control, tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -1146,6 +1146,8 @@ pub fn ws_header_icon_plate(
         .size(px(40.0))
         .rounded(px(10.0))
         .bg(theme.tinted_surface(tone))
+        .border_1()
+        .border_color(with_alpha(tone, if theme.dark { 0.32 } else { 0.24 }))
         .flex_shrink_0()
         .flex_row()
         .items_center()

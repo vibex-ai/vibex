@@ -1,8 +1,9 @@
 //! Model Gateway detail workbench (Overview, Routing, Keys, Settings).
 //!
-//! 100% borderless tonal design — zero `.border*` calls, zero price/cost/quota
-//! or remaining-% displays. High-frequency routing events come from
-//! `snap.gateway_live` independently from `snap.providers_section`.
+//! Three-tier surface hierarchy with 1px soft hairlines inside a 1160px
+//! centered detail stage — strictly zero price/cost/quota or remaining-%
+//! displays. High-frequency routing events come from `snap.gateway_live`
+//! independently from `snap.providers_section`.
 
 use std::sync::Arc;
 
@@ -10,9 +11,9 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{GatewayKeyState, GatewayTokenWindow};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, ghost_btn, icon_btn, icons, muted_pill,
-    primary_btn, secondary_btn, secret_field, section_card, segmented_control, status_pill,
-    text_field, toggle_switch, tonal_card, tonal_tile, underline_tabs, with_alpha,
+    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, centered_stage, ghost_btn, icon_btn, icons,
+    muted_pill, primary_btn, secondary_btn, secret_field, section_card, segmented_control,
+    status_pill, text_field, toggle_switch, tonal_card, tonal_tile, underline_tabs, with_alpha,
 };
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
         token_window_label, ws_bare_provider_mark, ws_header_icon_plate, ws_page_header,
         ws_stat_tile, ws_traffic_card,
     },
+    shared::PROVIDERS_STAGE_MAX_WIDTH,
 };
 
 /// Render the Model Gateway detail page (4 tabs: Overview / Routing / Keys / Settings).
@@ -241,18 +243,24 @@ pub fn render_gateway_detail(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(18.0))
-                .pb(px(4.0))
-                .flex_col()
-                .gap(px(12.0))
                 .bg(theme.canvas_bg)
-                .child(header)
-                .child(tab_bar),
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view()
+                        .w_full()
+                        .pt(px(18.0))
+                        .pb(px(4.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(header)
+                        .child(tab_bar),
+                )),
         )
         .child(
             scroll()
@@ -260,17 +268,18 @@ pub fn render_gateway_detail(
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .px(px(24.0))
                         .pt(px(14.0))
                         .pb(px(32.0))
                         .flex_col()
                         .gap(px(16.0))
                         .child(body),
-                ),
+                )),
         )
         .into_element()
 }

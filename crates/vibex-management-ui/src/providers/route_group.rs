@@ -1,8 +1,8 @@
 //! Route Group detail workbench (Overview, Members, Settings) and full-pane
 //! Create Route Group authoring view.
 //!
-//! 100% borderless tonal design — zero `.border*` calls, zero price/cost/quota
-//! or remaining-% displays.
+//! Three-tier surface hierarchy with 1px soft hairlines inside a 1160px
+//! centered detail stage — zero price/cost/quota or remaining-% displays.
 
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{GatewayTokenWindow, ProviderReasoningEffortLevel, RouteStrategy};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, danger_btn, ghost_btn, icon_btn, icons,
-    muted_pill, primary_btn, reorder_controls, search_bar, secondary_btn, section_card,
-    segmented_control, status_pill, text_field, toggle_switch, tonal_card, tonal_tile,
-    tonal_tooltip, underline_tabs, with_alpha,
+    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, centered_stage, danger_btn, ghost_btn,
+    icon_btn, icons, muted_pill, primary_btn, reorder_controls, search_bar, secondary_btn,
+    section_card, segmented_control, status_pill, text_field, toggle_switch, tonal_card,
+    tonal_tile, tonal_tooltip, underline_tabs, with_alpha,
 };
 
 use crate::{
@@ -29,6 +29,7 @@ use crate::{
         token_window_label, ws_agent_bindings_section, ws_bare_provider_mark, ws_header_icon_plate,
         ws_page_header, ws_stat_tile, ws_traffic_card,
     },
+    shared::PROVIDERS_STAGE_MAX_WIDTH,
 };
 
 const WEIGHT_CHOICES: [u32; 4] = [1, 2, 3, 5];
@@ -198,18 +199,24 @@ pub fn render_route_group_detail(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(18.0))
-                .pb(px(4.0))
-                .flex_col()
-                .gap(px(12.0))
                 .bg(theme.canvas_bg)
-                .child(header)
-                .child(tab_bar),
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view()
+                        .w_full()
+                        .pt(px(18.0))
+                        .pb(px(4.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(header)
+                        .child(tab_bar),
+                )),
         )
         .child(
             scroll()
@@ -217,17 +224,18 @@ pub fn render_route_group_detail(
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .px(px(24.0))
                         .pt(px(14.0))
                         .pb(px(32.0))
                         .flex_col()
                         .gap(px(16.0))
                         .child(body),
-                ),
+                )),
         )
         .into_element()
 }
@@ -285,46 +293,53 @@ pub fn render_create_route_group(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(view().flex_1().min_w(px(0.0)).children(err.map(|msg| {
-            text(msg)
-                .text_size(px(12.0))
-                .text_color(theme.danger)
-                .truncate()
-        })))
-        .child(
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
             view()
+                .w_full()
+                .py(px(12.0))
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(ghost_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    false,
-                    busy,
-                    30.0,
-                    theme,
-                    move || {
-                        b_cancel.send(ManagementCommand::CancelCreateRouteGroupPage);
-                    },
-                ))
-                .child(primary_btn(
-                    locale.tr("Create route group", "创建路由组", "建立路由組"),
-                    None,
-                    busy,
-                    30.0,
-                    theme,
-                    move || {
-                        submit_route_group_form(None, form, locale, &b_save);
-                    },
-                )),
-        );
+                .justify_between()
+                .gap(px(12.0))
+                .child(view().flex_1().min_w(px(0.0)).children(err.map(|msg| {
+                    text(msg)
+                        .text_size(px(12.0))
+                        .text_color(theme.danger)
+                        .truncate()
+                })))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ghost_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            busy,
+                            30.0,
+                            theme,
+                            move || {
+                                b_cancel.send(ManagementCommand::CancelCreateRouteGroupPage);
+                            },
+                        ))
+                        .child(primary_btn(
+                            locale.tr("Create route group", "创建路由组", "建立路由組"),
+                            None,
+                            busy,
+                            30.0,
+                            theme,
+                            move || {
+                                submit_route_group_form(None, form, locale, &b_save);
+                            },
+                        )),
+                ),
+        ));
 
     view()
         .w_full()
@@ -332,15 +347,19 @@ pub fn render_create_route_group(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(18.0))
-                .pb(px(10.0))
                 .bg(theme.canvas_bg)
-                .child(header),
+                .border_b_1()
+                .border_color(theme.divider_border)
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view().w_full().pt(px(18.0)).pb(px(14.0)).child(header),
+                )),
         )
         .child(
             scroll()
@@ -348,12 +367,13 @@ pub fn render_create_route_group(
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .px(px(24.0))
-                        .pt(px(6.0))
+                        .pt(px(14.0))
                         .pb(px(28.0))
                         .flex_col()
                         .gap(px(16.0))
@@ -362,7 +382,7 @@ pub fn render_create_route_group(
                         .child(strategy_section)
                         .child(limits_section)
                         .child(visibility_section),
-                ),
+                )),
         )
         .child(footer)
         .into_element()
