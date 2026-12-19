@@ -27,7 +27,9 @@ use crate::{
         provider_matches_search, route_group_matches_search, sort_provider_sidebar_items,
     },
     overlays::ConfirmModalState,
-    providers::{ProvidersLocalState, health_tone_color, strategy_label, ws_bare_provider_mark},
+    providers::{
+        ProvidersLocalState, health_tone_color, strategy_label, ws_bare_provider_mark_named,
+    },
     shared::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_logo_cluster,
         catalog_card_frame, toolbar_divider, workbench_section_header, workbench_toolbar_dock,
@@ -1004,7 +1006,12 @@ fn render_provider_overview_card(
         .flex_row()
         .items_center()
         .justify_center()
-        .child(ws_bare_provider_mark(&item.brand_identity, 26.0, theme))
+        .child(ws_bare_provider_mark_named(
+            &item.brand_identity,
+            &item.display_name,
+            26.0,
+            theme,
+        ))
         .into_element();
 
     let title_badge = if item.needs_key {

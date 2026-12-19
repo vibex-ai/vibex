@@ -26,7 +26,7 @@ use crate::{
     providers::{
         ProvidersLocalState,
         provider_form::{build_provider_form_submit, render_provider_form_sections},
-        ws_bare_provider_mark,
+        ws_bare_provider_mark, ws_bare_provider_mark_named,
     },
     shared::{PROVIDERS_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
 };
@@ -290,7 +290,8 @@ fn render_step_one(
                 )),
         );
 
-    // Top standalone Custom tile sized identically to preset tiles below.
+    // Top standalone Custom tile sized identically to preset tiles below via
+    // bare zero-padding flex cells so every column aligns to the pixel.
     let custom_tile = render_custom_tile(locale, theme, move || {
         local.create_form.load_seed(&ProviderFormSeed::default());
         local.create_api_key.set(String::new());
@@ -302,8 +303,9 @@ fn render_step_one(
     let mut custom_row = view()
         .w_full()
         .flex_row()
+        .items_stretch()
         .gap(px(PRESET_GRID_GAP))
-        .child(custom_tile);
+        .child(view().flex_1().min_w(px(0.0)).child(custom_tile));
     for _ in 1..columns {
         custom_row = custom_row.child(view().flex_1().min_w(px(0.0)));
     }
@@ -354,15 +356,19 @@ fn render_step_one(
 
         let mut grid = view().w_full().flex_col().gap(px(PRESET_GRID_GAP));
         for chunk in items.chunks(columns) {
-            let mut row = view().w_full().flex_row().gap(px(PRESET_GRID_GAP));
+            let mut row = view()
+                .w_full()
+                .flex_row()
+                .items_stretch()
+                .gap(px(PRESET_GRID_GAP));
             for preset in chunk {
-                row = row.child(render_preset_tile(
+                row = row.child(view().flex_1().min_w(px(0.0)).child(render_preset_tile(
                     preset,
                     local,
                     confirm_modal,
                     locale,
                     theme,
-                ));
+                )));
             }
             for _ in chunk.len()..columns {
                 row = row.child(view().flex_1().min_w(px(0.0)));
@@ -432,7 +438,8 @@ fn render_custom_tile(
     );
 
     view()
-        .flex_1()
+        .w_full()
+        .h_full()
         .min_w(px(0.0))
         .min_h(px(58.0))
         .px(px(12.0))
@@ -587,7 +594,8 @@ fn render_preset_tile(
     });
 
     let mut tile = view()
-        .flex_1()
+        .w_full()
+        .h_full()
         .min_w(px(0.0))
         .min_h(px(58.0))
         .px(px(12.0))
@@ -613,7 +621,12 @@ fn render_preset_tile(
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .child(ws_bare_provider_mark(&preset.brand_identity, 26.0, theme)),
+                .child(ws_bare_provider_mark_named(
+                    &preset.brand_identity,
+                    &preset.display_name,
+                    26.0,
+                    theme,
+                )),
         )
         .child(text_col)
         .children(delete_btn);

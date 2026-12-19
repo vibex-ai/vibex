@@ -35,9 +35,9 @@ use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, PresetCategoryKind,
         ProviderAgentBindingView, ProviderExtraBodyRow, ProviderFilterKind, ProviderFormSeed,
-        ProviderHealthTone, ProviderModelView, ProviderSortKind, ProviderWorkspaceSelection,
-        RouteGroupFormSeed, RouteGroupMemberView, RouteRequestOutcomeFilter, TrafficMetricsView,
-        TrafficRangeKind, format_compact_tokens,
+        ProviderHealthTone, ProviderModelImportModalView, ProviderModelView, ProviderSortKind,
+        ProviderWorkspaceSelection, RouteGroupFormSeed, RouteGroupMemberView,
+        RouteRequestOutcomeFilter, TrafficMetricsView, TrafficRangeKind, format_compact_tokens,
     },
     overlays::ConfirmModalState,
     shared::{PROVIDERS_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
@@ -126,6 +126,9 @@ pub struct ProvidersLocalState {
     pub model_edit_error: Signal<Option<String>>,
 
     // Fetch-and-Choose Models Modal
+    pub import_modal_open: Signal<bool>,
+    pub import_modal_data: Signal<Option<ProviderModelImportModalView>>,
+    pub import_modal_busy: Signal<bool>,
     pub import_modal_synced_nonce: Signal<u64>,
     pub import_modal_search: Signal<String>,
     pub import_modal_selected: Signal<BTreeSet<String>>,
@@ -382,6 +385,9 @@ impl ProvidersLocalState {
             model_edit_output: signal(String::new()),
             model_edit_error: signal(None),
 
+            import_modal_open: signal(false),
+            import_modal_data: signal(None),
+            import_modal_busy: signal(false),
             import_modal_synced_nonce: signal(0),
             import_modal_search: signal(String::new()),
             import_modal_selected: signal(BTreeSet::new()),
@@ -600,6 +606,16 @@ impl ProvidersLocalState {
                 .set(gs.proxy_error_cooldown_ms.clone());
         }
 
+        let import_open = p.model_import_modal.is_some();
+        if self.import_modal_open.get_untracked() != import_open {
+            self.import_modal_open.set(import_open);
+        }
+        if self.import_modal_data.get_untracked() != p.model_import_modal {
+            self.import_modal_data.set(p.model_import_modal.clone());
+        }
+        if self.import_modal_busy.get_untracked() != p.busy {
+            self.import_modal_busy.set(p.busy);
+        }
         if let Some(modal) = p.model_import_modal.as_ref()
             && modal.nonce != self.import_modal_synced_nonce.get_untracked()
         {
@@ -877,12 +893,12 @@ fn render_providers_detail_with_width(
 
 /// Root-layer overlays owned by the Providers workspace (Fetch-and-Choose Models Modal).
 pub fn render_providers_overlays(
-    snap: ManagementSnapshot,
     local: ProvidersLocalState,
+    locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    model_editor::render_model_import_modal(snap, local, theme, bridge)
+    model_editor::render_model_import_modal(local, locale, theme, bridge)
 }
 
 // ── Shared Borderless Primitives for Providers / Route Groups / Gateway ─────
@@ -1447,4 +1463,19 @@ pub fn ws_header_icon_plate(
 /// Bare brand mark (no plate) used on sidebar Provider rows to keep rows calm.
 pub fn ws_bare_provider_mark(brand_identity: &str, size_px: f32, theme: NshTheme) -> AnyElement {
     icons::model_brand_logo(brand_identity, size_px, theme.fg, theme.fg_muted)
+}
+
+pub fn ws_bare_provider_mark_named(
+    brand_identity: &str,
+    display_name: &str,
+    size_px: f32,
+    theme: NshTheme,
+) -> AnyElement {
+    icons::provider_brand_logo(
+        brand_identity,
+        display_name,
+        size_px,
+        theme.fg,
+        theme.fg_secondary,
+    )
 }

@@ -471,12 +471,13 @@ impl ManagementCenter {
         ProviderPresetView {
             id: preset.id.clone(),
             display_name: preset.display_name.clone(),
-            brand_identity: format!(
-                "{} {} {}",
-                preset.icon.as_deref().unwrap_or(""),
-                preset.id,
-                preset.display_name
-            ),
+            brand_identity: join_brand_candidates(&[
+                preset.catalog_id.as_deref(),
+                preset.icon.as_deref(),
+                preset.source_provider_id.as_deref(),
+                Some(preset.id.as_str()),
+                Some(preset.display_name.as_str()),
+            ]),
             wire_api,
             category,
             is_user_defined,
@@ -1682,13 +1683,24 @@ fn project_gateway_status(
     }
 }
 
+fn join_brand_candidates(candidates: &[Option<&str>]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for candidate in candidates.iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !parts.contains(&trimmed) {
+            parts.push(trimmed);
+        }
+    }
+    parts.join("|")
+}
+
 fn provider_brand_identity(profile: &ModelProviderProfile) -> String {
-    format!(
-        "{} {} {}",
-        profile.metadata.icon.as_deref().unwrap_or(""),
-        profile.vendor_hint.as_deref().unwrap_or(""),
-        profile.display_name
-    )
+    join_brand_candidates(&[
+        profile.metadata.catalog_id.as_deref(),
+        profile.metadata.icon.as_deref(),
+        profile.vendor_hint.as_deref(),
+        Some(profile.display_name.as_str()),
+    ])
 }
 
 fn primary_api_endpoint(profile: &ModelProviderProfile) -> String {

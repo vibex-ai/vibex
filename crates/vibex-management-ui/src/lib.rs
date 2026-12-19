@@ -235,34 +235,53 @@ impl Component for ManagementRoot {
             container.into_element()
         });
 
-        let modal_layer = dynamic(move || {
-            let snap = snap_sig.get();
+        let b_confirm = b_modal.clone();
+        let confirm_layer = dynamic(move || {
+            let _ = confirm_modal.get();
+            let snap = snap_sig.get_untracked();
             let theme = NshTheme::from_palette(snap.theme);
-            let confirm = render_confirm_modal(
+            render_confirm_modal(
                 confirm_modal,
                 prompts_local.editor_open,
                 prompts_local.dirty,
                 snap.locale,
                 theme,
-                b_modal.clone(),
-            );
-            let native_import_overlay = render_native_import_modal(
-                snap.clone(),
-                native_import_local,
-                theme,
-                b_modal.clone(),
-            );
-            let provider_overlay =
-                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
-            view()
-                .absolute()
-                .inset(px(0.0))
-                .pointer_events(PointerEvents::BoxNone)
-                .child(provider_overlay)
-                .child(native_import_overlay)
-                .child(confirm)
-                .into_element()
+                b_confirm.clone(),
+            )
         });
+
+        let b_native = b_modal.clone();
+        let native_import_layer = dynamic(move || {
+            if !native_import_local.open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let snap = snap_sig.get_untracked();
+            let theme = NshTheme::from_palette(snap.theme);
+            render_native_import_modal(native_import_local, snap.locale, theme, b_native.clone())
+        });
+
+        let b_provider_modal = b_modal;
+        let provider_overlay_layer = dynamic(move || {
+            if !providers_local.import_modal_open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let snap = snap_sig.get_untracked();
+            let theme = NshTheme::from_palette(snap.theme);
+            providers::render_providers_overlays(
+                providers_local,
+                snap.locale,
+                theme,
+                b_provider_modal.clone(),
+            )
+        });
+
+        let modal_layer = view()
+            .absolute()
+            .inset(px(0.0))
+            .pointer_events(PointerEvents::BoxNone)
+            .child(provider_overlay_layer)
+            .child(native_import_layer)
+            .child(confirm_layer);
 
         view()
             .size_full()
@@ -1223,5 +1242,62 @@ mod tests {
         let (p_cap, s_cap, _) = agents::compute_agent_install_progress(10_000);
         assert_eq!(p_cap, 95);
         assert_eq!(s_cap, 3);
+    }
+
+    #[test]
+    fn builtin_provider_presets_resolve_clean_brand_marks_without_false_agent_matches() {
+        use vibex_nsh_ui::icons::resolve_model_brand_mark;
+
+        let presets = vibex_core::provider_presets();
+        assert!(!presets.is_empty());
+
+        let mut missing: Vec<String> = Vec::new();
+        for preset in &presets {
+            let mut parts: Vec<&str> = Vec::new();
+            for c in [
+                preset.catalog_id.as_deref(),
+                preset.icon.as_deref(),
+                preset.source_provider_id.as_deref(),
+                Some(preset.id.as_str()),
+                Some(preset.display_name.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = c.trim();
+                if !trimmed.is_empty() && !parts.contains(&trimmed) {
+                    parts.push(trimmed);
+                }
+            }
+            let identity = parts.join("|");
+            match resolve_model_brand_mark(&identity) {
+                Some(m) => {
+                    if preset.id == "deepinfra" {
+                        assert_eq!(m.path, "model-providers/deepinfra.svg");
+                    }
+                    if preset.id == "sambanova" {
+                        assert_eq!(m.path, "model-providers/sambanova.svg");
+                    }
+                    if preset.id == "ollama" {
+                        assert_eq!(m.path, "model-providers/ollama.svg");
+                    }
+                    if preset.id == "openrouter" {
+                        assert_eq!(m.path, "model-providers/openrouter.svg");
+                    }
+                }
+                None => missing.push(format!("{} ({identity})", preset.display_name)),
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "built-in presets missing brand marks: {missing:?}"
+        );
+
+        // Unbranded custom names containing "pi" or "nova" must NOT falsely match agents.
+        assert!(resolve_model_brand_mark("my-api-proxy").is_none());
+        assert!(resolve_model_brand_mark("supernova-relay").is_none());
+        assert!(resolve_model_brand_mark("any").is_none());
+        assert!(resolve_model_brand_mark("ephone").is_none());
     }
 }

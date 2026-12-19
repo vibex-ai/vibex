@@ -17,10 +17,7 @@ use crate::{
     controls::buttons::{danger_btn, icon_btn, primary_btn, secondary_btn},
     icons,
     locale::NshLocale,
-    motion::{
-        bottom_sheet_enter_motion_spec, modal_card_motion_spec, modal_scrim_motion_spec,
-        popover_enter_motion_spec, side_drawer_enter_motion_spec,
-    },
+    motion::popover_enter_motion_spec,
     theme::{NshTheme, mix_hsla, with_alpha},
 };
 
@@ -440,9 +437,6 @@ pub fn modal_dialog(
         footer_row = footer_row.child(btn);
     }
 
-    let scrim_motion = motion().entering(modal_scrim_motion_spec());
-    let card_motion = motion().entering(modal_card_motion_spec());
-
     let card = view()
         .w_full()
         .max_w(px(width_px.min(780.0)))
@@ -452,7 +446,6 @@ pub fn modal_dialog(
         .shadow_lg()
         .flex_col()
         .overflow_hidden()
-        .bind_motion(&card_motion)
         .on_press(|_: &PressEvent| {})
         .child(
             view()
@@ -497,7 +490,6 @@ pub fn modal_dialog(
         .inset_0()
         .on_cancel(move || close_esc())
         .bg(theme.modal_scrim())
-        .bind_motion(&scrim_motion)
         .flex_col()
         .items_center()
         .justify_center()
@@ -523,9 +515,6 @@ pub fn side_drawer(
     let close_scrim = on_close.clone();
     let close_esc = on_close.clone();
     let close_x = on_close;
-
-    let scrim_motion = motion().entering(modal_scrim_motion_spec());
-    let drawer_motion = motion().entering(side_drawer_enter_motion_spec());
 
     let mut title_col = view()
         .flex_col()
@@ -557,7 +546,6 @@ pub fn side_drawer(
         .shadow_lg()
         .flex_col()
         .overflow_hidden()
-        .bind_motion(&drawer_motion)
         .on_press(|_: &PressEvent| {})
         .child(
             view()
@@ -611,7 +599,6 @@ pub fn side_drawer(
         .inset_0()
         .on_cancel(move || close_esc())
         .bg(theme.modal_scrim())
-        .bind_motion(&scrim_motion)
         .flex_row()
         .items_stretch()
         .justify_end()
@@ -637,8 +624,6 @@ pub fn bottom_sheet_drawer(
     let close_esc = on_close.clone();
     let close_x = on_close;
 
-    let scrim_motion = motion().entering(modal_scrim_motion_spec());
-    let sheet_motion = motion().entering(bottom_sheet_enter_motion_spec());
     let grabber_color = mix_hsla(
         theme.surface_elevated,
         theme.fg_muted,
@@ -672,7 +657,6 @@ pub fn bottom_sheet_drawer(
         .shadow_lg()
         .flex_col()
         .overflow_hidden()
-        .bind_motion(&sheet_motion)
         .on_press(|_: &PressEvent| {})
         .child(
             view()
@@ -739,7 +723,6 @@ pub fn bottom_sheet_drawer(
         .inset_0()
         .on_cancel(move || close_esc())
         .bg(theme.modal_scrim())
-        .bind_motion(&scrim_motion)
         .flex_col()
         .items_stretch()
         .justify_end()

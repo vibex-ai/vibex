@@ -15,8 +15,8 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, ProviderModelEditSubmit,
-        ProviderModelView, format_compact_tokens, reasoning_effort_label, wire_api_short_label,
+        ManagementBridge, ManagementCommand, ProviderModelEditSubmit, ProviderModelView,
+        format_compact_tokens, reasoning_effort_label, wire_api_short_label,
     },
     providers::{
         ProvidersLocalState,
@@ -547,300 +547,320 @@ pub fn render_inline_model_editor(
 }
 
 /// Root-layer 2-pane Fetch-and-Choose Models Modal (`Providers -> Models -> Fetch models`).
+///
+/// The outer [`modal_dialog`] and search input stay mounted for the open
+/// session while only the filtered candidate & chosen lists update reactively,
+/// preventing flicker and preserving search focus.
 pub fn render_model_import_modal(
-    snap: ManagementSnapshot,
     local: ProvidersLocalState,
+    locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let Some(modal) = snap.providers_section.model_import_modal.clone() else {
+    if !local.import_modal_open.get() {
+        return view().size(px(0.0)).into_element();
+    }
+    let Some(initial_modal) = local.import_modal_data.get_untracked() else {
         return view().size(px(0.0)).into_element();
     };
-    let locale = snap.locale;
-    let query = local.import_modal_search.get().trim().to_lowercase();
-    let selected = local.import_modal_selected.get();
+    let pid_save = initial_modal.profile_id.clone();
+    let provider_name = initial_modal.provider_name;
 
-    let filtered: Vec<_> = modal
-        .candidates
-        .iter()
-        .filter(|c| {
-            query.is_empty()
-                || c.id.to_lowercase().contains(&query)
-                || c.display_name
-                    .as_deref()
-                    .is_some_and(|n| n.to_lowercase().contains(&query))
-        })
-        .cloned()
-        .collect();
-
-    let all_filtered_ids: Vec<String> = filtered.iter().map(|c| c.id.clone()).collect();
-    let new_filtered_ids: Vec<String> = filtered
-        .iter()
-        .filter(|c| !c.already_configured)
-        .map(|c| c.id.clone())
-        .collect();
-
-    let pid_refetch = modal.profile_id.clone();
     let b_refetch = bridge.clone();
-    let left_toolbar = view()
-        .w_full()
-        .flex_col()
-        .gap(px(8.0))
-        .child(search_bar(
-            local.import_modal_search,
-            locale.tr(
-                "Search fetched models",
-                "搜索拉取到的模型",
-                "搜尋拉取到的模型",
-            ),
-            true,
-            30.0,
-            theme,
-            |_| {},
-        ))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(4.0))
-                .child(ghost_btn(
-                    locale.tr("Select all", "全选", "全選"),
-                    None,
-                    false,
-                    filtered.is_empty(),
-                    24.0,
-                    theme,
-                    move || {
-                        let mut next = local.import_modal_selected.get_untracked();
-                        for id in &all_filtered_ids {
-                            next.insert(id.clone());
-                        }
-                        local.import_modal_selected.set(next);
-                    },
-                ))
-                .child(ghost_btn(
-                    locale.tr("Select new", "仅选新增", "僅選新增"),
-                    None,
-                    false,
-                    new_filtered_ids.is_empty(),
-                    24.0,
-                    theme,
-                    move || {
-                        let mut next = local.import_modal_selected.get_untracked();
-                        for id in &new_filtered_ids {
-                            next.insert(id.clone());
-                        }
-                        local.import_modal_selected.set(next);
-                    },
-                ))
-                .child(ghost_btn(
-                    locale.tr("Clear", "清空", "清空"),
-                    None,
-                    false,
-                    selected.is_empty(),
-                    24.0,
-                    theme,
-                    move || local.import_modal_selected.set(BTreeSet::new()),
-                ))
-                .child(ghost_btn(
-                    locale.tr("Refetch", "重新拉取", "重新拉取"),
-                    Some(icons::refresh()),
-                    false,
-                    snap.providers_section.busy,
-                    24.0,
-                    theme,
-                    move || {
-                        b_refetch.send(ManagementCommand::FetchSharedProviderModels {
-                            profile_id: pid_refetch.clone(),
-                        });
-                    },
-                )),
-        );
+    let search_input = search_bar(
+        local.import_modal_search,
+        locale.tr(
+            "Search fetched models",
+            "搜索拉取到的模型",
+            "搜尋拉取到的模型",
+        ),
+        true,
+        30.0,
+        theme,
+        |_| {},
+    );
 
-    let mut left_list = view().w_full().flex_col().gap(px(4.0));
-    for cand in &filtered {
-        let is_sel = selected.contains(&cand.id);
-        let cid = cand.id.clone();
-        let bg = if is_sel {
-            with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.12 })
-        } else {
-            theme.nested_tile_bg()
+    let reactive_panes = dynamic(move || {
+        let Some(modal) = local.import_modal_data.get() else {
+            return view().size(px(0.0)).into_element();
         };
-        let mut tags = view().flex_row().items_center().flex_wrap().gap(px(4.0));
-        if cand.already_configured {
-            tags = tags.child(muted_pill(
-                locale.tr("Added", "已添加", "已新增"),
-                false,
-                theme,
-            ));
-        }
-        if let Some(wire) = cand.wire_api {
-            tags = tags.child(muted_pill(wire_api_short_label(wire), false, theme));
-        }
-        if cand.reasoning {
-            tags = tags.child(status_badge(
-                locale.tr("Reasoning", "推理", "推理"),
-                theme.info,
-            ));
-        }
-        if cand.vision {
-            tags = tags.child(status_badge(
-                locale.tr("Vision", "视觉", "視覺"),
-                theme.success,
-            ));
-        }
-        if let Some(ctx) = cand.context_tokens {
-            tags = tags.child(muted_pill(format_compact_tokens(ctx), true, theme));
-        }
+        let busy = local.import_modal_busy.get();
+        let query = local.import_modal_search.get().trim().to_lowercase();
+        let selected = local.import_modal_selected.get();
 
-        left_list = left_list.child(
-            button()
-                .on_press(move || {
+        let filtered: Vec<_> = modal
+            .candidates
+            .iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.id.to_lowercase().contains(&query)
+                    || c.display_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        let all_filtered_ids: Vec<String> = filtered.iter().map(|c| c.id.clone()).collect();
+        let new_filtered_ids: Vec<String> = filtered
+            .iter()
+            .filter(|c| !c.already_configured)
+            .map(|c| c.id.clone())
+            .collect();
+
+        let pid_refetch = modal.profile_id.clone();
+        let b_rf = b_refetch.clone();
+        let action_bar = view()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(4.0))
+            .child(ghost_btn(
+                locale.tr("Select all", "全选", "全選"),
+                None,
+                false,
+                filtered.is_empty(),
+                24.0,
+                theme,
+                move || {
                     let mut next = local.import_modal_selected.get_untracked();
-                    if !next.remove(&cid) {
-                        next.insert(cid.clone());
+                    for id in &all_filtered_ids {
+                        next.insert(id.clone());
                     }
                     local.import_modal_selected.set(next);
-                })
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(bg)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            text(cand.id.clone())
-                                .text_size(px(12.0))
-                                .font_family(SharedString::from("monospace"))
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_sel { theme.primary } else { theme.fg })
-                                .truncate(),
-                        )
-                        .child(tags),
-                )
-                .children(is_sel.then(|| {
-                    svg(icons::check())
-                        .size(px(14.0))
-                        .flex_shrink_0()
-                        .text_color(theme.primary)
-                })),
-        );
-    }
-
-    // Right pane: chosen models
-    let mut chosen_list = view().w_full().flex_col().gap(px(4.0));
-    if selected.is_empty() {
-        chosen_list = chosen_list.child(
-            text(locale.tr(
-                "Click models on the left to include them.",
-                "点击左侧模型即可加入已选列表。",
-                "點擊左側模型即可加入已選清單。",
+                },
             ))
-            .text_size(px(11.5))
-            .text_color(theme.fg_muted),
-        );
-    } else {
-        for id in &selected {
-            let rm_id = id.clone();
-            chosen_list = chosen_list.child(
-                view()
+            .child(ghost_btn(
+                locale.tr("Select new", "仅选新增", "僅選新增"),
+                None,
+                false,
+                new_filtered_ids.is_empty(),
+                24.0,
+                theme,
+                move || {
+                    let mut next = local.import_modal_selected.get_untracked();
+                    for id in &new_filtered_ids {
+                        next.insert(id.clone());
+                    }
+                    local.import_modal_selected.set(next);
+                },
+            ))
+            .child(ghost_btn(
+                locale.tr("Clear", "清空", "清空"),
+                None,
+                false,
+                selected.is_empty(),
+                24.0,
+                theme,
+                move || local.import_modal_selected.set(BTreeSet::new()),
+            ))
+            .child(ghost_btn(
+                locale.tr("Refetch", "重新拉取", "重新拉取"),
+                Some(icons::refresh()),
+                false,
+                busy,
+                24.0,
+                theme,
+                move || {
+                    b_rf.send(ManagementCommand::FetchSharedProviderModels {
+                        profile_id: pid_refetch.clone(),
+                    });
+                },
+            ));
+
+        let mut left_list = view().w_full().flex_col().gap(px(4.0));
+        for cand in &filtered {
+            let is_sel = selected.contains(&cand.id);
+            let cid = cand.id.clone();
+            let bg = if is_sel {
+                with_alpha(theme.primary, if theme.dark { 0.20 } else { 0.12 })
+            } else {
+                theme.nested_tile_bg()
+            };
+            let mut tags = view().flex_row().items_center().flex_wrap().gap(px(4.0));
+            if cand.already_configured {
+                tags = tags.child(muted_pill(
+                    locale.tr("Added", "已添加", "已新增"),
+                    false,
+                    theme,
+                ));
+            }
+            if let Some(wire) = cand.wire_api {
+                tags = tags.child(muted_pill(wire_api_short_label(wire), false, theme));
+            }
+            if cand.reasoning {
+                tags = tags.child(status_badge(
+                    locale.tr("Reasoning", "推理", "推理"),
+                    theme.info,
+                ));
+            }
+            if cand.vision {
+                tags = tags.child(status_badge(
+                    locale.tr("Vision", "视觉", "視覺"),
+                    theme.success,
+                ));
+            }
+            if let Some(ctx) = cand.context_tokens {
+                tags = tags.child(muted_pill(format_compact_tokens(ctx), true, theme));
+            }
+
+            left_list = left_list.child(
+                button()
+                    .on_press(move || {
+                        let mut next = local.import_modal_selected.get_untracked();
+                        if !next.remove(&cid) {
+                            next.insert(cid.clone());
+                        }
+                        local.import_modal_selected.set(next);
+                    })
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(7.0))
-                    .bg(theme.nested_tile_bg())
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(bg)
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        text(id.clone())
-                            .text_size(px(11.5))
-                            .font_family(SharedString::from("monospace"))
-                            .text_color(theme.fg)
-                            .truncate(),
-                    )
-                    .child(
-                        button()
-                            .on_press(move || {
-                                let mut next = local.import_modal_selected.get_untracked();
-                                next.remove(&rm_id);
-                                local.import_modal_selected.set(next);
-                            })
-                            .size(px(20.0))
-                            .rounded(px(5.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
-                                svg(icons::x_mark())
-                                    .size(px(11.0))
-                                    .text_color(theme.fg_muted),
-                            ),
-                    ),
+                                text(cand.id.clone())
+                                    .text_size(px(12.0))
+                                    .font_family(SharedString::from("monospace"))
+                                    .font_weight(if is_sel {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_sel { theme.primary } else { theme.fg })
+                                    .truncate(),
+                            )
+                            .child(tags),
+                    )
+                    .children(is_sel.then(|| {
+                        svg(icons::check())
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(theme.primary)
+                    })),
             );
         }
-    }
+
+        // Right pane: chosen models
+        let mut chosen_list = view().w_full().flex_col().gap(px(4.0));
+        if selected.is_empty() {
+            chosen_list = chosen_list.child(
+                text(locale.tr(
+                    "Click models on the left to include them.",
+                    "点击左侧模型即可加入已选列表。",
+                    "點擊左側模型即可加入已選清單。",
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            );
+        } else {
+            for id in &selected {
+                let rm_id = id.clone();
+                chosen_list = chosen_list.child(
+                    view()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(theme.nested_tile_bg())
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            text(id.clone())
+                                .text_size(px(11.5))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    let mut next = local.import_modal_selected.get_untracked();
+                                    next.remove(&rm_id);
+                                    local.import_modal_selected.set(next);
+                                })
+                                .size(px(20.0))
+                                .rounded(px(5.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg(icons::x_mark())
+                                        .size(px(11.0))
+                                        .text_color(theme.fg_muted),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        view()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex_row()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(action_bar)
+                    .child(scroll().flex_1().min_h(px(0.0)).w_full().child(left_list)),
+            )
+            .child(
+                view()
+                    .w(px(230.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_card)
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr_fmt(
+                            "Selected ({n})",
+                            "已选择 ({n})",
+                            "已選取 ({n})",
+                            &[("n", selected.len().to_string())],
+                        ))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums()
+                        .text_color(theme.fg),
+                    )
+                    .child(scroll().flex_1().min_h(px(0.0)).w_full().child(chosen_list)),
+            )
+            .into_element()
+    });
 
     let body = view()
         .w_full()
         .h(px(380.0))
-        .flex_row()
-        .gap(px(12.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .flex_col()
-                .gap(px(8.0))
-                .child(left_toolbar)
-                .child(scroll().flex_1().min_h(px(0.0)).w_full().child(left_list)),
-        )
-        .child(
-            view()
-                .w(px(230.0))
-                .flex_shrink_0()
-                .h_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
-                .bg(theme.surface_card)
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    text(locale.tr_fmt(
-                        "Selected ({n})",
-                        "已选择 ({n})",
-                        "已選取 ({n})",
-                        &[("n", selected.len().to_string())],
-                    ))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .tabular_nums()
-                    .text_color(theme.fg),
-                )
-                .child(scroll().flex_1().min_h(px(0.0)).w_full().child(chosen_list)),
-        )
+        .flex_col()
+        .gap(px(8.0))
+        .child(search_input)
+        .child(reactive_panes)
         .into_element();
 
     let b_close = bridge.clone();
     let b_cancel = bridge.clone();
     let b_save = bridge;
-    let pid_save = modal.profile_id.clone();
 
     let footer = vec![
         secondary_btn(
@@ -876,7 +896,7 @@ pub fn render_model_import_modal(
         "Choose models · {name}",
         "选择模型 · {name}",
         "選擇模型 · {name}",
-        &[("name", modal.provider_name)],
+        &[("name", provider_name)],
     );
 
     modal_dialog(title, 740.0, body, footer, theme, move || {
