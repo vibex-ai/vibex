@@ -34,8 +34,8 @@ use vibex_core::{
     RemoteCloseReason, RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
     RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2,
     RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRetryClass,
-    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor,
-    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
+    RemoteRpcRequestV2, RemoteRpcResponseChunkV2, RemoteRpcResponseV2, RemoteServerInfoV2,
+    RemoteStreamCursor, RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
     RemoteWsTicketRequest, RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
 };
 use vibex_relay::{
@@ -380,6 +380,10 @@ impl RemoteClientConfig {
             vibex_core::REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
             // Opt in to cross-instance peer Bot federation RPCs.
             vibex_core::REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+            // This client applies `event_batch` frames event by event, and
+            // reassembles chunked answers within the bounds of `chunked.rs`.
+            vibex_core::REMOTE_CAPABILITY_EVENT_BATCH_V1.to_string(),
+            vibex_core::REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1.to_string(),
         ];
         for cap in extra_client_capabilities()
             .into_iter()
@@ -1827,9 +1831,27 @@ struct TransportInner {
     /// catalogue position is set only by an owner that seeds it (Auto); this
     /// transport's own mirror answers otherwise.
     replay: Shared<Mutex<vibex_core::RemoteReplayCursors>>,
+    /// Chunked answers being reassembled (`chunked_response_v1`).
+    chunks: Shared<Mutex<crate::chunked::ChunkAssemblies>>,
 }
 
 impl TransportInner {
+    /// Whether the connected server authenticates RPCs from the connection
+    /// (`connection_auth_v1`), so requests may leave their proof out.
+    fn connection_auth(&self) -> bool {
+        self.server_info
+            .lock()
+            .ok()
+            .and_then(|info| {
+                info.as_ref().map(|info| {
+                    info.capabilities.iter().any(|capability| {
+                        capability == vibex_core::REMOTE_CAPABILITY_CONNECTION_AUTH_V1
+                    })
+                })
+            })
+            .unwrap_or(false)
+    }
+
     /// The `replay` field of a handshake subscription, or `None` for a server
     /// that does not replay: it would resync regardless, and an older one
     /// must never be sent a field it does not know.
@@ -1954,6 +1976,7 @@ impl TransportInner {
             rpc_gate: Arc::new(RemoteRpcGate::default()),
             session_catalog: Arc::default(),
             replay: Shared::new(Mutex::new(Default::default())),
+            chunks: Shared::new(Mutex::new(Default::default())),
         }
     }
 }
@@ -2652,12 +2675,18 @@ impl DirectWebSocketTransport {
             pending: Shared<
                 Mutex<BTreeMap<String, oneshot::Sender<BackendResult<RemoteRpcResponseV2>>>>,
             >,
+            chunks: Shared<Mutex<crate::chunked::ChunkAssemblies>>,
             key: String,
         }
         impl Drop for PendingRequestGuard {
             fn drop(&mut self) {
                 if let Ok(mut pending) = self.pending.lock() {
                     pending.remove(&self.key);
+                }
+                // A request no longer waited for (answered, timed out, or
+                // its caller gave up) keeps nothing of a chunked answer.
+                if let Ok(mut chunks) = self.chunks.lock() {
+                    chunks.remove(&self.key);
                 }
             }
         }
@@ -2679,6 +2708,7 @@ impl DirectWebSocketTransport {
         }
         let _pending_guard = PendingRequestGuard {
             pending: self.inner.pending.clone(),
+            chunks: self.inner.chunks.clone(),
             key: key.clone(),
         };
         if let Some(mutation) = request.mutation.as_ref() {
@@ -2699,8 +2729,17 @@ impl DirectWebSocketTransport {
                     },
                 );
         }
+        // A server that authenticates from the connection
+        // (`connection_auth_v1`) gets the request without its proof, and then
+        // one that carries nothing secret may be compressed. Decided before
+        // the proof comes out: a request without it does not decode.
+        let mut request = request;
+        let connection_auth = self.inner.connection_auth();
+        let compressible = connection_auth && request.compressible_without_auth();
+        let stripped = connection_auth && request.strip_auth();
+        let compressible = compressible && stripped;
         let send_result = self
-            .send_json(RemoteJsonMessageV2::RpcRequest(request))
+            .send_json_marked(RemoteJsonMessageV2::RpcRequest(request), compressible)
             .await;
         if let Err(error) = send_result {
             let _ = self
@@ -2756,6 +2795,17 @@ impl DirectWebSocketTransport {
     }
 
     async fn send_json(&self, message: RemoteJsonMessageV2) -> BackendResult<()> {
+        let compressible = client_frame_compressible(&message);
+        self.send_json_marked(message, compressible).await
+    }
+
+    /// Sends one JSON frame, compressed only if `compressible` (it carries
+    /// no credential) and the route compresses.
+    async fn send_json_marked(
+        &self,
+        message: RemoteJsonMessageV2,
+        compressible: bool,
+    ) -> BackendResult<()> {
         let result = {
             let mut writer = self.inner.writer.lock().await;
             let Some(writer) = writer.as_mut() else {
@@ -2764,7 +2814,7 @@ impl DirectWebSocketTransport {
                     "remote WebSocket is not connected",
                 ));
             };
-            send_transport_json(writer, &message).await
+            send_transport_json_marked(writer, &message, compressible).await
         };
         if let Err(error) = &result
             && error.kind == BackendErrorKind::Offline
@@ -5634,6 +5684,40 @@ async fn send_transport_json(
     writer: &mut TransportSocketWriter,
     message: &RemoteJsonMessageV2,
 ) -> BackendResult<()> {
+    send_transport_json_marked(writer, message, client_frame_compressible(message)).await
+}
+
+/// Whether a frame this client sends on its own may be compressed: device
+/// answers and device events (the large client-to-server frames: a phone's
+/// screen tree, a worker's command output) and control frames other than
+/// the hello, which carries the Relay grant. An RPC request is compressed
+/// only once its proof is left out ([`RemoteRpcRequestV2::strip_auth`]) and
+/// it carries nothing else secret; `request_inner` decides that.
+fn client_frame_compressible(message: &RemoteJsonMessageV2) -> bool {
+    match message {
+        RemoteJsonMessageV2::DeviceRpcResponse(_) | RemoteJsonMessageV2::DeviceEvent(_) => true,
+        RemoteJsonMessageV2::Control(control) => {
+            !matches!(control, vibex_core::RemoteControlMessageV2::Hello(_))
+        }
+        RemoteJsonMessageV2::RpcRequest(_)
+        | RemoteJsonMessageV2::RpcResponse(_)
+        | RemoteJsonMessageV2::RpcResponseChunk(_)
+        | RemoteJsonMessageV2::Event(_)
+        | RemoteJsonMessageV2::EventBatch(_)
+        | RemoteJsonMessageV2::DeviceRpcRequest(_)
+        | RemoteJsonMessageV2::Unknown => false,
+    }
+}
+
+/// Sends one JSON frame. `compressible`: it carries no credential, so a
+/// Direct socket that negotiated `frame_deflate_v1` may deflate it, and a
+/// Relay session with `plaintext_deflate_v1` may deflate it inside its
+/// encryption. Anything else goes uncompressed on both.
+async fn send_transport_json_marked(
+    writer: &mut TransportSocketWriter,
+    message: &RemoteJsonMessageV2,
+    compressible: bool,
+) -> BackendResult<()> {
     match writer {
         TransportSocketWriter::Direct { writer, deflate } => {
             let text = serde_json::to_string(message).map_err(|_| {
@@ -5642,7 +5726,7 @@ async fn send_transport_json(
                     "remote JSON frame could not be encoded",
                 )
             })?;
-            match direct_deflated_frame(message, &text, *deflate) {
+            match direct_deflated_frame(&text, compressible && *deflate) {
                 Some(frame) => send_writer_binary(writer, frame).await,
                 None => send_socket_text(writer, &text).await,
             }
@@ -5664,7 +5748,12 @@ async fn send_transport_json(
             let encrypted = session
                 .lock()
                 .await
-                .seal_json(RELAY_REMOTE_JSON_KIND, correlation_id, payload)
+                .seal_json_with(
+                    RELAY_REMOTE_JSON_KIND,
+                    correlation_id,
+                    payload,
+                    compressible,
+                )
                 .map_err(BackendError::from)?;
             let peer = RelayPeerMessage {
                 room_id: room_id.clone(),
@@ -5683,25 +5772,12 @@ async fn send_transport_json(
     }
 }
 
-/// The `frame_deflate_v1` frame for `message` on a Direct socket, or `None`
-/// to send `text` as it is.
-///
-/// Only device answers and device events are compressed: every RPC request
-/// still carries the device's auth proof in its payload, and a frame must
+/// The `frame_deflate_v1` frame for `text` on a Direct socket, or `None` to
+/// send it as it is. `deflate`: the gateway negotiated it and the frame
+/// carries no credential (see [`send_transport_json_marked`]); a frame must
 /// never deflate a credential together with text an attacker can influence.
-/// The large client-to-server frames (a phone's screen tree, a worker's
-/// command output) are device answers.
-fn direct_deflated_frame(
-    message: &RemoteJsonMessageV2,
-    text: &str,
-    deflate: bool,
-) -> Option<Vec<u8>> {
-    if !deflate
-        || !matches!(
-            message,
-            RemoteJsonMessageV2::DeviceRpcResponse(_) | RemoteJsonMessageV2::DeviceEvent(_)
-        )
-    {
+fn direct_deflated_frame(text: &str, deflate: bool) -> Option<Vec<u8>> {
+    if !deflate {
         return None;
     }
     vibex_relay::deflate_frame(text.as_bytes(), vibex_core::REMOTE_FRAME_DEFLATE_MIN_BYTES)
@@ -5758,7 +5834,9 @@ fn relay_correlation_for_json(message: &RemoteJsonMessageV2) -> Option<Correlati
         RemoteJsonMessageV2::DeviceRpcResponse(response) => {
             CorrelationId::parse(response.request_id.as_str()).ok()
         }
-        RemoteJsonMessageV2::DeviceEvent(_)
+        RemoteJsonMessageV2::RpcResponseChunk(_)
+        | RemoteJsonMessageV2::EventBatch(_)
+        | RemoteJsonMessageV2::DeviceEvent(_)
         | RemoteJsonMessageV2::Control(_)
         | RemoteJsonMessageV2::Unknown => None,
     }
@@ -5922,6 +6000,8 @@ async fn install_socket<R>(
         .connection_generation
         .fetch_add(1, Ordering::AcqRel)
         .saturating_add(1);
+    // `frame_deflate_v1` frames are inflated on a Direct socket only.
+    let direct = matches!(new_writer, TransportSocketWriter::Direct { .. });
     let mut writer = inner.writer.lock().await;
     if let Some(old_writer) = writer.as_mut() {
         close_transport_writer(old_writer).await;
@@ -5940,10 +6020,17 @@ async fn install_socket<R>(
     if let Ok(mut events) = inner.bot_events.lock() {
         events.clear();
     }
-    spawn_dispatcher(inner.clone(), reader, generation);
+    if let Ok(mut chunks) = inner.chunks.lock() {
+        chunks.clear();
+    }
+    spawn_dispatcher(inner.clone(), reader, generation, direct);
 }
 
-fn spawn_dispatcher<R>(inner: Shared<TransportInner>, mut reader: R, generation: u64)
+/// Reads one connection's frames until it ends. `direct`: a Direct socket,
+/// the only route whose binary frames may be `frame_deflate_v1` frames; on a
+/// Relay session a binary frame is always a Remote v2 binary frame (one that
+/// does not decode as such is dropped).
+fn spawn_dispatcher<R>(inner: Shared<TransportInner>, mut reader: R, generation: u64, direct: bool)
 where
     R: WireReader + 'static,
 {
@@ -5965,7 +6052,9 @@ where
                 // `frame_deflate_v1`: one JSON frame, compressed. A frame
                 // that is corrupt or inflates past the message limit ends
                 // the connection.
-                Ok(Some(WireMessage::Binary(bytes))) if vibex_relay::is_deflate_frame(&bytes) => {
+                Ok(Some(WireMessage::Binary(bytes)))
+                    if direct && vibex_relay::is_deflate_frame(&bytes) =>
+                {
                     match inflate_direct_frame(&bytes) {
                         Some(text) => {
                             if dispatch_text(&inner, &text) {
@@ -6035,42 +6124,15 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) -> bool {
         return false;
     };
     match message {
-        RemoteJsonMessageV2::RpcResponse(response) => {
-            let sender = inner
-                .pending
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.remove(response.request_id.as_str()));
-            if let Some(sender) = sender {
-                let result = if let Some(error) = response.error.clone() {
-                    Err(BackendError::from(error.error))
-                } else {
-                    Ok(response)
-                };
-                let _ = sender.send(result);
+        RemoteJsonMessageV2::RpcResponse(response) => complete_request(inner, response),
+        RemoteJsonMessageV2::RpcResponseChunk(chunk) => dispatch_response_chunk(inner, chunk),
+        RemoteJsonMessageV2::Event(event) => dispatch_event(inner, event),
+        // `event_batch_v1`: each event exactly as if it had arrived alone,
+        // in order.
+        RemoteJsonMessageV2::EventBatch(batch) => {
+            for event in batch.events {
+                dispatch_event(inner, event);
             }
-        }
-        RemoteJsonMessageV2::Event(event) => {
-            let decision = inner
-                .sync
-                .lock()
-                .map(|mut sync| {
-                    if is_projection_invalidation_channel(&event.channel) {
-                        sync.observe_invalidation(event.clone())
-                    } else {
-                        sync.observe(event.clone())
-                    }
-                })
-                .unwrap_or(SyncDecision::Resync {
-                    domain: event.channel.clone(),
-                    generation: event.generation,
-                    reason: "sync state unavailable".to_string(),
-                    authoritative_operation: event.channel.clone(),
-                });
-            push_event(
-                inner,
-                RemoteTransportEvent::Event(RemoteInboundEvent { event, decision }),
-            );
         }
         RemoteJsonMessageV2::Control(control) => return dispatch_control(inner, control),
         RemoteJsonMessageV2::DeviceRpcRequest(request) => {
@@ -6131,6 +6193,90 @@ fn dispatch_text(inner: &Shared<TransportInner>, text: &str) -> bool {
         | RemoteJsonMessageV2::DeviceEvent(_) => {}
     }
     false
+}
+
+/// Hands an RPC answer to the request waiting for it, if one still is.
+fn complete_request(inner: &Shared<TransportInner>, response: RemoteRpcResponseV2) {
+    let sender = inner
+        .pending
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(response.request_id.as_str()));
+    if let Some(sender) = sender {
+        let result = if let Some(error) = response.error.clone() {
+            Err(BackendError::from(error.error))
+        } else {
+            Ok(response)
+        };
+        let _ = sender.send(result);
+    }
+}
+
+/// Fails the request `request_id` with `error`, if it is still waited for.
+fn fail_request(inner: &Shared<TransportInner>, request_id: &str, error: BackendError) {
+    let sender = inner
+        .pending
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(request_id));
+    if let Some(sender) = sender {
+        let _ = sender.send(Err(error));
+    }
+}
+
+/// Adds one chunk of a chunked answer (`chunked_response_v1`). A chunk for a
+/// request nobody waits for any more is dropped, with whatever its answer
+/// held; a chunk that breaks the answer's bounds or order fails the request.
+fn dispatch_response_chunk(inner: &Shared<TransportInner>, chunk: RemoteRpcResponseChunkV2) {
+    let key = chunk.request_id.as_str().to_string();
+    let waiting = inner
+        .pending
+        .lock()
+        .map(|pending| pending.contains_key(&key))
+        .unwrap_or(false);
+    let Ok(mut chunks) = inner.chunks.lock() else {
+        return;
+    };
+    if !waiting {
+        chunks.remove(&key);
+        return;
+    }
+    let now_ms = monotonic_ms();
+    let expired = chunks.expire(now_ms);
+    let outcome = chunks.accept(chunk, now_ms);
+    drop(chunks);
+    for request_id in expired {
+        fail_request(inner, &request_id, crate::chunked::timed_out());
+    }
+    match outcome {
+        crate::chunked::ChunkOutcome::Pending => {}
+        crate::chunked::ChunkOutcome::Complete(response) => complete_request(inner, *response),
+        crate::chunked::ChunkOutcome::Failed(error) => fail_request(inner, &key, error),
+    }
+}
+
+/// Applies one live event.
+fn dispatch_event(inner: &Shared<TransportInner>, event: RemoteEventV2) {
+    let decision = inner
+        .sync
+        .lock()
+        .map(|mut sync| {
+            if is_projection_invalidation_channel(&event.channel) {
+                sync.observe_invalidation(event.clone())
+            } else {
+                sync.observe(event.clone())
+            }
+        })
+        .unwrap_or(SyncDecision::Resync {
+            domain: event.channel.clone(),
+            generation: event.generation,
+            reason: "sync state unavailable".to_string(),
+            authoritative_operation: event.channel.clone(),
+        });
+    push_event(
+        inner,
+        RemoteTransportEvent::Event(RemoteInboundEvent { event, decision }),
+    );
 }
 
 fn is_projection_invalidation_channel(channel: &str) -> bool {
@@ -6492,6 +6638,9 @@ fn mark_disconnected(inner: &Shared<TransportInner>) {
         .lock()
         .map(|mut pending| std::mem::take(&mut *pending))
         .unwrap_or_default();
+    if let Ok(mut chunks) = inner.chunks.lock() {
+        chunks.clear();
+    }
     for (request_id, sender) in pending {
         if let Ok(mut mutations) = inner.pending_mutations.lock()
             && let Some(mutation) = mutations.get_mut(&request_id)
@@ -9354,8 +9503,453 @@ mod tests {
             Some(serde_json::json!("y".repeat(4096))),
         ));
         let text = serde_json::to_string(&answer).unwrap();
-        assert!(direct_deflated_frame(&answer, &text, false).is_none());
-        assert!(direct_deflated_frame(&answer, &text, true).is_some());
+        assert!(client_frame_compressible(&answer));
+        assert!(direct_deflated_frame(&text, false).is_none());
+        assert!(direct_deflated_frame(&text, true).is_some());
+        // What a client sends on its own: an RPC request (it may carry the
+        // proof) and the hello (it carries the Relay grant) never compress.
+        let request = RemoteJsonMessageV2::RpcRequest(RemoteRpcRequestV2::new(
+            vibex_core::RemoteOperationKind::AgentSession,
+            Some(serde_json::json!({ "type": "list_sessions", "data": {} })),
+        ));
+        assert!(!client_frame_compressible(&request));
+        let hello = RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(
+            serde_json::from_value(serde_json::json!({
+                "clientId": "client",
+                "clientType": "desktop",
+                "appVersion": "0",
+                "protocolRange": RemoteProtocolVersionRange::v2(),
+                "deviceId": vibex_core::DeviceId::new(),
+                "deviceIdentityPublicKey": "",
+                "clientEphemeralPublicKey": "",
+                "identityProof": "",
+                "lastSessionEpoch": null,
+            }))
+            .unwrap(),
+        ));
+        assert!(!client_frame_compressible(&hello));
+        let ping = RemoteJsonMessageV2::Control(RemoteControlMessageV2::Ping(RemotePing {
+            nonce: 1,
+            sent_at_ms: 0,
+        }));
+        assert!(client_frame_compressible(&ping));
+    }
+
+    /// A reader that yields `messages`, then nothing: the connection stays
+    /// open.
+    #[cfg(not(target_family = "wasm"))]
+    struct ScriptedReader(VecDeque<WireMessage>);
+
+    #[cfg(not(target_family = "wasm"))]
+    impl WireReader for ScriptedReader {
+        fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
+            Box::pin(async move {
+                match self.0.pop_front() {
+                    Some(message) => Ok(Some(message)),
+                    None => std::future::pending().await,
+                }
+            })
+        }
+    }
+
+    fn timeline_event(sequence: u64) -> RemoteEventV2 {
+        RemoteEventV2 {
+            event_id: vibex_core::EventId::new(),
+            channel: "agent_session".to_string(),
+            generation: 1,
+            sequence,
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "text": "delta" })),
+            emitted_at_ms: 0,
+        }
+    }
+
+    fn queued_sequences(transport: &DirectWebSocketTransport) -> Vec<(String, u64)> {
+        transport
+            .inner
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                RemoteTransportEvent::Event(inbound) => {
+                    Some((inbound.event.channel.clone(), inbound.event.sequence))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `frame_deflate_v1` is a Direct capability: on a Relay session a binary
+    /// frame that looks like a deflate frame is not inflated (it is not a
+    /// Remote v2 binary frame either, so it is dropped), and the session
+    /// goes on. The same frame on a Direct socket is inflated.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn only_direct_readers_inflate_deflate_frames() {
+        let deflated = |sequence| {
+            let text = serde_json::to_vec(&RemoteJsonMessageV2::Event(RemoteEventV2 {
+                payload: Some(serde_json::json!({ "text": "x".repeat(4096) })),
+                ..timeline_event(sequence)
+            }))
+            .unwrap();
+            vibex_relay::deflate_frame(&text, 1024).unwrap()
+        };
+        let plain = |sequence| {
+            serde_json::to_string(&RemoteJsonMessageV2::Event(timeline_event(sequence))).unwrap()
+        };
+        for direct in [false, true] {
+            let transport =
+                DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+            let generation = transport
+                .inner
+                .connection_generation
+                .load(Ordering::Acquire);
+            spawn_dispatcher(
+                transport.inner.clone(),
+                ScriptedReader(VecDeque::from([
+                    WireMessage::Binary(deflated(1)),
+                    WireMessage::Text(plain(2)),
+                ])),
+                generation,
+                direct,
+            );
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !queued_sequences(&transport)
+                    .iter()
+                    .any(|(_, sequence)| *sequence == 2)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the text frame after it is read");
+            let sequences: Vec<u64> = queued_sequences(&transport)
+                .into_iter()
+                .map(|(_, sequence)| sequence)
+                .collect();
+            if direct {
+                assert_eq!(sequences, vec![1, 2]);
+            } else {
+                assert_eq!(sequences, vec![2], "a Relay reader never inflates");
+            }
+            assert!(transport.state().last_error_code.is_none());
+        }
+    }
+
+    /// An `event_batch` frame is applied event by event, in order, exactly
+    /// as the same events arriving one frame each.
+    #[test]
+    fn event_batches_apply_like_their_events_one_by_one() {
+        let events: Vec<RemoteEventV2> = [1, 2, 4, 5]
+            .into_iter()
+            .map(timeline_event)
+            .chain([RemoteEventV2 {
+                channel: "sidebar".to_string(),
+                ..timeline_event(9)
+            }])
+            .collect();
+        let batched =
+            DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+        dispatch_text(
+            &batched.inner,
+            &serde_json::to_string(&RemoteJsonMessageV2::EventBatch(
+                vibex_core::RemoteEventBatchV2 {
+                    events: events.clone(),
+                },
+            ))
+            .unwrap(),
+        );
+        let single = DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+        for event in events {
+            dispatch_text(
+                &single.inner,
+                &serde_json::to_string(&RemoteJsonMessageV2::Event(event)).unwrap(),
+            );
+        }
+        let decisions = |transport: &DirectWebSocketTransport| {
+            transport
+                .inner
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    RemoteTransportEvent::Event(inbound) => Some((
+                        inbound.event.channel.clone(),
+                        inbound.event.sequence,
+                        format!("{:?}", inbound.decision),
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let applied = decisions(&batched);
+        assert_eq!(applied.len(), 5);
+        assert_eq!(applied, decisions(&single));
+        assert_eq!(
+            applied
+                .iter()
+                .map(|(_, sequence, _)| *sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 4, 5, 9]
+        );
+    }
+
+    /// Chunks resolve their request once whole; a chunk for a request nobody
+    /// waits for is dropped without being held; a hostile sequence fails the
+    /// request; a closed connection drops what was held.
+    #[test]
+    fn chunked_answers_resolve_their_request_and_hold_nothing_else() {
+        let transport =
+            DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+        let wait = |request_id: &RequestId| {
+            let (sender, receiver) = oneshot::channel();
+            transport
+                .inner
+                .pending
+                .lock()
+                .unwrap()
+                .insert(request_id.as_str().to_string(), sender);
+            receiver
+        };
+        let chunk_frames = |response: RemoteRpcResponseV2, size: usize| {
+            let text =
+                serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(response.clone())).unwrap();
+            vibex_core::split_rpc_response_chunks(&response.request_id, &text, size)
+                .unwrap()
+                .into_iter()
+                .map(|chunk| {
+                    serde_json::to_string(&RemoteJsonMessageV2::RpcResponseChunk(chunk)).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let response = |request_id: &RequestId| RemoteRpcResponseV2 {
+            request_id: request_id.clone(),
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "files": vec!["src/lib.rs"; 500] })),
+            error: None,
+            metadata: Default::default(),
+            completed_at_ms: 0,
+        };
+
+        let request_id = RequestId::new();
+        let mut receiver = wait(&request_id);
+        let frames = chunk_frames(response(&request_id), 1000);
+        assert!(frames.len() > 5);
+        for frame in &frames {
+            assert!(
+                receiver.try_recv().unwrap().is_none(),
+                "not before the last chunk"
+            );
+            dispatch_text(&transport.inner, frame);
+        }
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().unwrap(),
+            response(&request_id)
+        );
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 0);
+
+        // Nobody waits for this one (cancelled, timed out): nothing is held.
+        let gone = RequestId::new();
+        for frame in chunk_frames(response(&gone), 1000).iter().take(3) {
+            dispatch_text(&transport.inner, frame);
+        }
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 0);
+
+        // Out of order: the request fails, and later chunks are dropped.
+        let hostile = RequestId::new();
+        let mut receiver = wait(&hostile);
+        let frames = chunk_frames(response(&hostile), 1000);
+        dispatch_text(&transport.inner, &frames[0]);
+        dispatch_text(&transport.inner, &frames[2]);
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().unwrap_err().code,
+            "remote_chunked_response_invalid"
+        );
+        for frame in &frames[3..] {
+            dispatch_text(&transport.inner, frame);
+        }
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 0);
+
+        // The connection closes part-way: the request fails as every pending
+        // request does, and the partial answer is dropped.
+        let cut = RequestId::new();
+        let mut receiver = wait(&cut);
+        dispatch_text(&transport.inner, &chunk_frames(response(&cut), 1000)[0]);
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 1);
+        mark_disconnected(&transport.inner);
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 0);
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().unwrap_err().code,
+            "remote_rpc_result_unknown"
+        );
+    }
+
+    /// Against a gateway with `connection_auth_v1`, requests go without their
+    /// proof, and a read-only one large enough is deflated
+    /// (`frame_deflate_v1`); a mutation still goes as text. Without the
+    /// capability the proof stays and nothing is deflated. A request whose
+    /// caller gives up part-way through a chunked answer keeps nothing of it.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn requests_leave_their_proof_out_only_for_a_connection_auth_gateway() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // What the gateway saw: the request, and whether it came deflated.
+        let (seen_tx, mut seen_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(RemoteRpcRequestV2, bool)>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let (text, deflated) = match message {
+                    Message::Text(text) => (text.to_string(), false),
+                    Message::Binary(bytes) => (inflate_direct_frame(&bytes).unwrap(), true),
+                    _ => continue,
+                };
+                let Ok(RemoteJsonMessageV2::RpcRequest(request)) = serde_json::from_str(&text)
+                else {
+                    continue;
+                };
+                let request_id = request.request_id.clone();
+                let cancelled = request
+                    .payload
+                    .as_ref()
+                    .is_some_and(|payload| payload.to_string().contains("give-up"));
+                seen_tx.send((request, deflated)).unwrap();
+                let answer = RemoteJsonMessageV2::RpcResponse(RemoteRpcResponseV2 {
+                    request_id: request_id.clone(),
+                    correlation_id: None,
+                    payload: Some(serde_json::json!({ "ok": "y".repeat(4000) })),
+                    error: None,
+                    metadata: Default::default(),
+                    completed_at_ms: 0,
+                });
+                let text = serde_json::to_string(&answer).unwrap();
+                if cancelled {
+                    // Only the first chunk: the caller gives up meanwhile.
+                    let chunk = vibex_core::split_rpc_response_chunks(&request_id, &text, 1000)
+                        .unwrap()
+                        .remove(0);
+                    let frame =
+                        serde_json::to_string(&RemoteJsonMessageV2::RpcResponseChunk(chunk))
+                            .unwrap();
+                    ws.send(Message::Text(frame.into())).await.unwrap();
+                } else {
+                    ws.send(Message::Text(text.into())).await.unwrap();
+                }
+            }
+        });
+
+        let mut config = test_config(&format!("http://{addr}"));
+        config.allow_insecure_local_dev = true;
+        let transport = DirectWebSocketTransport::new(config).unwrap();
+        let (writer, reader) =
+            open_socket(&Url::parse(&format!("ws://{addr}")).unwrap(), "", 32, None)
+                .await
+                .unwrap();
+        install_socket(
+            &transport.inner,
+            TransportSocketWriter::Direct {
+                writer,
+                deflate: true,
+            },
+            reader,
+        )
+        .await;
+        set_state(&transport.inner.state, RemoteConnectionState::Online, None);
+        let set_server_capabilities = |capabilities: &[&str]| {
+            *transport.inner.server_info.lock().unwrap() = Some(RemoteServerInfoV2 {
+                capabilities: capabilities.iter().map(|value| value.to_string()).collect(),
+                ..replay_server_info(&[])
+            });
+        };
+        let proof = RemoteAuthProof {
+            device_id: vibex_core::DeviceId::new(),
+            auth_token: "device-token".to_string(),
+        };
+        let read = |query: &str| {
+            RemoteRpcRequestV2::new(
+                vibex_core::RemoteOperationKind::AgentSession,
+                Some(
+                    serde_json::to_value(vibex_core::RemoteAgentRequest::DiscoverCommands(
+                        vibex_core::RemoteAgentDiscoverCommandsRequest {
+                            auth: proof.clone(),
+                            request: vibex_core::AgentCommandDiscoverRequest {
+                                agent_id: None,
+                                provider_profile_id: None,
+                                session_id: None,
+                                workspace_id: None,
+                                trigger: Some(vibex_core::AgentCommandTrigger::Slash),
+                                query: Some(query.to_string()),
+                                limit: Some(5),
+                            },
+                        },
+                    ))
+                    .unwrap(),
+                ),
+            )
+        };
+        let has_proof = |request: &RemoteRpcRequestV2| {
+            request.payload.as_ref().unwrap()["data"]
+                .get("auth")
+                .is_some()
+        };
+        let long_query = "/review the changes in this file ".repeat(64);
+
+        set_server_capabilities(&[
+            vibex_core::REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
+            vibex_core::REMOTE_CAPABILITY_FRAME_DEFLATE_V1,
+        ]);
+        transport.request_inner(read(&long_query)).await.unwrap();
+        let (seen, deflated) = seen_rx.recv().await.unwrap();
+        assert!(!has_proof(&seen), "the proof is left out");
+        assert!(deflated, "a large proof-free read is deflated");
+        let mut delete = RemoteRpcRequestV2::new(
+            vibex_core::RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(vibex_core::RemoteAgentRequest::DeleteSession(
+                    vibex_core::RemoteAgentSessionActionRequest {
+                        auth: proof.clone(),
+                        session_id: vibex_core::VibexSessionId::new(),
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        delete.mutation = Some(vibex_core::RemoteMutationContract {
+            idempotency_key: "delete-once".to_string(),
+            expected_revision: None,
+            expected_generation: None,
+        });
+        transport.request_inner(delete).await.unwrap();
+        let (seen, deflated) = seen_rx.recv().await.unwrap();
+        assert!(!has_proof(&seen));
+        assert!(!deflated, "a mutation is never deflated");
+
+        // The caller gives up while the answer is still arriving in chunks.
+        let request = read(&format!("give-up {long_query}"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), transport.request_inner(request))
+                .await
+                .is_err()
+        );
+        seen_rx.recv().await.unwrap();
+        assert_eq!(transport.inner.chunks.lock().unwrap().len(), 0);
+        assert!(transport.inner.pending.lock().unwrap().is_empty());
+
+        // An older gateway: the proof stays, and nothing carrying it is
+        // deflated.
+        set_server_capabilities(&[vibex_core::REMOTE_CAPABILITY_FRAME_DEFLATE_V1]);
+        transport.request_inner(read(&long_query)).await.unwrap();
+        let (seen, deflated) = seen_rx.recv().await.unwrap();
+        assert!(has_proof(&seen));
+        assert!(!deflated);
+        server.abort();
     }
 
     #[cfg(not(target_family = "wasm"))]

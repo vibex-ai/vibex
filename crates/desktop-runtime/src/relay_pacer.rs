@@ -32,9 +32,10 @@ use serde::Deserialize;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use vibex_core::{
-    EventId, RemoteControlMessageV2, RemoteDeviceRenamed, RemoteEventV2, RemoteJsonMessageV2,
-    RemoteRelayBehindV1, RemoteRpcRequestV2, RemoteRuntimeRenamed, RemoteSidebarEventPayload,
-    RequestId, VibexSessionId, unix_timestamp_ms,
+    EventId, REMOTE_EVENT_BATCH_MAX_BYTES, REMOTE_EVENT_BATCH_MAX_EVENTS,
+    REMOTE_EVENT_BATCH_WINDOW_MS, RemoteControlMessageV2, RemoteDeviceRenamed, RemoteEventBatchV2,
+    RemoteEventV2, RemoteJsonMessageV2, RemoteRelayBehindV1, RemoteRpcRequestV2,
+    RemoteRuntimeRenamed, RemoteSidebarEventPayload, RequestId, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_remote::RelayRemoteOutbound;
 
@@ -348,7 +349,7 @@ pub(crate) fn estimate_sealed_bytes(message: &RelayRemoteOutbound, raw_binary: b
     let plain = match message {
         RelayRemoteOutbound::Binary(bytes) if raw_binary => bytes.len(),
         RelayRemoteOutbound::Binary(bytes) => bytes.len().div_ceil(3) * 4,
-        RelayRemoteOutbound::Json(message) => {
+        RelayRemoteOutbound::Json { message, .. } => {
             let mut counter = ByteCounter(0);
             let _ = serde_json::to_writer(&mut counter, message);
             counter.0
@@ -363,6 +364,18 @@ struct Queued {
     /// Came through the bulk outbound and is counted in [`PeerIntake`]
     /// until it leaves.
     intake: bool,
+    /// When it was queued: a live event waits at most
+    /// [`REMOTE_EVENT_BATCH_WINDOW_MS`] from then for the next one.
+    queued_at: Instant,
+}
+
+impl Queued {
+    fn is_event(&self) -> bool {
+        matches!(
+            self.message.json_message(),
+            Some(RemoteJsonMessageV2::Event(_))
+        )
+    }
 }
 
 /// Why a peer cannot send its next frame now.
@@ -449,6 +462,8 @@ pub(crate) struct PeerPacingStats {
     pub live_events_collapsed: u64,
     pub behind_markers: u64,
     pub background_events_collapsed: u64,
+    /// `event_batch` frames sealed for this peer.
+    pub event_batches: u64,
 }
 
 /// Lanes and flow window for one Relay peer (one encrypted session; a device
@@ -476,6 +491,8 @@ pub(crate) struct PeerPacing {
     stats: PeerPacingStats,
     /// The device opens raw binary plaintexts (`relay_binary_v1`).
     raw_binary: bool,
+    /// The device reads `event_batch` frames (`event_batch_v1`).
+    event_batch: bool,
 }
 
 impl Drop for PeerPacing {
@@ -514,6 +531,7 @@ impl PeerPacing {
             last_served: 0,
             stats: PeerPacingStats::default(),
             raw_binary: false,
+            event_batch: false,
         }
     }
 
@@ -526,6 +544,13 @@ impl PeerPacing {
 
     pub(crate) fn raw_binary(&self) -> bool {
         self.raw_binary
+    }
+
+    /// `event_batch`: the device's Remote hello advertised `event_batch_v1`,
+    /// so the events next to each other in an event lane leave as one
+    /// `event_batch` frame (see [`Self::pop_next`] and [`Self::hold_until`]).
+    pub(crate) fn set_event_batch(&mut self, event_batch: bool) {
+        self.event_batch = event_batch;
     }
 
     #[cfg(test)]
@@ -573,7 +598,7 @@ impl PeerPacing {
     }
 
     fn classify(&mut self, message: &RelayRemoteOutbound) -> Lane {
-        let RelayRemoteOutbound::Json(message) = message else {
+        let Some(message) = message.json_message() else {
             return Lane::Background;
         };
         match message {
@@ -582,23 +607,40 @@ impl PeerPacing {
             RemoteJsonMessageV2::RpcResponse(response) => {
                 // A response nobody recorded (a synthetic error) is small and
                 // answers something the device is waiting on.
-                let lane = self
-                    .request_lanes
-                    .remove(&response.request_id)
-                    .unwrap_or(Lane::Interactive);
-                self.request_order.retain(|id| id != &response.request_id);
-                lane
+                self.answer_lane(&response.request_id, true)
             }
+            // Every chunk of an answer goes in the answer's lane; the request
+            // is forgotten with the last one.
+            RemoteJsonMessageV2::RpcResponseChunk(chunk) => self.answer_lane(
+                &chunk.request_id,
+                chunk.index.saturating_add(1) >= chunk.count,
+            ),
             RemoteJsonMessageV2::Event(event) if is_invalidation_channel(&event.channel) => {
                 Lane::BackgroundEvents
             }
-            RemoteJsonMessageV2::Event(_) => Lane::Live,
+            RemoteJsonMessageV2::Event(_) | RemoteJsonMessageV2::EventBatch(_) => Lane::Live,
             RemoteJsonMessageV2::DeviceRpcRequest(_) => Lane::Interactive,
             RemoteJsonMessageV2::RpcRequest(_)
             | RemoteJsonMessageV2::DeviceRpcResponse(_)
             | RemoteJsonMessageV2::DeviceEvent(_)
             | RemoteJsonMessageV2::Unknown => Lane::Background,
         }
+    }
+
+    /// The lane of the answer to `request_id`: the one its request was
+    /// noted in, else interactive. `last`: no more of the answer follows, so
+    /// the request is forgotten.
+    fn answer_lane(&mut self, request_id: &RequestId, last: bool) -> Lane {
+        let lane = if last {
+            let lane = self.request_lanes.remove(request_id);
+            if lane.is_some() {
+                self.request_order.retain(|id| id != request_id);
+            }
+            lane
+        } else {
+            self.request_lanes.get(request_id).copied()
+        };
+        lane.unwrap_or(Lane::Interactive)
     }
 
     /// Queues one outbound frame in its lane, collapsing the event lanes when
@@ -640,6 +682,7 @@ impl PeerPacing {
             message,
             bytes,
             intake,
+            queued_at: Instant::now(),
         });
     }
 
@@ -746,25 +789,116 @@ impl PeerPacing {
     /// weigh once sealed. Frames are sealed only when they are sent, so the
     /// Relay frame counters always go out in order; the gates are checked
     /// against this estimate and charged the exact size afterwards.
+    ///
+    /// For a device that reads `event_batch` frames, an event at the head of
+    /// an event lane stands for the batch it leaves in: the events next to
+    /// it, up to [`REMOTE_EVENT_BATCH_MAX_EVENTS`] and
+    /// [`REMOTE_EVENT_BATCH_MAX_BYTES`] of their estimated size.
     pub(crate) fn peek_next(&self) -> Option<(Lane, usize)> {
-        LANES.into_iter().find_map(|lane| {
-            self.lanes[lane.index()]
-                .front()
-                .map(|queued| (lane, queued.bytes))
-        })
+        let lane = self.next_lane()?;
+        let (_, bytes) = self.next_run(lane)?;
+        Some((lane, bytes))
     }
 
-    /// Takes the next frame to seal, most urgent lane first.
-    pub(crate) fn pop_next(&mut self) -> Option<(Lane, RelayRemoteOutbound)> {
-        let lane = LANES
+    /// The most urgent lane with something in it.
+    fn next_lane(&self) -> Option<Lane> {
+        LANES
             .into_iter()
-            .find(|lane| !self.lanes[lane.index()].is_empty())?;
-        let queued = self.lanes[lane.index()].pop_front()?;
-        self.lane_bytes[lane.index()] = self.lane_bytes[lane.index()].saturating_sub(queued.bytes);
-        if queued.intake {
-            self.intake.remove(queued.bytes);
+            .find(|lane| !self.lanes[lane.index()].is_empty())
+    }
+
+    /// How many frames leave together from the head of `lane`, and their
+    /// estimated size: one, unless the device reads `event_batch` frames and
+    /// the head is a live event, when it is the run of events behind it that
+    /// fits in one batch. A batch never reaches past anything that is not
+    /// an event, so nothing is reordered.
+    fn next_run(&self, lane: Lane) -> Option<(usize, usize)> {
+        let queue = &self.lanes[lane.index()];
+        let head = queue.front()?;
+        if !self.event_batch
+            || !matches!(lane, Lane::Live | Lane::BackgroundEvents)
+            || !head.is_event()
+        {
+            return Some((1, head.bytes));
         }
-        Some((lane, queued.message))
+        let mut count = 1;
+        let mut bytes = head.bytes;
+        for queued in queue.iter().skip(1) {
+            if count >= REMOTE_EVENT_BATCH_MAX_EVENTS
+                || !queued.is_event()
+                || bytes.saturating_add(queued.bytes) > REMOTE_EVENT_BATCH_MAX_BYTES
+            {
+                break;
+            }
+            count += 1;
+            bytes += queued.bytes;
+        }
+        Some((count, bytes))
+    }
+
+    /// Until when the next frame waits for company, if it does: a live event
+    /// for a device that reads `event_batch` frames, whose batch is not
+    /// full yet, waits up to [`REMOTE_EVENT_BATCH_WINDOW_MS`] from when it
+    /// was queued for the events that may follow it. Only the event lanes
+    /// wait, and only when nothing more urgent is queued for this peer:
+    /// control frames and interactive answers never wait for a batch, and a
+    /// background answer behind it waits at most that long.
+    pub(crate) fn hold_until(&self, now: Instant) -> Option<Instant> {
+        if !self.event_batch {
+            return None;
+        }
+        let lane = self.next_lane()?;
+        let head = self.lanes[lane.index()].front()?;
+        if !matches!(lane, Lane::Live | Lane::BackgroundEvents) || !head.is_event() {
+            return None;
+        }
+        let (count, bytes) = self.next_run(lane)?;
+        let full = count >= REMOTE_EVENT_BATCH_MAX_EVENTS
+            || count < self.lanes[lane.index()].len()
+            || bytes >= REMOTE_EVENT_BATCH_MAX_BYTES;
+        let at = head.queued_at + Duration::from_millis(REMOTE_EVENT_BATCH_WINDOW_MS);
+        (!full && now < at).then_some(at)
+    }
+
+    /// Takes the next frame to seal, most urgent lane first: the run
+    /// [`Self::peek_next`] weighed, which for several events is one
+    /// `event_batch` frame. A batch is compressible only if every event in
+    /// it is.
+    pub(crate) fn pop_next(&mut self) -> Option<(Lane, RelayRemoteOutbound)> {
+        let lane = self.next_lane()?;
+        let (count, _) = self.next_run(lane)?;
+        let mut taken = Vec::with_capacity(count);
+        for _ in 0..count {
+            let queued = self.lanes[lane.index()].pop_front()?;
+            self.lane_bytes[lane.index()] =
+                self.lane_bytes[lane.index()].saturating_sub(queued.bytes);
+            if queued.intake {
+                self.intake.remove(queued.bytes);
+            }
+            taken.push(queued.message);
+        }
+        if taken.len() == 1 {
+            return taken.pop().map(|message| (lane, message));
+        }
+        let compressible = taken.iter().all(RelayRemoteOutbound::is_compressible);
+        let events = taken
+            .into_iter()
+            .filter_map(|message| match message {
+                RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Event(event),
+                    ..
+                } => Some(event),
+                _ => None,
+            })
+            .collect();
+        self.stats.event_batches += 1;
+        Some((
+            lane,
+            RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::EventBatch(RemoteEventBatchV2 { events }),
+                compressible,
+            },
+        ))
     }
 
     /// Whether the next frame, from `lane` and of `bytes`, may go now. A
@@ -864,8 +998,10 @@ fn collapse_background_items(items: Vec<Queued>, keep_renames: bool) -> Vec<Queu
     fn finish(run: Run) -> (usize, Queued) {
         let mut queued = run.queued;
         if run.count > 1
-            && let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) =
-                &mut queued.message
+            && let RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::Event(event),
+                ..
+            } = &mut queued.message
         {
             event.payload = run.sidebar.map(|payload| {
                 serde_json::to_value(RemoteSidebarEventPayload {
@@ -883,7 +1019,7 @@ fn collapse_background_items(items: Vec<Queued>, keep_renames: bool) -> Vec<Queu
     let mut kept: Vec<(usize, Queued)> = Vec::new();
     let mut runs: HashMap<String, Run> = HashMap::new();
     for (position, queued) in items.into_iter().enumerate() {
-        let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = &queued.message else {
+        let Some(RemoteJsonMessageV2::Event(event)) = queued.message.json_message() else {
             kept.push((position, queued));
             continue;
         };
@@ -960,11 +1096,9 @@ fn collapse_live_items(items: Vec<Queued>, whole_domain: bool) -> (Vec<Queued>, 
     let mut notifications: VecDeque<(usize, Queued)> = VecDeque::new();
     let mut skipped_total = 0_u64;
     for (position, queued) in items.into_iter().enumerate() {
-        let event = match &queued.message {
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => event,
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                RemoteControlMessageV2::ResyncRequired(resync),
-            )) => {
+        let event = match queued.message.json_message() {
+            Some(RemoteJsonMessageV2::Event(event)) => event,
+            Some(RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(resync))) => {
                 resyncs.insert(resync.domain.clone(), (position, queued));
                 continue;
             }
@@ -1048,17 +1182,20 @@ fn collapse_live_items(items: Vec<Queued>, whole_domain: bool) -> (Vec<Queued>, 
         kept.push((
             entry.position,
             Queued {
-                message: RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(RemoteEventV2 {
-                    event_id: EventId::new(),
-                    channel: "agent_session".to_string(),
-                    generation: entry.generation,
-                    sequence: entry.last_outer_sequence,
-                    correlation_id: None,
-                    payload: Some(payload),
-                    emitted_at_ms: unix_timestamp_ms(),
-                })),
+                message: RelayRemoteOutbound::compressible(RemoteJsonMessageV2::Event(
+                    RemoteEventV2 {
+                        event_id: EventId::new(),
+                        channel: "agent_session".to_string(),
+                        generation: entry.generation,
+                        sequence: entry.last_outer_sequence,
+                        correlation_id: None,
+                        payload: Some(payload),
+                        emitted_at_ms: unix_timestamp_ms(),
+                    },
+                )),
                 bytes: 0,
                 intake: false,
+                queued_at: Instant::now(),
             },
         ));
     }
@@ -1067,8 +1204,10 @@ fn collapse_live_items(items: Vec<Queued>, whole_domain: bool) -> (Vec<Queued>, 
     for latest in channels.into_values() {
         let mut queued = latest.queued;
         if latest.count > 1
-            && let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) =
-                &mut queued.message
+            && let RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::Event(event),
+                ..
+            } = &mut queued.message
         {
             event.payload = None;
             queued.bytes = 0;
@@ -1365,7 +1504,7 @@ mod tests {
         sequence: u64,
         payload: Option<serde_json::Value>,
     ) -> RelayRemoteOutbound {
-        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(RemoteEventV2 {
+        RelayRemoteOutbound::compressible(RemoteJsonMessageV2::Event(RemoteEventV2 {
             event_id: EventId::new(),
             channel: channel.to_string(),
             generation: 3,
@@ -1393,7 +1532,7 @@ mod tests {
     }
 
     fn response(request: &RemoteRpcRequestV2) -> RelayRemoteOutbound {
-        RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(RemoteRpcResponseV2 {
+        RelayRemoteOutbound::compressible(RemoteJsonMessageV2::RpcResponse(RemoteRpcResponseV2 {
             request_id: request.request_id.clone(),
             correlation_id: None,
             payload: None,
@@ -1435,12 +1574,12 @@ mod tests {
         );
         assert_eq!(peer.enqueue(response(&interactive)), Lane::Interactive);
         assert_eq!(
-            peer.enqueue(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                RemoteControlMessageV2::Pong(RemotePing {
+            peer.enqueue(RelayRemoteOutbound::compressible(
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(RemotePing {
                     nonce: 1,
                     sent_at_ms: 0
-                })
-            ))),
+                }))
+            )),
             Lane::Control
         );
         let order: Vec<Lane> = drain(&mut peer).into_iter().map(|(lane, _)| lane).collect();
@@ -1502,11 +1641,10 @@ mod tests {
             .filter_map(|(lane, message)| {
                 assert_eq!(lane, Lane::BackgroundEvents);
                 match message {
-                    RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event))
-                        if event.channel == "sidebar" =>
-                    {
-                        Some(event)
-                    }
+                    RelayRemoteOutbound::Json {
+                        message: RemoteJsonMessageV2::Event(event),
+                        ..
+                    } if event.channel == "sidebar" => Some(event),
                     _ => None,
                 }
             })
@@ -1580,7 +1718,11 @@ mod tests {
         let mut notifications = 0;
         for (lane, message) in queued {
             assert_eq!(lane, Lane::Live);
-            let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = message else {
+            let RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::Event(event),
+                ..
+            } = message
+            else {
                 panic!("only events were queued");
             };
             match event.channel.as_str() {
@@ -1627,7 +1769,7 @@ mod tests {
     }
 
     fn resync(domain: &str) -> RelayRemoteOutbound {
-        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+        RelayRemoteOutbound::compressible(RemoteJsonMessageV2::Control(
             RemoteControlMessageV2::ResyncRequired(RemoteResyncRequired {
                 domain: domain.to_string(),
                 generation: 3,
@@ -1676,7 +1818,10 @@ mod tests {
         let mut resyncs = 0;
         for (_, message) in drain(&mut peer) {
             match message {
-                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => {
+                RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Event(event),
+                    ..
+                } => {
                     let previous = last_sequence.insert(event.channel.clone(), event.sequence);
                     assert!(
                         previous.is_none_or(|previous| previous < event.sequence),
@@ -1689,9 +1834,10 @@ mod tests {
                         _ => {}
                     }
                 }
-                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                    RemoteControlMessageV2::ResyncRequired(_),
-                )) => resyncs += 1,
+                RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Control(RemoteControlMessageV2::ResyncRequired(_)),
+                    ..
+                } => resyncs += 1,
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -1713,7 +1859,11 @@ mod tests {
         }
         let queued = drain(&mut peer);
         assert_eq!(queued.len(), 1);
-        let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = &queued[0].1 else {
+        let RelayRemoteOutbound::Json {
+            message: RemoteJsonMessageV2::Event(event),
+            ..
+        } = &queued[0].1
+        else {
             panic!("a marker event");
         };
         let marker = RemoteRelayBehindV1::from_payload(event.payload.as_ref()).unwrap();
@@ -1755,11 +1905,10 @@ mod tests {
         let device: Vec<(u64, Option<serde_json::Value>)> = drain(&mut peer)
             .into_iter()
             .filter_map(|(_, message)| match message {
-                RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event))
-                    if event.channel == "device" =>
-                {
-                    Some((event.sequence, event.payload))
-                }
+                RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Event(event),
+                    ..
+                } if event.channel == "device" => Some((event.sequence, event.payload)),
                 _ => None,
             })
             .collect();
@@ -1868,15 +2017,18 @@ mod tests {
             if tick % 2_000 == 0 {
                 let request = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
                 peer.note_request(&request);
-                peer.enqueue(RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(
-                    RemoteRpcResponseV2 {
+                peer.enqueue(RelayRemoteOutbound::compressible(
+                    RemoteJsonMessageV2::RpcResponse(RemoteRpcResponseV2 {
                         payload: Some(serde_json::Value::String("y".repeat(MIB as usize))),
                         ..match response(&request) {
-                            RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(r)) => r,
+                            RelayRemoteOutbound::Json {
+                                message: RemoteJsonMessageV2::RpcResponse(r),
+                                ..
+                            } => r,
                             _ => unreachable!(),
                         }
-                    },
-                )));
+                    }),
+                ));
             }
             // Acknowledgements reach the desktop 40 ms after they were sent.
             while acks_in_transit.front().is_some_and(|(at, _)| *at <= now) {
@@ -1946,5 +2098,173 @@ mod tests {
         );
         // The live stream outran the device and was collapsed, not dropped.
         assert!(peer.stats().behind_markers > 0);
+    }
+
+    fn sequences(message: &RelayRemoteOutbound) -> Vec<u64> {
+        match message.json_message() {
+            Some(RemoteJsonMessageV2::Event(event)) => vec![event.sequence],
+            Some(RemoteJsonMessageV2::EventBatch(batch)) => {
+                batch.events.iter().map(|event| event.sequence).collect()
+            }
+            other => panic!("expected events, got {other:?}"),
+        }
+    }
+
+    /// For a device that reads `event_batch` frames, the events next to each
+    /// other in a lane leave as one frame, in order; a batch never reaches
+    /// past a frame that is not an event, and is compressible only if every
+    /// event in it is. Any other device gets them one frame each.
+    #[test]
+    fn queued_events_leave_in_batches_only_for_a_device_that_reads_them() {
+        let session = VibexSessionId::new();
+        let fill = |peer: &mut PeerPacing| {
+            for outer in 1..=3 {
+                peer.enqueue(timeline(&session, outer, outer));
+            }
+            peer.enqueue(resync("terminal"));
+            peer.enqueue(timeline(&session, 4, 4));
+            peer.enqueue(RelayRemoteOutbound::reply(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Pong(RemotePing {
+                    nonce: 1,
+                    sent_at_ms: 0,
+                }),
+            )));
+        };
+
+        let mut legacy = acked_peer(MIB);
+        fill(&mut legacy);
+        let frames = drain(&mut legacy);
+        assert_eq!(frames.len(), 6, "one frame each");
+
+        let mut batching = acked_peer(MIB);
+        batching.set_event_batch(true);
+        fill(&mut batching);
+        let (lane, bytes) = batching.peek_next().unwrap();
+        assert_eq!(lane, Lane::Control, "control frames still go first");
+        let pong = estimate_sealed_bytes(&batching.lanes[0][0].message, false);
+        assert_eq!(bytes, pong);
+        batching.pop_next().unwrap();
+        // The three events ahead of the resync notice, weighed together.
+        let (lane, bytes) = batching.peek_next().unwrap();
+        assert_eq!(lane, Lane::Live);
+        let three: usize = batching.lanes[Lane::Live.index()]
+            .iter()
+            .take(3)
+            .map(|queued| queued.bytes)
+            .sum();
+        assert_eq!(bytes, three);
+        let frames = drain(&mut batching);
+        assert_eq!(frames.len(), 3);
+        assert!(matches!(
+            frames[0].1.json_message(),
+            Some(RemoteJsonMessageV2::EventBatch(_))
+        ));
+        assert!(frames[0].1.is_compressible());
+        assert_eq!(sequences(&frames[0].1), vec![1, 2, 3]);
+        assert!(matches!(
+            frames[1].1.json_message(),
+            Some(RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::ResyncRequired(_)
+            ))
+        ));
+        assert_eq!(sequences(&frames[2].1), vec![4]);
+        assert_eq!(batching.stats().event_batches, 1);
+
+        // An event that may not be compressed keeps its whole batch so.
+        let mut peer = acked_peer(MIB);
+        peer.set_event_batch(true);
+        peer.enqueue(timeline(&session, 1, 1));
+        let Some(RemoteJsonMessageV2::Event(second)) =
+            timeline(&session, 2, 2).json_message().cloned()
+        else {
+            unreachable!();
+        };
+        peer.enqueue(RelayRemoteOutbound::json(RemoteJsonMessageV2::Event(
+            second,
+        )));
+        let (_, batch) = peer.pop_next().unwrap();
+        assert_eq!(sequences(&batch), vec![1, 2]);
+        assert!(!batch.is_compressible());
+
+        // A batch holds at most `REMOTE_EVENT_BATCH_MAX_EVENTS` events.
+        let mut peer = acked_peer(100 * MIB);
+        peer.set_event_batch(true);
+        for outer in 0..REMOTE_EVENT_BATCH_MAX_EVENTS as u64 + 3 {
+            peer.enqueue(event("runtime", outer + 1, None));
+        }
+        let (_, batch) = peer.pop_next().unwrap();
+        assert_eq!(sequences(&batch).len(), REMOTE_EVENT_BATCH_MAX_EVENTS);
+        let (_, rest) = peer.pop_next().unwrap();
+        assert_eq!(sequences(&rest).len(), 3);
+    }
+
+    /// A lone live event waits a moment for company, only for a device that
+    /// reads batches, only on the event lanes, and never once its batch is
+    /// full or something is queued behind it.
+    #[test]
+    fn a_lone_event_waits_for_company_at_most_the_batch_window() {
+        let window = Duration::from_millis(REMOTE_EVENT_BATCH_WINDOW_MS);
+        let session = VibexSessionId::new();
+
+        let mut legacy = acked_peer(MIB);
+        legacy.enqueue(timeline(&session, 1, 1));
+        assert_eq!(legacy.hold_until(Instant::now()), None);
+
+        let mut peer = acked_peer(MIB);
+        peer.set_event_batch(true);
+        peer.enqueue(timeline(&session, 1, 1));
+        let now = Instant::now();
+        let at = peer.hold_until(now).expect("a lone event waits");
+        assert!(at > now && at <= now + window);
+        assert_eq!(peer.hold_until(at), None, "not past the window");
+
+        // Something more urgent than the event goes without waiting.
+        let request = RemoteRpcRequestV2 {
+            timeout_class: RemoteTimeoutClass::Interactive,
+            ..RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None)
+        };
+        peer.note_request(&request);
+        peer.enqueue(response(&request));
+        assert_eq!(peer.hold_until(now), None);
+        assert_eq!(peer.pop_next().unwrap().0, Lane::Interactive);
+        assert!(peer.hold_until(now).is_some());
+
+        // A frame that is not an event behind it: the batch cannot grow.
+        peer.enqueue(resync("terminal"));
+        assert_eq!(peer.hold_until(now), None);
+        drain(&mut peer);
+
+        // A full batch goes at once.
+        for outer in 0..REMOTE_EVENT_BATCH_MAX_EVENTS as u64 {
+            peer.enqueue(event("runtime", outer + 1, None));
+        }
+        assert_eq!(peer.hold_until(Instant::now()), None);
+    }
+
+    /// Every chunk of a chunked answer goes in the lane of its request; the
+    /// request is forgotten with the last chunk.
+    #[test]
+    fn answer_chunks_share_their_request_lane() {
+        let mut peer = acked_peer(MIB);
+        let request = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
+        peer.note_request(&request);
+        let chunk = |index: u32| {
+            RelayRemoteOutbound::compressible(RemoteJsonMessageV2::RpcResponseChunk(
+                vibex_core::RemoteRpcResponseChunkV2 {
+                    request_id: request.request_id.clone(),
+                    index,
+                    count: 3,
+                    total_bytes: 30,
+                    data: "0123456789".to_string(),
+                },
+            ))
+        };
+        for index in 0..3 {
+            assert_eq!(peer.enqueue(chunk(index)), Lane::Background);
+        }
+        assert!(!peer.request_lanes.contains_key(&request.request_id));
+        assert!(!peer.request_order.contains(&request.request_id));
+        // Anything more for it is treated as an unrecorded answer.
+        assert_eq!(peer.enqueue(response(&request)), Lane::Interactive);
     }
 }

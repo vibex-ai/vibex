@@ -51,8 +51,9 @@ const PLAINTEXT_BINARY_MAGIC: u8 = 0x02;
 const PLAINTEXT_DEFLATE_MIN_BYTES: usize = 512;
 /// Hard ceiling on decompressed plaintext size to reject zip-bomb frames.
 const MAX_DECOMPRESSED_PLAINTEXT_BYTES: usize = 16 * 1024 * 1024;
-/// What `business_payload_json` holds in the envelope of a binary plaintext.
-const BINARY_PLAINTEXT_ENCODING: &str = "remote_binary_raw";
+/// What `business_payload_json` holds in the envelope of a binary plaintext
+/// (`{"encoding": "remote_binary_raw"}`).
+pub const RELAY_BINARY_PLAINTEXT_ENCODING: &str = "remote_binary_raw";
 
 /// Why a deflate frame could not be inflated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -425,7 +426,28 @@ impl RelaySession {
         correlation_id: Option<CorrelationId>,
         business_payload_json: JsonValue,
     ) -> VibexResult<RelayEncryptedFrame> {
-        self.seal_plaintext(kind, correlation_id, business_payload_json, None)
+        self.seal_plaintext(kind, correlation_id, business_payload_json, None, true)
+    }
+
+    /// [`Self::seal_json`] for a frame whose caller knows whether it may be
+    /// compressed. `compressible: false` (a frame that carries a credential
+    /// or a secret) seals it uncompressed even when
+    /// [`Self::set_compress_outbound`] is on, so its size never depends on
+    /// how well the secret compresses together with the rest of the frame.
+    pub fn seal_json_with(
+        &mut self,
+        kind: RelayFrameKind,
+        correlation_id: Option<CorrelationId>,
+        business_payload_json: JsonValue,
+        compressible: bool,
+    ) -> VibexResult<RelayEncryptedFrame> {
+        self.seal_plaintext(
+            kind,
+            correlation_id,
+            business_payload_json,
+            None,
+            compressible,
+        )
     }
 
     /// Seals raw bytes (a Remote v2 binary frame). With
@@ -444,13 +466,14 @@ impl RelaySession {
                 "encoding": "remote_binary_base64url",
                 "bytes": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
             });
-            return self.seal_plaintext(kind, correlation_id, payload, None);
+            return self.seal_plaintext(kind, correlation_id, payload, None, true);
         }
         self.seal_plaintext(
             kind,
             correlation_id,
-            serde_json::json!({ "encoding": BINARY_PLAINTEXT_ENCODING }),
+            serde_json::json!({ "encoding": RELAY_BINARY_PLAINTEXT_ENCODING }),
             Some(bytes),
+            true,
         )
     }
 
@@ -460,6 +483,7 @@ impl RelaySession {
         correlation_id: Option<CorrelationId>,
         business_payload_json: JsonValue,
         binary: Option<&[u8]>,
+        compressible: bool,
     ) -> VibexResult<RelayEncryptedFrame> {
         let counter = self.next_send_counter;
         self.next_send_counter = self.next_send_counter.checked_add(1).ok_or_else(|| {
@@ -487,7 +511,8 @@ impl RelaySession {
             Some(bytes) => encode_binary_plaintext(&envelope_bytes, bytes)?,
             None => envelope_bytes,
         };
-        let plaintext_bytes = encode_plaintext_bytes(plaintext_bytes, self.compress_outbound);
+        let plaintext_bytes =
+            encode_plaintext_bytes(plaintext_bytes, self.compress_outbound && compressible);
 
         let nonce_bytes = match self.suite {
             RelayCryptoSuite::LegacyV1 => random_nonce()?,
@@ -1664,6 +1689,48 @@ mod tests {
             phone.open_json(&frame).unwrap_err().code,
             RelayErrorCode::InvalidFrame.as_str()
         );
+    }
+
+    /// A frame its caller marks as not compressible (it carries a secret) is
+    /// sealed uncompressed even with `plaintext_deflate_v1` on; one marked
+    /// compressible is deflated as `seal_json` deflates every frame.
+    #[test]
+    fn frames_marked_not_compressible_are_sealed_uncompressed() {
+        let payload = serde_json::json!({
+            "secret": "token-value",
+            "items": vec!["the same timeline text again"; 64],
+        });
+        let (mut pc, mut phone) = session_pair();
+        pc.set_compress_outbound(true);
+        let compressed = pc
+            .seal_json_with(RelayFrameKind::Response, None, payload.clone(), true)
+            .unwrap();
+        let plain = pc
+            .seal_json_with(RelayFrameKind::Response, None, payload.clone(), false)
+            .unwrap();
+        let default = pc
+            .seal_json(RelayFrameKind::Response, None, payload.clone())
+            .unwrap();
+        assert!(
+            compressed.ciphertext.len() * 4 < plain.ciphertext.len(),
+            "compressed={} plain={}",
+            compressed.ciphertext.len(),
+            plain.ciphertext.len()
+        );
+        assert_eq!(default.ciphertext.len(), compressed.ciphertext.len());
+        for frame in [&compressed, &plain, &default] {
+            assert_eq!(
+                phone.open_json(frame).unwrap().business_payload_json,
+                payload
+            );
+        }
+
+        // Without `plaintext_deflate_v1` nothing is compressed either way.
+        let (mut pc, _) = session_pair();
+        let off = pc
+            .seal_json_with(RelayFrameKind::Response, None, payload.clone(), true)
+            .unwrap();
+        assert_eq!(off.ciphertext.len(), plain.ciphertext.len());
     }
 
     #[test]

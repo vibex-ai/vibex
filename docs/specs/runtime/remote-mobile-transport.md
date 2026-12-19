@@ -210,10 +210,78 @@ CredentialStore / ClientIdentityStore
     provider credential and profile secret reads, operator token issue,
     rotate and reveal, pairing offers and claims, LAN pairing status and
     codes. Device RPC requests are not compressed.
-  - The client compresses only device answers and device events (a phone's
-    screen tree, a worker's command output): every RPC request still
-    carries the device's `RemoteAuthProof` in its payload, so requests go as
-    text. The hello and its identity proof precede negotiation.
+  - The client compresses device answers and device events (a phone's
+    screen tree, a worker's command output) and control frames other than
+    the hello (which carries the Relay grant and precedes negotiation). An
+    RPC request is compressed only when it no longer carries the device's
+    `RemoteAuthProof` (`connection_auth_v1`, below) and nothing else secret:
+    a read-only request (`RemoteRpcRequestV2::compressible_without_auth`,
+    the exhaustive classification the gateway uses) outside device
+    management. Every other request goes as text. The same rule decides what
+    the client lets `plaintext_deflate_v1` deflate on a Relay session
+    (`RelaySession::seal_json_with`).
+- Connection authentication for requests (`connection_auth_v1`). The gateway
+  authenticates every RPC from the connection (the WS ticket and hello, or
+  the Relay hello; see `remote-protocol.md`) and always replaced the
+  payload's `data.auth` with the connection's proof before dispatch. It
+  advertises `connection_auth_v1` on both routes and now fills that proof in
+  as soon as a request arrives, before it classifies or audits it, so a
+  request without one is read exactly as one that carried it. Toward a
+  server that advertises it, the client leaves `data.auth` out of every RPC
+  request (`RemoteRpcRequestV2::strip_auth`): requests carry no bearer token
+  (about 120 bytes less each), and the read-only ones may then be
+  compressed. Toward an older server the proof stays, and nothing carrying
+  it is compressed.
+- Live event batching (`event_batch_v1`). A client that advertises it in its
+  hello (Direct and Relay) reads `event_batch` frames
+  (`RemoteJsonMessageV2::EventBatch { events }`) and applies the events in
+  order, each exactly as if it had arrived alone (cursor, gap and resync
+  handling included). A frame of another kind never sits inside a batch: a
+  batch is only ever consecutive events of the connection's outbound queue,
+  so nothing is reordered.
+  - Direct: the gateway's writer, on taking an event from the outbound queue,
+    keeps reading for at most `REMOTE_EVENT_BATCH_WINDOW_MS` (25 ms) while
+    only events arrive, up to `REMOTE_EVENT_BATCH_MAX_EVENTS` (64) events or
+    `REMOTE_EVENT_BATCH_MAX_BYTES` (256 KiB) of event JSON; the first frame
+    of any other kind (a control answer, an RPC answer, a binary frame) ends
+    the wait at once and goes right after the batch. A single event goes as a
+    plain `event` frame. Events carry no credential, so a batch is
+    compressible (`frame_deflate_v1`), and deflating several deltas together
+    is what makes small events compress at all.
+  - Relay: the desktop's paced writer batches instead (see `remote-relay.md`,
+    "Live event batching"), so the pacer's lanes and collapsing see single
+    events.
+  - Old clients never advertise it and get one frame per event.
+- Chunked RPC answers (`chunked_response_v1`). A client that advertises it in
+  its hello reassembles `rpc_response_chunk` frames
+  (`RemoteRpcResponseChunkV2 { requestId, index, count, totalBytes, data }`).
+  The gateway serializes each answer it sends such a client; one longer than
+  `REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES` (512 KiB) goes as consecutive chunks
+  of at most that many bytes of its JSON text, cut on character boundaries,
+  each carrying the answer's compressibility. An answer longer than
+  `REMOTE_CHUNKED_RESPONSE_MAX_BYTES` (64 MiB, the message limit an unchunked
+  answer has on Direct) is replaced by a `remote_response_too_large` error.
+  Every other client gets every answer whole, as before.
+  - This bounds every frame without a per-read field, so it covers the reads
+    the server cannot cut (`GitStatus.changes`, `GitBranchList`,
+    `GitCommitDetail.files`, the full `FetchTimelineItem` payload,
+    `ExportSessionCloneBundle`, the Forge PR file list) along with any other
+    long answer: on the Relay an answer of about 2.2 MB or more no longer
+    exceeds the 3 MiB frame limit, and on both routes one long answer no
+    longer occupies the writer while events and other answers wait.
+  - The RPC's execution slot is released before its first chunk is queued
+    (the P0 rule); its pending permit is held until the last chunk is queued,
+    which bounds how many answers wait for room.
+  - The client keeps a chunk only for a request still waiting
+    (`chunked.rs`): chunks must arrive in order from index 0, agree on
+    `count` and `totalBytes`, and add up to exactly `totalBytes`; an answer
+    may have at most `REMOTE_CHUNKED_RESPONSE_MAX_CHUNKS` (128) chunks and
+    64 MiB, the connection holds at most 128 MiB of partial answers, and an
+    answer must finish within 120 s of its first chunk. A chunk that breaks
+    any of these fails its request (`remote_chunked_response_invalid`,
+    `_too_large` or `_timeout`) and drops what was held. A request that is
+    answered, times out, or whose caller gives up drops its partial answer,
+    and a closed or replaced connection drops all of them.
 - An `agent_session` event whose payload is `{"relayBehind": {sessionId,
   afterSequence, skippedEvents}}` stands for live events the desktop's Relay
   writer collapsed under pressure. It carries the outer sequence of the last
@@ -437,6 +505,30 @@ CredentialStore / ClientIdentityStore
   and `direct_frames_deflate_only_when_negotiated_and_smaller` (gateway),
   `direct_socket_inflates_and_deflates_only_credential_free_frames` and
   `frame_deflate_is_advertised_only_in_the_direct_hello` (client).
+- Requests without their proof (`connection_auth_v1`):
+  `request_proofs_come_out_and_go_back_in` (core),
+  `requests_leave_their_proof_out_only_for_a_connection_auth_gateway`
+  (client: no proof toward a gateway that advertises it, a large read
+  deflated and a mutation as text; the proof kept and nothing deflated
+  toward an older one) and
+  `relay_answers_keep_their_compressibility_and_chunk_when_long` (gateway:
+  a request without its proof is answered under the session's). Every
+  client smoke test now runs without per-request proofs.
+- Event batching: `event_batches_and_answer_chunks_have_their_own_frame_kinds`
+  (core), `direct_event_batches_keep_order_and_never_hold_other_frames` and
+  `direct_events_are_batched_only_for_clients_that_negotiate_it` (gateway,
+  the latter over a real socket: the same 40 events in fewer frames, in the
+  same order, only for a client with the capability),
+  `event_batches_apply_like_their_events_one_by_one` (client).
+- Chunked answers: `answers_split_into_bounded_chunks_on_character_boundaries`
+  (core), `long_answers_go_in_chunks_only_to_clients_that_reassemble_them`
+  (gateway), the client's `chunked.rs` tests (order, gaps, repeats, sizes
+  that disagree, limits, timeout, the buffer cap) and
+  `chunked_answers_resolve_their_request_and_hold_nothing_else`;
+  `session_reads_smoke` reassembles its 2 MiB timeline answers from chunks
+  over Direct and pinned LAN TLS.
+- `only_direct_readers_inflate_deflate_frames` (client): a Relay reader never
+  inflates a `frame_deflate_v1`-looking binary frame.
 - Relay binary payloads (`relay_binary_v1`, see `remote-relay.md`):
   `relay_uploads_go_raw_only_to_a_desktop_that_opens_them` (client), and the
   Relay smoke, whose file and terminal streams travel raw.
