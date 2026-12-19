@@ -8070,8 +8070,12 @@ struct RuntimeUiRepaint {
     dirty: bool,
     /// The whole workbench, its observers and the surfaces it parents.
     shell: bool,
-    /// A session's timeline surface.
+    /// A session's timeline outer frame and transcript surface.
     timeline: bool,
+    /// Only the active session's cached transcript surface (`TimelineSurfaceView`),
+    /// used for pure streaming deltas that do not change outer chrome, turn
+    /// counts, composer phase, or bottom-control visibility.
+    timeline_surface_only: bool,
     /// The sidebar.
     sidebar: bool,
     /// The child Agent rail.
@@ -8097,6 +8101,17 @@ impl RuntimeUiRepaint {
         Self {
             dirty: true,
             timeline: true,
+            ..Self::none()
+        }
+    }
+
+    /// Only the active cached transcript surface without rebuilding the outer
+    /// `TimelineView` / `SessionGroupPaneView` / `ComposerView` layout.
+    #[cfg(test)]
+    fn timeline_surface_only() -> Self {
+        Self {
+            dirty: true,
+            timeline_surface_only: true,
             ..Self::none()
         }
     }
@@ -8133,6 +8148,8 @@ impl RuntimeUiRepaint {
         self.dirty = true;
         self.shell |= other.shell;
         self.timeline |= other.timeline;
+        self.timeline_surface_only =
+            !self.timeline && (self.timeline_surface_only || other.timeline_surface_only);
         self.sidebar |= other.sidebar;
         self.child_rail |= other.child_rail;
     }
@@ -8164,6 +8181,33 @@ fn timeline_batch_repaint(
         if sidebar_changed {
             repaint.merge(RuntimeUiRepaint::sidebar());
         }
+    }
+    repaint
+}
+
+/// Narrows a timeline batch repaint to [`RuntimeUiRepaint::timeline_surface_only`]
+/// when every visible session change in the batch is a pure streaming delta that
+/// leaves outer chrome (turn count, phase, permissions, bottom control) intact.
+fn timeline_batch_repaint_narrowed(
+    active_tab: &str,
+    unread_changed: bool,
+    sidebar_changed: bool,
+    child_timeline_changed: bool,
+    timeline_changed: bool,
+    needs_refetch: bool,
+    timeline_surface_only: bool,
+) -> RuntimeUiRepaint {
+    let mut repaint = timeline_batch_repaint(
+        active_tab,
+        unread_changed,
+        sidebar_changed,
+        child_timeline_changed,
+        timeline_changed,
+        needs_refetch,
+    );
+    if timeline_surface_only && repaint.timeline && !repaint.shell && !needs_refetch {
+        repaint.timeline = false;
+        repaint.timeline_surface_only = true;
     }
     repaint
 }
@@ -8444,7 +8488,7 @@ impl TimelineItemIndex {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct ConversationTurnsSummary {
     has_incomplete_turn: bool,
     has_pending_permission: bool,
@@ -13503,6 +13547,51 @@ impl Render for ChildAgentRailView {
     }
 }
 
+/// The conversation turn preview rail's own retained render boundary.
+///
+/// Kept as a non-cached view so the hovered preview card (which overhangs to
+/// the right of the narrow rail strip) paints and hit-tests natively without
+/// clipping, while isolating rail hover transitions and scroll-position tick
+/// highlights from `VibexWorkbench`, `TimelineView`, and `ComposerView`.
+struct TurnPreviewRailView {
+    workbench: WeakEntity<VibexWorkbench>,
+    session_id: Option<VibexSessionId>,
+}
+
+impl TurnPreviewRailView {
+    fn new(
+        workbench: &Entity<VibexWorkbench>,
+        session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        Self {
+            workbench: workbench.downgrade(),
+            session_id,
+        }
+    }
+}
+
+impl Render for TurnPreviewRailView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workbench) = self.workbench.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let owner = cx.entity_id();
+        let session_id = self.session_id.clone();
+        let element = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| {
+                this.with_session_view_for_render(session_id.as_ref(), |this| {
+                    this.render_session_pane_rail_content(cx)
+                        .unwrap_or_else(|| Empty.into_any_element())
+                })
+            })
+        });
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
 /// Where a session tab would land inside a group workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionGroupPaneDropRegion {
@@ -14938,10 +15027,18 @@ pub struct VibexWorkbench {
     /// skips `session_companion.read(cx)` on ordinary frames and keeps the
     /// 30fps companion out of `VibexWorkbench`'s `gpui-fast` dependencies.
     session_companion_battle_active: Rc<Cell<bool>>,
+    /// Mirrors `session_companion`'s lane inputs and visibility so
+    /// `ComposerView::render` skips reading `Entity<Companion>` on steady-state
+    /// 30fps roaming frames.
+    session_companion_lane_mirror: crate::arena::CompanionLaneMirror,
     /// Shared orphan-texture queue drained in `VibexWorkbench::render` without
     /// reading `self.code_workbench` (which would otherwise bind every
     /// `CodeWorkbench` notify to `VibexWorkbench::own_dependencies`).
     browser_texture_orphans: crate::browser_surface::OrphanTextures,
+    /// Shared read-only mirror of `code_workbench`'s latest `GitStatusSummary`
+    /// so `ComposerView::render_agent_generation_status` does not read
+    /// `Entity<CodeWorkbench>` into `ComposerView::own_dependencies`.
+    code_git_status_snapshot: crate::code_workbench::SharedGitStatusSnapshot,
     /// Tracks pointer-down window drag state for the client-decorated title bar
     /// without creating a `window.use_state` entity observed by the workbench.
     title_bar_drag_move: Rc<Cell<bool>>,
@@ -15309,6 +15406,9 @@ pub struct VibexWorkbench {
     /// conversation. A single shared surface painted whichever view happened to
     /// be borrowed at paint time into every pane; see [`TimelineSurfaceView`].
     timeline_surface_views: BTreeMap<String, Entity<TimelineSurfaceView>>,
+    /// The turn preview rail of each session, created on first use. See
+    /// [`TurnPreviewRailView`].
+    turn_preview_rail_views: BTreeMap<String, Entity<TurnPreviewRailView>>,
     /// The child Agent rail's own render boundary, created on first render. See
     /// [`ChildAgentRailView`]; `None` only before the first frame.
     child_agent_rail_view: Option<Entity<ChildAgentRailView>>,
@@ -16590,6 +16690,7 @@ impl VibexWorkbench {
             cx.new(|cx| crate::arena::HomeArena::new(new_session_input.read(cx).focus_handle(cx)));
         let session_companion = cx.new(|_| crate::arena::Companion::new());
         let session_companion_battle_active = session_companion.read(cx).battle_active_flag();
+        let session_companion_lane_mirror = session_companion.read(cx).lane_mirror();
         let new_session_worktree_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
                 "Worktree name",
@@ -16866,6 +16967,7 @@ impl VibexWorkbench {
             workbench
         });
         let browser_texture_orphans = code_workbench.read(cx).browser_texture_orphans();
+        let code_git_status_snapshot = code_workbench.read(cx).git_status_snapshot();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
@@ -17391,7 +17493,9 @@ impl VibexWorkbench {
             home_arena,
             session_companion,
             session_companion_battle_active,
+            session_companion_lane_mirror,
             browser_texture_orphans,
+            code_git_status_snapshot,
             title_bar_drag_move: Rc::new(Cell::new(false)),
             new_session_worktree_name_input,
             new_session_worktree_path_input,
@@ -17538,6 +17642,7 @@ impl VibexWorkbench {
             sidebar_list_view: None,
             timeline_view: None,
             timeline_surface_views: BTreeMap::new(),
+            turn_preview_rail_views: BTreeMap::new(),
             child_agent_rail_view: None,
             timeline_painted_markdown_surfaces: BTreeSet::new(),
             #[cfg(test)]
@@ -30035,6 +30140,7 @@ impl VibexWorkbench {
         self.session_group_pane_views.clear();
         self.composer_views.clear();
         self.timeline_surface_views.clear();
+        self.turn_preview_rail_views.clear();
         self.child_agent_timelines.clear();
         self.child_agent_tabs.clear();
         self.child_agent_active_tab = None;
@@ -45997,6 +46103,7 @@ impl VibexWorkbench {
         self.pending_composer_geometries.remove(session_id);
         self.composer_views.remove(session_id);
         self.timeline_surface_views.remove(session_id);
+        self.turn_preview_rail_views.remove(session_id);
     }
 
     /// Parks a Composer measurement for the session it was taken for.
@@ -46939,7 +47046,7 @@ impl VibexWorkbench {
             .unwrap_or_default();
         let mut file_changes = self.agent_turn_file_changes_cached(&turn).as_ref().clone();
         if let Some(session) = self.view_session().cloned()
-            && let Some(status) = self.code_workbench.read(cx).git_status()
+            && let Some(status) = self.code_git_status_snapshot.borrow().as_deref()
             && status.workspace_id == session.workspace_id
         {
             apply_git_status_to_turn_file_changes(&mut file_changes, status);
@@ -50023,6 +50130,7 @@ impl VibexWorkbench {
         let child_timeline_changed =
             self.apply_child_agent_timeline_events(selected_session_id.as_ref(), &batches, cx);
         let mut timeline_changed = false;
+        let mut timeline_surface_only = true;
         let mut refetch_pending = false;
         // Folding a batch into a view is real work — it re-projects rows and
         // re-measures — and the view store holds many sessions. Only the
@@ -50072,15 +50180,19 @@ impl VibexWorkbench {
                             TimelinePayload::AgentMessage(message) if message.is_final
                         )
                 });
-            let (changed, needs_refetch) =
+            let (changed, needs_refetch, batch_surface_only) =
                 self.apply_timeline_events_to_borrowed_view(&session_id, batch, cx);
             if watched_final_answer {
                 self.keep_watched_turn_answer_open();
             }
             self.release_session_view_unweighed();
-            timeline_changed |= changed;
+            if changed {
+                timeline_changed = true;
+                timeline_surface_only &= batch_surface_only && !watched_final_answer;
+            }
             if needs_refetch {
                 refetch_pending = true;
+                timeline_surface_only = false;
                 self.refresh_session_view_timeline(&session_id, cx);
             }
         }
@@ -50090,13 +50202,14 @@ impl VibexWorkbench {
         if self.bot_shell.bot_mode && (timeline_changed || refetch_pending || bot_unread_changed) {
             return RuntimeUiRepaint::shell();
         }
-        let mut repaint = timeline_batch_repaint(
+        let mut repaint = timeline_batch_repaint_narrowed(
             &self.ui_state.workbench.active_tab,
             unread_changed,
             sidebar_changed,
             child_timeline_changed,
             timeline_changed,
             refetch_pending,
+            timeline_changed && timeline_surface_only,
         );
         if bot_unread_changed {
             repaint.dirty = true;
@@ -50110,14 +50223,26 @@ impl VibexWorkbench {
     /// The caller has already made `session_id`'s view the borrowed one, so the
     /// ordinary `self.timeline` / `self.conversation_turns_cache` accesses below
     /// operate on that session and no other. Returns whether the projection
-    /// changed and whether the view needs an authoritative refetch.
+    /// changed, whether the view needs an authoritative refetch, and whether a
+    /// narrow `TimelineSurfaceView`-only repaint is sufficient.
     fn apply_timeline_events_to_borrowed_view(
         &mut self,
         session_id: &VibexSessionId,
         events: Vec<TimelineLiveEvent>,
         cx: &mut Context<Self>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         debug_assert_eq!(self.timeline.session_id.as_ref(), Some(session_id));
+        let before_cache_valid = self.conversation_turns_cache_key.is_some();
+        let before_turns_len = self.conversation_turns_cache.len();
+        let before_summary = self.conversation_turns_summary;
+        let before_unread = self.timeline_follow.unread_count;
+        let before_bottom_visible = self.timeline_bottom_control_visible;
+        let before_max_offset_positive =
+            self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0);
+        let before_phase = self
+            .conversation_turns_cache
+            .last()
+            .map(|turn| agent_generation_phase(turn));
         let output_stream_changed = events.iter().any(|event| {
             matches!(
                 &event.item.payload,
@@ -50195,6 +50320,7 @@ impl VibexWorkbench {
         let optimistic_reconciled = changed > 0 && self.reconcile_optimistic_user_message();
         let pending_edit_reconciled = changed > 0 && self.reconcile_pending_user_message_edit();
         let timeline_truncated = self.timeline.items.len() < previous_item_count;
+        let mut surface_only = false;
         if changed > 0 {
             // A view that still owes an authoritative refetch is not the
             // session's tail — it fell behind the live stream — so its last
@@ -50314,8 +50440,44 @@ impl VibexWorkbench {
             ) {
                 self.request_timeline_scroll_to_latest();
             }
+            let after_turns_len = self.conversation_turns_cache.len();
+            let after_summary = self.conversation_turns_summary;
+            let after_unread = self.timeline_follow.unread_count;
+            let after_max_offset_positive =
+                self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0);
+            let after_phase = self
+                .conversation_turns_cache
+                .last()
+                .map(|turn| agent_generation_phase(turn));
+            surface_only = before_cache_valid
+                && self.conversation_turns_cache_key.is_some()
+                && streaming_cache_update.is_some()
+                && !self.timeline.needs_authoritative_refetch
+                && !optimistic_reconciled
+                && !pending_edit_reconciled
+                && !timeline_truncated
+                && !compaction_count_changed
+                && !self.timeline_disclosure_animating
+                && self.timeline_disclosure_settle_frames == 0
+                && self.pending_timeline_reveal_delta == px(0.0)
+                && !self.timeline_scroll_anchor_pending
+                && before_turns_len > 0
+                && after_turns_len == before_turns_len
+                && self.timeline_row_sizes.len() == after_turns_len
+                && self.timeline_scroll.item_count() == after_turns_len
+                && self.timeline_list_synced_turn_ids.len() == after_turns_len
+                && after_summary == before_summary
+                && after_unread == before_unread
+                && after_phase == before_phase
+                && after_max_offset_positive == before_max_offset_positive
+                && (self.timeline_follow.following_bottom
+                    || (after_max_offset_positive == before_bottom_visible));
         }
-        (changed > 0, self.timeline.needs_authoritative_refetch)
+        (
+            changed > 0,
+            self.timeline.needs_authoritative_refetch,
+            surface_only,
+        )
     }
 
     /// Refetches one session's authoritative timeline, selected or not.
@@ -52017,13 +52179,24 @@ impl VibexWorkbench {
                         (candidate.height - measured_height.ceil().max(72.0)).abs() < 1.0
                     })
         });
+        let surface_only_height = view.is_some_and(|view| {
+            view.timeline_follow.following_bottom
+                && !view.timeline_disclosure_animating
+                && view.timeline_disclosure_settle_frames == 0
+        });
         self.pending_timeline_turn_measurements
             .entry(session_id.to_string())
             .or_default()
             .insert(turn_index, (turn_id, measured_height));
         // Idle history has no stream tick to flush the measurement batch.
         if needs_frame {
-            self.notify_timeline_surfaces(cx);
+            if surface_only_height
+                && let Some(surface_view) = self.timeline_surface_views.get(session_id)
+            {
+                surface_view.update(cx, |_, cx| cx.notify());
+            } else {
+                self.notify_timeline_surfaces(cx);
+            }
         }
     }
 
@@ -52354,8 +52527,10 @@ impl VibexWorkbench {
                 }
                 this.notify_timeline_surfaces(cx);
                 if this.ui_state.session.show_agent_generation_status {
-                    for view in this.composer_views.values() {
-                        view.update(cx, |_, cx| cx.notify());
+                    for key in this.visible_timeline_surface_keys() {
+                        if let Some(view) = this.composer_views.get(&key) {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
                     }
                 }
             });
@@ -92133,7 +92308,7 @@ impl VibexWorkbench {
     fn show_turn_preview_rail(&mut self, cx: &mut Context<Self>) {
         if !self.turn_preview_rail_visible {
             self.turn_preview_rail_visible = true;
-            cx.notify();
+            self.notify_turn_preview_rail_views(cx);
         }
     }
 
@@ -92142,7 +92317,7 @@ impl VibexWorkbench {
         {
             self.turn_preview_rail_visible = false;
             self.turn_preview_active_index = None;
-            cx.notify();
+            self.notify_turn_preview_rail_views(cx);
         }
     }
 
@@ -92161,7 +92336,7 @@ impl VibexWorkbench {
         };
         if self.turn_preview_active_index != next {
             self.turn_preview_active_index = next;
-            cx.notify();
+            self.notify_turn_preview_rail_views(cx);
         }
     }
 
@@ -92607,6 +92782,15 @@ impl VibexWorkbench {
     /// rebuilt the workbench, and a workbench notify refreshes the sidebar, the
     /// composer and every group pane.
     fn render_timeline_surface(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        // Replay deferred prepaint height measurements and pending bottom
+        // scrolls here as well as in `render_agent_workbench_for` so narrow
+        // streaming-delta repaints that notify only `TimelineSurfaceView` stay
+        // synchronized without rebuilding `TimelineView` or `ComposerView`.
+        // None of these helpers record GPUI scroll-offset reads, preserving
+        // `gpui-fast`'s `splice_cached` inside `TimelineSurfaceView`.
+        self.flush_deferred_timeline_turn_heights(cx);
+        self.apply_pending_timeline_row_heights();
+        self.apply_pending_timeline_scroll();
         let strings = self.strings();
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         let content_insets = self.session_content_insets();
@@ -93364,6 +93548,28 @@ impl VibexWorkbench {
     /// [`Self::render_agent_workbench_for`] so a pane adds it over its own
     /// composer, wherever that composer is mounted.
     fn render_session_pane_rail(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.ui_state.session.turn_preview_rail {
+            return None;
+        }
+        let session_id = self.timeline.session_id.clone();
+        let view = self.ensure_turn_preview_rail_view(session_id.as_ref(), cx);
+        // Keep `TurnPreviewRailView` as a regular (non-cached) retained view
+        // mounted inside an unclipped absolute strip so the hovered preview
+        // card (which overhangs to the right of the rail) paints and hit-tests
+        // natively without clipping or blocking the transcript.
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(AGENT_TURN_PREVIEW_RAIL_WIDTH))
+                .child(view)
+                .into_any_element(),
+        )
+    }
+
+    fn render_session_pane_rail_content(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.ui_state.session.turn_preview_rail {
             return None;
         }
@@ -108882,6 +109088,7 @@ impl VibexWorkbench {
         let composer_companion = if enabled {
             crate::arena::companion_lane(
                 &self.session_companion,
+                &self.session_companion_lane_mirror,
                 companion_reward,
                 companion_best,
                 session_running,
@@ -111482,6 +111689,21 @@ impl VibexWorkbench {
         view
     }
 
+    fn ensure_turn_preview_rail_view(
+        &mut self,
+        session_id: Option<&VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) -> Entity<TurnPreviewRailView> {
+        let key = session_id.map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string());
+        if let Some(view) = self.turn_preview_rail_views.get(&key) {
+            return view.clone();
+        }
+        let workbench = cx.entity();
+        let view = cx.new(|cx| TurnPreviewRailView::new(&workbench, session_id.cloned(), cx));
+        self.turn_preview_rail_views.insert(key, view.clone());
+        view
+    }
+
     fn ensure_timeline_view(&mut self, cx: &mut Context<Self>) -> Entity<TimelineView> {
         if let Some(view) = self.timeline_view.as_ref() {
             return view.clone();
@@ -111539,29 +111761,92 @@ impl VibexWorkbench {
         }
     }
 
+    /// Keys in `timeline_surface_views` (and `turn_preview_rail_views`) that are
+    /// currently mounted on screen in either single-session or split-pane mode.
+    fn visible_timeline_surface_keys(&self) -> Vec<String> {
+        if let Some(layout) = self
+            .active_pane_host()
+            .and_then(|host| self.pane_layout(&host))
+        {
+            let painted: Vec<String> = layout.painted_session_ids().into_iter().collect();
+            if !painted.is_empty() {
+                return painted;
+            }
+        }
+        vec![
+            self.selected_session_id
+                .as_ref()
+                .or(self.timeline.session_id.as_ref())
+                .map_or_else(|| "__none__".to_string(), |id| id.as_str().to_string()),
+        ]
+    }
+
+    /// Repaints only the currently visible cached transcript surfaces, skipping
+    /// `TimelineView`, `SessionGroupPaneView`, `ComposerView`, and offline LRU
+    /// sessions. Falls back to [`Self::notify_timeline_surfaces`] when no
+    /// mounted surface view exists yet (e.g. direct inline workbench tests).
+    fn notify_timeline_surface_views_only(&self, cx: &mut Context<Self>) {
+        let mut notified_any = false;
+        for key in self.visible_timeline_surface_keys() {
+            if let Some(view) = self.timeline_surface_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+                notified_any = true;
+            }
+        }
+        if !notified_any {
+            self.notify_timeline_surfaces(cx);
+        }
+    }
+
+    /// Repaints only the mounted turn preview rail views (falling back to the
+    /// workbench when no rail view exists yet, e.g. direct inline unit probes).
+    fn notify_turn_preview_rail_views(&self, cx: &mut Context<Self>) {
+        let mut notified_any = false;
+        for key in self.visible_timeline_surface_keys() {
+            if let Some(view) = self.turn_preview_rail_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+                notified_any = true;
+            }
+        }
+        if !notified_any {
+            cx.notify();
+        }
+    }
+
     /// Repaints the surfaces that draw a session's timeline when nothing else
     /// in the workbench changed.
     ///
     /// A live batch that only touched a session's transcript would otherwise
     /// notify the workbench, which every shell view observes: the sidebar, the
-    /// child Agent rail and the terminal would rebuild with it. Notifying the
-    /// timeline boundaries alone keeps them retained.
+    /// child Agent rail and the terminal would rebuild with it. Notifying only
+    /// the mounted timeline boundaries keeps sibling views and offline LRU
+    /// sessions retained.
     fn notify_timeline_surfaces(&self, cx: &mut Context<Self>) {
         let mut notified_any = false;
-        if let Some(view) = self.timeline_view.as_ref() {
-            view.update(cx, |_, cx| cx.notify());
-            notified_any = true;
-        }
-        for view in self.session_group_pane_views.values() {
+        if let Some(host) = self.active_pane_host() {
+            for ((view_host, _), view) in &self.session_group_pane_views {
+                if view_host == &host {
+                    view.update(cx, |_, cx| cx.notify());
+                    notified_any = true;
+                }
+            }
+        } else if let Some(view) = self.timeline_view.as_ref() {
             view.update(cx, |_, cx| cx.notify());
             notified_any = true;
         }
         // A pane view only mounts its session's surface; it does not notify it.
         // The surface is the view that owns the list, so the repaint has to
-        // reach it by name.
-        for view in self.timeline_surface_views.values() {
-            view.update(cx, |_, cx| cx.notify());
-            notified_any = true;
+        // reach it by name — restricted to currently visible sessions so
+        // offline LRU views do not inflate per-frame invalidations.
+        for key in self.visible_timeline_surface_keys() {
+            if let Some(view) = self.timeline_surface_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+                notified_any = true;
+            }
+            if let Some(view) = self.turn_preview_rail_views.get(&key) {
+                view.update(cx, |_, cx| cx.notify());
+                notified_any = true;
+            }
         }
         // Direct workbench probes in tests can render the timeline inline
         // without mounting a `TimelineView` or pane view; fall back to the
@@ -111597,12 +111882,16 @@ impl VibexWorkbench {
         if !repaint.dirty {
             return;
         }
-        if repaint.shell || (self.bot_shell.bot_mode && repaint.timeline) {
+        if repaint.shell
+            || (self.bot_shell.bot_mode && (repaint.timeline || repaint.timeline_surface_only))
+        {
             cx.notify();
             return;
         }
         if repaint.timeline {
             self.notify_timeline_surfaces(cx);
+        } else if repaint.timeline_surface_only {
+            self.notify_timeline_surface_views_only(cx);
         }
         if repaint.sidebar {
             self.notify_sidebar_surface(cx);
@@ -112921,6 +113210,7 @@ impl VibexWorkbench {
                         this.session_group_pane_views.clear();
                         this.composer_views.clear();
                         this.timeline_surface_views.clear();
+                        this.turn_preview_rail_views.clear();
                         this.queue_ui_state();
                         this.publish_sidebar_invalidation();
                         cx.notify();
@@ -143840,6 +144130,28 @@ mod tests {
         // A clean source leaves the batch as it was.
         batch.merge(RuntimeUiRepaint::none());
         assert!(batch.dirty && batch.shell);
+
+        // Surface-only timeline deltas stay narrow until a broader timeline
+        // repaint merges in, and unread badges / refetch still escalate.
+        let mut narrow = RuntimeUiRepaint::timeline_surface_only();
+        assert!(narrow.dirty && narrow.timeline_surface_only && !narrow.timeline && !narrow.shell);
+        narrow.merge(RuntimeUiRepaint::timeline_surface_only());
+        assert!(narrow.timeline_surface_only && !narrow.timeline);
+        narrow.merge(RuntimeUiRepaint::timeline());
+        assert!(narrow.timeline && !narrow.timeline_surface_only);
+
+        assert_eq!(
+            timeline_batch_repaint_narrowed("agent", false, false, false, true, false, true),
+            RuntimeUiRepaint::timeline_surface_only()
+        );
+        assert_eq!(
+            timeline_batch_repaint_narrowed("agent", false, false, false, true, true, true),
+            RuntimeUiRepaint::timeline()
+        );
+        assert_eq!(
+            timeline_batch_repaint_narrowed("agent", true, false, false, true, false, true),
+            RuntimeUiRepaint::shell()
+        );
     }
 
     #[test]

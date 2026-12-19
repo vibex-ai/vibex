@@ -19,7 +19,9 @@ mod scenery;
 mod sculpture;
 mod zed;
 
-pub(crate) use companion::{Companion, lane_with_best as companion_lane, session_surface};
+pub(crate) use companion::{
+    Companion, CompanionLaneMirror, lane_with_mirror as companion_lane, session_surface,
+};
 
 /// A won encounter: the guardian whose reward effect is now unlocked, and the
 /// clear time the win recorded.

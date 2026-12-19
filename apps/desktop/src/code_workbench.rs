@@ -1950,6 +1950,9 @@ struct GitMutationOutcome {
     conflict_notice: Option<ActiveGitConflictNotice>,
 }
 
+pub(crate) type SharedGitStatusSnapshot =
+    std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<GitStatusSummary>>>>;
+
 pub struct CodeWorkbench {
     parent: Option<WeakEntity<VibexWorkbench>>,
     backend: Option<BackendFacade>,
@@ -2086,6 +2089,11 @@ pub struct CodeWorkbench {
     /// that closes a tab has no window, so the images wait for this workbench's
     /// next paint.
     browser_texture_orphans: OrphanTextures,
+    /// Shared read-only mirror of `self.git.status` so `ComposerView`'s
+    /// generation status bar can read line counts without calling
+    /// `code_workbench.read(cx)` (which would add `CodeWorkbench` to
+    /// `ComposerView::own_dependencies`).
+    git_status_snapshot: SharedGitStatusSnapshot,
     active_browser_surface_ids: BTreeSet<String>,
     selected_file_path: Option<String>,
     selected_git_path: Option<String>,
@@ -2377,6 +2385,7 @@ impl CodeWorkbench {
             active_terminal_surface_ids: BTreeSet::new(),
             browser_surfaces: BTreeMap::new(),
             browser_texture_orphans: OrphanTextures::default(),
+            git_status_snapshot: SharedGitStatusSnapshot::default(),
             active_browser_surface_ids: BTreeSet::new(),
             selected_file_path,
             selected_git_path,
@@ -4539,6 +4548,7 @@ impl CodeWorkbench {
         self.close_all_lifecycles();
         self.file_tree = FileTreeProjection::default();
         self.git = GitWorkbenchState::default();
+        self.sync_git_status_snapshot();
         self.git_repository_available = true;
         self.workspace_root_available = true;
         // The watcher describes files on *this* machine. Once the panel is
@@ -4745,6 +4755,7 @@ impl CodeWorkbench {
             .to_string();
         self.file_tree.set_root_name(root_name);
         self.git.reset_workspace(workspace_id);
+        self.sync_git_status_snapshot();
         // The incoming workspace starts out unprobed: the first status read
         // settles whether it is a repository at all. A folder that is not one
         // keeps its Files panel and simply never arms the Git surface.
@@ -5924,6 +5935,14 @@ impl CodeWorkbench {
         self.git.status.as_ref()
     }
 
+    pub(crate) fn git_status_snapshot(&self) -> SharedGitStatusSnapshot {
+        self.git_status_snapshot.clone()
+    }
+
+    fn sync_git_status_snapshot(&self) {
+        *self.git_status_snapshot.borrow_mut() = self.git.status.clone().map(std::sync::Arc::new);
+    }
+
     pub(crate) fn git_pending_commit_count(&self) -> u32 {
         self.git
             .branches
@@ -5972,6 +5991,7 @@ impl CodeWorkbench {
                     Ok(Ok(status)) => {
                         this.git_repository_available = true;
                         if this.git.apply_status(&ticket, status.clone()) {
+                            this.sync_git_status_snapshot();
                             this.file_tree.set_git_changes(&status.changes);
                             this.reconcile_git_selection();
                             if this.git.mode == GitWorkbenchMode::History
@@ -11659,6 +11679,7 @@ impl CodeWorkbench {
                 });
                 this.editors.move_path(&apply_source, &apply_destination);
                 this.git.move_path(&apply_source, &apply_destination);
+                this.sync_git_status_snapshot();
                 this.remap_editor_bindings(&apply_source, &apply_destination);
             },
             cx,
@@ -11710,6 +11731,7 @@ impl CodeWorkbench {
                 });
                 this.editors.delete_path(&apply_path);
                 this.git.delete_path(&apply_path);
+                this.sync_git_status_snapshot();
                 for tab_id in removed_tab_ids {
                     this.cleanup_closed_tab(&tab_id, true, cx);
                 }
@@ -11829,6 +11851,7 @@ impl CodeWorkbench {
                     });
                     this.editors.delete_path(apply_path);
                     this.git.delete_path(apply_path);
+                    this.sync_git_status_snapshot();
                     for tab_id in removed_tab_ids {
                         this.cleanup_closed_tab(&tab_id, true, cx);
                     }
@@ -11901,6 +11924,7 @@ impl CodeWorkbench {
                     });
                     this.editors.delete_path(apply_path);
                     this.git.delete_path(apply_path);
+                    this.sync_git_status_snapshot();
                     for tab_id in removed_tab_ids {
                         this.cleanup_closed_tab(&tab_id, true, cx);
                     }
@@ -14764,6 +14788,7 @@ impl CodeWorkbench {
                     Ok(Ok(outcome)) => {
                         let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
+                        this.sync_git_status_snapshot();
                         if reset_commit_form {
                             this.reset_commit_form(cx);
                         }

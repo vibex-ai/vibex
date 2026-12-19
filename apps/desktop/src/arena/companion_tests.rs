@@ -680,3 +680,81 @@ fn a_duel_ends_when_the_composer_moves_to_another_agent(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("composer-companion").is_some());
     assert!(cx.debug_bounds("session-timeline").is_some());
 }
+
+/// Mounting the companion through `lane_with_mirror` wraps it in a fixed-height
+/// `.cached()` boundary and avoids reading `Entity<Companion>` on steady-state
+/// frames, so 30fps roaming notifications splice in place without rebuilding
+/// the enclosing composer view.
+#[gpui::test]
+fn lane_with_mirror_caches_roaming_ticks_without_rebuilding_parent(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    struct MirroredComposer {
+        companion: Entity<Companion>,
+        mirror: CompanionLaneMirror,
+        focus: FocusHandle,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for MirroredComposer {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let lane = lane_with_mirror(
+                &self.companion,
+                &self.mirror,
+                Some("claude"),
+                None,
+                true,
+                Some(self.focus.clone()),
+                false,
+                cx,
+            );
+            v_flex()
+                .size_full()
+                .when_some(lane, |this, lane| this.child(lane))
+        }
+    }
+
+    let renders = Rc::new(Cell::new(0));
+    let renders_ref = renders.clone();
+    let mut companion_entity: Option<Entity<Companion>> = None;
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        let companion = cx.new(|_| Companion::new());
+        let mirror = companion.read(cx).lane_mirror();
+        companion_entity = Some(companion.clone());
+        MirroredComposer {
+            companion,
+            mirror,
+            focus: cx.focus_handle(),
+            renders: renders_ref,
+        }
+    });
+    let companion = companion_entity.expect("companion entity should be created");
+
+    draw(cx);
+    assert!(cx.debug_bounds("composer-companion-lane").is_some());
+    // Frame 1 called `state.update` to transition `Idle -> Roaming`, which
+    // records one initial dependency on `Companion`. One tick settles the
+    // steady-state render where `matches_render_inputs` is true and
+    // `Entity<Companion>` is no longer read or updated by the parent.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(40));
+    companion.update(cx, |_, cx| cx.notify());
+    draw(cx);
+    let renders_after_settle = renders.get();
+    assert!(
+        renders_after_settle <= 2,
+        "parent should settle within at most one post-mount rebuild"
+    );
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(40));
+        companion.update(cx, |_, cx| cx.notify());
+        draw(cx);
+    }
+    assert_eq!(
+        renders.get(),
+        renders_after_settle,
+        "30fps companion pose notifications must not rebuild the parent composer view"
+    );
+}
