@@ -3765,8 +3765,14 @@ fn legacy_model_id_projection_entries(
         .collect()
 }
 
-const ANTIGRAVITY_THINKING_SUFFIXES: [&str; 5] =
-    ["-extra_high", "-high", "-medium", "-low", "-minimal"];
+const ANTIGRAVITY_THINKING_SUFFIXES: [&str; 6] = [
+    "-extra_high",
+    "-xhigh",
+    "-high",
+    "-medium",
+    "-low",
+    "-minimal",
+];
 
 const ANTIGRAVITY_BUILTIN_THINKING_FAMILIES: [&str; 9] = [
     "gemini-4-carbon",
@@ -3792,8 +3798,8 @@ pub fn antigravity_thinking_levels(model_id: &str) -> &'static [&'static str] {
 }
 
 /// Strips a built-in Antigravity thinking-level suffix (`-minimal`, `-low`,
-/// `-medium`, `-high`, `-extra_high`) only when the base name is one of
-/// Antigravity's own thinking-level model families.
+/// `-medium`, `-high`, `-xhigh`, `-extra_high`) only when the base name is one
+/// of Antigravity's own thinking-level model families.
 ///
 /// `agy_acp_server` only translates suffixes for exact keys in its built-in
 /// `DEFAULT_MODEL_METADATA_MAP`. Any other id (including namespaced proxy ids
@@ -10668,6 +10674,27 @@ mod tests {
         assert_eq!(
             projected_runtime_model_id(&provider, &descriptor, &model),
             "gemini-4-neon-extra_high"
+        );
+
+        // Antigravity 1.5.x unified CLI advertises `-xhigh` alongside legacy `-extra_high`.
+        model.agent_model_id = "gemini-4-neon-xhigh".to_string();
+        assert_eq!(
+            projected_runtime_model_id(&provider, &descriptor, &model),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            antigravity_thinking_family("gemini-4-neon-xhigh"),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            antigravity_thinking_levels("gemini-4-neon-xhigh"),
+            &["low", "medium", "high", "extra_high"]
+        );
+
+        model.agent_model_id = "gemini-4-hydrogen-xhigh".to_string();
+        assert_eq!(
+            projected_runtime_model_id(&provider, &descriptor, &model),
+            "gemini-4-hydrogen-xhigh"
         );
 
         // Custom, namespaced, and route-group model ids are NOT in

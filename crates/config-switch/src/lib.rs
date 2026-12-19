@@ -854,8 +854,6 @@ impl ProviderConfigService {
             }
             if matches!(agent_id.as_str(), "antigravity" | "kimi") {
                 runtime_config.terminal_tools = true;
-            }
-            if agent_id.as_str() == "kimi" {
                 runtime_config.terminal_auth = true;
             }
             runtime_config.models = configured_acp_model_ids(
@@ -6123,11 +6121,10 @@ fn generic_acp_catalog_preset(entry: &AcpAgentCatalogEntry) -> AcpProviderCatalo
             .retain(|feature| !matches!(feature.as_str(), "mcp" | "mcp_servers"));
     }
     if matches!(entry.id, "antigravity" | "kimi") {
-        // Both Agents route shell tools through ACP terminal/* callbacks.
+        // Both Agents route shell tools through ACP terminal/* callbacks and
+        // expose a first-class ACP terminal login method (Antigravity 1.5.x
+        // `antigravity acp --login` and Kimi terminal login).
         preset.default_config.terminal_tools = true;
-    }
-    if entry.id == "kimi" {
-        // Kimi additionally exposes a first-class terminal login method.
         preset.default_config.terminal_auth = true;
     }
     preset
@@ -10221,7 +10218,7 @@ mod tests {
             .find(|preset| preset.preset_id == "antigravity")
             .unwrap();
         assert!(antigravity.default_config.terminal_tools);
-        assert!(!antigravity.default_config.terminal_auth);
+        assert!(antigravity.default_config.terminal_auth);
 
         let auggie = presets
             .iter()

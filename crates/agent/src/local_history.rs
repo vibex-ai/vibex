@@ -4980,10 +4980,248 @@ fn antigravity_conversation_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Clone, Debug, Default)]
+struct AntigravityIndexedSummary {
+    title: Option<String>,
+    workspace_root: Option<String>,
+    updated_at_ms: Option<i64>,
+    is_subagent: bool,
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn antigravity_file_uri_to_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after_scheme = &trimmed[7..];
+        let path_part = if let Some(after_host) = after_scheme.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else {
+            after_scheme.to_string()
+        };
+        let decoded = percent_decode_uri_path(&path_part);
+        let decoded_bytes = decoded.as_bytes();
+        // Convert Windows file URIs like `/C:/work` -> `C:/work`.
+        if decoded_bytes.len() >= 4
+            && decoded_bytes[0] == b'/'
+            && decoded_bytes[1].is_ascii_alphabetic()
+            && decoded_bytes[2] == b':'
+            && (decoded_bytes[3] == b'/' || decoded_bytes[3] == b'\\')
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else if trimmed.starts_with('/')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'/' || trimmed.as_bytes()[2] == b'\\'))
+    {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let trimmed_path = rest.trim();
+    (!trimmed_path.is_empty()).then(|| trimmed_path.to_string())
+}
+
+fn parse_antigravity_workspace_uris(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+        for item in items {
+            if let Some(uri) = item.as_str()
+                && let Some(path) = antigravity_file_uri_to_path(uri)
+            {
+                return Some(path);
+            }
+        }
+        return None;
+    }
+    antigravity_file_uri_to_path(trimmed)
+}
+
+fn parse_antigravity_summary_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%:z"))
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%:z"))
+        .ok()?;
+    let ms = parsed.timestamp_millis();
+    // Ignore Go zero time (`0001-01-01 00:00:00+00:00`) and non-positive epochs.
+    (ms > 0).then_some(ms)
+}
+
+fn parse_antigravity_indexed_summary_row(
+    title: Option<String>,
+    workspace_uris: Option<String>,
+    last_modified_time: Option<String>,
+    parent_conversation_id: Option<String>,
+    nesting_depth: Option<i64>,
+) -> AntigravityIndexedSummary {
+    let title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let workspace_root = workspace_uris
+        .as_deref()
+        .and_then(parse_antigravity_workspace_uris);
+    let updated_at_ms = last_modified_time
+        .as_deref()
+        .and_then(parse_antigravity_summary_timestamp);
+    let has_parent = parent_conversation_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let is_subagent = has_parent || nesting_depth.unwrap_or(0) > 0;
+    AntigravityIndexedSummary {
+        title,
+        workspace_root,
+        updated_at_ms,
+        is_subagent,
+    }
+}
+
+fn open_antigravity_summaries_readonly(antigravity_dir: &Path) -> Option<Connection> {
+    let db_path = antigravity_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    if fs::metadata(&db_path)
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let connection = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = connection.busy_timeout(std::time::Duration::from_millis(200));
+    Some(connection)
+}
+
+fn load_antigravity_indexed_summaries(
+    antigravity_dir: &Path,
+) -> std::collections::HashMap<String, AntigravityIndexedSummary> {
+    let mut map = std::collections::HashMap::new();
+    let Some(connection) = open_antigravity_summaries_readonly(antigravity_dir) else {
+        return map;
+    };
+    let Ok(mut statement) = connection.prepare(
+        "SELECT conversation_id, title, workspace_uris, last_modified_time, \
+         parent_conversation_id, nesting_depth \
+         FROM conversation_summaries",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1).ok().flatten(),
+            row.get::<_, Option<String>>(2).ok().flatten(),
+            row.get::<_, Option<String>>(3).ok().flatten(),
+            row.get::<_, Option<String>>(4).ok().flatten(),
+            row.get::<_, Option<i64>>(5).ok().flatten(),
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        let (id, title, workspace_uris, last_modified_time, parent_id, nesting_depth) = row;
+        if id.trim().is_empty() {
+            continue;
+        }
+        map.insert(
+            id,
+            parse_antigravity_indexed_summary_row(
+                title,
+                workspace_uris,
+                last_modified_time,
+                parent_id,
+                nesting_depth,
+            ),
+        );
+    }
+    map
+}
+
+fn load_antigravity_indexed_summary(
+    antigravity_dir: &Path,
+    conversation_id: &str,
+) -> Option<AntigravityIndexedSummary> {
+    let connection = open_antigravity_summaries_readonly(antigravity_dir)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT title, workspace_uris, last_modified_time, \
+             parent_conversation_id, nesting_depth \
+             FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        )
+        .ok()?;
+    statement
+        .query_row(params![conversation_id], |row| {
+            Ok(parse_antigravity_indexed_summary_row(
+                row.get::<_, Option<String>>(0).ok().flatten(),
+                row.get::<_, Option<String>>(1).ok().flatten(),
+                row.get::<_, Option<String>>(2).ok().flatten(),
+                row.get::<_, Option<String>>(3).ok().flatten(),
+                row.get::<_, Option<i64>>(4).ok().flatten(),
+            ))
+        })
+        .ok()
+}
+
+fn antigravity_workspace_from_metadata_blob(blob: &[u8]) -> Option<String> {
+    if let Some(uri) = proto::first_string(blob, 7)
+        && let Some(path) = antigravity_file_uri_to_path(&uri)
+    {
+        return Some(path);
+    }
+    if let Some(nested) = proto::first_bytes(blob, 1)
+        && let Some(uri) = proto::first_string(&nested, 1)
+        && let Some(path) = antigravity_file_uri_to_path(&uri)
+    {
+        return Some(path);
+    }
+    None
+}
+
 fn scan_antigravity(root: &LocalHistorySourceRoot) -> ScanBatch {
     let mut batch = ScanBatch::default();
     let mut seen_ids = std::collections::HashSet::new();
     for conversations in antigravity_conversation_dirs(&root.root) {
+        let indexed_summaries = conversations
+            .parent()
+            .map(load_antigravity_indexed_summaries)
+            .unwrap_or_default();
         for path in direct_files(&conversations) {
             if path.extension().and_then(|extension| extension.to_str()) != Some("db") {
                 continue;
@@ -4998,9 +5236,13 @@ fn scan_antigravity(root: &LocalHistorySourceRoot) -> ScanBatch {
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
+            let indexed = indexed_summaries.get(&id);
+            if indexed.is_some_and(|entry| entry.is_subagent) {
+                continue;
+            }
             let metadata = path.with_extension("meta");
             let metadata_path = metadata.is_file().then_some(metadata.clone());
-            match parse_antigravity_summary(&path, metadata_path.clone(), &id) {
+            match parse_antigravity_summary(&path, metadata_path.clone(), indexed, &id) {
                 Ok(Some(summary)) => batch.found.push(FoundSession {
                     summary,
                     locator: LocalHistoryLocator::Antigravity {
@@ -5023,12 +5265,12 @@ fn scan_antigravity(root: &LocalHistorySourceRoot) -> ScanBatch {
     batch
 }
 
-fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
+fn open_antigravity_conversation_db(database: &Path) -> Result<Option<Connection>, String> {
     if fs::metadata(database)
         .map(|metadata| metadata.len() == 0)
         .unwrap_or(true)
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         database,
@@ -5042,6 +5284,10 @@ fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
     })
     .map_err(|error| error.to_string())?;
     let _ = connection.busy_timeout(std::time::Duration::from_millis(200));
+    Ok(Some(connection))
+}
+
+fn antigravity_steps_from_connection(connection: &Connection) -> Result<Vec<Vec<u8>>, String> {
     let mut statement = match connection.prepare("SELECT step_payload FROM steps ORDER BY idx ASC")
     {
         Ok(statement) => statement,
@@ -5052,6 +5298,28 @@ fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
         .query_map([], |row| row.get::<_, Vec<u8>>(0))
         .map_err(|error| error.to_string())?;
     Ok(rows.flatten().collect())
+}
+
+fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let Some(connection) = open_antigravity_conversation_db(database)? else {
+        return Ok(Vec::new());
+    };
+    antigravity_steps_from_connection(&connection)
+}
+
+fn antigravity_steps_and_workspace(
+    database: &Path,
+) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
+    let Some(connection) = open_antigravity_conversation_db(database)? else {
+        return Ok((Vec::new(), None));
+    };
+    let steps = antigravity_steps_from_connection(&connection)?;
+    let workspace = connection
+        .prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
+        .ok()
+        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, Vec<u8>>(0)).ok())
+        .and_then(|blob| antigravity_workspace_from_metadata_blob(&blob));
+    Ok((steps, workspace))
 }
 
 fn antigravity_metadata(path: Option<&Path>) -> Result<Option<Value>, String> {
@@ -5410,28 +5678,40 @@ fn antigravity_projection(
 fn parse_antigravity_summary(
     database: &Path,
     metadata_path: Option<PathBuf>,
+    indexed: Option<&AntigravityIndexedSummary>,
     id: &str,
 ) -> Result<Option<LocalHistorySessionSummary>, String> {
-    let steps = antigravity_steps(database)?;
+    let (steps, blob_workspace) = antigravity_steps_and_workspace(database)?;
     let meta = antigravity_metadata(metadata_path.as_deref())?;
     let workspace = meta
         .as_ref()
-        .and_then(|value| string_field(value, "cwd").or_else(|| string_field(value, "workspace")));
+        .and_then(|value| string_field(value, "cwd").or_else(|| string_field(value, "workspace")))
+        .or_else(|| indexed.and_then(|entry| entry.workspace_root.clone()))
+        .or(blob_workspace);
     let (timeline, parsed_model, started, updated, count) = antigravity_projection(&steps);
     let first_user = timeline.iter().find_map(|entry| match &entry.payload {
         TimelinePayload::UserMessage(message) => Some(title_from_text(&message.text)),
         _ => None,
     });
-    let model =
-        parsed_model.or_else(|| meta.as_ref().and_then(|value| string_field(value, "model")));
+    let title = indexed
+        .and_then(|entry| entry.title.as_deref())
+        .map(title_from_text)
+        .filter(|value| !value.is_empty())
+        .or(first_user);
+    let updated_at_ms = updated.or_else(|| indexed.and_then(|entry| entry.updated_at_ms));
+    let model = parsed_model.or_else(|| {
+        meta.as_ref().and_then(|value| {
+            string_field(value, "model").or_else(|| string_field(value, "model_id"))
+        })
+    });
     Ok(build_summary(SummaryCandidate {
         source: LocalHistorySource::Antigravity,
         external_id: id.to_string(),
-        title: first_user,
+        title,
         workspace_root: workspace,
         source_path: database,
         started_at_ms: started,
-        updated_at_ms: updated,
+        updated_at_ms,
         message_count: count,
         model,
     }))
@@ -5685,12 +5965,23 @@ fn materialize_with_locator(
         (
             LocalHistorySource::Antigravity,
             LocalHistoryLocator::Antigravity { database, metadata },
-        ) => (
-            parse_antigravity_summary(database, metadata.clone(), &selection.external_id)
+        ) => {
+            let indexed = database
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|dir| load_antigravity_indexed_summary(dir, &selection.external_id));
+            (
+                parse_antigravity_summary(
+                    database,
+                    metadata.clone(),
+                    indexed.as_ref(),
+                    &selection.external_id,
+                )
                 .map_err(materialize_error)?
                 .ok_or_else(not_found)?,
-            parse_antigravity_timeline(database)?,
-        ),
+                parse_antigravity_timeline(database)?,
+            )
+        }
         _ => return Err(not_found()),
     };
     let expected_key: LocalHistoryKey = selection.clone().into();
@@ -6327,5 +6618,143 @@ mod tests {
                     && tool.output_summary.as_deref() == Some("file contents")
                     && tool.status == ToolCallStatus::Completed
         ));
+    }
+
+    #[test]
+    fn antigravity_1_5_32_imports_without_meta_uses_summaries_and_filters_subagents() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli_root = temp.path().join("antigravity-cli");
+        let conv_dir = cli_root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let create_conv_db = |name: &str, prompt: &str, blob: Option<&[u8]>| {
+            let db_path = conv_dir.join(format!("{name}.db"));
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB NOT NULL);",
+            )
+            .unwrap();
+            let mut input = Vec::new();
+            pb_string(1, prompt, &mut input);
+            let mut user_step = Vec::new();
+            pb_bytes(19, &input, &mut user_step);
+            let mut planner = Vec::new();
+            pb_string(1, "done", &mut planner);
+            let mut agent_step = Vec::new();
+            pb_bytes(20, &planner, &mut agent_step);
+            conn.execute(
+                "INSERT INTO steps (idx, step_payload) VALUES (0, ?1), (1, ?2)",
+                params![user_step, agent_step],
+            )
+            .unwrap();
+            if let Some(blob) = blob {
+                conn.execute(
+                    "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                    params![blob],
+                )
+                .unwrap();
+            }
+        };
+
+        // root-1: no .meta file, enriched by conversation_summaries.db
+        let mut blob_root_1 = Vec::new();
+        pb_string(7, "file:///work/from-blob", &mut blob_root_1);
+        create_conv_db("root-1", "raw first prompt", Some(&blob_root_1));
+
+        // root-2: no .meta file and absent from conversation_summaries.db; recovers
+        // percent-encoded workspace from trajectory_metadata_blob field 1 -> field 1.
+        let mut nested_workspace = Vec::new();
+        pb_string(1, "file:///work/my%20repo", &mut nested_workspace);
+        let mut blob_root_2 = Vec::new();
+        pb_bytes(1, &nested_workspace, &mut blob_root_2);
+        create_conv_db("root-2", "inspect blob fallback", Some(&blob_root_2));
+
+        // sub-1: subagent trajectory that must be filtered out of the picker.
+        create_conv_db("sub-1", "subagent task", Some(&blob_root_1));
+
+        let summaries_db = cli_root.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&summaries_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'root-1',
+                    'Refactor Auth Flow',
+                    '[\"file:///work/from-summary\"]',
+                    '2026-12-19 10:00:00.123456+00:00',
+                    '',
+                    0
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'sub-1',
+                    'Worker',
+                    '[\"file:///work/from-summary\"]',
+                    '2026-12-19 10:01:00+00:00',
+                    'root-1',
+                    1
+                );",
+            )
+            .unwrap();
+        }
+
+        // Point scanner at legacy `antigravity-acp` root; dual-dir scanning must
+        // pick up `antigravity-cli` alongside it.
+        let roots = vec![LocalHistorySourceRoot {
+            source: LocalHistorySource::Antigravity,
+            root: temp.path().join("antigravity-acp"),
+        }];
+        let scan = scan_local_history_from(&roots, &[]);
+        assert_eq!(scan.total_sessions, 2);
+
+        let sessions: std::collections::HashMap<String, LocalHistorySessionSummary> = scan
+            .folders
+            .iter()
+            .flat_map(|folder| folder.sessions.iter())
+            .map(|item| (item.summary.key.external_id.clone(), item.summary.clone()))
+            .collect();
+        assert!(!sessions.contains_key("sub-1"));
+
+        let root1 = sessions.get("root-1").expect("root-1 present");
+        assert_eq!(root1.title, "Refactor Auth Flow");
+        assert_eq!(root1.workspace_root.as_deref(), Some("/work/from-summary"));
+        assert!(root1.updated_at_ms.is_some());
+
+        let root2 = sessions.get("root-2").expect("root-2 present");
+        assert_eq!(root2.title, "inspect blob fallback");
+        assert_eq!(root2.workspace_root.as_deref(), Some("/work/my repo"));
+
+        // Materializing root-1 and root-2 preserves workspace_root and timeline.
+        let mat1 = materialize_local_history_from(&root1.key.clone().into(), &roots).unwrap();
+        assert_eq!(mat1.summary.title, "Refactor Auth Flow");
+        assert_eq!(
+            mat1.summary.workspace_root.as_deref(),
+            Some("/work/from-summary")
+        );
+        assert_eq!(mat1.timeline.len(), 2);
+
+        let mat2 = materialize_local_history_from(&root2.key.clone().into(), &roots).unwrap();
+        assert_eq!(
+            mat2.summary.workspace_root.as_deref(),
+            Some("/work/my repo")
+        );
+        assert_eq!(mat2.timeline.len(), 2);
+
+        // Zero Go timestamp is ignored; Windows file URI decodes cleanly.
+        assert_eq!(
+            parse_antigravity_summary_timestamp("0001-01-01 00:00:00+00:00"),
+            None
+        );
+        assert_eq!(
+            antigravity_file_uri_to_path("file:///C:/Users/dev/vibex"),
+            Some("C:/Users/dev/vibex".to_string())
+        );
     }
 }

@@ -826,4 +826,53 @@ mod tests {
             assert!(!parsed.catalog.supports_logout);
         }
     }
+
+    #[test]
+    fn antigravity_1_5_32_terminal_auth_and_logout_capabilities_parse() {
+        let parsed = parse_initialize_auth_catalog(
+            AgentId::parse("antigravity").unwrap(),
+            &json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "auth": {
+                        "logout": {}
+                    }
+                },
+                "authMethods": [
+                    {
+                        "id": "oauth-personal",
+                        "name": "Log in with Google",
+                        "description": "Use your personal Google account"
+                    },
+                    {
+                        "id": "terminal-login",
+                        "name": "Log in from the terminal",
+                        "description": "Log in with your Google account by pasting a code in a terminal; works over SSH",
+                        "type": "terminal",
+                        "args": ["--login"]
+                    }
+                ]
+            }),
+            "/managed/antigravity",
+            &["acp".to_string()],
+            &[],
+            Some("/workspace".to_string()),
+        );
+
+        assert!(parsed.catalog.supports_logout);
+        let terminal_method = parsed
+            .catalog
+            .methods
+            .iter()
+            .find(|method| method.id == "terminal-login")
+            .expect("terminal-login method present");
+        assert_eq!(terminal_method.kind, AgentAuthMethodKind::Terminal);
+        let spec = parsed
+            .terminal_methods
+            .get("terminal-login")
+            .expect("terminal-login launch spec");
+        assert_eq!(spec.command, "/managed/antigravity");
+        assert_eq!(spec.args, vec!["acp".to_string(), "--login".to_string()]);
+        assert_eq!(spec.cwd.as_deref(), Some("/workspace"));
+    }
 }
