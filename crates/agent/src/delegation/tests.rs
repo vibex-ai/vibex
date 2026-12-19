@@ -949,6 +949,24 @@ fn broker_call_timeout_honors_blocking_render_ui_and_wait_timeouts() {
     assert_eq!(wait_custom, Duration::from_millis(100_000));
 }
 
+#[test]
+fn compute_job_tools_get_their_wait_plus_the_worker_round_trip() {
+    let job =
+        super::broker_call_timeout_for_request("vibex_remote_job", &json!({ "waitMs": 25_000 }));
+    assert_eq!(job, Duration::from_millis(40_000));
+    // waitMs is clamped to the tools' own 25 s ceiling.
+    let exec =
+        super::broker_call_timeout_for_request("vibex_remote_exec", &json!({ "waitMs": 600_000 }));
+    assert_eq!(exec, Duration::from_millis(40_000));
+    let quick = super::broker_call_timeout_for_request("vibex_remote_exec", &json!({}));
+    assert_eq!(quick, super::BROKER_CALL_TIMEOUT);
+    let cancel = super::broker_call_timeout_for_request(
+        "vibex_remote_job_cancel",
+        &json!({ "waitMs": 25_000 }),
+    );
+    assert_eq!(cancel, super::BROKER_CALL_TIMEOUT);
+}
+
 #[tokio::test]
 async fn stdio_unpacks_stringified_json_object_arguments_and_rejects_invalid_strings() {
     let fixture = BrokerFixture::new().await;

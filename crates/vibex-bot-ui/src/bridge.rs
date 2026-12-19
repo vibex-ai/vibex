@@ -841,6 +841,54 @@ impl BotSpaceSnapshot {
     pub fn steering_queue_item_id(&self, scope_key: &str) -> Option<u64> {
         self.composer_queue_steering.get(scope_key).copied()
     }
+
+    /// Projects only the fields rendered inside the right inspector drawer
+    /// (overview, memory, computer, doc editor, file preview, room members),
+    /// stripping streaming-volatile chat fields so token deltas do not tear
+    /// down and recreate inspector controls mid-click.
+    pub fn inspector_projection(&self) -> Self {
+        Self {
+            locale: self.locale,
+            dark_mode: self.dark_mode,
+            theme_palette: self.theme_palette,
+            appearance: self.appearance.clone(),
+            statuses: self.statuses.clone(),
+            rooms: self.rooms.clone(),
+            pinned_keys: self.pinned_keys.clone(),
+            custom_groups: self.custom_groups.clone(),
+            bot_group_assignments: self.bot_group_assignments.clone(),
+            bot_tags: self.bot_tags.clone(),
+            selected_session_by_bot: self.selected_session_by_bot.clone(),
+            bot_topics: self.bot_topics.clone(),
+            target: self.target.clone(),
+            direct_home_sessions: self.direct_home_sessions.clone(),
+            direct_memory: self.direct_memory.clone(),
+            direct_routines: self.direct_routines.clone(),
+            direct_dream_report: self.direct_dream_report.clone(),
+            direct_suggestions: self.direct_suggestions.clone(),
+            direct_today_digest: self.direct_today_digest.clone(),
+            workspace_dir: self.workspace_dir.clone(),
+            workspace_files: self.workspace_files.clone(),
+            file_preview: self.file_preview.clone(),
+            projects: self.projects.clone(),
+            workspaces: self.workspaces.clone(),
+            doc_editor: self.doc_editor.clone(),
+            runtime_catalog: self.runtime_catalog.clone(),
+            active_bot_runtime: self.active_bot_runtime.clone(),
+            active_bot_runtime_state: self.active_bot_runtime_state.clone(),
+            runtime_agent_icons: self.runtime_agent_icons.clone(),
+            runtime_model_icons: self.runtime_model_icons.clone(),
+            runtime_source_icons: self.runtime_source_icons.clone(),
+            favorite_runtime_models: self.favorite_runtime_models.clone(),
+            peer_instances: self.peer_instances.clone(),
+            remote_grants: self.remote_grants.clone(),
+            remote_delegations: self.remote_delegations.clone(),
+            remote_peer_bots: self.remote_peer_bots.clone(),
+            remote_peer_workspaces: self.remote_peer_workspaces.clone(),
+            room_unreachable_members: self.room_unreachable_members.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Commands emitted from NSH Bot roots to the GPUI host (`VibexWorkbench`).
@@ -962,6 +1010,7 @@ pub enum BotSpaceCommand {
         scope_key: String,
         index: usize,
     },
+    PreviewAttachment(MessageAttachment),
     RestoreComposerAttachments {
         scope_key: String,
         attachments: Vec<MessageAttachment>,
@@ -1034,6 +1083,10 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         offer_id: String,
         grant_project_id: Option<ProjectId>,
+    },
+    DismissOffer {
+        bot_id: BotId,
+        offer_id: String,
     },
     DismissNeedsYou {
         bot_id: BotId,
@@ -1686,5 +1739,71 @@ mod tests {
 
         bridge.set_reduced_motion(false);
         assert_eq!(pause_rx.try_recv().ok(), Some(false));
+    }
+
+    #[test]
+    fn inspector_projection_ignores_streaming_deltas() {
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let mut snap = BotSpaceSnapshot {
+            revision: 1,
+            ..Default::default()
+        };
+
+        let base_proj = snap.inspector_projection();
+
+        // Simulate streaming deltas, revision bumps, typing activity, and inline offers.
+        snap.revision = 99;
+        snap.direct_session_running = Some(true);
+        snap.bot_previews
+            .insert(bot_id.clone(), "streaming chunk...".to_string());
+        snap.bot_last_activity_ms.insert(bot_id.clone(), 123_456);
+        snap.direct_timeline.push(vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: sid.clone(),
+            sequence: 1,
+            timestamp_ms: 1000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessageDelta,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Summary,
+            payload: vibex_core::TimelinePayload::AgentMessageDelta(
+                vibex_core::AgentMessageDeltaPayload {
+                    text_delta: "hello world".to_string(),
+                    chunk_index: 0,
+                    phase: Some(vibex_core::AgentMessagePhase::FinalAnswer),
+                },
+            ),
+        });
+        snap.direct_offers.push(BotOfferCard {
+            offer_id: "offer-1".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Investigate CI".to_string(),
+            description: "Run #42 failed".to_string(),
+            action_label: "Investigate".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 1000,
+            session_id: Some(sid),
+        });
+
+        assert_eq!(
+            snap.inspector_projection(),
+            base_proj,
+            "streaming-volatile fields must not dirty the inspector projection"
+        );
+
+        // Inspector-relevant changes (e.g. opening a file preview) must still update the projection.
+        snap.file_preview = Some(BotFilePreviewSnapshot {
+            name: "README.md".to_string(),
+            path: "README.md".to_string(),
+            content: "# Hello".to_string(),
+            truncated: false,
+        });
+        assert_ne!(snap.inspector_projection(), base_proj);
     }
 }

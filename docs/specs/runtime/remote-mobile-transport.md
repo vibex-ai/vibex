@@ -167,6 +167,59 @@ CredentialStore / ClientIdentityStore
   sequence separately and must never copy a session timeline sequence into it;
   otherwise an established session whose next item is greater than one, or two
   interleaved sessions, creates a false domain gap and repeated mobile refetches.
+- Relay flow acknowledgements (`flow_ack_v1`, the connection-wide
+  generalisation of `phone_frame_ack.v1`). `RelayE2eeTransport` advertises
+  `flow_ack_v1` in its Relay hello, so the desktop windows what it sends this
+  device (see `remote-relay.md`, "Relay writer pacing"). The transport's Relay
+  reader counts every frame it opens (`RemoteFlowAckTracker`) and, only after
+  the desktop's `ServerInfo` advertised `flow_ack_v1`, sends
+  `RemoteControlMessageV2::FlowAck { receivedCounter, receivedFrames,
+  receivedBytes }` once 256 KiB or 16 frames are unacknowledged, or 250 ms
+  after the oldest unacknowledged frame arrived (a timer on a monotonic
+  clock, so the last few frames before a pause are acknowledged too, and a
+  wall clock stepped backwards cannot hold them). A frame at or below the
+  counter already acknowledged owes nothing. The first acknowledgement after
+  `ServerInfo` covers the handshake. An acknowledgement goes out only on the
+  writer that shares the reader's Relay session; a reconnect starts a new
+  counter space. A desktop that did not advertise `flow_ack_v1` never
+  receives one (it would reject the unknown control frame and end the
+  session), and a Direct connection never sends one. Because every Relay
+  client in this repo (phone, desktop-as-client, TUI) uses this transport,
+  each of them acknowledges.
+- Direct frame compression (`frame_deflate_v1`). The client advertises it
+  in its Direct hello only (never in a Relay hello: the Relay compresses
+  inside its encryption, `plaintext_deflate_v1`), and the gateway in its
+  Direct `ServerInfo` only. A frame is then a binary WebSocket frame whose
+  first byte is `0x01` followed by raw deflate of one JSON frame, the codec
+  of `plaintext_deflate_v1` (`vibex_relay::deflate_frame`); a Remote v2
+  binary frame starts with `VBX2`, so the two never collide. A side
+  compresses only toward a peer that advertised it, only frames of at least
+  `REMOTE_FRAME_DEFLATE_MIN_BYTES` (1 KiB), each frame on its own, and only
+  when that makes it smaller; uncompressed text frames stay valid both ways
+  and are what every older peer gets. A receiver inflates at most
+  `REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES` (64 MiB, the WebSocket message
+  limit both ends already apply); a frame that is corrupt or inflates past it
+  closes the connection (`ProtocolError` from the gateway,
+  `remote_frame_invalid` on the client).
+  - A frame must never deflate a credential together with text an attacker
+    can influence, because its size would leak the credential. The gateway
+    compresses events and control answers (never `ServerInfo`, which
+    precedes negotiation) and answers to read-only RPCs
+    (`rpc_is_cancellable`, an exhaustive classification) outside device
+    management. Every answer that carries a secret is excluded that way:
+    provider credential and profile secret reads, operator token issue,
+    rotate and reveal, pairing offers and claims, LAN pairing status and
+    codes. Device RPC requests are not compressed.
+  - The client compresses only device answers and device events (a phone's
+    screen tree, a worker's command output): every RPC request still
+    carries the device's `RemoteAuthProof` in its payload, so requests go as
+    text. The hello and its identity proof precede negotiation.
+- An `agent_session` event whose payload is `{"relayBehind": {sessionId,
+  afterSequence, skippedEvents}}` stands for live events the desktop's Relay
+  writer collapsed under pressure. It carries the outer sequence of the last
+  event it replaces, so it arrives as a gap (or, when exactly one event was
+  collapsed, as the next event) and maps to a timeline `Lagged` whose
+  `refetch.session_id` names that session.
 - Domain and binary consumers use separate bounded queues. Binary consumers may
   select a stream id so Terminal frames cannot be stolen by another transfer.
   A domain queue overflow publishes one explicit resync marker instead of
@@ -376,6 +429,23 @@ CredentialStore / ClientIdentityStore
 - `cargo test -p vibex-remote timeline_live_events_use_a_connection_scoped_domain_sequence
   --locked` must prove interleaved session payload sequences remain unchanged
   while their outer domain sequences are contiguous.
+- Direct compression: `direct_frames_are_deflated_only_for_clients_that_negotiate_it`
+  (a real socket: the same sidebar event deflated for a client that
+  advertised `frame_deflate_v1` and text for one that did not, a deflated
+  frame from the client handled, and a frame that inflates past the limit
+  closing the socket), `only_read_only_answers_without_secrets_are_compressible`
+  and `direct_frames_deflate_only_when_negotiated_and_smaller` (gateway),
+  `direct_socket_inflates_and_deflates_only_credential_free_frames` and
+  `frame_deflate_is_advertised_only_in_the_direct_hello` (client).
+- Relay binary payloads (`relay_binary_v1`, see `remote-relay.md`):
+  `relay_uploads_go_raw_only_to_a_desktop_that_opens_them` (client), and the
+  Relay smoke, whose file and terminal streams travel raw.
+- Flow acknowledgements: `flow_ack_tracker_acks_by_bytes_frames_and_time`,
+  `flow_ack_tracker_owes_nothing_for_a_counter_it_already_acknowledged` and
+  `flow_ack_round_trips_and_older_peers_see_unknown` (core),
+  `relay_behind_marker_is_a_timeline_lag_naming_its_session` (client), and the
+  Relay smoke's 160 heartbeats after the handshake, which only complete when
+  the device's acknowledgements open the desktop's 64-frame window.
 - `cargo test -p vibex-mobile` covers the refresh policy: invalidation bursts
   (one read, `sidebar_invalidation_burst_costs_one_catalog_read`), pacing under
   continuous invalidations, retry backoff caps and jitter, resume merging, lag

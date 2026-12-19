@@ -2077,6 +2077,53 @@ pub enum RemoteWorkbenchOperationKind {
     TerminalWrite,
     TerminalResize,
     TerminalKill,
+    ProjectPortExportStart,
+    ProjectPortExportStatus,
+    ProjectPortDownloadChunk,
+    ProjectPortRelease,
+}
+
+/// Starts packing a project for a Project Port (capability
+/// `project_port.v1`). Gated on a `FullControl` device, which is the only
+/// level holding `MutateFile` + `MutateGit`; audited per call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortExportStartRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::project_port::ProjectPortExportStartRequest,
+}
+
+/// Reads or releases a transfer the same device and grant started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortTransferRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::project_port::ProjectPortTransferRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortTransferResponse {
+    pub transfer: crate::project_port::ProjectPortTransferStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortChunkRequest {
+    pub auth: RemoteAuthProof,
+    pub request: crate::project_port::ProjectPortChunkRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortChunkResponse {
+    pub chunk: crate::project_port::ProjectPortChunk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteProjectPortReleaseResponse {
+    pub released: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2737,6 +2784,10 @@ pub enum RemoteWorkbenchRequest {
     TerminalWrite(RemoteTerminalWriteRequest),
     TerminalResize(RemoteTerminalResizeRequest),
     TerminalKill(RemoteTerminalKillRequest),
+    ProjectPortExportStart(RemoteProjectPortExportStartRequest),
+    ProjectPortExportStatus(RemoteProjectPortTransferRequest),
+    ProjectPortDownloadChunk(RemoteProjectPortChunkRequest),
+    ProjectPortRelease(RemoteProjectPortTransferRequest),
 }
 
 impl RemoteWorkbenchRequest {
@@ -2766,7 +2817,11 @@ impl RemoteWorkbenchRequest {
             | Self::GitWorktreeRestorePreflight(_)
             | Self::GitWorktreeDiscardPreflight(_)
             | Self::TerminalList(_)
-            | Self::TerminalSnapshot(_) => true,
+            | Self::TerminalSnapshot(_)
+            // Both only read staged bytes; reading refreshes the transfer's
+            // idle lease, which cancelling part-way cannot leave half done.
+            | Self::ProjectPortExportStatus(_)
+            | Self::ProjectPortDownloadChunk(_) => true,
             Self::OpenWorkspace(_)
             | Self::EnsureTemporarySessionRoot(_)
             | Self::DeleteWorkspace(_)
@@ -2801,7 +2856,11 @@ impl RemoteWorkbenchRequest {
             | Self::TerminalCreate(_)
             | Self::TerminalWrite(_)
             | Self::TerminalResize(_)
-            | Self::TerminalKill(_) => false,
+            | Self::TerminalKill(_)
+            // Starting an export creates staged state on the source; releasing
+            // one deletes it.
+            | Self::ProjectPortExportStart(_)
+            | Self::ProjectPortRelease(_) => false,
         }
     }
 
@@ -2865,6 +2924,14 @@ impl RemoteWorkbenchRequest {
             Self::TerminalWrite(_) => RemoteWorkbenchOperationKind::TerminalWrite,
             Self::TerminalResize(_) => RemoteWorkbenchOperationKind::TerminalResize,
             Self::TerminalKill(_) => RemoteWorkbenchOperationKind::TerminalKill,
+            Self::ProjectPortExportStart(_) => RemoteWorkbenchOperationKind::ProjectPortExportStart,
+            Self::ProjectPortExportStatus(_) => {
+                RemoteWorkbenchOperationKind::ProjectPortExportStatus
+            }
+            Self::ProjectPortDownloadChunk(_) => {
+                RemoteWorkbenchOperationKind::ProjectPortDownloadChunk
+            }
+            Self::ProjectPortRelease(_) => RemoteWorkbenchOperationKind::ProjectPortRelease,
         }
     }
 }

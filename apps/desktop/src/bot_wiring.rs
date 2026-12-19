@@ -2363,7 +2363,11 @@ impl VibexWorkbench {
                 status
                     .pending_offers
                     .iter()
-                    .filter(|card| !card.accepted && !bot.accepted_offers.contains(&card.offer_id))
+                    .filter(|card| {
+                        !card.accepted
+                            && !card.dismissed
+                            && !bot.accepted_offers.contains(&card.offer_id)
+                    })
                     .cloned()
                     .collect()
             })
@@ -3314,6 +3318,62 @@ impl VibexWorkbench {
                 .bot()
                 .accept_offer(bot_id, offer_key, grant_project_id)
                 .await
+        });
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
+                cx.notify();
+            });
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
+    }
+
+    pub(super) fn dismiss_bot_offer_from_ui(
+        &mut self,
+        bot_id: BotId,
+        offer_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let suppression_key = BotCardSuppressionKey::Offer {
+            bot_id: bot_id.clone(),
+            offer_id: offer_key.clone(),
+        };
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
+        cx.notify();
+
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().dismiss_offer(bot_id, offer_key).await
         });
         let key_for_task = suppression_key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -5864,6 +5924,9 @@ mod tests {
             action_label: "Allow".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         }
     }
 

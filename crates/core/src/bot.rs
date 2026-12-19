@@ -1504,6 +1504,12 @@ pub struct BotOfferCard {
     #[serde(default)]
     pub payload: serde_json::Value,
     pub accepted: bool,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<VibexSessionId>,
 }
 
 /// Live events emitted by the Bot subsystem to connected clients.
@@ -2317,6 +2323,10 @@ pub enum RemoteBotAction {
         offer_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grant_project_id: Option<ProjectId>,
+    },
+    DismissOffer {
+        bot_id: BotId,
+        offer_key: String,
     },
     ListWaits {
         bot_id: BotId,

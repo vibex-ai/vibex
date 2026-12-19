@@ -112,6 +112,9 @@ impl BotOfferSpec {
                     "projectName": project_name,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             Self::BindImChannel {
                 channel_kind,
@@ -133,6 +136,9 @@ impl BotOfferSpec {
                     "channelLabel": channel_label,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             Self::SplitSpecialistBot {
                 suggested_name,
@@ -153,6 +159,9 @@ impl BotOfferSpec {
                     "templateId": template_id,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             Self::ApproveIssueComment {
                 repo,
@@ -174,6 +183,9 @@ impl BotOfferSpec {
                     "preview": preview,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             Self::ApprovePrMerge {
                 repo,
@@ -199,6 +211,9 @@ impl BotOfferSpec {
                     "expectedHeadSha": expected_head_sha,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             Self::CleanupMergedWorktree {
                 repo,
@@ -220,6 +235,9 @@ impl BotOfferSpec {
                     "worktreePath": worktree_path,
                 }),
                 accepted,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
         }
     }

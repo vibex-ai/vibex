@@ -349,6 +349,18 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     mirror's position to each route). Holding neither, it sends no `replay`.
   - A client queue overflow keeps the queued resync notices (and projection
     invalidations) next to its own overflow marker.
+- Wire compression and binary payloads (see `remote-mobile-transport.md` and
+  `remote-relay.md`):
+  - `frame_deflate_v1` (Direct only, advertised by both sides): JSON frames of
+    at least 1 KiB may travel as binary WebSocket frames holding `0x01` plus
+    raw deflate, toward a peer that advertised it and only when smaller. The
+    gateway deflates events, control answers and answers to read-only RPCs
+    outside device management; the client deflates device answers and
+    events only, because RPC requests carry the auth proof. Text frames stay
+    valid in both directions indefinitely.
+  - `relay_binary_v1` (Relay only: the device's Relay hello, the Relay
+    `ServerInfo`): binary frames are sealed as raw bytes instead of base64url
+    inside the encrypted envelope, toward a peer that advertised it.
 - Bounded reads. Every remote read that can grow with the runtime is bounded
   on the server, for every client, without a capability, keeping the "at least
   one item" rule:
@@ -689,6 +701,15 @@ state.
 Large files, screenshots, and logs should use chunked transfer. Chunks must be
 authenticated, ordered, resumable where practical, and scoped to an authorized
 request id.
+
+Project Port (`project_port.v1`, advertised by the gateway) is the reference
+chunked transfer: `project_port_export_start` / `project_port_release` are
+mutations (idempotency key, per-call audit, `FullControl`), while
+`project_port_export_status` / `project_port_download_chunk` are read-only
+RPCs whose transfer is bound to the device and grant revision that started it.
+Chunks are 512 KiB raw with a per-chunk SHA-256 (under 1 MiB per response) and
+a receiver keeps at most three in flight. See
+[Workspace Snapshot §11](./workspace-snapshot-compute-port.md).
 
 ## Audit Logs
 

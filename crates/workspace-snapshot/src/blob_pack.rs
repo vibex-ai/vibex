@@ -205,47 +205,131 @@ fn max_frame_len(size: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// Where a deduplicated blob lives according to the manifest alone.
+struct DeclaredBlob {
+    part_id: String,
+    offset: u64,
+    len: u64,
+    size: u64,
+}
+
+/// Checks every size and count a manifest declares against its capped
+/// limits, without touching the filesystem: file count, part and bundle
+/// sizes, blob index bounds, per-blob sizes and frame lengths, and the total
+/// bytes restore would write (counting every entry that shares a
+/// deduplicated blob). Every file entry must name a blob some pack carries.
+///
+/// A receiver runs this on an untrusted manifest before it downloads a single
+/// part, and [`PartStore::open`] runs it again before restore.
+pub(crate) fn check_manifest_limits(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
+    declared_blobs(manifest).map(drop)
+}
+
+fn declared_blobs(
+    manifest: &WorkspaceSnapshotManifest,
+) -> VibexResult<HashMap<String, DeclaredBlob>> {
+    let limits = manifest.limits.capped();
+    let file_count: usize = manifest.files.iter().map(|root| root.entries.len()).sum();
+    if file_count as u64 > limits.max_file_count {
+        return Err(restore_limit_exceeded("file_count"));
+    }
+    // A single blob larger than `blob_pack_max_bytes` gets a part of its own.
+    let max_blob_pack_bytes = limits
+        .blob_pack_max_bytes
+        .max(max_frame_len(limits.max_file_bytes));
+    let mut part_ids = HashSet::new();
+    let mut blobs = HashMap::new();
+    for part in &manifest.parts {
+        validate_part_id(&part.part_id)?;
+        let max_part_bytes = match part.kind {
+            SnapshotPartKind::GitBundle => limits.max_bundle_bytes,
+            SnapshotPartKind::BlobPack => max_blob_pack_bytes,
+        };
+        if part.size > max_part_bytes {
+            return Err(restore_limit_exceeded(match part.kind {
+                SnapshotPartKind::GitBundle => "bundle_bytes",
+                SnapshotPartKind::BlobPack => "blob_pack_bytes",
+            })
+            .with_diagnostic("partId", part.part_id.clone()));
+        }
+        if !part_ids.insert(part.part_id.as_str()) {
+            return Err(VibexError::validation(
+                "snapshot_manifest_invalid",
+                "workspace snapshot part id is duplicated",
+            )
+            .with_diagnostic("partId", part.part_id.clone()));
+        }
+        if part.kind != SnapshotPartKind::BlobPack {
+            continue;
+        }
+        for entry in &part.blob_index {
+            if entry
+                .offset
+                .checked_add(entry.len)
+                .is_none_or(|end| end > part.size)
+            {
+                return Err(VibexError::validation(
+                    "snapshot_part_corrupt",
+                    "workspace snapshot blob index points outside its part",
+                )
+                .with_diagnostic("partId", part.part_id.clone()));
+            }
+            if entry.size > limits.max_file_bytes {
+                return Err(restore_limit_exceeded("file_bytes")
+                    .with_diagnostic("sha256", entry.sha256.clone()));
+            }
+            if entry.len > max_frame_len(entry.size) {
+                return Err(VibexError::validation(
+                    "snapshot_part_corrupt",
+                    "workspace snapshot blob frame is larger than its content allows",
+                )
+                .with_diagnostic("partId", part.part_id.clone()));
+            }
+            blobs.insert(
+                entry.sha256.clone(),
+                DeclaredBlob {
+                    part_id: part.part_id.clone(),
+                    offset: entry.offset,
+                    len: entry.len,
+                    size: entry.size,
+                },
+            );
+        }
+    }
+    // Bound what restore writes, not what it stores: blobs are
+    // deduplicated, so sum every file entry that references one (as the
+    // packer does before deduplication). Every blob must exist before
+    // anything touches the target.
+    let mut total_bytes = 0u64;
+    for entry in manifest
+        .files
+        .iter()
+        .flat_map(|root| &root.entries)
+        .filter(|entry| entry.kind != SnapshotFileKind::Symlink)
+    {
+        let location = blobs
+            .get(&entry.sha256)
+            .ok_or_else(|| blob_missing(&entry.sha256))?;
+        total_bytes = total_bytes.saturating_add(location.size);
+        if total_bytes > limits.max_total_bytes {
+            return Err(restore_limit_exceeded("total_bytes"));
+        }
+    }
+    Ok(blobs)
+}
+
 impl PartStore {
     /// Verifies every part's size and SHA-256 before anything is restored,
-    /// and bounds every size the manifest declares (file count, part, bundle,
-    /// blob and total restored bytes, counting every entry that shares a
-    /// deduplicated blob) by the capped limits, so a crafted
-    /// manifest cannot make restore allocate or read unbounded amounts.
+    /// after [`check_manifest_limits`] bounded every size the manifest
+    /// declares, so a crafted manifest cannot make restore allocate or read
+    /// unbounded amounts.
     pub(crate) fn open(
         parts_dir: &Path,
         manifest: &WorkspaceSnapshotManifest,
     ) -> VibexResult<Self> {
-        let limits = manifest.limits.capped();
-        let file_count: usize = manifest.files.iter().map(|root| root.entries.len()).sum();
-        if file_count as u64 > limits.max_file_count {
-            return Err(restore_limit_exceeded("file_count"));
-        }
-        // A single blob larger than `blob_pack_max_bytes` gets a part of its own.
-        let max_blob_pack_bytes = limits
-            .blob_pack_max_bytes
-            .max(max_frame_len(limits.max_file_bytes));
+        let declared = declared_blobs(manifest)?;
         let mut parts = HashMap::new();
-        let mut blobs = HashMap::new();
         for part in &manifest.parts {
-            validate_part_id(&part.part_id)?;
-            let max_part_bytes = match part.kind {
-                SnapshotPartKind::GitBundle => limits.max_bundle_bytes,
-                SnapshotPartKind::BlobPack => max_blob_pack_bytes,
-            };
-            if part.size > max_part_bytes {
-                return Err(restore_limit_exceeded(match part.kind {
-                    SnapshotPartKind::GitBundle => "bundle_bytes",
-                    SnapshotPartKind::BlobPack => "blob_pack_bytes",
-                })
-                .with_diagnostic("partId", part.part_id.clone()));
-            }
-            if parts.insert(part.part_id.clone(), part.kind).is_some() {
-                return Err(VibexError::validation(
-                    "snapshot_manifest_invalid",
-                    "workspace snapshot part id is duplicated",
-                )
-                .with_diagnostic("partId", part.part_id.clone()));
-            }
             let path = parts_dir.join(&part.part_id);
             // Cheap pre-check before streaming the hash: a part must be a
             // regular file (never a symlink) of exactly its declared size.
@@ -266,61 +350,22 @@ impl PartStore {
                 )
                 .with_diagnostic("partId", part.part_id.clone()));
             }
-            if part.kind == SnapshotPartKind::BlobPack {
-                for entry in &part.blob_index {
-                    if entry
-                        .offset
-                        .checked_add(entry.len)
-                        .is_none_or(|end| end > part.size)
-                    {
-                        return Err(VibexError::validation(
-                            "snapshot_part_corrupt",
-                            "workspace snapshot blob index points outside its part",
-                        )
-                        .with_diagnostic("partId", part.part_id.clone()));
-                    }
-                    if entry.size > limits.max_file_bytes {
-                        return Err(restore_limit_exceeded("file_bytes")
-                            .with_diagnostic("sha256", entry.sha256.clone()));
-                    }
-                    if entry.len > max_frame_len(entry.size) {
-                        return Err(VibexError::validation(
-                            "snapshot_part_corrupt",
-                            "workspace snapshot blob frame is larger than its content allows",
-                        )
-                        .with_diagnostic("partId", part.part_id.clone()));
-                    }
-                    blobs.insert(
-                        entry.sha256.clone(),
-                        BlobLocation {
-                            part_path: path.clone(),
-                            offset: entry.offset,
-                            len: entry.len,
-                            size: entry.size,
-                        },
-                    );
-                }
-            }
+            parts.insert(part.part_id.clone(), part.kind);
         }
-        // Bound what restore writes, not what it stores: blobs are
-        // deduplicated, so sum every file entry that references one (as the
-        // packer does before deduplication). Every blob must exist before
-        // anything touches the target.
-        let mut total_bytes = 0u64;
-        for entry in manifest
-            .files
-            .iter()
-            .flat_map(|root| &root.entries)
-            .filter(|entry| entry.kind != SnapshotFileKind::Symlink)
-        {
-            let location = blobs
-                .get(&entry.sha256)
-                .ok_or_else(|| blob_missing(&entry.sha256))?;
-            total_bytes = total_bytes.saturating_add(location.size);
-            if total_bytes > limits.max_total_bytes {
-                return Err(restore_limit_exceeded("total_bytes"));
-            }
-        }
+        let blobs = declared
+            .into_iter()
+            .map(|(sha256, blob)| {
+                (
+                    sha256,
+                    BlobLocation {
+                        part_path: parts_dir.join(&blob.part_id),
+                        offset: blob.offset,
+                        len: blob.len,
+                        size: blob.size,
+                    },
+                )
+            })
+            .collect();
         Ok(Self {
             parts_dir: parts_dir.to_path_buf(),
             parts,

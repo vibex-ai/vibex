@@ -11,7 +11,8 @@ use vibex_core::workspace_snapshot::{
     SnapshotFileEntry, SnapshotFileKind, SnapshotFileOrigin, SnapshotGit, SnapshotGitMode,
     SnapshotGitRef, SnapshotIndexTree, SnapshotLimits, SnapshotPartKind, SnapshotPartRef,
     SnapshotRoot, SnapshotRootFiles, SnapshotRootKind, SnapshotSelection, SnapshotSource,
-    SnapshotStash, SnapshotWorktree, WORKSPACE_SNAPSHOT_REF_NAMESPACE,
+    SnapshotStash, SnapshotWorktree, WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES,
+    WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES, WORKSPACE_SNAPSHOT_REF_NAMESPACE,
     WORKSPACE_SNAPSHOT_SCHEMA_V1, WORKSPACE_SNAPSHOT_SECRET_SCAN_MAX_BYTES,
     WorkspaceSnapshotManifest,
 };
@@ -57,11 +58,20 @@ pub struct PackOptions {
     pub selection: SnapshotSelection,
     pub limits: SnapshotLimits,
     pub managed_worktrees: Vec<ManagedWorktreeHint>,
+    /// Paths the source runtime registered the project's workspaces under.
+    /// Each one that resolves to a root but is spelled differently from it is
+    /// recorded as that root's alias, so sessions using it are rewritten.
+    pub root_aliases: Vec<PathBuf>,
     /// Commits the receiver already has (`--not <oid>` for the bundle).
     pub prerequisites: Vec<String>,
     /// Runtime temp directory holding `vibex-snapshot-<id>.git` staging repos.
     pub staging_root: PathBuf,
     pub secret_scan: bool,
+    /// Pack only the worktree that contains `workspace_root`, as the
+    /// snapshot's primary root, and no other worktree of the repository. A
+    /// compute job ships exactly the session's checkout; requires
+    /// `gitMode: none`, since a lone worktree's history cannot be rebuilt.
+    pub single_root: bool,
 }
 
 impl PackOptions {
@@ -73,9 +83,11 @@ impl PackOptions {
             selection: SnapshotSelection::default(),
             limits: SnapshotLimits::port(),
             managed_worktrees: Vec::new(),
+            root_aliases: Vec::new(),
             prerequisites: Vec::new(),
             staging_root: staging_root.into(),
             secret_scan: true,
+            single_root: false,
         }
     }
 }
@@ -350,9 +362,34 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
         });
     }
     let include = &options.selection.include_roots;
+    if options.single_root && options.selection.git_mode != SnapshotGitMode::None {
+        return Err(VibexError::validation(
+            "snapshot_selection_invalid",
+            "a single-root snapshot carries no git history",
+        ));
+    }
     let mut roots = Vec::new();
     for (index, worktree) in worktrees.into_iter().enumerate() {
         let dir = PathBuf::from(native_path_string(&worktree.path));
+        if options.single_root {
+            if !same_path(&dir, toplevel) {
+                continue;
+            }
+            roots.push(RootInfo {
+                root: SnapshotRoot {
+                    root_id: PRIMARY_ROOT_ID.to_string(),
+                    kind: SnapshotRootKind::Primary,
+                    path: dir.to_string_lossy().into_owned(),
+                    branch: None,
+                    head: None,
+                    managed_worktree_name: None,
+                    aliases: root_aliases(options, &dir, &dir.to_string_lossy()),
+                },
+                dir,
+                locked: worktree.locked,
+            });
+            break;
+        }
         let root_id = if index == 0 {
             PRIMARY_ROOT_ID.to_string()
         } else {
@@ -393,14 +430,17 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
             .filter(|branch| !branch.is_empty())
             .or(worktree.branch)
             .filter(|_| !worktree.detached);
+        let path = dir.to_string_lossy().into_owned();
+        let aliases = root_aliases(options, &dir, &path);
         roots.push(RootInfo {
             root: SnapshotRoot {
                 root_id,
                 kind,
-                path: dir.to_string_lossy().into_owned(),
+                path,
                 branch,
                 head,
                 managed_worktree_name: managed.map(|hint| hint.name.clone()),
+                aliases,
             },
             dir,
             locked: worktree.locked,
@@ -413,6 +453,25 @@ fn discover_roots(git: &Git, toplevel: &Path, options: &PackOptions) -> VibexRes
         ));
     }
     Ok(roots)
+}
+
+/// The other spellings of `dir` the caller registered (symlinked or short
+/// paths), bounded like an incoming manifest's aliases.
+fn root_aliases(options: &PackOptions, dir: &Path, path: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    for alias in &options.root_aliases {
+        let text = alias.to_string_lossy().into_owned();
+        if aliases.len() < WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES
+            && alias.is_absolute()
+            && text != path
+            && text.len() <= WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES
+            && !aliases.contains(&text)
+            && same_path(alias, dir)
+        {
+            aliases.push(text);
+        }
+    }
+    aliases
 }
 
 fn git_worktrees(roots: &[RootInfo]) -> Vec<SnapshotWorktree> {

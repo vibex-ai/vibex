@@ -174,6 +174,8 @@ pub trait BotBackend: BackendBound {
         grant_project_id: Option<ProjectId>,
     ) -> BackendFuture<'_, BotRecord>;
 
+    fn dismiss_offer(&self, bot_id: BotId, offer_key: String) -> BackendFuture<'_, BotRecord>;
+
     fn list_waits(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotWait>>;
 
     fn cancel_wait(&self, wait_id: BotWaitId) -> BackendFuture<'_, bool>;

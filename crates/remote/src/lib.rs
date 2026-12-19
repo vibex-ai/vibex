@@ -103,6 +103,7 @@ use catalog::{CatalogChangeKind, CatalogDeltaPlan, RemoteCatalogLog};
 mod gateway;
 mod lan_pairing;
 mod pairing_v2;
+mod project_port;
 mod zero_config_pairing;
 pub use gateway::{
     ConnectedDeviceCapabilitySnapshot, DeviceRpcCallOutcome, GatewayEventTasks,
@@ -932,6 +933,9 @@ pub struct RemoteWorkbenchRuntime {
     terminals: TerminalManager,
     worktrees: Option<Arc<dyn RemoteWorktreeSnapshotSource>>,
     worktree_lifecycle: Option<Arc<dyn RemoteWorktreeLifecycleSource>>,
+    /// Project Port exports (`project_port.v1`), staged under
+    /// `<runtime home>/snapshot-staging`.
+    project_port: vibex_workspace_snapshot::SnapshotExports,
 }
 
 impl RemoteWorkbenchRuntime {
@@ -943,6 +947,9 @@ impl RemoteWorkbenchRuntime {
             .map(|home| vec![home.to_path_buf()])
             .unwrap_or_default();
         Self {
+            project_port: vibex_workspace_snapshot::SnapshotExports::new(
+                project_port::staging_root_for_database(&db_path),
+            ),
             db_path,
             temp_session_root,
             browse_roots,
@@ -950,6 +957,17 @@ impl RemoteWorkbenchRuntime {
             worktrees: None,
             worktree_lifecycle: None,
         }
+    }
+
+    /// Overrides where Project Port exports are staged. Deployments use
+    /// `<runtime home>/snapshot-staging`; tests pin their own.
+    pub fn with_project_port_staging_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.project_port = vibex_workspace_snapshot::SnapshotExports::new(root);
+        self
+    }
+
+    pub(crate) fn project_port(&self) -> &vibex_workspace_snapshot::SnapshotExports {
+        &self.project_port
     }
 
     /// Overrides where temporary session workspaces are created. Deployments
@@ -8963,6 +8981,18 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteTerminalResizeResponse { terminal })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteWorkbenchRequest::ProjectPortExportStart(request) => {
+            project_port::export_start(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortExportStatus(request) => {
+            project_port::export_status(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortDownloadChunk(request) => {
+            project_port::download_chunk(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortRelease(request) => {
+            project_port::release(runtime, request, request_id, correlation_id)
+        }
         RemoteWorkbenchRequest::TerminalKill(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -14081,6 +14111,248 @@ mod tests {
 
         cleanup_db(db_path);
         cleanup_workspace(workspace_root);
+    }
+
+    fn project_port_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    }
+
+    fn project_port_payload(
+        kind: &str,
+        auth: &RemoteAuthProof,
+        request: serde_json::Value,
+    ) -> RemoteWorkbenchRequest {
+        serde_json::from_value(serde_json::json!({
+            "type": kind,
+            "data": { "auth": auth, "request": request },
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_port_exports_need_full_control_are_bound_and_audited() {
+        use base64::Engine as _;
+        use vibex_core::project_port::{
+            PROJECT_PORT_MANIFEST_PART_ID, ProjectPortChunk, ProjectPortExportState,
+            ProjectPortTransferStatus,
+        };
+
+        let (db_path, manager) = test_agent_manager("project-port");
+        let workspace_root = temp_workspace_root("project-port");
+        std::fs::create_dir_all(workspace_root.join("src")).unwrap();
+        project_port_git(&workspace_root, &["init", "-q", "-b", "main"]);
+        std::fs::write(workspace_root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        project_port_git(&workspace_root, &["add", "-A"]);
+        project_port_git(&workspace_root, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(workspace_root.join("notes.txt"), "untracked\n").unwrap();
+        let project_id = ensure_workspace(&db_path, &workspace_root).project_id;
+        let staging = temp_workspace_root("project-port-staging");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let approver = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::ApproveOnly,
+            "Approver",
+        );
+        let admin = pair_device(&db_path, RemoteDevicePermissionLevel::FullControl, "Admin");
+        let other_admin = pair_device(&db_path, RemoteDevicePermissionLevel::FullControl, "Other");
+        let router = build_router_with_agent_and_workbench(
+            RemoteServiceConfig::loopback_disabled(),
+            manager,
+            RemoteWorkbenchRuntime::new(db_path.clone(), TerminalManager::new())
+                .with_project_port_staging_root(&staging),
+        );
+        let start = serde_json::json!({ "projectId": project_id });
+        let call = |kind: &'static str, auth: RemoteAuthProof, request: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                post_workbench(
+                    router,
+                    RemoteOperationKind::WorkspaceFile,
+                    project_port_payload(kind, &auth, request),
+                )
+                .await
+            }
+        };
+
+        // Read-only and approve-only devices can neither export nor poll.
+        for auth in [reader.clone(), approver.clone()] {
+            let denied = call("project_port_export_start", auth.clone(), start.clone()).await;
+            assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+            let denied = call(
+                "project_port_export_status",
+                auth,
+                serde_json::json!({ "transferId": "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21" }),
+            )
+            .await;
+            assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+        }
+        assert!(
+            !staging.join("exports").exists()
+                || std::fs::read_dir(staging.join("exports"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+
+        let missing = call(
+            "project_port_export_start",
+            admin.clone(),
+            serde_json::json!({ "projectId": vibex_core::ProjectId::new() }),
+        )
+        .await;
+        assert_eq!(missing.error.unwrap().code, "project_not_found");
+
+        let started = call("project_port_export_start", admin.clone(), start).await;
+        let transfer: ProjectPortTransferStatus =
+            serde_json::from_value(started.payload.expect("export starts")["transfer"].clone())
+                .unwrap();
+        let transfer_request = serde_json::json!({ "transferId": transfer.transfer_id });
+        // Every poll is audited (authentication and permission), so poll
+        // slowly enough that the rows below stay in the listed window even
+        // when packing is slow on a loaded runner.
+        let mut ready = None;
+        for _ in 0..600 {
+            let polled = call(
+                "project_port_export_status",
+                admin.clone(),
+                transfer_request.clone(),
+            )
+            .await;
+            let status: ProjectPortTransferStatus =
+                serde_json::from_value(polled.payload.unwrap()["transfer"].clone()).unwrap();
+            if status.state != ProjectPortExportState::Packing {
+                ready = Some(status);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let ready = ready.expect("the export finishes packing");
+        assert_eq!(ready.state, ProjectPortExportState::Ready, "{ready:?}");
+
+        let chunk_request = serde_json::json!({
+            "transferId": transfer.transfer_id,
+            "partId": PROJECT_PORT_MANIFEST_PART_ID,
+            "chunkIndex": 0,
+        });
+        let chunk = call(
+            "project_port_download_chunk",
+            admin.clone(),
+            chunk_request.clone(),
+        )
+        .await;
+        let chunk: ProjectPortChunk =
+            serde_json::from_value(chunk.payload.unwrap()["chunk"].clone()).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data_base64)
+            .unwrap();
+        let manifest: vibex_core::workspace_snapshot::WorkspaceSnapshotManifest =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            manifest.source.project_id.as_deref(),
+            Some(project_id.as_str())
+        );
+
+        // A reader cannot use the transfer id; another full-control device is
+        // refused by the binding, not by its level.
+        let denied = call(
+            "project_port_download_chunk",
+            reader.clone(),
+            chunk_request.clone(),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+        let foreign = call(
+            "project_port_download_chunk",
+            other_admin.clone(),
+            chunk_request,
+        )
+        .await;
+        assert_eq!(
+            foreign.error.unwrap().code,
+            "snapshot_transfer_scope_denied"
+        );
+        let foreign = call(
+            "project_port_release",
+            other_admin,
+            transfer_request.clone(),
+        )
+        .await;
+        assert_eq!(
+            foreign.error.unwrap().code,
+            "snapshot_transfer_scope_denied"
+        );
+
+        let released = call(
+            "project_port_release",
+            admin.clone(),
+            transfer_request.clone(),
+        )
+        .await;
+        assert_eq!(released.payload.unwrap()["released"], true);
+        assert!(!staging.join("exports").join(&transfer.transfer_id).exists());
+        let gone = call(
+            "project_port_export_status",
+            admin.clone(),
+            transfer_request,
+        )
+        .await;
+        assert_eq!(gone.error.unwrap().code, "snapshot_transfer_expired");
+
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let audits = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: Some(admin.device_id.clone()),
+                limit: Some(500),
+            },
+        )
+        .unwrap();
+        let mutation = |summary: &str, action: RemoteAuditAction| {
+            audits
+                .iter()
+                .any(|record| record.action == action && record.redacted_summary.contains(summary))
+        };
+        assert!(mutation(
+            "Project export: ",
+            RemoteAuditAction::MutationAllowed
+        ));
+        assert!(mutation(
+            "Project export: ",
+            RemoteAuditAction::MutationDenied
+        ));
+        assert!(mutation(
+            "Project export released",
+            RemoteAuditAction::MutationAllowed
+        ));
+        let denied_reader = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: Some(reader.device_id),
+                limit: Some(100),
+            },
+        )
+        .unwrap();
+        assert!(
+            denied_reader
+                .iter()
+                .any(|record| record.action == RemoteAuditAction::PermissionDenied)
+        );
+
+        cleanup_db(db_path);
+        cleanup_workspace(workspace_root);
+        cleanup_workspace(staging);
     }
 
     #[tokio::test]

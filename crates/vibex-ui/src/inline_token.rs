@@ -496,7 +496,9 @@ pub fn classify_vibex_uri(
         VibexUseResourceKind::Resource => InlineTokenKind::Image,
         VibexUseResourceKind::Workspace
         | VibexUseResourceKind::Operation
-        | VibexUseResourceKind::Catalog => {
+        | VibexUseResourceKind::Catalog
+        | VibexUseResourceKind::Job
+        | VibexUseResourceKind::Worker => {
             return None;
         }
     };

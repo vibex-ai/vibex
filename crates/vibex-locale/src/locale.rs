@@ -329,6 +329,114 @@ mod tests {
     }
 
     #[test]
+    fn compute_worker_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let compute_keys = [
+            "Paired workers, agent access, jobs and wipe receipts",
+            "Compute workers",
+            "Packing",
+            "Awaiting approval",
+            "Uploading",
+            "Wiping",
+            "Timed out",
+            "Lost",
+            "Update needed",
+            "Ready for jobs",
+            "Not taking jobs",
+            "{running} running · {queued} queued",
+            "This worker only reports status. Update vibex-server on it to run jobs.",
+            "Windows workers cannot run jobs yet; run the worker under WSL2, Linux or macOS.",
+            "A job directory could not be verified as deleted; restart the worker after checking it.",
+            "Wiped {files} files, {dirs} folders, {links} links · {bytes}",
+            "Wipe verified",
+            "Wipe not verified",
+            "Manifest {hash}",
+            "Exit {code}",
+            "Duration {duration}",
+            "Output {size}",
+            "Waiting for the worker",
+            "Compute workers are managed by the runtime they are paired with. Switch to the local runtime to see them.",
+            "Valid for 10 minutes",
+            "Run on the worker machine:",
+            "Turn on Tailscale or Direct access in Remote access first, then run on the worker: vibex-server worker pair --runtime <URL> --code {code}",
+            "No compute worker is paired yet. Add one, then run the pairing command on the worker machine.",
+            "Allow agents to run jobs",
+            "Jobs run as the worker's OS user and can read anything that user can, including the worker's pairing secrets. Run each worker as a dedicated OS user, and use separate users for runtimes that do not trust each other.",
+            "Add compute worker",
+            "Paired workers",
+            "Agents can use a worker only after you allow it. Every run still asks for approval.",
+            "No compute jobs yet.",
+            "Cancel job",
+            "Jobs",
+            "Compute workers could not be read.",
+            "The compute worker could not be updated.",
+            "The job could not be cancelled.",
+            "The pairing code could not be created.",
+        ];
+        // Labels the page shares with other surfaces already have rows (some
+        // legitimately read the same in a language, such as "Offline").
+        for key in [
+            "Loading",
+            "Refresh",
+            "Pairing code",
+            "Copy command",
+            "Queued",
+            "Preparing",
+            "Running",
+            "Failed",
+            "Cancelled",
+            "Denied",
+            "Error",
+            "Revoked",
+            "Offline",
+            "Command copied",
+            "Succeeded",
+        ] {
+            assert!(
+                crate::locale_copy::row_for(key).is_some(),
+                "missing locale_copy row for shared key {key:?}"
+            );
+        }
+        for key in compute_keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for compute key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                // Placeholders survive translation.
+                for placeholder in [
+                    "{running}",
+                    "{queued}",
+                    "{files}",
+                    "{bytes}",
+                    "{hash}",
+                    "{code}",
+                    "{size}",
+                    "{duration}",
+                ] {
+                    assert_eq!(
+                        key.contains(placeholder),
+                        translated.contains(placeholder),
+                        "{key:?} keeps {placeholder} in {locale:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn bot_copy_rows_cover_all_shipped_languages() {
         let added_locales = [
             Locale::Ja,
@@ -634,6 +742,86 @@ mod tests {
                         translated.contains("{limit}"),
                         "{key:?} must preserve {{limit}} placeholder for {locale:?}: {translated:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_port_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "The machine this import came from is no longer paired.",
+            "Source machine",
+            "This window has no local runtime to import into.",
+            "No other machine is paired yet. Pair one in Remote access first.",
+            "Unfinished imports",
+            "{project} from {machine}",
+            "{machine} runs an older Vibex that cannot send projects. Update it to import its projects.",
+            "No projects to import on this machine.",
+            "Include agent sessions",
+            "Files to copy",
+            "{count} files · {size}",
+            "Stashes",
+            "Agent sessions",
+            "Excluded files",
+            "{count} possible secrets will be copied. Check these files before you continue:",
+            "Enter an absolute folder path.",
+            "This folder already exists and is not empty. Choose another folder.",
+            "Target folder on this machine",
+            "Restoring files and Git history…",
+            "Importing sessions {done} of {total}",
+            "Downloading {done} of {total}",
+            "Paused. You can resume later, even after restarting Vibex.",
+            "Closing this dialog pauses the import.",
+            "This import is still restoring files in the background. Try again in a moment.",
+            "Project imported to {path}",
+            "{count} sessions imported",
+            "{count} sessions could not be imported",
+            "Some restored files differ from the source. Review the project before you use it.",
+            "Symlinks skipped: {count}",
+            "Start Import",
+            "Connecting to {machine}…",
+            "Packing the project on {machine}…",
+            "Import Project from Another Machine",
+            "Import Project from Another Machine…",
+            "Import to This Machine…",
+        ];
+        let placeholders = [
+            "{count}",
+            "{size}",
+            "{done}",
+            "{total}",
+            "{path}",
+            "{machine}",
+            "{project}",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for project port key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                for placeholder in placeholders {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
                 }
             }
         }

@@ -1,4 +1,8 @@
 use serde::{Deserialize, Serialize};
+use vibex_core::project_port::{
+    ProjectPortChunk, ProjectPortChunkRequest, ProjectPortExportStartRequest,
+    ProjectPortTransferStatus,
+};
 use vibex_core::{
     OpenWorkspaceRequest, ProjectId, ProjectRecord, RemoteWorkspaceDirectoryListing,
     RenameProjectRequest, WorkspaceId, WorkspaceRecord,
@@ -73,4 +77,50 @@ pub trait WorkspaceBackend: BackendBound {
             ))
         })
     }
+
+    /// Whether the authority can send one of its projects to this client
+    /// (capability `project_port.v1`). The answer comes from what the
+    /// authority advertised, never from a failed call, so a client hides the
+    /// feature for an older authority instead of offering a broken one.
+    fn supports_project_port(&self) -> bool {
+        false
+    }
+
+    /// Starts packing a project on the authority; poll
+    /// [`Self::project_port_export_status`] until it is ready.
+    fn project_port_export_start(
+        &self,
+        _request: MutationRequest<ProjectPortExportStartRequest>,
+    ) -> BackendFuture<'_, ProjectPortTransferStatus> {
+        Box::pin(async { Err(project_port_unavailable()) })
+    }
+
+    fn project_port_export_status(
+        &self,
+        _transfer_id: String,
+    ) -> BackendFuture<'_, ProjectPortTransferStatus> {
+        Box::pin(async { Err(project_port_unavailable()) })
+    }
+
+    fn project_port_download_chunk(
+        &self,
+        _request: ProjectPortChunkRequest,
+    ) -> BackendFuture<'_, ProjectPortChunk> {
+        Box::pin(async { Err(project_port_unavailable()) })
+    }
+
+    /// Deletes a transfer and its staging on the authority.
+    fn project_port_release(
+        &self,
+        _transfer_id: MutationRequest<String>,
+    ) -> BackendFuture<'_, bool> {
+        Box::pin(async { Err(project_port_unavailable()) })
+    }
+}
+
+fn project_port_unavailable() -> crate::BackendError {
+    crate::BackendError::unsupported(
+        "project_port_unavailable",
+        "this authority cannot send projects to another machine",
+    )
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,15 +33,16 @@ use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
     REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_CATALOG_DELTA_V1,
-    REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1,
-    REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
-    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
-    REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH, REMOTE_PHONE_STREAM_ID_PREFIX,
-    REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame, RelayRemoteHandshakeContext,
-    RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2, RemoteAttachmentKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame, RemoteBinaryFrameHeader,
-    RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
+    REMOTE_CAPABILITY_EVENT_REPLAY_V1, REMOTE_CAPABILITY_FRAME_DEFLATE_V1,
+    REMOTE_CAPABILITY_PEER_FEDERATION_V1, REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1,
+    REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1, REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES, REMOTE_FRAME_DEFLATE_MIN_BYTES,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
+    REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
+    RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
+    RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
+    RemoteBinaryFrameHeader, RemoteBinaryFrameKind, RemoteCancelPairingOfferRequest,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteClaimPairingOfferRequest,
     RemoteClaimPairingOfferResponse, RemoteCloseCode, RemoteCloseReason, RemoteControlMessageV2,
     RemoteCreatePairingOfferRequest, RemoteCreatePairingOfferResponse, RemoteDeviceEventV2,
     RemoteDeviceLanPairingResponse, RemoteDeviceListResponse, RemoteDevicePermissionLevel,
@@ -1844,7 +1845,7 @@ impl RemoteGateway {
             selected_protocol,
             server_ephemeral_public_key: session_crypto.server_ephemeral_public_key,
             session_key_confirmation: session_crypto.session_key_confirmation,
-            capabilities: gateway_capabilities(),
+            capabilities: relay_gateway_capabilities(),
             enabled_features: gateway_features(&state),
             device_permissions: remote_permissions_for_device(
                 auth.permission_level,
@@ -1915,6 +1916,11 @@ impl RemoteGateway {
                 if let Some(outbound) = session_outbound {
                     let connection_auth =
                         attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
+                    let outbound = if request.is_priority() {
+                        outbound.clone()
+                    } else {
+                        attachment_tasks.bulk_or(outbound)
+                    };
                     let rpcs =
                         attachment_tasks.rpcs(state.config.max_in_flight_rpcs_per_connection);
                     let permit = match rpcs.acquire(&request) {
@@ -1926,7 +1932,6 @@ impl RemoteGateway {
                     let state = state.clone();
                     let proof = proof.clone();
                     let device_role = ticket.auth.device_role;
-                    let outbound = outbound.clone();
                     rpcs.spawn(async move {
                         let response = run_rpc_isolated(
                             state,
@@ -1972,6 +1977,12 @@ impl RemoteGateway {
                 )])
             }
             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(_)) => {
+                self.relay_authenticated_proof(context, authenticated_proof)?;
+                Ok(Vec::new())
+            }
+            // The desktop's Relay writer consumes `flow_ack_v1` before the
+            // frame reaches the gateway; one that gets here has nothing to do.
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::FlowAck(_)) => {
                 self.relay_authenticated_proof(context, authenticated_proof)?;
                 Ok(Vec::new())
             }
@@ -2044,7 +2055,7 @@ impl RemoteGateway {
                                 request.resource_id,
                                 request.after_sequence,
                                 context.session_epoch,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2064,7 +2075,7 @@ impl RemoteGateway {
                                 request.attachment_id.clone(),
                                 context.session_epoch,
                                 request.after_sequence,
-                                outbound.clone(),
+                                attachment_tasks.bulk_or(outbound),
                             );
                             attachment_tasks.insert(request.attachment_id.clone(), task)?;
                         } else {
@@ -2170,7 +2181,7 @@ impl RemoteGateway {
         let mut messages = Vec::new();
         while let Some(frame) = receiver.recv().await {
             match frame {
-                OutboundFrame::Text(text) => {
+                OutboundFrame::Text(text) | OutboundFrame::Compressible(text) => {
                     if let Ok(message) = serde_json::from_str(&text) {
                         messages.push(RelayRemoteOutbound::Json(message));
                     }
@@ -2296,9 +2307,9 @@ impl RemoteGateway {
                         _ => None,
                     },
                     frame = frame_receiver.recv() => match frame {
-                        Some(OutboundFrame::Text(text)) => serde_json::from_str(&text)
-                            .ok()
-                            .map(RelayRemoteOutbound::Json),
+                        Some(OutboundFrame::Text(text) | OutboundFrame::Compressible(text)) => {
+                            serde_json::from_str(&text).ok().map(RelayRemoteOutbound::Json)
+                        }
                         Some(OutboundFrame::Binary(bytes)) => {
                             Some(RelayRemoteOutbound::Binary(bytes))
                         }
@@ -2761,6 +2772,9 @@ pub struct RelayAttachmentTasks {
     /// The session's authentication, established at its first RPC and
     /// answering for every RPC after it; see `connection_auth`.
     connection_auth: Option<ConnectionAuth>,
+    /// Where bulk traffic goes when the desktop's Relay writer keeps it apart
+    /// from everything else; see [`RelayAttachmentTasks::set_bulk_outbound`].
+    bulk_outbound: Option<mpsc::Sender<RelayRemoteOutbound>>,
 }
 
 impl std::fmt::Debug for RelayAttachmentTasks {
@@ -2777,6 +2791,32 @@ impl std::fmt::Debug for RelayAttachmentTasks {
 }
 
 impl RelayAttachmentTasks {
+    /// Sends this session's bulk traffic on `sender` instead of the session
+    /// outbound: the responses to RPCs that are not
+    /// [`RemoteRpcRequestV2::is_priority`], and binary attachment streams
+    /// (terminal output, file downloads). Interactive responses, events,
+    /// keepalives and `Close` stay on the session outbound.
+    ///
+    /// A Relay writer that paces a slow device can then stop reading bulk
+    /// traffic when too much of it waits, and the producers block on this
+    /// channel (a background RPC keeps its pending slot until its response
+    /// is queued), while the session outbound is always read: nothing urgent
+    /// ever waits behind a backlog of bulk frames.
+    pub fn set_bulk_outbound(&mut self, sender: mpsc::Sender<RelayRemoteOutbound>) {
+        self.bulk_outbound = Some(sender);
+    }
+
+    /// The channel for bulk traffic: the one set by
+    /// [`Self::set_bulk_outbound`], else the session outbound.
+    fn bulk_or(
+        &self,
+        session_outbound: &mpsc::Sender<RelayRemoteOutbound>,
+    ) -> mpsc::Sender<RelayRemoteOutbound> {
+        self.bulk_outbound
+            .clone()
+            .unwrap_or_else(|| session_outbound.clone())
+    }
+
     /// The session's connection context for `proof`, established from the
     /// store the first time. A context that was rejected stays rejected: it
     /// answers every later RPC with its error until the session is replaced,
@@ -4471,20 +4511,59 @@ async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<Ws
 
 #[derive(Debug)]
 enum OutboundFrame {
+    /// A JSON frame that is never compressed.
     Text(String),
+    /// A JSON frame that carries no credential (an event, a control answer,
+    /// or the answer to a read-only RPC), which a Direct socket that
+    /// negotiated `frame_deflate_v1` may send deflated. Everything else on
+    /// the outbound treats it as [`OutboundFrame::Text`].
+    Compressible(String),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Close(RemoteCloseReason),
+}
+
+#[cfg(test)]
+impl OutboundFrame {
+    /// The JSON text of a [`Self::Text`] or [`Self::Compressible`] frame.
+    fn into_json_text(self) -> Result<String, Self> {
+        match self {
+            Self::Text(text) | Self::Compressible(text) => Ok(text),
+            other => Err(other),
+        }
+    }
+}
+
+/// The WebSocket message a Direct socket sends for one JSON frame: deflated
+/// into a binary frame when the client negotiated `frame_deflate_v1`, the
+/// frame may be compressed, and compression makes it smaller.
+fn direct_json_message(text: String, compressible: bool, deflate: bool) -> Message {
+    if compressible
+        && deflate
+        && let Some(frame) =
+            vibex_relay::deflate_frame(text.as_bytes(), REMOTE_FRAME_DEFLATE_MIN_BYTES)
+    {
+        return Message::Binary(frame.into());
+    }
+    Message::Text(text.into())
 }
 
 async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketRecord) {
     let (mut writer, mut reader) = socket.split();
     let (outbound_tx, mut outbound_rx) =
         mpsc::channel::<OutboundFrame>(state.config.outbound_queue_capacity);
+    // Set once the hello advertised `frame_deflate_v1`, before `ServerInfo`
+    // (which is never compressed) is queued.
+    let deflate = Arc::new(AtomicBool::new(false));
+    let writer_deflate = deflate.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(frame) = outbound_rx.recv().await {
             let result = match frame {
                 OutboundFrame::Text(text) => writer.send(Message::Text(text.into())).await,
+                OutboundFrame::Compressible(text) => {
+                    let deflate = writer_deflate.load(Ordering::Acquire);
+                    writer.send(direct_json_message(text, true, deflate)).await
+                }
                 OutboundFrame::Binary(bytes) => writer.send(Message::Binary(bytes.into())).await,
                 OutboundFrame::Ping(payload) => writer.send(Message::Ping(payload.into())).await,
                 OutboundFrame::Close(reason) => {
@@ -4608,6 +4687,13 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     let mut connection_subscriptions = GatewaySubscriptions::default();
     connection_subscriptions.apply_hello_capabilities(&hello.capabilities);
     let subscriptions = Arc::new(Mutex::new(connection_subscriptions));
+    deflate.store(
+        hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == REMOTE_CAPABILITY_FRAME_DEFLATE_V1),
+        Ordering::Release,
+    );
     // The runtime's published name is read at handshake time, so a rename made
     // while this socket was connecting is what the client renders.
     let server_display_name = run_blocking_gateway({
@@ -4627,7 +4713,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         selected_protocol,
         server_ephemeral_public_key: session_crypto.server_ephemeral_public_key,
         session_key_confirmation: session_crypto.session_key_confirmation,
-        capabilities: gateway_capabilities(),
+        capabilities: direct_gateway_capabilities(),
         enabled_features: gateway_features(&state),
         device_permissions: remote_permissions_for_device(
             ticket.auth.permission_level,
@@ -4745,6 +4831,37 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                             break;
                         }
                     }
+                    Message::Binary(bytes) if vibex_relay::is_deflate_frame(&bytes) => {
+                        last_activity = tokio::time::Instant::now();
+                        last_ping_sent = None;
+                        state.registry.touch_connection(&connection_id);
+                        // `frame_deflate_v1`: one JSON frame, compressed. One
+                        // that is corrupt or inflates past the message limit
+                        // ends the connection, like an oversized text frame.
+                        let Some(text) = inflate_direct_frame(&bytes) else {
+                            close_with_reason(
+                                &outbound_tx,
+                                RemoteCloseReason {
+                                    code: RemoteCloseCode::ProtocolError,
+                                    message: "compressed remote frame is invalid".to_string(),
+                                    retry: RemoteRetryClass::Never,
+                                },
+                            )
+                            .await;
+                            break;
+                        };
+                        if !handle_active_text(
+                            &state,
+                            &ticket,
+                            &text,
+                            &outbound_tx,
+                            &subscriptions,
+                            &mut attachment_tasks,
+                            &mut rpcs,
+                        ).await {
+                            break;
+                        }
+                    }
                     Message::Binary(bytes) => {
                         last_activity = tokio::time::Instant::now();
                         last_ping_sent = None;
@@ -4787,6 +4904,14 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     // the minute, together with its last activity.
     let _ = run_blocking_gateway(move || connection_auth.flush()).await;
     finish_writer(outbound_tx, writer_task).await;
+}
+
+/// The JSON text of a `frame_deflate_v1` frame, or `None` when it is corrupt,
+/// inflates past [`REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES`], or is not UTF-8.
+fn inflate_direct_frame(bytes: &[u8]) -> Option<String> {
+    let inflated =
+        vibex_relay::inflate_frame(bytes, REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES).ok()?;
+    String::from_utf8(inflated).ok()
 }
 
 /// Confirms a socket's grant against the store. A grant that no longer holds
@@ -5093,6 +5218,7 @@ async fn handle_active_text(
             let device_role = ticket.auth.device_role;
             let connection_auth = ticket.connection_auth.clone();
             let outbound = outbound.clone();
+            let compressible = rpc_response_compressible(&request);
             rpcs.spawn(async move {
                 let response =
                     run_rpc_isolated(state, proof, device_role, request, connection_auth).await;
@@ -5102,7 +5228,7 @@ async fn handle_active_text(
                 // pending permit stays until the response is queued, which
                 // bounds how many responses can wait.
                 let _pending = permit.finish_execution();
-                let _ = send_json(&outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
+                let _ = send_rpc_response(&outbound, response, compressible).await;
             });
             true
         }
@@ -5284,6 +5410,9 @@ async fn handle_control(
             .await;
         }
         RemoteControlMessageV2::Pong(_) => {}
+        // `flow_ack_v1` paces the Relay writer only; a Direct socket has
+        // TCP backpressure and nothing to release.
+        RemoteControlMessageV2::FlowAck(_) => {}
         RemoteControlMessageV2::Subscribe(request) => {
             let (accepted, replay) =
                 subscribe_with_replay(state, subscriptions, request, &ticket.auth, true).await;
@@ -6806,6 +6935,24 @@ fn rpc_is_cancellable(request: &RemoteRpcRequestV2) -> bool {
     }
 }
 
+/// Whether the answer to `request` may be sent compressed
+/// (`frame_deflate_v1`).
+///
+/// Compression must never mix a secret with text an attacker can influence
+/// in one frame, because the frame's size would then leak the secret. Every
+/// answer that carries one comes from a request that is not read-only: the
+/// provider credential and profile secret reads, operator token issue,
+/// rotate and reveal, pairing offers and claims. So only read-only requests
+/// (the exhaustive classification of [`rpc_is_cancellable`]) qualify, and
+/// device management, whose read-only answers include pairing offers and
+/// verification codes, is excluded outright. A request that does not decode
+/// is answered uncompressed.
+fn rpc_response_compressible(request: &RemoteRpcRequestV2) -> bool {
+    operation_from_wire(&request.operation)
+        .is_some_and(|operation| operation != RemoteOperationKind::DeviceManagement)
+        && rpc_is_cancellable(request)
+}
+
 fn rpc_timeout(class: RemoteTimeoutClass) -> Duration {
     match class {
         RemoteTimeoutClass::Interactive => Duration::from_secs(10),
@@ -7638,6 +7785,8 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "create_pairing_offer"
             | "cancel_pairing_offer"
             | "revoke_device"
+            | "project_port_export_start"
+            | "project_port_release"
     )
 }
 
@@ -7858,15 +8007,51 @@ fn spawn_relay_file_download_stream(
     })
 }
 
+/// Queues one JSON frame. Events and control answers carry no credential,
+/// so they may be compressed; an RPC response is compressed only through
+/// [`send_rpc_response`], which knows what it answers.
 async fn send_json(
     outbound: &mpsc::Sender<OutboundFrame>,
     message: RemoteJsonMessageV2,
 ) -> Result<(), ()> {
-    let encoded = serde_json::to_string(&message).map_err(|_| ())?;
-    outbound
-        .send(OutboundFrame::Text(encoded))
-        .await
-        .map_err(|_| ())
+    let compressible = match &message {
+        RemoteJsonMessageV2::Event(_) => true,
+        RemoteJsonMessageV2::Control(control) => !matches!(
+            control,
+            RemoteControlMessageV2::Hello(_) | RemoteControlMessageV2::ServerInfo(_)
+        ),
+        _ => false,
+    };
+    send_encoded_json(outbound, &message, compressible).await
+}
+
+/// Queues an RPC response. `compressible` is [`rpc_response_compressible`]
+/// of the request it answers.
+async fn send_rpc_response(
+    outbound: &mpsc::Sender<OutboundFrame>,
+    response: RemoteRpcResponseV2,
+    compressible: bool,
+) -> Result<(), ()> {
+    send_encoded_json(
+        outbound,
+        &RemoteJsonMessageV2::RpcResponse(response),
+        compressible,
+    )
+    .await
+}
+
+async fn send_encoded_json(
+    outbound: &mpsc::Sender<OutboundFrame>,
+    message: &RemoteJsonMessageV2,
+    compressible: bool,
+) -> Result<(), ()> {
+    let encoded = serde_json::to_string(message).map_err(|_| ())?;
+    let frame = if compressible {
+        OutboundFrame::Compressible(encoded)
+    } else {
+        OutboundFrame::Text(encoded)
+    };
+    outbound.send(frame).await.map_err(|_| ())
 }
 
 /// The error a connection gets for a frame its device's role may not send.
@@ -8287,10 +8472,31 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
         REMOTE_CAPABILITY_BOT_EVENTS_V1,
         REMOTE_CAPABILITY_PEER_FEDERATION_V1,
+        vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1,
     ]
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// What a Direct socket's `ServerInfo` advertises: the shared set, plus
+/// `frame_deflate_v1`, which only the Direct socket implements (the Relay
+/// compresses inside its encryption, `plaintext_deflate_v1`).
+fn direct_gateway_capabilities() -> Vec<String> {
+    let mut capabilities = gateway_capabilities();
+    capabilities.push(REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string());
+    capabilities
+}
+
+/// What a Relay session's `ServerInfo` advertises: the shared set, plus
+/// `flow_ack_v1` and `relay_binary_v1`, which only the desktop's Relay host
+/// implements (its writer windows on acknowledgements; its reader opens
+/// binary plaintexts).
+fn relay_gateway_capabilities() -> Vec<String> {
+    let mut capabilities = gateway_capabilities();
+    capabilities.push(vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string());
+    capabilities.push(vibex_relay::RELAY_CAPABILITY_BINARY_V1.to_string());
+    capabilities
 }
 
 /// The pairing features one runtime advertises.
@@ -9643,7 +9849,7 @@ mod tests {
         )
         .await;
         assert!(!keep_open);
-        let Some(OutboundFrame::Text(text)) = outbound_rx.recv().await else {
+        let Some(Ok(text)) = outbound_rx.recv().await.map(OutboundFrame::into_json_text) else {
             panic!("expected a close frame");
         };
         let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
@@ -9764,8 +9970,8 @@ mod tests {
             ),
         )
         .await;
-        match receiver.recv().await {
-            Some(OutboundFrame::Text(text)) => {
+        match receiver.recv().await.map(OutboundFrame::into_json_text) {
+            Some(Ok(text)) => {
                 let message: RemoteJsonMessageV2 = serde_json::from_str(&text).unwrap();
                 match message {
                     RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
@@ -9784,7 +9990,7 @@ mod tests {
             VibexError::new(ErrorCategory::Permission, "remote_auth_invalid", "denied"),
         )
         .await;
-        let Some(OutboundFrame::Text(text)) = receiver.recv().await else {
+        let Some(Ok(text)) = receiver.recv().await.map(OutboundFrame::into_json_text) else {
             panic!("expected a close frame");
         };
         let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
@@ -10735,6 +10941,136 @@ mod tests {
         assert_eq!(payload.revision, 1);
         assert_eq!(payload.changed_session_ids, vec![session]);
         assert_eq!(old_event.sequence, new_event.sequence);
+        gateway.stop().await.unwrap();
+    }
+
+    /// Over a real socket: the same sidebar event reaches a client that
+    /// advertised `frame_deflate_v1` as a deflated binary frame and an older
+    /// client as the text frame it always got. The newer client may send
+    /// deflated frames too; one that inflates past the limit closes it.
+    #[tokio::test]
+    async fn direct_frames_are_deflated_only_for_clients_that_negotiate_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let payload_cap = REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string();
+        let mut old_client =
+            sidebar_subscriber(&gateway, &database_path, address, vec![payload_cap.clone()]).await;
+        let mut new_client = sidebar_subscriber(
+            &gateway,
+            &database_path,
+            address,
+            vec![payload_cap, REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string()],
+        )
+        .await;
+
+        // A change that names many sessions makes an event over the threshold.
+        let sessions: Vec<VibexSessionId> = (0..vibex_core::REMOTE_SIDEBAR_EVENT_MAX_IDS)
+            .map(|_| VibexSessionId::new())
+            .collect();
+        gateway
+            .publish_session_catalog_changes(sessions.clone(), std::iter::empty())
+            .unwrap();
+        /// The next sidebar event, its wire size, and whether it came deflated.
+        async fn next_sidebar_frame<S>(
+            socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        ) -> (RemoteEventV2, usize, bool)
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let (text, wire, deflated) = match message {
+                    ClientMessage::Text(text) => (text.to_string(), text.len(), false),
+                    ClientMessage::Binary(bytes) => (
+                        inflate_direct_frame(&bytes).expect("a deflated JSON frame"),
+                        bytes.len(),
+                        true,
+                    ),
+                    _ => continue,
+                };
+                if let RemoteJsonMessageV2::Event(event) = serde_json::from_str(&text).unwrap()
+                    && event.channel == "sidebar"
+                {
+                    return (event, wire, deflated);
+                }
+            }
+        }
+        let (old_event, old_wire, old_deflated) = next_sidebar_frame(&mut old_client).await;
+        let (new_event, new_wire, new_deflated) = next_sidebar_frame(&mut new_client).await;
+        assert!(!old_deflated, "a client without frame_deflate_v1 gets text");
+        assert!(
+            new_deflated,
+            "a client with frame_deflate_v1 gets a deflated frame"
+        );
+        assert!(old_wire >= REMOTE_FRAME_DEFLATE_MIN_BYTES);
+        assert!(new_wire < old_wire, "deflated={new_wire} text={old_wire}");
+        assert_eq!(old_event.sequence, new_event.sequence);
+        assert_eq!(old_event.payload, new_event.payload);
+        let payload: vibex_core::RemoteSidebarEventPayload =
+            serde_json::from_value(new_event.payload.unwrap()).unwrap();
+        assert_eq!(payload.changed_session_ids.len(), sessions.len());
+
+        // The gateway inflates what the client deflates.
+        let request_id = RequestId::new();
+        let request = serde_json::to_vec(&RemoteJsonMessageV2::RpcRequest(RemoteRpcRequestV2 {
+            request_id: request_id.clone(),
+            correlation_id: None,
+            operation: "unsupported_future_operation".to_string(),
+            timeout_class: RemoteTimeoutClass::Interactive,
+            mutation: None,
+            payload: Some(serde_json::json!({
+                "type": "future_operation",
+                "data": { "padding": "compressible ".repeat(256) }
+            })),
+            created_at_ms: unix_timestamp_ms(),
+        }))
+        .unwrap();
+        new_client
+            .send(ClientMessage::Binary(
+                vibex_relay::deflate_frame(&request, REMOTE_FRAME_DEFLATE_MIN_BYTES)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let RemoteJsonMessageV2::RpcResponse(response) =
+                next_json_message(&mut new_client).await
+            {
+                assert_eq!(response.request_id, request_id);
+                assert_eq!(
+                    response.error.unwrap().error.code,
+                    "remote_unsupported_operation"
+                );
+                break;
+            }
+        }
+
+        // A frame that inflates past the message limit is a protocol error.
+        let bomb =
+            vibex_relay::deflate_frame(&vec![b' '; REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES + 1], 0)
+                .unwrap();
+        new_client
+            .send(ClientMessage::Binary(bomb.into()))
+            .await
+            .unwrap();
+        loop {
+            if let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
+                next_json_message(&mut new_client).await
+            {
+                assert_eq!(reason.code, RemoteCloseCode::ProtocolError);
+                break;
+            }
+        }
         gateway.stop().await.unwrap();
     }
 
@@ -11996,6 +12332,17 @@ mod tests {
         assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_CATALOG_DELTA_V1.to_string()));
     }
 
+    /// `flow_ack_v1` is a promise about the desktop's Relay writer, so only a
+    /// Relay session's `ServerInfo` makes it; a Direct client never acks.
+    #[test]
+    fn only_relay_server_info_advertises_flow_ack() {
+        let flow_ack = vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string();
+        assert!(!gateway_capabilities().contains(&flow_ack));
+        let relay = relay_gateway_capabilities();
+        assert!(relay.contains(&flow_ack));
+        assert!(gateway_capabilities().iter().all(|cap| relay.contains(cap)));
+    }
+
     /// A workspace mutation the dispatcher records reaches connected clients
     /// through the gateway's coalesced emitter, like any other catalogue change.
     #[tokio::test]
@@ -12429,7 +12776,7 @@ mod tests {
         let ack_frame = outbound_rx
             .try_recv()
             .expect("capable client must receive FrameAck");
-        let OutboundFrame::Text(ack_text) = ack_frame else {
+        let Ok(ack_text) = ack_frame.into_json_text() else {
             panic!("expected text FrameAck");
         };
         assert_eq!(
@@ -13616,6 +13963,66 @@ mod tests {
             }
             other => panic!("expected synchronous RpcResponse, got {other:?}"),
         }
+
+        // 6. With a bulk outbound set (the desktop's paced Relay writer), a
+        //    background RPC answers there, and an interactive one still
+        //    answers on the session outbound, which is never throttled.
+        let (bulk_tx, mut bulk_rx) = mpsc::channel(4);
+        attachments.set_bulk_outbound(bulk_tx);
+        release.notify_one();
+        let background_id = RequestId::new();
+        assert!(
+            gateway
+                .relay_process_json(
+                    &ctx,
+                    make_discover_rpc(background_id.clone()),
+                    &subs,
+                    Some(&auth),
+                    Some(&outbound_tx),
+                    &mut attachments,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let background = tokio::time::timeout(Duration::from_secs(1), bulk_rx.recv())
+            .await
+            .expect("a background RPC answers on the bulk outbound")
+            .unwrap();
+        assert!(matches!(
+            background,
+            RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(ref resp))
+                if resp.request_id == background_id
+        ));
+        release.notify_one();
+        let interactive_id = RequestId::new();
+        let mut interactive = make_discover_rpc(interactive_id.clone());
+        if let RemoteJsonMessageV2::RpcRequest(request) = &mut interactive {
+            request.timeout_class = vibex_core::RemoteTimeoutClass::Interactive;
+        }
+        gateway
+            .relay_process_json(
+                &ctx,
+                interactive,
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        let interactive_resp = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                    return resp;
+                }
+            }
+            panic!("session_outbound closed before the interactive RpcResponse arrived");
+        })
+        .await
+        .expect("an interactive RPC answers on the session outbound");
+        assert_eq!(interactive_resp.request_id, interactive_id);
+        assert!(bulk_rx.try_recv().is_err());
     }
 
     /// A command-discovery source that parks until released and reports when
@@ -14108,6 +14515,87 @@ mod tests {
         assert!(rpcs.acquire(&request).is_ok());
     }
 
+    /// The Project Port RPCs are advertised, and classified like every other
+    /// workbench request.
+    #[test]
+    fn project_port_rpcs_are_advertised_classified_and_idempotent() {
+        use vibex_core::project_port::{
+            ProjectPortChunkRequest, ProjectPortExportStartRequest, ProjectPortTransferRequest,
+            REMOTE_CAPABILITY_PROJECT_PORT_V1,
+        };
+        use vibex_core::remote::{
+            RemoteProjectPortChunkRequest, RemoteProjectPortExportStartRequest,
+            RemoteProjectPortTransferRequest,
+        };
+        assert!(gateway_capabilities().contains(&REMOTE_CAPABILITY_PROJECT_PORT_V1.to_string()));
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let transfer = ProjectPortTransferRequest {
+            transfer_id: "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21".to_string(),
+        };
+        let rpc = |payload: vibex_core::RemoteWorkbenchRequest| {
+            let kind = serde_json::to_value(&payload).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (
+                kind,
+                RemoteRpcRequestV2::new(
+                    RemoteOperationKind::WorkspaceFile,
+                    Some(serde_json::to_value(payload).unwrap()),
+                ),
+            )
+        };
+        let (start_kind, start) = rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortExportStart(
+            RemoteProjectPortExportStartRequest {
+                auth: auth.clone(),
+                request: ProjectPortExportStartRequest {
+                    project_id: vibex_core::ProjectId::new(),
+                    selection: Default::default(),
+                },
+            },
+        ));
+        let (release_kind, release) = rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortRelease(
+            RemoteProjectPortTransferRequest {
+                auth: auth.clone(),
+                request: transfer.clone(),
+            },
+        ));
+        let (status_kind, status) =
+            rpc(vibex_core::RemoteWorkbenchRequest::ProjectPortExportStatus(
+                RemoteProjectPortTransferRequest {
+                    auth: auth.clone(),
+                    request: transfer.clone(),
+                },
+            ));
+        let (chunk_kind, chunk) = rpc(
+            vibex_core::RemoteWorkbenchRequest::ProjectPortDownloadChunk(
+                RemoteProjectPortChunkRequest {
+                    auth,
+                    request: ProjectPortChunkRequest {
+                        transfer_id: transfer.transfer_id,
+                        part_id: "manifest".to_string(),
+                        chunk_index: 0,
+                    },
+                },
+            ),
+        );
+        // Starting and releasing change state on the source: never cut short,
+        // and a retry needs an idempotency key so it cannot start twice.
+        assert!(!rpc_is_cancellable(&start));
+        assert!(!rpc_is_cancellable(&release));
+        assert!(mutation_requires_idempotency(&start_kind));
+        assert!(mutation_requires_idempotency(&release_kind));
+        // Status and chunk reads are reads.
+        assert!(rpc_is_cancellable(&status));
+        assert!(rpc_is_cancellable(&chunk));
+        assert!(!mutation_requires_idempotency(&status_kind));
+        assert!(!mutation_requires_idempotency(&chunk_kind));
+        assert!(!status.is_priority() && !chunk.is_priority() && !start.is_priority());
+    }
+
     /// Only an operation the server classifies as read-only is cancelled. A
     /// client that leaves out the mutation contract cannot make a mutating
     /// operation cancellable, and a contract makes even a read run to the end.
@@ -14185,6 +14673,148 @@ mod tests {
         let mut unknown = prompts;
         unknown.operation = "not_an_operation".to_string();
         assert!(!rpc_is_cancellable(&unknown));
+    }
+
+    /// Only answers to read-only requests outside device management may be
+    /// deflated: every answer that carries a secret is excluded.
+    #[test]
+    fn only_read_only_answers_without_secrets_are_compressible() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let rpc = |operation, payload: serde_json::Value| {
+            RemoteRpcRequestV2::new(operation, Some(payload))
+        };
+        let agent = |payload: vibex_core::RemoteAgentRequest| {
+            rpc(
+                RemoteOperationKind::AgentSession,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+        let provider = |payload: vibex_core::RemoteProviderRequest| {
+            rpc(
+                RemoteOperationKind::ProviderSettings,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+        let device = |payload: RemoteDeviceRequest| {
+            rpc(
+                RemoteOperationKind::DeviceManagement,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+
+        // Catalogue and timeline reads: the bulk of the bytes.
+        let sidebar = agent(vibex_core::RemoteAgentRequest::GetSidebarOrganization(
+            vibex_core::RemoteSidebarOrganizationRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_response_compressible(&sidebar));
+        let prompts = provider(vibex_core::RemoteProviderRequest::PromptList(
+            vibex_core::RemoteProviderPromptListRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_response_compressible(&prompts));
+
+        // Answers that carry a secret.
+        let credential = provider(
+            vibex_core::RemoteProviderRequest::GetProviderCredentialSecret(
+                vibex_core::RemoteProviderCredentialSecretGetRequest {
+                    auth: auth.clone(),
+                    request: vibex_core::ModelProviderCredentialSecretRequest {
+                        model_provider_profile_id: vibex_core::ModelProviderProfileId::new(),
+                        credential_id: RequestId::new(),
+                    },
+                },
+            ),
+        );
+        assert!(!rpc_response_compressible(&credential));
+        let token = provider(
+            vibex_core::RemoteProviderRequest::RevealOperatorTokenSecret(
+                vibex_core::RemoteOperatorRevealTokenSecretRequest {
+                    auth: auth.clone(),
+                    principal_id: vibex_core::OperatorPrincipalId::new(),
+                },
+            ),
+        );
+        assert!(!rpc_response_compressible(&token));
+        // Device management, read-only or not: pairing offers and codes.
+        let lan_status = device(RemoteDeviceRequest::LanPairingStatus(
+            vibex_core::RemoteDeviceLanPairingStatusRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_is_cancellable(&lan_status));
+        assert!(!rpc_response_compressible(&lan_status));
+        let devices = device(RemoteDeviceRequest::ListDevices(
+            vibex_core::RemoteDeviceListRequest { auth: auth.clone() },
+        ));
+        assert!(!rpc_response_compressible(&devices));
+
+        // Mutations and anything the server cannot classify.
+        let delete_session = agent(vibex_core::RemoteAgentRequest::DeleteSession(
+            vibex_core::RemoteAgentSessionActionRequest {
+                auth,
+                session_id: VibexSessionId::new(),
+            },
+        ));
+        assert!(!rpc_response_compressible(&delete_session));
+        let mut unknown = sidebar;
+        unknown.operation = "not_an_operation".to_string();
+        assert!(!rpc_response_compressible(&unknown));
+    }
+
+    /// The Direct writer deflates only frames marked compressible, only once
+    /// the client negotiated `frame_deflate_v1`, and only when that is
+    /// smaller.
+    #[test]
+    fn direct_frames_deflate_only_when_negotiated_and_smaller() {
+        let large = serde_json::to_string(&serde_json::json!({
+            "kind": "event",
+            "body": { "items": vec!["the same timeline text again"; 64] },
+        }))
+        .unwrap();
+        let Message::Binary(frame) = direct_json_message(large.clone(), true, true) else {
+            panic!("a large compressible frame is deflated");
+        };
+        assert!(frame.len() * 4 < large.len());
+        assert_eq!(
+            inflate_direct_frame(&frame).as_deref(),
+            Some(large.as_str())
+        );
+        // Not negotiated, or not compressible (a credential may be inside).
+        assert!(matches!(
+            direct_json_message(large.clone(), true, false),
+            Message::Text(_)
+        ));
+        assert!(matches!(
+            direct_json_message(large, false, true),
+            Message::Text(_)
+        ));
+        // Under the threshold.
+        let small = "x".repeat(REMOTE_FRAME_DEFLATE_MIN_BYTES - 1);
+        assert!(matches!(
+            direct_json_message(small, true, true),
+            Message::Text(_)
+        ));
+
+        // Inflation is bounded by the WebSocket message limit.
+        let bomb =
+            vibex_relay::deflate_frame(&vec![b' '; REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES + 1], 0)
+                .unwrap();
+        assert!(bomb.len() * 64 < REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES);
+        assert_eq!(inflate_direct_frame(&bomb), None);
+        assert_eq!(
+            inflate_direct_frame(&[vibex_relay::DEFLATE_FRAME_MAGIC, 0xff]),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_deflate_is_a_direct_capability_and_binary_a_relay_one() {
+        let frame_deflate = REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string();
+        let relay_binary = vibex_relay::RELAY_CAPABILITY_BINARY_V1.to_string();
+        assert!(direct_gateway_capabilities().contains(&frame_deflate));
+        assert!(!direct_gateway_capabilities().contains(&relay_binary));
+        assert!(relay_gateway_capabilities().contains(&relay_binary));
+        assert!(!relay_gateway_capabilities().contains(&frame_deflate));
     }
 
     #[test]

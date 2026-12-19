@@ -101,6 +101,7 @@ pub enum AppMessage {
         session_id: VibexSessionId,
         updated_at_ms: i64,
         ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
     },
     /// The arrangement the authority draws its sidebar from, when it has one.
     SidebarOrganization(BackendResult<vibex_core::RemoteSidebarOrganizationSnapshot>),
@@ -1477,15 +1478,21 @@ impl Dispatch {
                     max_bytes: None,
                 };
                 let page = self.facade.agent().fetch_timeline(request).await;
-                let ended_normally = page.ok().and_then(|page| {
-                    (page.session_id == session_id)
-                        .then(|| vibex_core::latest_timeline_turn_ended_normally(&page.items))
-                        .flatten()
-                });
+                let (ended_normally, explicitly_cancelled) = page
+                    .ok()
+                    .filter(|page| page.session_id == session_id)
+                    .map(|page| {
+                        (
+                            vibex_core::latest_timeline_turn_ended_normally(&page.items),
+                            vibex_core::latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                        )
+                    })
+                    .unwrap_or((None, false));
                 self.send(AppMessage::AutoContinueTurnStatus {
                     session_id,
                     updated_at_ms,
                     ended_normally,
+                    explicitly_cancelled,
                 });
             }
             Effect::LoadSidebarOrganization => {

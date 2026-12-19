@@ -1,5 +1,5 @@
 //! Persistence for Phase 1 cross-instance Bot orchestration in `vibex.db`
-//! (schema migration 105).
+//! (schema migration 106).
 //!
 //! Stores runtime-owned peer instance registrations (`peer_instances`),
 //! explicit Bot remote allowlist grants (`bot_remote_grants`), cross-instance
@@ -80,9 +80,6 @@ CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_bot_status
 CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_instance_remote_sess
     ON bot_remote_delegations(instance_id, remote_session_id);
 
-CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_trace_id
-    ON bot_remote_delegations(trace_id);
-
 CREATE TABLE IF NOT EXISTS bot_remote_approvals (
     local_approval_id TEXT PRIMARY KEY,
     delegation_id TEXT NOT NULL REFERENCES bot_remote_delegations(id) ON DELETE CASCADE,
@@ -127,49 +124,54 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> VibexResult
     Ok(false)
 }
 
+fn ensure_bot_remote_delegations_collaboration_columns(conn: &Connection) -> VibexResult<()> {
+    let additions = [
+        (
+            "delegation_kind",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN delegation_kind TEXT NOT NULL DEFAULT 'worker'",
+        ),
+        (
+            "trace_id",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN trace_id TEXT",
+        ),
+        (
+            "target_bot_id",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_id TEXT",
+        ),
+        (
+            "target_bot_label",
+            "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_label TEXT",
+        ),
+    ];
+    for (col, ddl) in additions {
+        if !table_has_column(conn, "bot_remote_delegations", col)? {
+            conn.execute(ddl, []).map_err(storage_err(
+                "migration_apply_failed",
+                "failed to backfill bot_remote_delegations collaboration column",
+            ))?;
+        }
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_trace_id ON bot_remote_delegations(trace_id)",
+        [],
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create bot_remote_delegations trace_id index",
+    ))?;
+    Ok(())
+}
+
 pub(crate) fn apply_bot_cross_instance_orchestration(
     conn: &mut Connection,
     applied: &mut Vec<String>,
 ) -> VibexResult<()> {
-    const VERSION: i64 = 105;
+    const VERSION: i64 = 106;
     const NAME: &str = "bot_cross_instance_orchestration";
     if migration_applied(conn, VERSION)? {
         // Idempotent column backfill for databases migrated before P2 handoff
         // trace columns were added.
-        let additions = [
-            (
-                "delegation_kind",
-                "ALTER TABLE bot_remote_delegations ADD COLUMN delegation_kind TEXT NOT NULL DEFAULT 'worker'",
-            ),
-            (
-                "trace_id",
-                "ALTER TABLE bot_remote_delegations ADD COLUMN trace_id TEXT",
-            ),
-            (
-                "target_bot_id",
-                "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_id TEXT",
-            ),
-            (
-                "target_bot_label",
-                "ALTER TABLE bot_remote_delegations ADD COLUMN target_bot_label TEXT",
-            ),
-        ];
-        for (col, ddl) in additions {
-            if !table_has_column(conn, "bot_remote_delegations", col)? {
-                conn.execute(ddl, []).map_err(storage_err(
-                    "migration_apply_failed",
-                    "failed to backfill bot_remote_delegations collaboration column",
-                ))?;
-            }
-        }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_bot_remote_delegations_trace_id ON bot_remote_delegations(trace_id)",
-            [],
-        )
-        .map_err(storage_err(
-            "migration_apply_failed",
-            "failed to create bot_remote_delegations trace_id index",
-        ))?;
+        ensure_bot_remote_delegations_collaboration_columns(conn)?;
         return Ok(());
     }
 
@@ -183,6 +185,8 @@ pub(crate) fn apply_bot_cross_instance_orchestration(
             "migration_apply_failed",
             "failed to create bot cross-instance orchestration tables",
         ))?;
+
+    ensure_bot_remote_delegations_collaboration_columns(&tx)?;
 
     tx.execute(
         "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",

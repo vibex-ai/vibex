@@ -235,9 +235,25 @@ async fn relay_e2ee_remote_v2_handshake_rpc_event_revoke_and_reconnect_smoke() {
         }
     };
     assert_eq!(info.server_id, desktop_identity.server_id());
+    // Both ends advertise `relay_binary_v1`, so the file chunks and terminal
+    // output below travel as raw bytes rather than base64 in the envelope.
+    assert!(
+        info.capabilities
+            .iter()
+            .any(|capability| capability == vibex_relay::RELAY_CAPABILITY_BINARY_V1)
+    );
     assert_eq!(transport.state().state, RemoteConnectionState::Online);
     assert_eq!(transport.active_route(), ActiveRemoteRoute::Relay);
     transport.heartbeat().await.expect("Relay heartbeat");
+    // Both ends speak `flow_ack_v1`, so the desktop windows what it sends this
+    // device at 64 unacknowledged frames. Far more round trips than that only
+    // complete because the device acknowledges what it reads.
+    for _ in 0..160 {
+        tokio::time::timeout(Duration::from_secs(5), transport.heartbeat())
+            .await
+            .expect("a windowed Relay stalls without flow acknowledgements")
+            .expect("Relay heartbeat");
+    }
 
     let payload = serde_json::to_value(RemoteAgentRequest::ListSessions(
         RemoteAgentSessionListRequest {

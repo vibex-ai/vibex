@@ -5,7 +5,7 @@ use vibex_core::{
     DeviceId, DismissUiSurfaceRequest, SubmitUiSurfaceRequest, TimelineItem, TimelinePayload,
     UiInteractionMode, UiNode, UiNodeKind, UiResolutionKind, UiSpecDocument,
     UiSurfaceActionPayload, UiSurfaceId, UiSurfacePayload, UiSurfaceQuoteReference,
-    UiSurfaceStatus, VibexSessionId, validate_ui_surface_values,
+    UiSurfaceStatus, UiTableColumn, VibexSessionId, validate_ui_surface_values,
 };
 
 /// Platform-neutral form state for an interactive UI surface card.
@@ -540,6 +540,69 @@ fn find_selected_table_row(
     }
 }
 
+/// Estimates visual column width for ASCII vs wide (CJK/emoji) glyphs so
+/// interactive UI tables allocate compact width to short tags (e.g. `P0`) and
+/// wider flex share to prose columns.
+pub fn display_text_width(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// Computes content-aware flex-grow weights for a [`UiNodeKind::Table`] so
+/// short columns stay narrow and longer prose columns get proportionally more
+/// horizontal space while wrapping cleanly without irreversible ellipsis.
+pub fn compute_table_column_weights(columns: &[UiTableColumn], rows: &[Vec<String>]) -> Vec<f32> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let header_width = display_text_width(col.label.trim());
+            let mut max_cell_width = 0usize;
+            let mut sum_cell_width = 0usize;
+            let mut non_empty_count = 0usize;
+            for row in rows {
+                if let Some(cell) = row.get(col_idx) {
+                    let trimmed = cell.trim();
+                    if !trimmed.is_empty() {
+                        let w = display_text_width(trimmed);
+                        max_cell_width = max_cell_width.max(w);
+                        sum_cell_width += w;
+                        non_empty_count += 1;
+                    }
+                }
+            }
+            let avg_cell_width = if non_empty_count > 0 {
+                sum_cell_width as f32 / non_empty_count as f32
+            } else {
+                0.0
+            };
+            let blended_cell_width =
+                ((max_cell_width as f32) * 0.65 + avg_cell_width * 0.35).round() as usize;
+            let effective_width = blended_cell_width.max(header_width + 2).max(4);
+            (effective_width as f32).powf(0.8).clamp(4.0, 26.0)
+        })
+        .collect()
+}
+
+/// Formats an expanded table row as multiline `Label: Value` text for clipboard
+/// copy, preserving full cell contents and substituting `"—"` for blank cells.
+pub fn format_table_row_copy_text(columns: &[UiTableColumn], row_cells: &[String]) -> String {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(col_idx, col)| {
+            let value = row_cells
+                .get(col_idx)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—");
+            format!("{}: {}", col.label, value)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -787,5 +850,38 @@ mod tests {
         );
         assert_eq!(quote.selected_values.get("service"), Some(&json!("worker")));
         assert_eq!(quote.selected_values.get("p99"), Some(&json!("188ms")));
+    }
+
+    #[test]
+    fn table_column_weights_and_row_copy_text_favor_long_prose_columns() {
+        assert_eq!(display_text_width("abc"), 3);
+        assert_eq!(display_text_width("中文"), 4);
+
+        let columns = vec![
+            UiTableColumn {
+                key: "id".to_string(),
+                label: "ID".to_string(),
+            },
+            UiTableColumn {
+                key: "summary".to_string(),
+                label: "Detailed Summary".to_string(),
+            },
+        ];
+        let rows = vec![vec![
+            "#1".to_string(),
+            "Long explanation describing the full root cause and remediation steps without ellipsis clipping.".to_string(),
+        ]];
+        let weights = compute_table_column_weights(&columns, &rows);
+        assert_eq!(weights.len(), 2);
+        assert!(
+            weights[1] > weights[0] * 1.5,
+            "long prose column should receive significantly larger flex weight: {weights:?}"
+        );
+
+        let copied = format_table_row_copy_text(&columns, &rows[0]);
+        assert!(copied.contains("ID: #1"));
+        assert!(
+            copied.contains("Detailed Summary: Long explanation describing the full root cause")
+        );
     }
 }

@@ -67,9 +67,13 @@ pub(crate) fn reconcile_agent_readiness_with_home(
     now_ms: i64,
 ) -> VibexResult<AgentReadinessSelfCheckReport> {
     let mut report = AgentReadinessSelfCheckReport::default();
+    // Use cached listing with `include_disabled: true` so this Tier-0 pass
+    // stays pure SQLite + local credential file inspection (no host PATH
+    // probing) and still reconciles added & enabled Agents even when the host
+    // process PATH does not resolve their CLI binary.
     let agents = provider_config
-        .list_agents(vibex_core::AgentListRequest {
-            include_disabled: false,
+        .list_agents_cached(vibex_core::AgentListRequest {
+            include_disabled: true,
         })?
         .agents;
     let existing_contexts = auth_contexts.list()?;
@@ -300,6 +304,96 @@ mod tests {
             .find(|ctx| ctx.agent_id == claude)
             .expect("claude context");
         assert_eq!(ctx.status, AgentAuthContextStatus::AuthenticationRequired);
+    }
+
+    #[test]
+    fn reconciles_added_enabled_agent_even_when_binary_is_not_on_host_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).expect("home");
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let auth_contexts = AgentAuthContextService::new(
+            db_path.clone(),
+            manager,
+            acp_runtime,
+            Arc::new(DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config.clone(),
+        )
+        .expect("auth_contexts");
+
+        let claude = AgentId::parse("claude").expect("claude");
+        // Point Claude at a deliberately missing custom command so `installed`
+        // is guaranteed `false` even on developer machines with `/usr/bin/claude`.
+        provider_config
+            .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                agent_id: claude.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(vibex_core::AgentCommandConfig {
+                    command: dir
+                        .path()
+                        .join("missing-claude-binary")
+                        .to_string_lossy()
+                        .into_owned(),
+                    args: Vec::new(),
+                }),
+                env: None,
+                params: None,
+                program_preference: Some(vibex_core::AgentProgramPreference::CustomCommand),
+            })
+            .expect("register claude with missing binary");
+
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).expect("claude dir");
+        fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-ci-clean-runner",
+                    "expiresAt": 1700010000000
+                }
+            }"#,
+        )
+        .expect("write credentials");
+
+        let env = test_host_env();
+        let promoted = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_000_000_000,
+        )
+        .expect("promote self-check without installed binary");
+        assert_eq!(promoted.promoted_agents, vec![claude.clone()]);
+
+        let expired = reconcile_agent_readiness_with_home(
+            &db_path,
+            &provider_config,
+            &auth_contexts,
+            &home,
+            &env,
+            1_700_020_000_000,
+        )
+        .expect("expiry self-check without installed binary");
+        assert_eq!(expired.expired_agents, vec![claude]);
     }
 
     #[test]

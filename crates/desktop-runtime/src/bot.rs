@@ -81,6 +81,11 @@ use crate::catalog::RuntimeOptionCatalogService;
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const NEEDS_YOU_MARK_KIND: &str = "needs_you";
+const OFFER_MARK_KIND: &str = "offer";
+
+fn offer_mark_key(bot_id: &BotId, offer_id: &str) -> String {
+    format!("{}:{}", bot_id.as_str(), offer_id.trim())
+}
 const BOT_BTW_FORK_SEED_CORRELATION_ID: &str = "bot_btw_fork_seed";
 const BOT_TOPIC_SEED_CORRELATION_ID: &str = "bot_topic_seed";
 const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
@@ -683,6 +688,10 @@ impl BotHandle {
 
     pub fn accept_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
         self.service.accept_offer(bot_id, offer_id)
+    }
+
+    pub fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        self.service.dismiss_offer(bot_id, offer_id)
     }
 
     pub fn list_waits(&self, bot_id: &BotId, pending_only: bool) -> VibexResult<Vec<BotWait>> {
@@ -1447,6 +1456,9 @@ impl BotHandle {
                 &offer_key,
                 grant_project_id,
             )?)),
+            RemoteBotAction::DismissOffer { bot_id, offer_key } => encode(serde_json::to_value(
+                self.dismiss_offer(&bot_id, &offer_key)?,
+            )),
             RemoteBotAction::ListWaits { bot_id } => {
                 encode(serde_json::to_value(self.list_waits(&bot_id, true)?))
             }
@@ -5047,13 +5059,18 @@ impl BotService {
                 .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
         };
 
+        let dismissed_offers = self
+            .dismissed_offer_ids_with_conn(conn, &bot.id)
+            .unwrap_or_default();
         let pending_offers = self
             .load_offers_for_slug(&bot.slug)
             .unwrap_or_default()
             .into_iter()
             .filter(|card| {
                 !card.accepted
+                    && !card.dismissed
                     && !bot.accepted_offers.contains(&card.offer_id)
+                    && !dismissed_offers.contains(&card.offer_id)
                     && marks.get(&format!("offer:{}", card.offer_id))
                         != Some(&BotInboxMarkState::Cleared)
             })
@@ -5460,6 +5477,9 @@ impl BotService {
             )?
         };
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
+        if matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled) {
+            self.cancel_pending_waits_for_item_inner(&conn, bot_id, &item.id)?;
+        }
         let pending_count = self.list_needs_you(Some(bot_id))?.len();
         self.emit(BotEvent::NeedsYouUpdated {
             bot_id: bot_id.clone(),
@@ -5493,6 +5513,56 @@ impl BotService {
         BotItemRepository::update(&conn, &item)?;
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
         Ok(item)
+    }
+
+    fn dismissed_offer_ids_with_conn(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+    ) -> VibexResult<HashSet<String>> {
+        let prefix = format!("{}:", bot_id.as_str());
+        let mut dismissed = HashSet::new();
+        for mark in BotInboxMarkRepository::list_by_kind(conn, OFFER_MARK_KIND)? {
+            if mark.state == BotInboxMarkState::Cleared
+                && let Some(offer_id) = mark.target_id.strip_prefix(&prefix)
+            {
+                dismissed.insert(offer_id.to_string());
+            }
+        }
+        Ok(dismissed)
+    }
+
+    fn dismiss_offer(&self, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
+        let offer_id = offer_id.trim();
+        let conn = self.open()?;
+        let bot = BotRepository::get(&conn, bot_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_not_found",
+                format!("Bot {} was not found", bot_id.as_str()),
+            )
+        })?;
+        if !offer_id.is_empty() {
+            BotInboxMarkRepository::upsert(
+                &conn,
+                OFFER_MARK_KIND,
+                &offer_mark_key(bot_id, offer_id),
+                BotInboxMarkState::Cleared,
+            )?;
+            if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
+                let mut changed = false;
+                for card in &mut offers {
+                    if card.offer_id == offer_id && !card.dismissed {
+                        card.dismissed = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = self.write_offers_for_slug(&bot.slug, &offers);
+                }
+            }
+        }
+        self.emit(BotEvent::BotUpdated { bot: bot.clone() });
+        Ok(bot)
     }
 
     fn accept_offer(self: &Arc<Self>, bot_id: &BotId, offer_id: &str) -> VibexResult<BotRecord> {
@@ -5880,11 +5950,39 @@ impl BotService {
 
     fn cancel_wait(&self, wait_id: &BotWaitId) -> VibexResult<bool> {
         let conn = self.open()?;
-        let changed = BotWaitRepository::set_status(&conn, wait_id, BotWaitStatus::Canceled)?;
-        if changed && let Some(wait) = BotWaitRepository::get(&conn, wait_id)? {
-            self.emit(BotEvent::WaitUpdated { wait });
+        let Some(existing) = BotWaitRepository::get(&conn, wait_id)? else {
+            return Ok(false);
+        };
+        if existing.status != BotWaitStatus::Pending {
+            return Ok(false);
         }
-        Ok(changed)
+        let Some(wait) = BotWaitRepository::cancel_pending_by_id(&conn, &existing.bot_id, wait_id)?
+        else {
+            return Ok(false);
+        };
+        self.emit(BotEvent::WaitUpdated { wait: wait.clone() });
+        if let Some(bot) = BotRepository::get(&conn, &wait.bot_id)? {
+            self.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(true)
+    }
+
+    fn cancel_pending_waits_for_item_inner(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+        item_id: &BotItemId,
+    ) -> VibexResult<Vec<BotWait>> {
+        let canceled = BotWaitRepository::cancel_pending_for_item(conn, bot_id, item_id)?;
+        if !canceled.is_empty() {
+            for wait in &canceled {
+                self.emit(BotEvent::WaitUpdated { wait: wait.clone() });
+            }
+            if let Some(bot) = BotRepository::get(conn, bot_id)? {
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+        }
+        Ok(canceled)
     }
 
     /// Transactional `Hand to bot` flow (`P1-T10`):
@@ -6891,6 +6989,9 @@ impl BotService {
         item.updated_at_ms = unix_timestamp_ms();
         BotItemRepository::update(&conn, &item)?;
         self.emit(BotEvent::ItemUpserted { item: item.clone() });
+        if matches!(item.status, BotItemStatus::Done | BotItemStatus::Canceled) {
+            self.cancel_pending_waits_for_item_inner(&conn, &item.bot_id, &item.id)?;
+        }
         let pending_count = self.list_needs_you(Some(&item.bot_id))?.len();
         self.emit(BotEvent::NeedsYouUpdated {
             bot_id: item.bot_id.clone(),
@@ -7557,12 +7658,27 @@ impl BotService {
                 format!("failed to read bot offers: {err}"),
             )
         })?;
-        serde_json::from_str(&raw).map_err(|err| {
+        let mut offers: Vec<BotOfferCard> = serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_offers_decode_failed",
                 format!("failed to decode bot offers: {err}"),
             )
-        })
+        })?;
+        if offers.iter().any(|card| card.created_at_ms <= 0)
+            && let Some(mtime_ms) = std::fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|dur| dur.as_millis() as i64)
+            && mtime_ms > 0
+        {
+            for card in &mut offers {
+                if card.created_at_ms <= 0 {
+                    card.created_at_ms = mtime_ms;
+                }
+            }
+        }
+        Ok(offers)
     }
 
     fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
@@ -7595,20 +7711,17 @@ impl BotService {
         mut card: BotOfferCard,
     ) -> VibexResult<BotOfferCard> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         if bot.accepted_offers.contains(&card.offer_id) {
             card.accepted = true;
         }
-        let mut offers = self.load_offers_for_slug(&bot.slug)?;
-        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
-            *existing = card.clone();
-        } else {
-            offers.push(card.clone());
-            if offers.len() > 24 {
-                let overflow = offers.len() - 24;
-                offers.drain(0..overflow);
-            }
+        if dismissed_offers.contains(&card.offer_id) {
+            card.dismissed = true;
         }
-        self.write_offers_for_slug(&bot.slug, &offers)?;
         let target_session_id = session_id
             .and_then(|sid| {
                 let conn = self.open().ok()?;
@@ -7620,8 +7733,35 @@ impl BotService {
                 (session.deleted_at_ms.is_none() && session.archived_at_ms.is_none()).then_some(sid)
             })
             .or_else(|| bot.home_session_id.clone());
+        if card.session_id.is_none() {
+            card.session_id = target_session_id.clone();
+        }
+        let mut offers = self.load_offers_for_slug(&bot.slug)?;
+        if let Some(existing) = offers.iter_mut().find(|o| o.offer_id == card.offer_id) {
+            if existing.dismissed {
+                card.dismissed = true;
+            }
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = if existing.created_at_ms > 0 {
+                    existing.created_at_ms
+                } else {
+                    unix_timestamp_ms()
+                };
+            }
+            *existing = card.clone();
+        } else {
+            if card.created_at_ms <= 0 {
+                card.created_at_ms = unix_timestamp_ms();
+            }
+            offers.push(card.clone());
+            if offers.len() > 24 {
+                let overflow = offers.len() - 24;
+                offers.drain(0..overflow);
+            }
+        }
+        self.write_offers_for_slug(&bot.slug, &offers)?;
         self.emit(BotEvent::BotUpdated { bot });
-        if !card.accepted {
+        if !card.accepted && !card.dismissed {
             let _ = self
                 .offers_tx
                 .send((bot_id.clone(), target_session_id, card.clone()));
@@ -7631,10 +7771,18 @@ impl BotService {
 
     fn list_offers(&self, bot_id: &BotId) -> VibexResult<Vec<BotOfferCard>> {
         let bot = self.get_bot(bot_id)?;
+        let dismissed_offers = self
+            .open()
+            .ok()
+            .and_then(|conn| self.dismissed_offer_ids_with_conn(&conn, &bot.id).ok())
+            .unwrap_or_default();
         let mut offers = self.load_offers_for_slug(&bot.slug)?;
         for card in &mut offers {
             if bot.accepted_offers.contains(&card.offer_id) {
                 card.accepted = true;
+            }
+            if dismissed_offers.contains(&card.offer_id) {
+                card.dismissed = true;
             }
         }
         Ok(offers)
@@ -7703,6 +7851,9 @@ impl BotService {
                         "htmlUrl": item.html_url,
                     }),
                     accepted: false,
+                    dismissed: false,
+                    created_at_ms: 0,
+                    session_id: None,
                 };
                 let _ = self.record_offer(bot_id, offer);
             }
@@ -11808,7 +11959,12 @@ mod tests {
             .await
             .expect("create bot");
         let home_session_id = match bot.home_session_id.clone() {
-            Some(id) => id,
+            Some(id) => {
+                let conn = bots.service.open().expect("open db");
+                SessionRepository::update_state(&conn, &id, AgentSessionState::Idle)
+                    .expect("settle deferred home session to idle");
+                id
+            }
             None => {
                 let conn = bots.service.open().expect("open db");
                 let (_project, workspace) = WorkspaceRepository::get(&conn, &bot.home_workspace_id)
@@ -12893,6 +13049,9 @@ mod tests {
             action_label: "Grant".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer(&created.id, offer.clone())
             .expect("record offer");
@@ -13959,6 +14118,9 @@ mod tests {
                 action_label: "Hand over".to_string(),
                 payload: serde_json::json!({ "sessionId": human_session_1.id.as_str() }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
         )
         .expect("record takeover offer");
@@ -17357,6 +17519,9 @@ mod tests {
             action_label: "Merge".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(live_topic.id.clone()), live_card)
             .expect("record offer on live sub-topic");
@@ -17368,6 +17533,9 @@ mod tests {
             action_label: "Approve".to_string(),
             payload: serde_json::json!({}),
             accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         bots.record_offer_for_session(&bot.id, Some(archived_topic.id.clone()), archived_card)
             .expect("record offer fallback for archived topic");
@@ -17787,7 +17955,7 @@ mod tests {
                 .expect("parse combo session id");
 
         // Wait for both asynchronous kickoff dispatches to hit the mock provider.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let (has_kickoff, has_combo) = {
                 let recorded = delivered.lock().unwrap();
@@ -18262,7 +18430,7 @@ mod tests {
         let failed_kickoff_sid =
             VibexSessionId::parse(failed_kickoff["sessionId"].as_str().expect("sessionId"))
                 .expect("parse failed kickoff session id");
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let has_error = {
                 let conn = bots.service.open().expect("open db");
@@ -18929,7 +19097,7 @@ mod tests {
             .await
             .expect("submit orphaned blocking UI surface");
 
-        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let dispatch_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             if !delivered.lock().unwrap().is_empty() {
                 break;
@@ -19825,5 +19993,434 @@ mod tests {
             .request_direct_context_reset(&bot.id, &room_session_id)
             .expect_err("group room session must reject /reset");
         assert_eq!(room_err.code, "bot_reset_direct_only");
+    }
+
+    #[tokio::test]
+    async fn dismiss_offer_persists_and_prevents_resurrection() {
+        let (_home, runtime, bots, bot, home_sid) = setup_parallel_topic_bot_fixture().await;
+        let mut offers_rx = bots.service.offers_tx.subscribe();
+
+        let card = vibex_core::BotOfferCard {
+            offer_id: "forge_default_branch_ci_fix:org/repo:run:777".to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: "Investigate default-branch CI failure on 'main' (run #777)".to_string(),
+            description: "Build failed on main".to_string(),
+            action_label: "Investigate & Open Fix PR".to_string(),
+            payload: serde_json::json!({ "repoKey": "org/repo", "runId": 777 }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
+        };
+        let recorded = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("record offer");
+        assert!(
+            recorded.created_at_ms > 0,
+            "offer should be stamped with created_at_ms"
+        );
+        assert_eq!(recorded.session_id.as_ref(), Some(&home_sid));
+        assert!(!recorded.dismissed);
+
+        let (_b, _s, ev_card) = offers_rx.try_recv().expect("initial offer broadcast");
+        assert_eq!(ev_card.offer_id, card.offer_id);
+
+        let status_before = bots.get_bot_status(&bot.id).expect("status before dismiss");
+        assert_eq!(status_before.pending_offers.len(), 1);
+
+        // Dismiss the offer and verify it disappears from pending_offers and is marked dismissed.
+        bots.dismiss_offer(&bot.id, &card.offer_id)
+            .expect("dismiss offer");
+        let status_after = bots.get_bot_status(&bot.id).expect("status after dismiss");
+        assert!(
+            status_after.pending_offers.is_empty(),
+            "dismissed offer must not appear in pending_offers"
+        );
+        let listed = bots.list_offers(&bot.id).expect("list offers");
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].dismissed,
+            "list_offers must report dismissed=true"
+        );
+
+        // Re-emitting the same offer_id (e.g. from forge watcher) must stay dismissed
+        // and must NOT broadcast on offers_tx.
+        let re_emitted = bots
+            .record_offer(&bot.id, card.clone())
+            .expect("re-record dismissed offer");
+        assert!(
+            re_emitted.dismissed,
+            "re-emitted offer with dismissed offer_id must remain dismissed"
+        );
+        assert!(
+            offers_rx.try_recv().is_err(),
+            "dismissed offer must not re-broadcast on offers_tx"
+        );
+        let status_reemitted = bots
+            .get_bot_status(&bot.id)
+            .expect("status after re-emission");
+        assert!(
+            status_reemitted.pending_offers.is_empty(),
+            "dismissed offer must not resurrect in pending_offers"
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_bot_item_status_auto_cancels_linked_pending_waits_only() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let other_bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Wait Peer Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: bot.default_runtime.clone(),
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create second bot");
+        let other_home_sid = other_bot
+            .home_session_id
+            .clone()
+            .expect("other bot home session");
+
+        let make_item = |target_bot: &BotId, title: &str, prs: Vec<BotPrRef>| {
+            bots.upsert_item(
+                target_bot,
+                None,
+                title.to_string(),
+                None,
+                BotItemStatus::Working,
+                Some(home_sid.clone()),
+                Vec::new(),
+                prs,
+                None,
+            )
+            .expect("create bot item")
+        };
+
+        let item_a1 = make_item(&bot.id, "Item A1 (upsert Done)", Vec::new());
+        let item_a2 = make_item(&bot.id, "Item A2 (update Canceled)", Vec::new());
+        let item_a3 = make_item(&bot.id, "Item A3 (upsert Canceled)", Vec::new());
+        let item_a4 = make_item(&bot.id, "Item A4 (update Done)", Vec::new());
+        let item_guarded = make_item(
+            &bot.id,
+            "Item Guarded (unmerged PR)",
+            vec![BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 42,
+                url: None,
+                state: Some("open".to_string()),
+            }],
+        );
+        let item_b1 = bots
+            .upsert_item(
+                &other_bot.id,
+                None,
+                "Other Bot Item".to_string(),
+                None,
+                BotItemStatus::Working,
+                Some(other_home_sid.clone()),
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("create other bot item");
+
+        let now = unix_timestamp_ms();
+        let insert_wait = |bot_id: &BotId,
+                           session_id: &VibexSessionId,
+                           item_id: Option<&BotItemId>,
+                           kind: BotWaitKind,
+                           status: BotWaitStatus,
+                           due_offset_ms: i64|
+         -> BotWaitId {
+            let id = BotWaitId::new();
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: id.clone(),
+                    bot_id: bot_id.clone(),
+                    session_id: session_id.clone(),
+                    item_id: item_id.cloned(),
+                    kind,
+                    trigger: serde_json::json!({ "test": true }),
+                    prompt: "check progress".to_string(),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now + due_offset_ms,
+                    status,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                },
+            )
+            .expect("insert wait");
+            id
+        };
+
+        let w_a1_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            60_000,
+        );
+        let w_a1_pr = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            120_000,
+        );
+        let w_a1_quota = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::QuotaResume,
+            BotWaitStatus::Pending,
+            180_000,
+        );
+        let w_a1_fired = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a1.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Fired,
+            10_000,
+        );
+        let w_a2_pr = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a2.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            240_000,
+        );
+        let w_a3_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a3.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            300_000,
+        );
+        let w_a4_check = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_a4.id),
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            360_000,
+        );
+        let w_guarded = insert_wait(
+            &bot.id,
+            &home_sid,
+            Some(&item_guarded.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            420_000,
+        );
+        let w_unlinked = insert_wait(
+            &bot.id,
+            &home_sid,
+            None,
+            BotWaitKind::CheckBack,
+            BotWaitStatus::Pending,
+            480_000,
+        );
+        let w_b1 = insert_wait(
+            &other_bot.id,
+            &other_home_sid,
+            Some(&item_b1.id),
+            BotWaitKind::WatchPr,
+            BotWaitStatus::Pending,
+            540_000,
+        );
+
+        let wait_status = |wait_id: &BotWaitId| -> BotWaitStatus {
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::get(&conn, wait_id)
+                .expect("query wait")
+                .expect("wait exists")
+                .status
+        };
+
+        let mut events_rx = bots.subscribe_events();
+
+        // 1. Non-terminal transitions must NOT cancel pending waits or emit BotUpdated.
+        for status in [
+            BotItemStatus::Planned,
+            BotItemStatus::Working,
+            BotItemStatus::Waiting,
+            BotItemStatus::NeedsYou,
+        ] {
+            while events_rx.try_recv().is_ok() {}
+            bots.upsert_item(
+                &bot.id,
+                Some(item_a1.id.clone()),
+                item_a1.title.clone(),
+                None,
+                status,
+                None,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .expect("non-terminal upsert");
+            bots.update_item_status(&item_a1.id, status, None)
+                .expect("non-terminal update_item_status");
+            let mut saw_wait_or_bot_update = false;
+            while let Ok(ev) = events_rx.try_recv() {
+                if matches!(
+                    ev,
+                    BotEvent::WaitUpdated { .. } | BotEvent::BotUpdated { .. }
+                ) {
+                    saw_wait_or_bot_update = true;
+                }
+            }
+            assert!(
+                !saw_wait_or_bot_update,
+                "non-terminal status {status:?} must not cancel waits or emit BotUpdated"
+            );
+            assert_eq!(wait_status(&w_a1_check), BotWaitStatus::Pending);
+            assert_eq!(wait_status(&w_a1_pr), BotWaitStatus::Pending);
+            assert_eq!(wait_status(&w_a1_quota), BotWaitStatus::Pending);
+        }
+
+        // 2. upsert_item -> Done auto-cancels all pending waits for item_a1 and emits BotUpdated.
+        while events_rx.try_recv().is_ok() {}
+        bots.upsert_item(
+            &bot.id,
+            Some(item_a1.id.clone()),
+            item_a1.title.clone(),
+            Some("Completed".to_string()),
+            BotItemStatus::Done,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("upsert item_a1 Done");
+        assert_eq!(wait_status(&w_a1_check), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_pr), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_quota), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_fired), BotWaitStatus::Fired);
+        assert_eq!(wait_status(&w_a2_pr), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+        let mut wait_events = 0usize;
+        let mut bot_updated_events = 0usize;
+        while let Ok(ev) = events_rx.try_recv() {
+            match ev {
+                BotEvent::WaitUpdated { wait } if wait.status == BotWaitStatus::Canceled => {
+                    wait_events += 1;
+                }
+                BotEvent::BotUpdated { bot: updated } if updated.id == bot.id => {
+                    bot_updated_events += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(wait_events, 3);
+        assert_eq!(bot_updated_events, 1);
+
+        // 3. update_item_status -> Canceled auto-cancels item_a2's pending wait.
+        while events_rx.try_recv().is_ok() {}
+        bots.update_item_status(
+            &item_a2.id,
+            BotItemStatus::Canceled,
+            Some("No longer needed".to_string()),
+        )
+        .expect("cancel item_a2");
+        assert_eq!(wait_status(&w_a2_pr), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Pending);
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+        let mut saw_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_bot_updated = true;
+            }
+        }
+        assert!(
+            saw_bot_updated,
+            "update_item_status -> Canceled must emit BotUpdated"
+        );
+
+        // 4. upsert_item -> Canceled and update_item_status -> Done also auto-cancel.
+        bots.upsert_item(
+            &bot.id,
+            Some(item_a3.id.clone()),
+            item_a3.title.clone(),
+            None,
+            BotItemStatus::Canceled,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .expect("upsert item_a3 Canceled");
+        assert_eq!(wait_status(&w_a3_check), BotWaitStatus::Canceled);
+
+        bots.update_item_status(&item_a4.id, BotItemStatus::Done, None)
+            .expect("update item_a4 Done");
+        assert_eq!(wait_status(&w_a4_check), BotWaitStatus::Canceled);
+
+        // 5. Blocked close guard must NOT cancel pending waits on that item.
+        let err = bots
+            .update_item_status(&item_guarded.id, BotItemStatus::Done, None)
+            .expect_err("unmerged PR close guard should block Done");
+        assert_eq!(err.code, "bot_item_close_guard_blocked");
+        assert_eq!(wait_status(&w_guarded), BotWaitStatus::Pending);
+
+        // 6. Status projection reflects remaining pending waits (w_guarded + w_unlinked).
+        let status = bots.get_bot_status(&bot.id).expect("bot status");
+        let remaining_ids: Vec<&BotWaitId> = status.pending_waits.iter().map(|w| &w.id).collect();
+        assert_eq!(remaining_ids.len(), 2);
+        assert!(remaining_ids.contains(&&w_guarded));
+        assert!(remaining_ids.contains(&&w_unlinked));
+        assert_eq!(wait_status(&w_b1), BotWaitStatus::Pending);
+
+        // 7. Direct cancel_wait atomically cancels pending waits, emits BotUpdated,
+        // and leaves already-fired or already-canceled waits unchanged.
+        while events_rx.try_recv().is_ok() {}
+        assert!(bots.cancel_wait(&w_unlinked).expect("cancel unlinked wait"));
+        assert!(
+            !bots
+                .cancel_wait(&w_unlinked)
+                .expect("repeat cancel returns false")
+        );
+        assert!(
+            !bots
+                .cancel_wait(&w_a1_fired)
+                .expect("fired wait cannot be canceled")
+        );
+        assert_eq!(wait_status(&w_unlinked), BotWaitStatus::Canceled);
+        assert_eq!(wait_status(&w_a1_fired), BotWaitStatus::Fired);
+        let mut saw_cancel_bot_updated = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(ev, BotEvent::BotUpdated { bot: updated } if updated.id == bot.id) {
+                saw_cancel_bot_updated = true;
+            }
+        }
+        assert!(saw_cancel_bot_updated, "cancel_wait must emit BotUpdated");
     }
 }

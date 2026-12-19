@@ -16,6 +16,8 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[path = "app_compute_workers.rs"]
+mod app_compute_workers;
 #[path = "bot_nsh_host.rs"]
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
@@ -28,6 +30,8 @@ mod inline_tokens;
 #[path = "message_schedule.rs"]
 mod message_schedule;
 use message_schedule::{MessageSchedule, MessageScheduleEditor, MessageScheduleTarget};
+#[path = "project_port/mod.rs"]
+mod project_port;
 #[path = "remote_read_pacing.rs"]
 mod remote_read_pacing;
 #[path = "session_clone.rs"]
@@ -191,7 +195,8 @@ use vibex_core::{
     VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, VibexUseMention,
     VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceMode, WorkspaceRecord,
     agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
-    managed_worktree_name_slug, normalize_agent_session_title, unix_timestamp_ms,
+    latest_timeline_turn_was_explicitly_cancelled, managed_worktree_name_slug,
+    normalize_agent_session_title, unix_timestamp_ms,
 };
 use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
@@ -2089,6 +2094,7 @@ fn pending_agent_turn_settled_by_snapshot(
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
     ended_normally: Option<bool>,
+    explicitly_cancelled: bool,
 }
 
 struct AutoContinueProbeTask {
@@ -36035,14 +36041,16 @@ impl VibexWorkbench {
                                 .iter()
                                 .chain(this.delegated_sessions.values())
                                 .filter(|session| {
+                                    let delegated =
+                                        this.is_delegated_child_session(session.id.as_str());
+                                    let project_default =
+                                        this.project_auto_continue_enabled(&session.project_id);
                                     this.ui_state
                                         .session
                                         .auto_continue_session_overrides
                                         .get(session.id.as_str())
                                         .copied()
-                                        .unwrap_or_else(|| {
-                                            this.project_auto_continue_enabled(&session.project_id)
-                                        })
+                                        .unwrap_or(!delegated && project_default)
                                 })
                                 .map(|session| session.id.as_str().to_string())
                                 .chain(unresolved_auto_continue)
@@ -37209,13 +37217,14 @@ impl VibexWorkbench {
         let sidebar_changed = session_snapshot_sidebar_changed(previous_session, &session);
         let previous_revision =
             previous_session.map(|existing| (existing.state, existing.updated_at_ms));
+        let project_default = self.project_auto_continue_enabled(&session.project_id);
         let auto_continue_enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session.id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&session.project_id));
+            .unwrap_or(!delegated && project_default);
         if let Some((existing_state, existing_updated_at_ms)) = previous_revision
             && (existing_state != session.state || existing_updated_at_ms != session.updated_at_ms)
         {
@@ -37522,13 +37531,14 @@ impl VibexWorkbench {
         else {
             return;
         };
+        let delegated = self.is_delegated_child_session(session_id.as_str());
         let enabled = self
             .ui_state
             .session
             .auto_continue_session_overrides
             .get(session_id.as_str())
             .copied()
-            .unwrap_or_else(|| self.project_auto_continue_enabled(&project_id));
+            .unwrap_or_else(|| !delegated && self.project_auto_continue_enabled(&project_id));
         self.apply_auto_continue_enabled(session_id, enabled, cx);
     }
 
@@ -37581,6 +37591,47 @@ impl VibexWorkbench {
         self.auto_continue_session_ids.contains(session_id)
     }
 
+    fn is_delegated_child_session(&self, session_id: &str) -> bool {
+        (self.delegated_sessions.contains_key(session_id)
+            && !self
+                .sessions
+                .iter()
+                .any(|root| root.id.as_str() == session_id))
+            || self
+                .delegated_tree
+                .get(session_id)
+                .is_some_and(|node| node.parent_session_ref.is_some())
+    }
+
+    /// Delegated child sessions in the ownership tree are coordinated by their
+    /// parent session rather than local project/global auto-continue defaults.
+    /// A cancelling or cancelled delegated task never auto-continues, and other
+    /// delegated children stay opted out unless the user explicitly enabled a
+    /// per-session override.
+    fn auto_continue_blocked_by_delegation(&self, session_id: &VibexSessionId) -> bool {
+        let key = session_id.as_str();
+        let Some(node) = self.delegated_tree.get(key) else {
+            return false;
+        };
+        if node.parent_session_ref.is_none() {
+            return false;
+        }
+        if matches!(
+            node.task_phase,
+            Some(
+                vibex_core::DelegationTaskPhase::Cancelling
+                    | vibex_core::DelegationTaskPhase::Cancelled
+            )
+        ) {
+            return true;
+        }
+        self.ui_state
+            .session
+            .auto_continue_session_overrides
+            .get(key)
+            != Some(&true)
+    }
+
     fn auto_continue_remaining_seconds(&self, session_id: &VibexSessionId) -> Option<u8> {
         self.auto_continue_countdowns
             .get(session_id.as_str())
@@ -37609,6 +37660,23 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         session_updated_at_ms: i64,
         ended_normally: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cache_auto_continue_turn_status_with_cancellation(
+            session_id,
+            session_updated_at_ms,
+            ended_normally,
+            false,
+            cx,
+        )
+    }
+
+    fn cache_auto_continue_turn_status_with_cancellation(
+        &mut self,
+        session_id: &VibexSessionId,
+        session_updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.registered_session(session_id.as_str()) else {
@@ -37651,11 +37719,13 @@ impl VibexWorkbench {
                     AutoContinueTurnStatus {
                         session_updated_at_ms,
                         ended_normally,
+                        explicitly_cancelled,
                     },
                 )
                 .is_none_or(|previous| {
                     previous.session_updated_at_ms != session_updated_at_ms
                         || previous.ended_normally != ended_normally
+                        || previous.explicitly_cancelled != explicitly_cancelled
                 })
         };
         if judged_revision
@@ -37851,10 +37921,11 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let ended_normally = match outcome {
-                            Ok(Ok(page)) if page.session_id == probe_session_id => {
-                                Some(latest_timeline_turn_ended_normally(&page.items))
-                            }
+                        let (ended_normally, explicitly_cancelled) = match outcome {
+                            Ok(Ok(page)) if page.session_id == probe_session_id => (
+                                latest_timeline_turn_ended_normally(&page.items),
+                                latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                            ),
                             _ => this
                                 .timeline
                                 .session_id
@@ -37862,13 +37933,21 @@ impl VibexWorkbench {
                                 .filter(|timeline_session_id| {
                                     *timeline_session_id == &probe_session_id
                                 })
-                                .map(|_| latest_timeline_turn_ended_normally(&this.timeline.items)),
-                        }
-                        .flatten();
-                        let changed = this.cache_auto_continue_turn_status(
+                                .map(|_| {
+                                    (
+                                        latest_timeline_turn_ended_normally(&this.timeline.items),
+                                        latest_timeline_turn_was_explicitly_cancelled(
+                                            &this.timeline.items,
+                                        ),
+                                    )
+                                })
+                                .unwrap_or((None, false)),
+                        };
+                        let changed = this.cache_auto_continue_turn_status_with_cancellation(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
+                            explicitly_cancelled,
                             cx,
                         );
                         this.schedule_composer_queue_flush(cx);
@@ -37956,6 +38035,7 @@ impl VibexWorkbench {
     /// revision rather than being probed for a revision that no longer exists.
     fn auto_continue_probe_retry_allowed(&self, session_id: &VibexSessionId) -> bool {
         self.auto_continue_enabled(session_id)
+            && !self.auto_continue_blocked_by_delegation(session_id)
             && self
                 .registered_session(session_id.as_str())
                 .is_some_and(|session| {
@@ -38102,7 +38182,10 @@ impl VibexWorkbench {
         let steering_dispatch_pending = self
             .composer_queue_steering_dispatches
             .contains_key(session_id.as_str());
+        let blocked_by_delegation = self.auto_continue_blocked_by_delegation(session_id);
+        let explicitly_cancelled = cached_status.is_some_and(|status| status.explicitly_cancelled);
         if self.auto_continue_enabled(session_id)
+            && !blocked_by_delegation
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
@@ -38126,6 +38209,8 @@ impl VibexWorkbench {
             self.auto_continue_handled_turns.remove(session_id.as_str());
         }
         let should_start = !steering_dispatch_pending
+            && !blocked_by_delegation
+            && !explicitly_cancelled
             && auto_continue_should_start(
                 self.auto_continue_enabled(session_id),
                 session_state,
@@ -38354,20 +38439,23 @@ impl VibexWorkbench {
         let countdown_is_current = current_session.is_some_and(|session| {
             let cached_status =
                 self.cached_auto_continue_turn_status(session_id, session.updated_at_ms);
-            auto_continue_should_start(
-                self.auto_continue_enabled(session_id),
-                session.state,
-                cached_status.and_then(|status| status.ended_normally),
-                self.session_turn_pending(session_id),
-                self.auto_continue_paused_turn_session_ids
-                    .contains(session_id.as_str()),
-                self.auto_continue_handled_turns
-                    .get(session_id.as_str())
-                    .copied(),
-                session.updated_at_ms,
-                self.auto_continue_paused_session_ids
-                    .contains(session_id.as_str()),
-            ) && cached_status.is_some()
+            !self.auto_continue_blocked_by_delegation(session_id)
+                && !cached_status.is_some_and(|status| status.explicitly_cancelled)
+                && auto_continue_should_start(
+                    self.auto_continue_enabled(session_id),
+                    session.state,
+                    cached_status.and_then(|status| status.ended_normally),
+                    self.session_turn_pending(session_id),
+                    self.auto_continue_paused_turn_session_ids
+                        .contains(session_id.as_str()),
+                    self.auto_continue_handled_turns
+                        .get(session_id.as_str())
+                        .copied(),
+                    session.updated_at_ms,
+                    self.auto_continue_paused_session_ids
+                        .contains(session_id.as_str()),
+                )
+                && cached_status.is_some()
                 && session.updated_at_ms == countdown.session_updated_at_ms
         });
         if !countdown_is_current {
@@ -56307,7 +56395,15 @@ impl VibexWorkbench {
     fn open_message_attachment_preview(
         &mut self,
         attachment: MessageAttachment,
-        window: &mut Window,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_message_attachment_preview_without_window(attachment, cx);
+    }
+
+    pub(super) fn open_message_attachment_preview_without_window(
+        &mut self,
+        attachment: MessageAttachment,
         cx: &mut Context<Self>,
     ) {
         let mut composer_attachment = composer_attachment_from_message(
@@ -56331,7 +56427,7 @@ impl VibexWorkbench {
                 }
             }
         }
-        self.open_attachment_preview(composer_attachment, false, window, cx);
+        self.open_attachment_preview_without_window(composer_attachment, false, cx);
     }
 
     fn open_attachment_preview(
@@ -56339,6 +56435,15 @@ impl VibexWorkbench {
         attachment: ComposerAttachment,
         editable: bool,
         _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_attachment_preview_without_window(attachment, editable, cx);
+    }
+
+    pub(super) fn open_attachment_preview_without_window(
+        &mut self,
+        attachment: ComposerAttachment,
+        editable: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(path) = attachment.path.clone().filter(|_| attachment.is_image()) else {
@@ -77192,6 +77297,11 @@ impl VibexWorkbench {
         let hierarchy_entity = entity.clone();
         let batch_entity = entity.clone();
         let archived_entity = entity.clone();
+        let port_entity = entity.clone();
+        let port_available = entity
+            .upgrade()
+            .map(|this| this.read_with(cx, |this, _| this.has_project_port_sources()))
+            .unwrap_or(false);
         let import_entity = entity;
         let hierarchy_label = if state.hierarchy_mode == SidebarHierarchyMode::Detailed {
             locale::text("Switch to session view", "切换为会话视图", "切換為會話視圖")
@@ -77277,6 +77387,21 @@ impl VibexWorkbench {
                     });
                 }),
         )
+        .when(port_available, |menu| {
+            menu.item(
+                PopupMenuItem::new(locale::text(
+                    "Import Project from Another Machine…",
+                    "从其他设备导入项目…",
+                    "從其他裝置匯入專案…",
+                ))
+                .icon(sidebar_icon("icons/vibex/monitor.svg"))
+                .on_click(move |_, window, cx| {
+                    let _ = port_entity.update(cx, |this, cx| {
+                        this.open_project_port_dialog(None, window, cx)
+                    });
+                }),
+            )
+        })
         .item(
             PopupMenuItem::new(locale::text(
                 "Archived sessions",
@@ -77327,6 +77452,14 @@ impl VibexWorkbench {
                 .upgrade()
                 .map(|this| this.read_with(cx, |this, _| this.has_clone_target_instances()))
                 .unwrap_or(false);
+        let port_entity = entity.clone();
+        // The dialog ports from the focused runtime, so only offer it on that runtime's menu.
+        let can_port_here = is_focal
+            && entity
+                .upgrade()
+                .map(|this| this.read_with(cx, |this, _| this.can_port_active_project_here()))
+                .unwrap_or(false);
+        let port_project_id = target.project_id.clone();
         let delete_entity = entity;
         let rename_rt = runtime_id.clone();
         let appearance_rt = runtime_id.clone();
@@ -77502,6 +77635,21 @@ impl VibexWorkbench {
                                 window,
                                 cx,
                             )
+                        });
+                    }),
+                )
+            })
+            .when(can_port_here, |menu| {
+                menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Import to This Machine…",
+                        "导入到本机…",
+                        "匯入到本機…",
+                    ))
+                    .icon(sidebar_icon("icons/vibex/import.svg"))
+                    .on_click(move |_, window, cx| {
+                        let _ = port_entity.update(cx, |this, cx| {
+                            this.open_project_port_dialog(Some(port_project_id.clone()), window, cx)
                         });
                     }),
                 )
@@ -117191,6 +117339,15 @@ fn vibex_message_composer_insertion_in(
     Some((insertion, inline_attachments, serial))
 }
 
+fn strip_leading_slash_before_windows_drive(path: String) -> String {
+    if is_windows_drive_path(&path)
+        && let Some(stripped) = path.strip_prefix('/')
+    {
+        return stripped.to_string();
+    }
+    path
+}
+
 fn attachment_local_path(uri: &str) -> Option<String> {
     let uri = uri.trim();
     if uri.is_empty() {
@@ -117198,12 +117355,29 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     }
     if let Ok(url) = url::Url::parse(uri)
         && url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
     {
-        return Some(path.to_string_lossy().into_owned());
+        return file_url_to_path(&url).map(|path| {
+            strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
+        });
     }
-    if let Some(path) = uri.strip_prefix("file://") {
-        return Some(path.to_string());
+    if let Some(rest) = uri
+        .strip_prefix("file://localhost/")
+        .or_else(|| uri.strip_prefix("file://"))
+    {
+        let decoded = percent_encoding::percent_decode_str(rest)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded.is_empty() {
+            return None;
+        }
+        let normalized = if is_windows_drive_path(&decoded) {
+            strip_leading_slash_before_windows_drive(decoded)
+        } else if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        };
+        return Some(normalized);
     }
     (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
@@ -121678,6 +121852,7 @@ impl SettingsSectionScopeExt for SettingsSection {
             | Self::Browser
             | Self::Computer
             | Self::Phone
+            | Self::ComputeWorkers
             | Self::Data => ConfigScopeTier::InstanceScoped,
         }
     }
@@ -122498,6 +122673,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
         SettingsSection::Phone => locale::text("Phone control", "手机控制", "手機控制"),
+        SettingsSection::ComputeWorkers => locale::text("Compute workers", "计算节点", "運算節點"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
         SettingsSection::Developer => locale::text("Developer", "开发者", "開發者"),
@@ -123013,6 +123189,8 @@ struct FoundationSettings {
     local_clients_status: LocalClientsSettingsState,
     /// The read or the write of that listener in flight.
     local_clients_task: Option<Task<()>>,
+    /// The Compute workers page: workers, jobs, receipts, and its tasks.
+    compute_workers: app_compute_workers::ComputeWorkersHost,
     storage_cleanup_task: Option<Task<()>>,
     /// Where the host's browser profiles stand for the import dialog.
     browser_profile_sources: SettingsBrowserProfileSources,
@@ -123210,6 +123388,7 @@ impl FoundationSettings {
             storage_usage_task: None,
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
+            compute_workers: Default::default(),
             storage_cleanup_task: None,
             browser_profile_sources: SettingsBrowserProfileSources::Unloaded,
             browser_profile_scan_task: None,
@@ -123310,6 +123489,12 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
+        }
+        if section == SettingsSection::ComputeWorkers {
+            let settings = cx.entity();
+            cx.defer(move |cx| {
+                settings.update(cx, |settings, cx| settings.refresh_compute_workers(cx));
+            });
         }
         if section == SettingsSection::OperatorAccess {
             let settings = cx.entity();
@@ -127099,6 +127284,7 @@ impl FoundationSettings {
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
             local_clients,
+            compute_workers: Arc::new(self.compute_workers.snapshot()),
             connections,
             operator_access,
             im_channels,
@@ -127347,6 +127533,20 @@ impl FoundationSettings {
             }
             SettingsCommand::RefreshLocalClients => {
                 self.read_local_clients(cx);
+            }
+
+            // Compute workers
+            SettingsCommand::RefreshComputeWorkers => {
+                self.refresh_compute_workers(cx);
+            }
+            SettingsCommand::SetComputeWorkerEnabled { device_id, enabled } => {
+                self.set_compute_worker_enabled(device_id, enabled, cx);
+            }
+            SettingsCommand::CancelComputeJob { job_id } => {
+                self.cancel_compute_job(job_id, cx);
+            }
+            SettingsCommand::CreateComputeWorkerPairing => {
+                self.create_compute_worker_pairing(cx);
             }
 
             // Appearance
@@ -160217,6 +160417,7 @@ mod tests {
             "SettingsSection::Browser",
             "SettingsSection::Computer",
             "SettingsSection::Phone",
+            "SettingsSection::ComputeWorkers",
             "SettingsSection::Connections",
             "SettingsSection::OperatorAccess",
             "SettingsSection::Channels",
@@ -163362,7 +163563,7 @@ Intro paragraph.
         assert!(frame.contains(".bg(surface)"));
 
         let shell = source
-            .split_once("        let preview_panel = preview_animation.render_child.then(|| {")
+            .split_once("        let preview_panel =")
             .and_then(|(_, tail)| {
                 tail.split_once("\n        h_flex()\n            .id(\"foundation-shell\")")
             })
@@ -163560,6 +163761,10 @@ Intro paragraph.
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
             (SettingsSection::Phone, "icons/vibex/smartphone.svg".into()),
+            (
+                SettingsSection::ComputeWorkers,
+                "icons/vibex/layers.svg".into(),
+            ),
             (SettingsSection::Connections, IconName::Network.path()),
             (
                 SettingsSection::OperatorAccess,
@@ -163912,7 +164117,7 @@ Intro paragraph.
 
     #[test]
     fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
-        // Exhaustive check of all 17 SettingsSection variants: 7 ClientLocal + 10 InstanceScoped.
+        // Exhaustive check of all 18 SettingsSection variants: 7 ClientLocal + 11 InstanceScoped.
         let client_local = [
             SettingsSection::General,
             SettingsSection::Appearance,
@@ -163932,6 +164137,7 @@ Intro paragraph.
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::ComputeWorkers,
             SettingsSection::Data,
         ];
         for section in client_local {
@@ -165591,9 +165797,9 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("permission actions should remain inspectable");
         assert!(actions.contains("let resolve_session_id = self.timeline.session_id.clone();"));
-        assert!(
-            actions.contains("this.resolve_permission(\n                            session_id,")
-        );
+        assert!(actions.contains("let Some(session_id) = resolve_session_id.clone() else {"));
+        let compact_actions: String = actions.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_actions.contains("this.resolve_permission(session_id,"));
     }
 
     /// A terminal session in a group pane draws its PTY page.

@@ -115,6 +115,7 @@ pub enum SettingsSection {
     Browser,
     Computer,
     Phone,
+    ComputeWorkers,
     Shortcuts,
     Data,
     Developer,
@@ -122,7 +123,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -134,6 +135,7 @@ impl SettingsSection {
         Self::Browser,
         Self::Computer,
         Self::Phone,
+        Self::ComputeWorkers,
         Self::Connections,
         Self::OperatorAccess,
         Self::Channels,
@@ -155,6 +157,7 @@ impl SettingsSection {
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
             Self::Phone => locale.tr("Phone", "手机", "手機"),
+            Self::ComputeWorkers => locale.tr("Compute workers", "计算节点", "運算節點"),
             Self::Connections => locale.tr("Remote instances", "远端实例", "遠端實例"),
             Self::OperatorAccess => locale.tr("External control", "外部控制", "外部控制"),
             Self::Channels => locale.tr("IM channels", "IM 渠道", "IM 頻道"),
@@ -196,6 +199,7 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::ComputeWorkers,
         ],
     },
     NavGroupSpec {
@@ -304,6 +308,93 @@ pub enum LocalClientsStatusSnapshot {
         error: Option<String>,
     },
     Unavailable,
+}
+
+// ---------------------------------------------------------------------------
+// Tools & Control: Compute workers (issue #45)
+// ---------------------------------------------------------------------------
+
+/// Whether the compute-worker page can show anything.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ComputeWorkersStatus {
+    #[default]
+    Loading,
+    Ready,
+    /// The desktop is attached to a remote runtime; compute workers are
+    /// managed by the runtime they are paired with.
+    Unavailable,
+}
+
+/// One paired compute worker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComputeWorkerRow {
+    pub device_id: String,
+    pub name: String,
+    pub active: bool,
+    pub connected: bool,
+    /// The worker advertises `compute_exec.jobs.v1`.
+    pub runs_jobs: bool,
+    /// A human allowed agents to use it.
+    pub enabled: bool,
+    /// `os/arch` from the worker's last status, when known.
+    pub platform: Option<String>,
+    pub version: Option<String>,
+    pub accepting_jobs: bool,
+    /// Why the worker refuses jobs (`compute_platform_unsupported`,
+    /// `compute_worker_unhealthy`, …), when it does.
+    pub unavailable_reason: Option<String>,
+    pub running: u32,
+    pub queued: u32,
+}
+
+/// What a worker deleted for one job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComputeReceiptRow {
+    pub reason: String,
+    pub files: u64,
+    pub dirs: u64,
+    pub links: u64,
+    pub bytes: u64,
+    pub verified: bool,
+    pub manifest_sha256: Option<String>,
+}
+
+/// One job on a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComputeJobRow {
+    pub job_id: String,
+    pub device_id: String,
+    pub worker_name: String,
+    pub command: String,
+    pub state: String,
+    pub exit_code: Option<i64>,
+    pub error_code: Option<String>,
+    pub duration_ms: Option<i64>,
+    pub output_bytes: u64,
+    pub finished: bool,
+    pub disconnected: bool,
+    pub receipt: Option<ComputeReceiptRow>,
+}
+
+/// A worker pairing code minted from the page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComputeWorkerPairingRow {
+    pub code: String,
+    /// `vibex-server worker pair …` to run on the worker, when this runtime
+    /// is reachable over Tailscale or Direct.
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ComputeWorkersSnapshot {
+    pub status: ComputeWorkersStatus,
+    pub workers: Vec<ComputeWorkerRow>,
+    pub jobs: Vec<ComputeJobRow>,
+    /// Worker ids, job ids and `"pairing"` with an action in flight. Each
+    /// kind of action runs on its own, so a toggle never cancels a cancel.
+    pub busy_ids: Vec<String>,
+    pub error: Option<String>,
+    pub pairing: Option<ComputeWorkerPairingRow>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1118,7 @@ pub struct SettingsSnapshot {
     pub theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub proxy_testing: bool,
     pub local_clients: LocalClientsStatusSnapshot,
+    pub compute_workers: Arc<ComputeWorkersSnapshot>,
 
     // Domain snapshots (Arc-shared to avoid deep cloning unchanged domains)
     pub connections: Arc<ConnectionsSnapshot>,
@@ -1090,6 +1182,7 @@ impl Default for SettingsSnapshot {
             theme_palette_cards: Arc::from([]),
             proxy_testing: false,
             local_clients: LocalClientsStatusSnapshot::Loading,
+            compute_workers: Arc::new(ComputeWorkersSnapshot::default()),
             connections: Arc::new(ConnectionsSnapshot::default()),
             operator_access: Arc::new(OperatorAccessSnapshot::default()),
             im_channels: Arc::new(ImChannelsSnapshot::default()),
@@ -1138,6 +1231,17 @@ pub enum SettingsCommand {
     SetNotificationsEnabled(bool),
     SetLocalClientsEnabled(bool),
     RefreshLocalClients,
+
+    // Compute workers
+    RefreshComputeWorkers,
+    SetComputeWorkerEnabled {
+        device_id: String,
+        enabled: bool,
+    },
+    CancelComputeJob {
+        job_id: String,
+    },
+    CreateComputeWorkerPairing,
 
     // Appearance
     SetThemeMode(ThemeMode),

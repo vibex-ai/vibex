@@ -400,6 +400,9 @@ pub fn build_flake_rerun_offer_card(
             "headSha": outcome.head_sha,
         }),
         accepted: false,
+        dismissed: false,
+        created_at_ms: 0,
+        session_id: None,
     }
 }
 
@@ -432,6 +435,9 @@ pub fn build_default_branch_fix_offer_card(
             "logExcerpt": outcome.log_excerpt,
         }),
         accepted: false,
+        dismissed: false,
+        created_at_ms: 0,
+        session_id: None,
     }
 }
 
@@ -535,6 +541,9 @@ pub fn build_cancel_stuck_ci_offer_card(
             "elapsedMinutes": elapsed_mins,
         }),
         accepted: false,
+        dismissed: false,
+        created_at_ms: 0,
+        session_id: None,
     }
 }
 
@@ -567,6 +576,9 @@ pub fn build_ci_permission_escalation_offer_card(
             "classification": "permission_or_config",
         }),
         accepted: false,
+        dismissed: false,
+        created_at_ms: 0,
+        session_id: None,
     }
 }
 

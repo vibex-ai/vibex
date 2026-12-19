@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use vibex_core::workspace_snapshot::{
     SnapshotFileKind, SnapshotGitMode, SnapshotObjectFormat, SnapshotRoot, SnapshotRootFiles,
     SnapshotRootKind, SnapshotSymlinkPolicy, WORKSPACE_SNAPSHOT_MAX_MANIFEST_BYTES,
+    WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES, WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES,
     WORKSPACE_SNAPSHOT_REF_NAMESPACE, WorkspaceSnapshotManifest,
 };
-use vibex_core::{PathRewriteMap, PathStyle, VibexError, VibexResult};
+use vibex_core::{MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathStyle, VibexError, VibexResult};
 
 use crate::blob_pack::PartStore;
 use crate::fsutil::{
@@ -53,6 +54,8 @@ pub struct RestoredRoot {
     pub root_id: String,
     pub kind: SnapshotRootKind,
     pub source_path: String,
+    /// Other spellings of `source_path` on the source (manifest aliases).
+    pub source_aliases: Vec<String>,
     pub target_path: PathBuf,
 }
 
@@ -84,6 +87,18 @@ impl RestoreReport {
                 root.source_path.clone(),
                 root.target_path.to_string_lossy().into_owned(),
             );
+        }
+        // Aliases after every root, so a capped map still covers each root.
+        for root in &self.roots {
+            for alias in &root.source_aliases {
+                if map.pairs.len() >= MAX_PATH_REWRITE_PAIRS {
+                    return map;
+                }
+                map.push_pair(
+                    alias.clone(),
+                    root.target_path.to_string_lossy().into_owned(),
+                );
+            }
         }
         map
     }
@@ -119,7 +134,7 @@ fn manifest_invalid(message: &'static str, key: &'static str, value: &str) -> Vi
         .with_diagnostic(key, value.to_string())
 }
 
-fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
+pub(crate) fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
     if uuid::Uuid::parse_str(&manifest.snapshot_id).is_err() {
         return Err(manifest_invalid(
             "workspace snapshot id must be a UUID",
@@ -141,6 +156,39 @@ fn validate_ids(manifest: &WorkspaceSnapshotManifest) -> VibexResult<()> {
                 "rootId",
                 &root.root_id,
             ));
+        }
+        // Aliases only feed the session path rewrite, but they are still
+        // untrusted: bounded, absolute for the source's path style, and free
+        // of control characters.
+        if root.aliases.len() > WORKSPACE_SNAPSHOT_MAX_ROOT_ALIASES {
+            return Err(manifest_invalid(
+                "workspace snapshot root has too many aliases",
+                "rootId",
+                &root.root_id,
+            ));
+        }
+        for alias in &root.aliases {
+            let absolute = match manifest.source.path_style {
+                PathStyle::Windows => {
+                    let bytes = alias.as_bytes();
+                    alias.starts_with("\\\\")
+                        || (bytes.len() >= 3
+                            && bytes[0].is_ascii_alphabetic()
+                            && bytes[1] == b':'
+                            && matches!(bytes[2], b'\\' | b'/'))
+                }
+                PathStyle::Posix => alias.starts_with('/'),
+            };
+            if !absolute
+                || alias.len() > WORKSPACE_SNAPSHOT_MAX_ROOT_ALIAS_BYTES
+                || alias.chars().any(char::is_control)
+            {
+                return Err(manifest_invalid(
+                    "workspace snapshot root alias is invalid",
+                    "rootId",
+                    &root.root_id,
+                ));
+            }
         }
     }
     for files in &manifest.files {
@@ -371,6 +419,7 @@ pub fn restore_workspace_snapshot(
                 root_id: plan.root.root_id.clone(),
                 kind: plan.root.kind,
                 source_path: plan.root.path.clone(),
+                source_aliases: plan.root.aliases.clone(),
                 target_path: plan.target.clone(),
             })
             .collect(),
