@@ -27174,8 +27174,7 @@ impl VibexWorkbench {
             facade.device().clone(),
             ManagementWorkflowCapabilities::from_backend(&facade.capabilities()),
         ));
-        self.usage_view
-            .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
@@ -28707,8 +28706,7 @@ impl VibexWorkbench {
             facade.device().clone(),
             ManagementWorkflowCapabilities::from_backend(&facade.capabilities()),
         ));
-        self.usage_view
-            .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let terminal_manager = runtime.terminals().manager();
@@ -29475,8 +29473,7 @@ impl VibexWorkbench {
             facade.device().clone(),
             ManagementWorkflowCapabilities::from_backend(&facade.capabilities()),
         ));
-        self.usage_view
-            .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.sync_usage_view_backends(cx);
         self.forge_hub_view
             .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
@@ -34088,6 +34085,11 @@ impl VibexWorkbench {
                     if let Some(remote) = self.backend_facade_for_runtime(&rt.id) {
                         list.push(remote);
                     }
+                }
+                if list.is_empty()
+                    && let Some(remote) = self.remote_client.as_ref()
+                {
+                    list.push(remote.backend.facade());
                 }
                 list
             }
@@ -69810,6 +69812,10 @@ impl VibexWorkbench {
             self.sync_management_pairing_context(cx);
         } else if self.ui_state.workbench.active_tab == "usage" {
             let session_filter = self.usage_session_filter.clone();
+            self.usage_view.update(cx, |usage, _| {
+                usage.set_session_filter(session_filter.clone())
+            });
+            self.sync_usage_view_backends(cx);
             self.usage_view
                 .update(cx, |usage, cx| usage.activate(session_filter, cx));
         } else if self.ui_state.developer.repo_hub_beta
@@ -71487,6 +71493,9 @@ impl VibexWorkbench {
         self.usage_session_filter = session_filter.clone();
         self.sync_agent_streaming_surface_visibility();
         self.queue_ui_state();
+        self.usage_view.update(cx, |usage, _| {
+            usage.set_session_filter(session_filter.clone())
+        });
         self.sync_usage_view_backends(cx);
         self.usage_view
             .update(cx, |usage, cx| usage.activate(session_filter, cx));

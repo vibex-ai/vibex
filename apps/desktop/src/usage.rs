@@ -13,8 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_channel::mpsc::unbounded;
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, future::join_all};
 use gpui::{
     Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     Task, Window, div,
@@ -48,6 +47,12 @@ pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_dou
 /// so live agent turns coalesce instead of starving interactive range/filter
 /// switches.
 const USAGE_INVALIDATION_DEBOUNCE: Duration = Duration::from_secs(2);
+
+/// Per-backend timeout applied when fanning out multi-instance usage queries so
+/// a stalled or blackholed remote socket cannot hang `All instances` for the
+/// 120-second `LongRunning` RPC limit, while healthy backends still merge into
+/// one atomic snapshot without flashing partial per-host data.
+const MULTI_INSTANCE_USAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
@@ -148,6 +153,14 @@ impl UsageView {
         cx.notify();
     }
 
+    pub fn set_session_filter(&mut self, session_filter: Option<VibexSessionId>) {
+        let next_sessions = session_filter.into_iter().collect::<Vec<_>>();
+        if self.request.session_ids != next_sessions {
+            self.request.session_ids = next_sessions;
+            self.mark_dirty();
+        }
+    }
+
     pub fn activate(&mut self, session_filter: Option<VibexSessionId>, cx: &mut Context<Self>) {
         let next_sessions = session_filter.into_iter().collect::<Vec<_>>();
         let filter_changed = self.request.session_ids != next_sessions;
@@ -155,7 +168,7 @@ impl UsageView {
             self.request.session_ids = next_sessions;
         }
         self.mark_dirty();
-        if filter_changed || self.statistics.is_none() || self.stale {
+        if filter_changed || (!self.loading && (self.statistics.is_none() || self.stale)) {
             self.refresh(cx);
         } else {
             self.push_snapshot_if_mounted(cx);
@@ -289,145 +302,43 @@ impl UsageView {
         self.stale = self.statistics.is_some();
         self.error = None;
         let request = self.request.clone();
-        let sort_metric = request.sort_metric;
-        let sort_direction = request.sort_direction;
         let entity = cx.weak_entity();
-        if backends.len() == 1 {
-            let backend = backends.into_iter().next().expect("single backend");
-            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                backend.agent().usage_statistics(request).await
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            query_usage_statistics_atomic(backends, request, MULTI_INSTANCE_USAGE_TIMEOUT).await
+        });
+        self.refresh_task = Some(cx.spawn(async move |_, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                match outcome {
+                    Ok(Ok(statistics)) => {
+                        this.statistics = Some(Arc::new(statistics));
+                        this.stale = false;
+                        this.error = None;
+                    }
+                    Ok(Err(error)) => {
+                        this.error = Some(error);
+                        this.stale = this.statistics.is_some();
+                    }
+                    Err(error) => {
+                        this.error = Some((
+                            "agent_usage_refresh_task_failed".to_string(),
+                            error.to_string(),
+                        ));
+                        this.stale = this.statistics.is_some();
+                    }
+                }
+                if this.pending_invalidation_refresh {
+                    this.schedule_invalidation_refresh(cx);
+                }
+                this.mark_dirty();
+                this.push_snapshot_if_mounted(cx);
+                cx.notify();
             });
-            self.refresh_task = Some(cx.spawn(async move |_, cx| {
-                let outcome = runner.await;
-                let _ = entity.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    this.loading = false;
-                    match outcome {
-                        Ok(Ok(statistics)) => {
-                            this.statistics = Some(Arc::new(statistics));
-                            this.stale = false;
-                            this.error = None;
-                        }
-                        Ok(Err(error)) => {
-                            this.error = Some((error.code, error.message));
-                            this.stale = this.statistics.is_some();
-                        }
-                        Err(error) => {
-                            this.error = Some((
-                                "agent_usage_refresh_task_failed".to_string(),
-                                error.to_string(),
-                            ));
-                            this.stale = this.statistics.is_some();
-                        }
-                    }
-                    if this.pending_invalidation_refresh {
-                        this.schedule_invalidation_refresh(cx);
-                    }
-                    this.mark_dirty();
-                    this.push_snapshot_if_mounted(cx);
-                    cx.notify();
-                });
-            }));
-        } else {
-            // Stream multi-instance results progressively so fast backends
-            // (typically the local runtime) update the dashboard immediately
-            // instead of blocking behind slow or stalled remote runtimes.
-            let (tx, mut rx) = unbounded();
-            let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                let mut pending = FuturesUnordered::new();
-                for backend in backends {
-                    let req = request.clone();
-                    pending.push(async move { backend.agent().usage_statistics(req).await });
-                }
-                while let Some(result) = pending.next().await {
-                    if tx.unbounded_send(result).is_err() {
-                        break;
-                    }
-                }
-            });
-            self.refresh_task = Some(cx.spawn(async move |_, cx| {
-                let mut merged_inputs = Vec::new();
-                let mut first_error: Option<vibex_backend::BackendError> = None;
-
-                while let Some(result) = rx.next().await {
-                    match result {
-                        Ok(stats) => {
-                            merged_inputs.push(stats);
-                            let Some(merged) = merge_usage_statistics_sorted(
-                                merged_inputs.clone(),
-                                sort_metric,
-                                sort_direction,
-                            ) else {
-                                continue;
-                            };
-                            let updated = entity.update(cx, |this, cx| {
-                                if this.generation != generation {
-                                    return false;
-                                }
-                                this.statistics = Some(Arc::new(merged));
-                                this.stale = false;
-                                this.error = None;
-                                this.mark_dirty();
-                                this.push_snapshot_if_mounted(cx);
-                                cx.notify();
-                                true
-                            });
-                            if !matches!(updated, Ok(true)) {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
-                        }
-                    }
-                }
-
-                let runner_outcome = runner.await;
-                let _ = entity.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    this.loading = false;
-                    if merged_inputs.is_empty() {
-                        match (first_error, runner_outcome) {
-                            (Some(error), _) => {
-                                this.error = Some((error.code, error.message));
-                                this.stale = this.statistics.is_some();
-                            }
-                            (None, Err(error)) => {
-                                this.error = Some((
-                                    "agent_usage_refresh_task_failed".to_string(),
-                                    error.to_string(),
-                                ));
-                                this.stale = this.statistics.is_some();
-                            }
-                            (None, Ok(())) => {
-                                this.error = Some((
-                                    "usage_no_online_backend".to_string(),
-                                    locale::text(
-                                        "No online backend available for usage statistics",
-                                        "暂无可用于统计用量的在线后端",
-                                        "暫無可用於統計用量的線上後端",
-                                    )
-                                    .to_string(),
-                                ));
-                                this.stale = this.statistics.is_some();
-                            }
-                        }
-                    }
-                    if this.pending_invalidation_refresh {
-                        this.schedule_invalidation_refresh(cx);
-                    }
-                    this.mark_dirty();
-                    this.push_snapshot_if_mounted(cx);
-                    cx.notify();
-                });
-            }));
-        }
+        }));
         self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
@@ -799,6 +710,88 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
         chart_grid: hsla_to_theme_rgba(t.chart_grid),
         chart_series,
         chart_categories,
+    }
+}
+
+/// Queries all target backends in parallel and merges their responses into a
+/// single atomic [`AgentUsageStatistics`] payload.
+///
+/// Multi-instance fan-outs apply a bounded per-backend timeout so a stalled
+/// remote runtime cannot block the dashboard for the full 120s `LongRunning`
+/// RPC window, while still waiting for all healthy backends before publishing
+/// so switching ranges, filters, dimensions, sorts, or instances never flashes
+/// partial per-host data ahead of the final combined totals.
+async fn query_usage_statistics_atomic(
+    backends: Vec<BackendFacade>,
+    request: AgentUsageStatisticsRequest,
+    per_backend_timeout: Duration,
+) -> Result<AgentUsageStatistics, (String, String)> {
+    let sort_metric = request.sort_metric;
+    let sort_direction = request.sort_direction;
+    if backends.len() == 1 {
+        let backend = backends.into_iter().next().expect("single backend");
+        return backend
+            .agent()
+            .usage_statistics(request)
+            .await
+            .map_err(|error| (error.code, error.message));
+    }
+
+    let futures = backends.into_iter().map(|backend| {
+        let req = request.clone();
+        async move {
+            match tokio::time::timeout(per_backend_timeout, backend.agent().usage_statistics(req))
+                .await
+            {
+                Ok(result) => result.map_err(|error| (error.code, error.message)),
+                Err(_) => Err((
+                    "usage_backend_query_timeout".to_string(),
+                    locale::text(
+                        "Timed out while loading usage statistics from a remote instance",
+                        "加载远程实例用量统计超时",
+                        "載入遠端執行個體用量統計逾時",
+                    )
+                    .to_string(),
+                )),
+            }
+        }
+    });
+    let results = join_all(futures).await;
+    merge_multi_backend_usage_results(results, sort_metric, sort_direction)
+}
+
+fn merge_multi_backend_usage_results(
+    results: Vec<Result<AgentUsageStatistics, (String, String)>>,
+    sort_metric: AgentUsageSortMetric,
+    sort_direction: AgentUsageSortDirection,
+) -> Result<AgentUsageStatistics, (String, String)> {
+    let mut merged_inputs = Vec::new();
+    let mut first_error = None;
+    for result in results {
+        match result {
+            Ok(stats) => merged_inputs.push(stats),
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(merged) = merge_usage_statistics_sorted(merged_inputs, sort_metric, sort_direction)
+    {
+        Ok(merged)
+    } else if let Some(err) = first_error {
+        Err(err)
+    } else {
+        Err((
+            "usage_no_online_backend".to_string(),
+            locale::text(
+                "No online backend available for usage statistics",
+                "暂无可用于统计用量的在线后端",
+                "暫無可用於統計用量的線上後端",
+            )
+            .to_string(),
+        ))
     }
 }
 
@@ -1397,6 +1390,17 @@ mod tests {
             assert!(this.stale);
             assert!(!this.pending_invalidation_refresh);
             assert!(this.invalidation_debounce_task.is_none());
+
+            // Pre-setting the session filter followed by activate while a refresh
+            // is already in flight must not cancel or duplicate the refresh.
+            let target_session = VibexSessionId::parse("session_test_usage_atomic").unwrap();
+            this.set_session_filter(Some(target_session.clone()));
+            assert_eq!(this.request.session_ids, vec![target_session.clone()]);
+            this.loading = true;
+            this.stale = true;
+            this.generation = 9;
+            this.activate(Some(target_session), cx);
+            assert_eq!(this.generation, 9);
             this.loading = false;
         });
     }
@@ -1606,6 +1610,72 @@ mod tests {
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["claude", "codex"]
+        );
+    }
+
+    #[test]
+    fn merge_multi_backend_usage_results_merges_atomically_and_handles_failures() {
+        let mut local = empty_statistics();
+        local.totals.requests = 2;
+        let mut remote = empty_statistics();
+        remote.totals.requests = 5;
+
+        let merged = merge_multi_backend_usage_results(
+            vec![Ok(local.clone()), Ok(remote.clone())],
+            AgentUsageSortMetric::TotalTokens,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect("all-ok merge should succeed");
+        assert_eq!(merged.totals.requests, 7);
+
+        let partial = merge_multi_backend_usage_results(
+            vec![
+                Ok(local),
+                Err((
+                    "usage_backend_query_timeout".to_string(),
+                    "timed out".to_string(),
+                )),
+            ],
+            AgentUsageSortMetric::TotalTokens,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect("healthy backend should survive one failed/timed-out peer");
+        assert_eq!(partial.totals.requests, 2);
+
+        let failed = merge_multi_backend_usage_results(
+            vec![
+                Err(("first_err".to_string(), "boom".to_string())),
+                Err(("second_err".to_string(), "later".to_string())),
+            ],
+            AgentUsageSortMetric::TotalTokens,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect_err("all-failed merge should propagate first error");
+        assert_eq!(failed.0, "first_err");
+
+        let empty = merge_multi_backend_usage_results(
+            Vec::new(),
+            AgentUsageSortMetric::TotalTokens,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect_err("empty backend results should fail cleanly");
+        assert_eq!(empty.0, "usage_no_online_backend");
+    }
+
+    #[test]
+    fn multi_instance_usage_refresh_commits_atomically_without_partial_streaming() {
+        let source = include_str!("usage.rs");
+        let prod_source = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("usage.rs contains test module");
+        assert!(
+            prod_source.contains("query_usage_statistics_atomic("),
+            "UsageView::refresh must wait for all backends and commit one atomic merged snapshot"
+        );
+        assert!(
+            !prod_source.contains("FuturesUnordered"),
+            "UsageView::refresh must not stream partial per-backend snapshots before the final merge"
         );
     }
 }
