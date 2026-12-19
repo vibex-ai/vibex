@@ -31,9 +31,9 @@ use crate::{
     overlays::ConfirmModalState,
     shared::{
         DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
-        WORKBENCH_STAGE_MAX_WIDTH, card_footer_meta_text, card_summary_text, catalog_card_frame,
-        catalog_card_skeleton, detail_identity_plate_with_extras, toolbar_divider,
-        workbench_section_header, workbench_toolbar_dock,
+        WORKBENCH_STAGE_MAX_WIDTH, card_footer_meta_text, catalog_card_frame,
+        detail_identity_plate_with_extras, toolbar_divider, workbench_section_header,
+        workbench_toolbar_dock,
     },
 };
 
@@ -718,8 +718,6 @@ fn render_agent_status_card(
         })
     };
 
-    let summary_text = agent_card_summary(item, locale);
-    let body = card_summary_text(&summary_text, item.description.is_none(), theme);
     let footer_meta =
         card_footer_meta_text(agent_card_footer_meta(item, locale), false, None, theme);
     let icon = brand_mark_slot(&item.id, false, 36.0, 20.0, theme).into_element();
@@ -731,7 +729,7 @@ fn render_agent_status_card(
         title_badge,
         None,
         None,
-        body,
+        None::<AnyElement>,
         footer_meta,
         trailing,
         theme,
@@ -1555,7 +1553,32 @@ fn render_install_loading_card(
 }
 
 fn render_agents_grid_skeleton(columns: usize, theme: NshTheme) -> AnyElement {
-    let cards: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
+    let cards: Vec<AnyElement> = (0..6)
+        .map(|_| {
+            workbench_card(theme)
+                .p(px(17.0))
+                .gap(px(14.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(skeleton_bar(Some(24.0), 24.0, theme))
+                        .child(skeleton_bar(Some(140.0), 14.0, theme)),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(skeleton_bar(Some(120.0), 11.0, theme))
+                        .child(skeleton_bar(Some(36.0), 20.0, theme)),
+                )
+                .into_element()
+        })
+        .collect();
     card_grid(cards, columns, 16.0).into_element()
 }
 

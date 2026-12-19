@@ -14935,6 +14935,7 @@ pub struct VibexWorkbench {
     git_pending_commit_count: u32,
     code_right_rail: Entity<CodeRightRail>,
     management_view: Entity<ManagementCenter>,
+    management_refresh_in_flight: bool,
     usage_view: Entity<UsageView>,
     usage_session_filter: Option<VibexSessionId>,
     usage_refresh_in_flight: bool,
@@ -17115,6 +17116,18 @@ impl VibexWorkbench {
                 cx,
             );
         });
+        agent_subscriptions.push(cx.observe_in(
+            &management_view,
+            window,
+            |this, management, _, cx| {
+                let next_in_flight = management.read(cx).is_loading();
+                if this.management_refresh_in_flight == next_in_flight {
+                    return;
+                }
+                this.management_refresh_in_flight = next_in_flight;
+                cx.notify();
+            },
+        ));
         agent_subscriptions.push(cx.observe_in(&usage_view, window, |this, usage, _, cx| {
             let next_in_flight = usage.read(cx).is_loading();
             if this.usage_refresh_in_flight == next_in_flight {
@@ -17447,6 +17460,7 @@ impl VibexWorkbench {
             git_pending_commit_count: 0,
             code_right_rail,
             management_view,
+            management_refresh_in_flight: false,
             usage_view,
             usage_session_filter: None,
             usage_refresh_in_flight: false,
@@ -76061,12 +76075,15 @@ impl VibexWorkbench {
                     .map(|group| (group_id.to_string(), group.clone()))
             });
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
+        let management_loading = management_open && self.management_refresh_in_flight;
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
         let forge_open = !bot_mode
             && self.ui_state.developer.repo_hub_beta
             && self.ui_state.workbench.active_tab == "forge";
         let forge_loading = forge_open && self.forge_refresh_in_flight;
+        let show_surface_refresh = management_open || usage_open || forge_open;
+        let surface_refresh_loading = management_loading || usage_loading || forge_loading;
         let active_session_id = selected_session
             .as_ref()
             .filter(|_| show_session_context)
@@ -76495,38 +76512,6 @@ impl VibexWorkbench {
                                                         self.render_usage_runtime_filter_bar(cx),
                                                     )
                                                 }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("title-usage-refresh")
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .child(
-                                                    Button::new("usage-refresh")
-                                                        .small()
-                                                        .ghost()
-                                                        .compact()
-                                                        .size(px(28.0))
-                                                        .px_0()
-                                                        .loading(usage_loading)
-                                                        .tooltip(locale::text(
-                                                            "Refresh",
-                                                            "刷新",
-                                                            "重新整理",
-                                                        ))
-                                                        .child(
-                                                            Icon::default()
-                                                                .path("icons/vibex/rotate-ccw.svg")
-                                                                .size(px(15.0)),
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.usage_view
-                                                                .update(cx, |usage, cx| {
-                                                                    usage.refresh(cx)
-                                                                });
-                                                        })),
-                                                ),
                                         ),
                                 )
                             })
@@ -76579,38 +76564,6 @@ impl VibexWorkbench {
                                                         cx,
                                                     ))
                                                 }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("title-forge-refresh")
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .child(
-                                                    Button::new("forge-refresh")
-                                                        .small()
-                                                        .ghost()
-                                                        .compact()
-                                                        .size(px(28.0))
-                                                        .px_0()
-                                                        .loading(forge_loading)
-                                                        .tooltip(locale::text(
-                                                            "Refresh",
-                                                            "刷新",
-                                                            "重新整理",
-                                                        ))
-                                                        .child(
-                                                            Icon::default()
-                                                                .path("icons/vibex/rotate-ccw.svg")
-                                                                .size(px(15.0)),
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.forge_hub_view
-                                                                .update(cx, |hub, cx| {
-                                                                    hub.refresh(cx)
-                                                                });
-                                                        })),
-                                                ),
                                         ),
                                 )
                             })
@@ -76832,6 +76785,38 @@ impl VibexWorkbench {
                             .bg(cx.theme().background)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .when_some(update_entry, |this, entry| this.child(entry))
+                            .when(show_surface_refresh, |this| {
+                                this.child(
+                                    Button::new("title-surface-refresh")
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(32.0))
+                                        .px_0()
+                                        .loading(surface_refresh_loading)
+                                        .tooltip(locale::text("Refresh", "刷新", "重新整理"))
+                                        .when(!surface_refresh_loading, |btn| {
+                                            btn.child(
+                                                Icon::default()
+                                                    .path("icons/vibex/rotate-ccw.svg")
+                                                    .size(px(16.0)),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if management_open {
+                                                this.management_view.update(cx, |management, cx| {
+                                                    management.trigger_manual_refresh(cx)
+                                                });
+                                            } else if usage_open {
+                                                this.usage_view
+                                                    .update(cx, |usage, cx| usage.refresh(cx));
+                                            } else if forge_open {
+                                                this.forge_hub_view
+                                                    .update(cx, |hub, cx| hub.refresh(cx));
+                                            }
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("open-command-palette")
                                     .small()

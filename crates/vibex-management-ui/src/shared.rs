@@ -453,7 +453,7 @@ pub fn catalog_card_frame(
     title_badge: Option<AnyElement>,
     subtitle: Option<String>,
     top_trailing: Option<AnyElement>,
-    body_element: AnyElement,
+    body_element: impl Into<Option<AnyElement>>,
     footer_meta: AnyElement,
     trailing_action: AnyElement,
     theme: NshTheme,
@@ -527,21 +527,23 @@ pub fn catalog_card_frame(
         );
     }
 
-    let body_block = view()
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex_col()
-        .items_start()
-        .child(body_element);
-
-    let top_content = view()
+    let mut top_content = view()
         .w_full()
         .min_w(px(0.0))
         .flex_col()
         .gap(px(10.0))
-        .child(top_row)
-        .child(body_block);
+        .child(top_row);
+
+    if let Some(body) = body_element.into() {
+        let body_block = view()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex_col()
+            .items_start()
+            .child(body);
+        top_content = top_content.child(body_block);
+    }
 
     let footer_meta_block = view()
         .flex_1()

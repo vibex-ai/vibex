@@ -3,14 +3,14 @@
 //! Structure:
 //! - Left: Config Center title & optional remote host badge (`flex_1`, pinned left)
 //! - Center: Recessed segmented pill strip (`Agents`, `Provider`, `MCP`, `Skills`, `Prompt`)
-//! - Right: Live Gateway status pill + fixed-slot spinning Refresh button (`flex_1`, pinned right)
+//! - Right: Live Gateway status pill (`flex_1`, pinned right)
 
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshLocale, NshTheme, icons, spinning_icon_btn, status_pill, tonal_tooltip};
+use vibex_nsh_ui::{NshLocale, NshTheme, icons, status_pill};
 
 use crate::{
     bridge::{ManagementBridge, ManagementCommand, ManagementSnapshot},
@@ -258,7 +258,7 @@ pub fn render_top_nav_bar(
         left = left.child(status_pill(remote, theme.info, true, theme));
     }
 
-    // Right: Gateway capsule + fixed-slot spinning Refresh button
+    // Right: Gateway capsule
     let mut right = view()
         .flex_1()
         .min_w(px(0.0))
@@ -273,7 +273,7 @@ pub fn render_top_nav_bar(
             .gateway_port
             .map(|p| format!("Gateway :{p}"))
             .unwrap_or_else(|| "Gateway".to_string());
-        let b_gw = bridge.clone();
+        let b_gw = bridge;
         let reset_gw = on_reset_active;
         let hover_bg = theme.surface_hover;
         right = right.child(
@@ -329,25 +329,6 @@ pub fn render_top_nav_bar(
         );
     }
 
-    let b_refresh = bridge;
-    let refresh_tip = locale.tr("Refresh catalog", "刷新目录", "重新整理目錄");
-    right = right.child(view().tooltip(tonal_tooltip(refresh_tip, theme)).child(
-        spinning_icon_btn(
-            icons::refresh(),
-            30.0,
-            14.0,
-            if snap.refreshing {
-                theme.fg_muted
-            } else {
-                theme.fg_secondary
-            },
-            snap.refreshing,
-            snap.refreshing,
-            theme,
-            move || b_refresh.send(ManagementCommand::RefreshAll),
-        ),
-    ));
-
     if compact {
         return view()
             .relative()
@@ -369,7 +350,6 @@ pub fn render_top_nav_bar(
                     .min_w(px(0.0))
                     .child(tab_strip),
             )
-            .child(view().flex_shrink_0().child(right))
             .into_element();
     }
 

@@ -3508,6 +3508,16 @@ impl ManagementCenter {
         true
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn trigger_manual_refresh(&mut self, cx: &mut Context<Self>) {
+        self.nsh.clear_inline_feedback();
+        self.refresh(cx);
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // Once the first snapshot is on screen, every later refresh is a
         // content update: it only has to repaint what a mutation changed, so
