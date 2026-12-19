@@ -666,6 +666,7 @@ mod tests {
             title: "Release War Room".to_string(),
             group_id: Some(vibex_core::SessionGroupId::new()),
             member_bot_ids: vec![lead.id.clone(), peer.id.clone()],
+            member_refs: Vec::new(),
             lead_bot_id: lead.id.clone(),
             reply_mode: vibex_core::BotRoomReplyMode::DefaultBot,
             last_addressed_bot_id: Some(peer.id.clone()),
