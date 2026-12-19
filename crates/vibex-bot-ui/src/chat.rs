@@ -2902,6 +2902,16 @@ fn render_optimistic_user_row(
 
 /// Derives the Direct Bot header avatar's animated behavioral state, mood, and
 /// optional gaze override from the live conversation state.
+fn worker_belongs_to_direct_topic(
+    worker: &BotWorkerSummary,
+    active_session_id: Option<&VibexSessionId>,
+) -> bool {
+    match (active_session_id, worker.parent_session_id.as_ref()) {
+        (Some(active_sid), Some(parent_sid)) => parent_sid == active_sid,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn derive_direct_avatar_behavior(
@@ -2924,6 +2934,7 @@ fn derive_direct_avatar_behavior(
         has_action_error,
         user_is_typing,
         None,
+        None,
         &[],
     )
 }
@@ -2938,6 +2949,7 @@ fn derive_direct_avatar_behavior_with_session_state(
     has_soul_drift: bool,
     has_action_error: bool,
     user_is_typing: bool,
+    active_session_id: Option<&VibexSessionId>,
     direct_session_running: Option<bool>,
     suppressed_permission_ids: &[String],
 ) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
@@ -3014,9 +3026,13 @@ fn derive_direct_avatar_behavior_with_session_state(
         direct_session_running.unwrap_or(matches!(status.expression, BotExpressionState::Working));
     let active_turn_in_flight =
         !turn_has_final_answer && (is_sending || awaiting_reply || backend_working);
+    let has_topic_active_workers = status
+        .active_workers
+        .iter()
+        .any(|worker| worker_belongs_to_direct_topic(worker, active_session_id));
 
     if has_active_streaming
-        || !status.active_workers.is_empty()
+        || has_topic_active_workers
         || (active_turn_in_flight && turn_has_tool_activity)
     {
         return (AvatarMotionState::Working, AvatarMood::Neutral, None);
@@ -3029,7 +3045,13 @@ fn derive_direct_avatar_behavior_with_session_state(
         return (AvatarMotionState::Thinking, AvatarMood::Neutral, None);
     }
 
-    if matches!(status.expression, BotExpressionState::Waiting) || !status.pending_waits.is_empty()
+    let has_topic_pending_waits = status
+        .pending_waits
+        .iter()
+        .any(|wait| active_session_id.is_none_or(|sid| &wait.session_id == sid));
+    if has_topic_pending_waits
+        || (matches!(status.expression, BotExpressionState::Waiting)
+            && (active_session_id.is_none() || status.pending_waits.is_empty()))
     {
         return (AvatarMotionState::Waiting, AvatarMood::Neutral, None);
     }
@@ -3327,6 +3349,7 @@ fn direct_stream_memo(
     let active_worker_links: Vec<(VibexSessionId, String)> = status
         .active_workers
         .iter()
+        .filter(|worker| worker_belongs_to_direct_topic(worker, active_session_id.as_ref()))
         .filter_map(|worker| {
             worker
                 .child_session_id
@@ -3676,8 +3699,14 @@ fn direct_activity_pill_memo(
                 .as_ref()
                 .is_none_or(|sid| &entry.session_id == sid)
     });
+    let topic_active_workers: Vec<BotWorkerSummary> = status
+        .active_workers
+        .iter()
+        .filter(|worker| worker_belongs_to_direct_topic(worker, active_session_id.as_ref()))
+        .cloned()
+        .collect();
     let activity =
-        collect_turn_tool_activities(&snap.direct_timeline, &status.active_workers, locale);
+        collect_turn_tool_activities(&snap.direct_timeline, &topic_active_workers, locale);
     let show_activity_bar = !activity.items.is_empty()
         || activity.running_count > 0
         || (is_working && !has_active_streaming && !has_pending_approval);
@@ -4446,9 +4475,13 @@ pub fn render_direct_chat_stage(
                         has_soul_drift,
                         snap.action_error.is_some(),
                         user_is_typing,
+                        active_session_id.as_ref(),
                         snap.direct_session_running,
                         &snap.suppressed_permission_request_ids,
                     );
+                let has_topic_active_workers = status.active_workers.iter().any(|worker| {
+                    worker_belongs_to_direct_topic(worker, active_session_id.as_ref())
+                });
                 let is_busy = matches!(
                     motion_state,
                     AvatarMotionState::Working | AvatarMotionState::Thinking
@@ -4480,7 +4513,7 @@ pub fn render_direct_chat_stage(
                     base_mood,
                     gaze,
                     is_busy,
-                    has_active_workers: !status.active_workers.is_empty(),
+                    has_active_workers: has_topic_active_workers,
                     has_soul_drift,
                     managed_count,
                     managed_controlled_count,
@@ -8742,6 +8775,7 @@ pub fn render_direct_chat_stage(
                             .child(render_runtime_popover_card(
                                 snap.runtime_catalog.as_ref(),
                                 effective_runtime.as_ref(),
+                                &snap.saved_runtime_selections_by_agent,
                                 &snap.runtime_agent_icons,
                                 &snap.runtime_model_icons,
                                 &snap.runtime_source_icons,
@@ -15492,6 +15526,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(false),
             &[],
         );
@@ -15509,6 +15544,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &[],
         );
@@ -15559,6 +15595,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &[],
         );
@@ -15577,6 +15614,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &suppressed,
         );
@@ -15806,6 +15844,7 @@ mod tests {
         let workers = vec![BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: BotId::new(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: None,
@@ -18218,6 +18257,7 @@ mod tests {
         snap.statuses[1].active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_b.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: Some(VibexSessionId::new()),
@@ -20017,5 +20057,229 @@ mod tests {
                 "closing activity drawer via Escape must not stop the active bot turn"
             );
         }
+    }
+
+    #[test]
+    fn direct_topic_isolates_active_workers_activity_pill_links_and_avatar_state() {
+        use vibex_core::{
+            AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, BotWait, BotWaitId, BotWaitKind,
+            BotWaitStatus, BotWorkerSummary, SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+        use vibex_ui::bot_avatar::AvatarMotionState;
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let topic_a_sid = VibexSessionId::new();
+        let topic_b_sid = VibexSessionId::new();
+        let worker_a_child_sid = VibexSessionId::new();
+        let legacy_worker_child_sid = VibexSessionId::new();
+
+        let bot = BotRecord {
+            id: bot_id.clone(),
+            slug: "alpha".into(),
+            name: "Alpha".into(),
+            description: "Helper".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(home_sid.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+
+        let worker_a = BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            parent_session_id: Some(topic_a_sid.clone()),
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(worker_a_child_sid.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Topic A Worker".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_000,
+        };
+
+        let status = BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Working,
+            active_workers: vec![worker_a],
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![status],
+            direct_session_running: Some(false),
+            ..Default::default()
+        };
+        let pending = super::PendingOutgoingState::default();
+        let theme = SpaceTheme::for_mode(true);
+
+        // 1. In Topic A, Topic A's worker appears in the activity pill, worker links,
+        //    and puts the direct avatar into Working state.
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_a_sid.clone());
+        let pill_a = super::direct_activity_pill_memo(&snap, &bot_id, theme)
+            .expect("Topic A should show its active worker pill");
+        assert_eq!(pill_a.activity.running_count, 1);
+        assert_eq!(pill_a.activity.items.len(), 1);
+        let stream_a = super::direct_stream_memo(&snap, &bot_id, &pending, theme)
+            .expect("Topic A stream memo");
+        assert_eq!(
+            stream_a.active_worker_links,
+            vec![(worker_a_child_sid.clone(), "Topic A Worker".to_string())]
+        );
+        let (motion_a, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_a_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(motion_a, AvatarMotionState::Working);
+
+        // 2. In Main chat and Topic B, Topic A's worker must NOT leak into the activity pill,
+        //    worker links, or avatar Working state.
+        for other_sid in [&home_sid, &topic_b_sid] {
+            snap.selected_session_by_bot
+                .insert(bot_id.clone(), other_sid.clone());
+            assert!(
+                super::direct_activity_pill_memo(&snap, &bot_id, theme).is_none(),
+                "worker from Topic A must not appear in other topic activity pill"
+            );
+            let stream_other = super::direct_stream_memo(&snap, &bot_id, &pending, theme)
+                .expect("other topic stream memo");
+            assert!(
+                stream_other.active_worker_links.is_empty(),
+                "worker from Topic A must not appear in other topic worker links"
+            );
+            let (motion_other, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+                &snap.statuses[0],
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some(other_sid),
+                Some(false),
+                &[],
+            );
+            assert_eq!(motion_other, AvatarMotionState::Idle);
+        }
+
+        // 3. A legacy worker without `parent_session_id` falls back to visible for compatibility.
+        snap.statuses[0].active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            parent_session_id: None,
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(legacy_worker_child_sid.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Legacy Worker".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_500,
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_b_sid.clone());
+        let pill_b_legacy = super::direct_activity_pill_memo(&snap, &bot_id, theme)
+            .expect("legacy worker without parent_session_id should remain visible");
+        assert_eq!(pill_b_legacy.activity.running_count, 1);
+        let stream_b_legacy = super::direct_stream_memo(&snap, &bot_id, &pending, theme)
+            .expect("Topic B stream memo");
+        assert_eq!(
+            stream_b_legacy.active_worker_links,
+            vec![(legacy_worker_child_sid, "Legacy Worker".to_string())]
+        );
+
+        // 4. Pending waits on Topic A must not leak Waiting avatar state into Topic B.
+        snap.statuses[0].active_workers.clear();
+        snap.statuses[0].expression = BotExpressionState::Waiting;
+        snap.statuses[0].pending_waits.push(BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot_id.clone(),
+            session_id: topic_a_sid.clone(),
+            item_id: None,
+            kind: BotWaitKind::CheckBack,
+            trigger: serde_json::Value::Null,
+            prompt: "Check back on Topic A".into(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: 5_000,
+            status: BotWaitStatus::Pending,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        let (wait_a, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_a_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(wait_a, AvatarMotionState::Waiting);
+        let (wait_b, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_b_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(wait_b, AvatarMotionState::Idle);
     }
 }

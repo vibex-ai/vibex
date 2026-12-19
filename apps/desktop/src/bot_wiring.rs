@@ -26,10 +26,11 @@ use gpui_component::{
     tooltip::Tooltip,
     v_flex,
 };
+use vibex_backend::MutationRequest;
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar,
-    BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
+    AgentId, AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX,
+    BotAvatar, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
     BotHomeSessionSummary, BotId, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
     BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard,
@@ -37,9 +38,11 @@ use vibex_core::{
     BotRoomSenderKind, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
     BotSuggestionStatus, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId,
     BotWaitKind, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverTarget,
-    HandOverWorkspaceRequest, MessageAttachment, ProjectId, ProjectRecord, ScheduledTask,
-    ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent,
-    TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
+    HandOverWorkspaceRequest, MessageAttachment, ProjectId, ProjectRecord,
+    RuntimeSelectionInteraction, ScheduledTask, ScheduledTaskId, SendBotMessageRequest,
+    SessionRuntimeOptionCatalog, SessionRuntimeSelection, SetDesiredAgentSessionRuntimeRequest,
+    TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
+    WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -756,6 +759,40 @@ impl BotShellState {
             .and_then(|list| list.first())
             .map(|entry| entry.id)?;
         self.take_queued_message_preserving_pause(scope_key, head_id)
+    }
+
+    pub fn bot_for_session(&self, session_id: &VibexSessionId) -> Option<&BotRecord> {
+        if let Some(bot) = self
+            .bots
+            .iter()
+            .find(|bot| bot.home_session_id.as_ref() == Some(session_id))
+        {
+            return Some(bot);
+        }
+        if let Some(cached_bot_id) = self.session_to_bot.get(session_id)
+            && let Some(bot) = self.bots.iter().find(|bot| &bot.id == cached_bot_id)
+        {
+            return Some(bot);
+        }
+        if let Some(topic_bot_id) = self
+            .home_sessions_by_bot
+            .iter()
+            .find_map(|(bot_id, topics)| {
+                topics
+                    .iter()
+                    .any(|topic| &topic.session_id == session_id)
+                    .then_some(bot_id)
+            })
+            && let Some(bot) = self.bots.iter().find(|bot| &bot.id == topic_bot_id)
+        {
+            return Some(bot);
+        }
+        let linked_bot_id = self
+            .linked_sessions
+            .iter()
+            .find(|link| &link.session_id == session_id)
+            .map(|link| &link.bot_id)?;
+        self.bots.iter().find(|bot| &bot.id == linked_bot_id)
     }
 
     pub fn register_direct_topic_summary(
@@ -1845,7 +1882,11 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    fn schedule_bot_event_refresh(&mut self, refresh_detail: bool, cx: &mut Context<Self>) {
+    pub(super) fn schedule_bot_event_refresh(
+        &mut self,
+        refresh_detail: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.bot_shell.pending_event_refresh_detail |= refresh_detail;
         self.bot_shell.event_refresh_debounce_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1923,6 +1964,9 @@ impl VibexWorkbench {
                         this.schedule_bot_event_refresh(false, cx);
                         this.maybe_drain_bot_composer_queue(cx);
                         cx.notify();
+                    }
+                    BotEvent::NeedsYouUpdated { .. } => {
+                        this.schedule_bot_event_refresh(false, cx);
                     }
                     BotEvent::BotExpressionChanged { bot_id, expression } => {
                         let should_apply = this
@@ -2090,33 +2134,7 @@ impl VibexWorkbench {
     /// Returns the Bot owning `session_id` if it is a Bot home/thread/routine
     /// session.
     pub(super) fn bot_for_session(&self, session_id: &VibexSessionId) -> Option<&BotRecord> {
-        if let Some(bot) = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|bot| bot.home_session_id.as_ref() == Some(session_id))
-        {
-            return Some(bot);
-        }
-        if let Some(cached_bot_id) = self.bot_shell.session_to_bot.get(session_id)
-            && let Some(bot) = self
-                .bot_shell
-                .bots
-                .iter()
-                .find(|bot| &bot.id == cached_bot_id)
-        {
-            return Some(bot);
-        }
-        let linked_bot_id = self
-            .bot_shell
-            .linked_sessions
-            .iter()
-            .find(|link| &link.session_id == session_id)
-            .map(|link| &link.bot_id)?;
-        self.bot_shell
-            .bots
-            .iter()
-            .find(|bot| &bot.id == linked_bot_id)
+        self.bot_shell.bot_for_session(session_id)
     }
 
     /// Synchronously records a newly created or switched Bot home session so
@@ -2213,6 +2231,25 @@ impl VibexWorkbench {
         }
         self.registered_session(session_id.as_str())
             .is_some_and(|s| self.is_bot_session_record(s))
+    }
+
+    /// Returns `true` when a permission request/resolution on `session_id` can
+    /// surface on a Bot's `needs_you` list (Bot home/direct topic, delegated
+    /// worker, or Bot managed session).
+    pub(super) fn is_bot_permission_session(&self, session_id: &VibexSessionId) -> bool {
+        if self.is_bot_session(session_id) {
+            return true;
+        }
+        self.bot_shell.statuses.iter().any(|status| {
+            status
+                .active_workers
+                .iter()
+                .any(|worker| worker.child_session_id.as_ref() == Some(session_id))
+                || status
+                    .managed_sessions
+                    .iter()
+                    .any(|managed| &managed.session_id == session_id)
+        })
     }
 
     pub(super) fn bot_host_is_offline(&self) -> bool {
@@ -2798,16 +2835,46 @@ impl VibexWorkbench {
         }
         let target_bot_id = bot_id.clone();
         let task_bot_id = bot_id.clone();
+        let saved_by_agent = self.ui_state.composer.runtime_selections_by_agent.clone();
+        let catalog = self.runtime_catalog.as_deref().cloned();
         self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend.bot().create_direct_topic(bot_id, title).await
+            let session = backend.bot().create_direct_topic(bot_id, title).await?;
+            let mut patched_runtime: Option<SessionRuntimeSelection> = None;
+            if let Ok(state) = backend.agent().runtime_selection(session.id.clone()).await
+                && let Some(patched) = merge_saved_agent_defaults_for_topic(
+                    &state.desired,
+                    &saved_by_agent,
+                    catalog.as_ref(),
+                )
+                && backend
+                    .agent()
+                    .set_desired_runtime(MutationRequest::new(
+                        SetDesiredAgentSessionRuntimeRequest {
+                            session_id: session.id.clone(),
+                            idempotency_key: format!(
+                                "bot-direct-topic-default-{}",
+                                session.id.as_str()
+                            ),
+                            expected_revision: state.session_revision,
+                            expected_selection_revision: state.selection_revision,
+                            desired: patched.clone(),
+                            interaction: RuntimeSelectionInteraction::Seamless,
+                        },
+                    ))
+                    .await
+                    .is_ok()
+            {
+                patched_runtime = Some(patched);
+            }
+            Ok::<_, vibex_backend::BackendError>((session, patched_runtime))
         });
         let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
                 this.bot_shell.home_session_tasks.remove(&target_bot_id);
                 match result {
-                    Ok(Ok(session)) => {
+                    Ok(Ok((session, patched_runtime))) => {
                         this.bot_shell
                             .bot_home_workspace_ids
                             .insert(session.workspace_id.clone());
@@ -2819,6 +2886,10 @@ impl VibexWorkbench {
                             &session,
                             false,
                         );
+                        if let Some(patched) = patched_runtime {
+                            this.optimistic_runtime_selections
+                                .insert(session.id.as_str().to_string(), patched);
+                        }
                         if let Some(existing) =
                             this.sessions.iter_mut().find(|s| s.id == session.id)
                         {
@@ -5963,6 +6034,56 @@ fn default_bundle_export_path(file_name: &str) -> PathBuf {
     PathBuf::from(file_name)
 }
 
+fn merge_saved_agent_defaults_for_topic(
+    desired: &SessionRuntimeSelection,
+    saved_by_agent: &BTreeMap<AgentId, SessionRuntimeSelection>,
+    catalog: Option<&SessionRuntimeOptionCatalog>,
+) -> Option<SessionRuntimeSelection> {
+    let saved = saved_by_agent.get(&desired.agent_id)?;
+    let catalog_option = catalog.and_then(|cat| {
+        cat.options
+            .iter()
+            .find(|opt| {
+                opt.selection.agent_id == desired.agent_id
+                    && opt.selection.auth_source == desired.auth_source
+                    && opt.selection.model == desired.model
+            })
+            .or_else(|| {
+                cat.options.iter().find(|opt| {
+                    opt.selection.agent_id == desired.agent_id
+                        && opt.selection.model == desired.model
+                })
+            })
+    });
+
+    let mut next = desired.clone();
+    let mut changed = false;
+
+    if next.mode_id.is_none()
+        && let Some(mode) = saved.mode_id.as_deref()
+        && catalog_option
+            .filter(|opt| !opt.modes.is_empty())
+            .map(|opt| opt.modes.iter().any(|v| v.value == mode))
+            .unwrap_or(true)
+    {
+        next.mode_id = Some(mode.to_string());
+        changed = true;
+    }
+
+    if next.reasoning_effort.is_none()
+        && let Some(effort) = saved.reasoning_effort.as_deref()
+        && catalog_option
+            .filter(|opt| !opt.reasoning_efforts.is_empty())
+            .map(|opt| opt.reasoning_efforts.iter().any(|v| v.value == effort))
+            .unwrap_or(true)
+    {
+        next.reasoning_effort = Some(effort.to_string());
+        changed = true;
+    }
+
+    changed.then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6127,6 +6248,7 @@ mod tests {
         status.active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_id.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: None,
@@ -6684,6 +6806,7 @@ mod tests {
         status.active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_id.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: Some(worker_active_sid.clone()),
@@ -6775,6 +6898,118 @@ mod tests {
         assert_eq!(
             shell.session_control_kind(&bot_active_sid),
             SidebarSessionControlKind::user_only(),
+        );
+    }
+
+    #[test]
+    fn bot_for_session_checks_home_sessions_by_bot_before_detail_refresh() {
+        let mut shell = BotShellState::default();
+        let bot_id = BotId::new();
+        let bot = sample_bot(bot_id.clone(), false);
+        let home_sid = bot.home_session_id.clone().expect("home session");
+        let topic_sid = VibexSessionId::new();
+        let unrelated_sid = VibexSessionId::new();
+
+        shell.bots.push(bot);
+        // Intentionally populate ONLY `home_sessions_by_bot` (not `session_to_bot`
+        // or `linked_sessions`) to verify the lookup gap before `refresh_bot_detail`.
+        shell.home_sessions_by_bot.insert(
+            bot_id.clone(),
+            vec![BotHomeSessionSummary {
+                bot_id: bot_id.clone(),
+                session_id: topic_sid.clone(),
+                is_home: false,
+                title: "Side topic".to_string(),
+                message_count: 0,
+                preview: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+                pending_context_reset_at_ms: None,
+            }],
+        );
+
+        assert_eq!(
+            shell.bot_for_session(&home_sid).map(|b| &b.id),
+            Some(&bot_id)
+        );
+        assert_eq!(
+            shell.bot_for_session(&topic_sid).map(|b| &b.id),
+            Some(&bot_id)
+        );
+        assert!(shell.bot_for_session(&unrelated_sid).is_none());
+    }
+
+    #[test]
+    fn merge_saved_agent_defaults_for_topic_fills_missing_valid_fields_only() {
+        let ag_agent = AgentId::parse("antigravity").expect("agent id");
+        let auth_ctx = vibex_core::AgentAuthContextId::new();
+        let mut desired =
+            SessionRuntimeSelection::agent_default(ag_agent.clone(), auth_ctx.clone());
+        desired.mode_id = None;
+        desired.reasoning_effort = None;
+
+        let mut saved = desired.clone();
+        saved.mode_id = Some("yolo".to_string());
+        saved.reasoning_effort = Some("high".to_string());
+        let mut saved_by_agent = BTreeMap::new();
+        saved_by_agent.insert(ag_agent.clone(), saved);
+
+        let catalog = SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![vibex_core::SessionRuntimeOption {
+                selection: desired.clone(),
+                agent_label: "Antigravity".to_string(),
+                auth_source_label: "Default".to_string(),
+                model_label: "Default".to_string(),
+                reasoning_efforts: vec![vibex_core::SessionConfigValue {
+                    value: "high".to_string(),
+                    label: None,
+                }],
+                modes: vec![
+                    vibex_core::SessionConfigValue {
+                        value: "ask".to_string(),
+                        label: None,
+                    },
+                    vibex_core::SessionConfigValue {
+                        value: "yolo".to_string(),
+                        label: None,
+                    },
+                ],
+                features: Vec::new(),
+                availability: vibex_core::RuntimeOptionAvailability::Available,
+                member_count: 1,
+                auto_routes: false,
+            }],
+        };
+
+        let merged =
+            merge_saved_agent_defaults_for_topic(&desired, &saved_by_agent, Some(&catalog))
+                .expect("should inherit saved yolo/high");
+        assert_eq!(merged.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(merged.reasoning_effort.as_deref(), Some("high"));
+
+        // Already configured desired runtime returns None (no redundant RPC).
+        let mut explicit = desired.clone();
+        explicit.mode_id = Some("ask".to_string());
+        explicit.reasoning_effort = Some("high".to_string());
+        assert!(
+            merge_saved_agent_defaults_for_topic(&explicit, &saved_by_agent, Some(&catalog))
+                .is_none()
+        );
+
+        // Disallowed saved mode is ignored.
+        let mut invalid_saved = desired.clone();
+        invalid_saved.mode_id = Some("unsupported".to_string());
+        let mut invalid_map = BTreeMap::new();
+        invalid_map.insert(ag_agent, invalid_saved);
+        assert!(
+            merge_saved_agent_defaults_for_topic(&desired, &invalid_map, Some(&catalog)).is_none()
         );
     }
 }
