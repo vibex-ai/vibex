@@ -7174,11 +7174,21 @@ fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
     }
     let kind = snapshot.kind.trim().to_ascii_lowercase();
     let title = snapshot.title.trim().to_ascii_lowercase();
+    let tool_name = snapshot
+        .meta
+        .get("tool_name")
+        .map(|value| value.trim().to_ascii_lowercase());
+    if tool_name.as_deref() == Some("call_mcp_tool") {
+        return false;
+    }
     kind == "execute"
         || kind == "run_command"
         || kind == "shell"
+        || matches!(tool_name.as_deref(), Some("run_command" | "shell"))
         || title == "running run_command"
         || title == "running shell"
+        || title == "run run_command"
+        || title == "run shell"
         || snapshot.meta.contains_key("mcp_tool")
 }
 
@@ -7243,6 +7253,20 @@ fn merge_tool_call_snapshot(
     }
     if let Some(tool_kind) = update.get("kind").and_then(Value::as_str) {
         snapshot.kind = tool_kind.to_string();
+    }
+    // Adapters such as Antigravity 1.5.x unified CLI emit the concrete tool
+    // identifier on a top-level `name` field alongside ACP `kind` (`"other"`,
+    // `"execute"`, `"edit"`, ...). Record it under `meta["tool_name"]` so
+    // enrichers can classify tools without overloading ACP `kind`.
+    if let Some(name) = update
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        snapshot
+            .meta
+            .insert("tool_name".to_string(), bounded_session_content(name));
     }
     if let Some(raw_input) = update.get("rawInput") {
         snapshot.raw_input = Some(raw_input.clone());
@@ -28379,6 +28403,95 @@ mod tests {
         assert_eq!(
             completed_mcp.input_summary.as_deref(),
             Some(r#"{"emoji":"ok"}"#)
+        );
+
+        // Antigravity 1.5.32 emits `update_steps` with top-level `name` and
+        // `title = "Run update_steps"`, and emits lazy MCP calls via
+        // `name = "call_mcp_tool"` with `kind = "execute"` and no `_meta.mcp`.
+        let mut plan_snapshot = ToolCallSnapshot::default();
+        let (plan_status, plan_raw_output) = merge_tool_call_snapshot(
+            &mut plan_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "steps-1",
+                "name": "update_steps",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [
+                        { "title": "Inspect ACP protocol", "status": "done" },
+                        { "title": "Render plan card", "status": "in_progress" }
+                    ]
+                }
+            }),
+        );
+        let plan_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "steps-1".to_string(),
+            plan_status,
+            plan_snapshot,
+            plan_raw_output,
+        );
+        let todo = plan_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::TodoUpdate(todo),
+                    ..
+                }) => Some(todo),
+                _ => None,
+            })
+            .expect("1.5.32 update_steps should normalize into TodoUpdate");
+        assert_eq!(todo.title, "Plan");
+        assert_eq!(todo.items.len(), 2);
+        assert_eq!(todo.items[0].status, vibex_core::PlanStepStatus::Completed);
+        assert_eq!(todo.items[1].status, vibex_core::PlanStepStatus::Running);
+
+        let mut lazy_mcp_snapshot = ToolCallSnapshot::default();
+        let (lazy_status, lazy_raw_output) = merge_tool_call_snapshot(
+            &mut lazy_mcp_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "mcp-lazy-1",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool vibex_react",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "Agent-delegation",
+                    "ToolName": "vibex_react",
+                    "Arguments": { "emoji": "🔍" }
+                }
+            }),
+        );
+        assert!(!antigravity_snapshot_needs_description(&lazy_mcp_snapshot));
+        let lazy_mcp_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "mcp-lazy-1".to_string(),
+            lazy_status,
+            lazy_mcp_snapshot,
+            lazy_raw_output,
+        );
+        let lazy_mcp_call = lazy_mcp_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::ToolCall(call),
+                    ..
+                }) => Some(call),
+                _ => None,
+            })
+            .expect("1.5.32 call_mcp_tool must normalize to MCP ToolCall");
+        assert_eq!(
+            lazy_mcp_call.tool_name,
+            "mcp__Agent-delegation__vibex_react"
+        );
+        assert_eq!(
+            lazy_mcp_call.input_summary.as_deref(),
+            Some(r#"{"emoji":"🔍"}"#)
         );
     }
 
