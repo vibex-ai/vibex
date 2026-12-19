@@ -1,16 +1,17 @@
-//! Skill Market catalog grid, browse sort / search mode, local pager + Load more,
-//! and full SKILL.md Markdown preview install review.
+//! Skills catalog grid (1–3 equal-width engineering cards, in-flow pagination
+//! with load-more support) and centered install review workbench (full SKILL.md
+//! Markdown preview, bundled files, repository link, agent enablement matrix).
 
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{SkillMarketEntry, SkillMarketSort};
+use vibex_core::SkillMarketEntry;
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, breadcrumb_header, callout_banner, empty_state,
-    filter_chip_bar, format_bytes, format_compact_number, ghost_btn, icons, markdown_view,
-    mix_hsla, muted_pill, pagination_bar, primary_btn, secondary_btn, section_card, skeleton_bar,
-    status_badge, text_field_interactive, tonal_tile, tonal_tooltip,
+    NshLocale, NshTheme, breadcrumb_header, callout_banner, card_grid, centered_stage,
+    clamp_card_summary, empty_state, format_bytes, format_compact_number, ghost_btn, icons,
+    markdown_view, muted_pill, outline_action_btn, pagination_bar, primary_btn, secondary_btn,
+    section_card, skeleton_bar, status_badge, tonal_tile, tonal_tooltip, workbench_card,
 };
 
 use crate::{
@@ -19,165 +20,26 @@ use crate::{
         SKILL_BUNDLE_VISIBLE_ROWS, market_page_slice, skill_market_repo_url,
         skill_market_search_query,
     },
-    shared::{MatrixAgentRow, agent_enablement_matrix_card, resource_mark_slot},
+    shared::{
+        DETAIL_STAGE_MAX_WIDTH, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
+        agent_enablement_matrix_card, installed_capsule_btn, resource_mark_slot,
+    },
     skills::SkillsLocalState,
 };
 
-/// Top-level Skills Market router (catalog grid vs install review).
-pub fn render_skills_market(
-    snap: ManagementSnapshot,
-    local: SkillsLocalState,
-    theme: NshTheme,
-    bridge: Arc<ManagementBridge>,
-) -> AnyElement {
-    if let Some(target) = snap.skills.market_install_target.clone() {
-        return render_skill_install_review(&snap, target, local, theme, bridge);
-    }
-    render_skills_market_catalog(&snap, local, theme, bridge)
-}
-
-fn render_skills_market_catalog(
+/// Embedded Skills catalog body rendered inside the centered 1120px workbench
+/// scroll stream (strictly 1–3 columns + in-flow pagination bar).
+pub fn render_skills_market_content(
     snap: &ManagementSnapshot,
     local: SkillsLocalState,
+    columns: usize,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let skills = &snap.skills;
 
-    let b_change = bridge.clone();
-    let b_submit = bridge.clone();
-    let search_input = text_field_interactive(
-        move || local.market_query.get(),
-        locale.tr(
-            "Search published Skills",
-            "搜索公开 Skill",
-            "搜尋公開 Skill",
-        ),
-        false,
-        false,
-        false,
-        None,
-        false,
-        false,
-        theme,
-        move |val| {
-            local.market_query.set(val.clone());
-            b_change.send(ManagementCommand::SkillMarketQueryChanged {
-                query: val,
-                immediate: false,
-            });
-        },
-        move |val| {
-            local.market_query.set(val.clone());
-            b_submit.send(ManagementCommand::SkillMarketQueryChanged {
-                query: val,
-                immediate: true,
-            });
-        },
-    );
-
-    let b_sort = bridge.clone();
-    let active_sort = skills.market_sort;
-    let sort_or_hint = dynamic(move || {
-        let raw = local.market_query.get();
-        let trimmed_len = raw.trim().chars().count();
-        if skill_market_search_query(&raw).is_some() {
-            return view()
-                .flex_row()
-                .items_center()
-                .child(muted_pill(
-                    locale.tr("Ranked by relevance", "按相关性排序", "依相關性排序"),
-                    false,
-                    theme,
-                ))
-                .into_element();
-        }
-        let sort_id = match active_sort {
-            SkillMarketSort::Recommended => "recommended",
-            SkillMarketSort::Installs => "installs",
-        };
-        let cb = b_sort.clone();
-        let mut row = view()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(filter_chip_bar(
-                vec![
-                    FilterChipItem::new("recommended", locale.tr("Recommended", "推荐", "推薦")),
-                    FilterChipItem::new("installs", locale.tr("Installs", "安装量", "安裝量")),
-                ],
-                sort_id,
-                theme,
-                move |id| {
-                    let next = if id == "installs" {
-                        SkillMarketSort::Installs
-                    } else {
-                        SkillMarketSort::Recommended
-                    };
-                    cb.send(ManagementCommand::SetSkillMarketSort { sort: next });
-                },
-            ));
-        if trimmed_len == 1 {
-            row = row.child(
-                text(locale.tr(
-                    "Type 2 or more characters to search.",
-                    "请输入至少 2 个字符进行搜索。",
-                    "請輸入至少 2 個字元進行搜尋。",
-                ))
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted),
-            );
-        }
-        row.into_element()
-    });
-
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
-        .pb(px(12.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    text(locale.tr("Skill market", "Skill 市场", "Skill 市集"))
-                        .text_size(px(17.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Browse published Skills. The full text is previewed before install.",
-                        "浏览公开 Skill 目录。安装前可完整预览 SKILL.md 与附带文件。",
-                        "瀏覽公開 Skill 目錄。安裝前可完整預覽 SKILL.md 與附帶檔案。",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.0))
-                .child(view().flex_1().min_w(px(220.0)).child(search_input))
-                .child(sort_or_hint),
-        );
-
-    let mut body_col = view()
-        .w_full()
-        .px(px(24.0))
-        .pb(px(18.0))
-        .flex_col()
-        .gap(px(12.0));
+    let mut body_col = view().w_full().flex_col().gap(px(14.0));
 
     if let Some(err) = &skills.market_error {
         body_col = body_col.child(callout_banner(
@@ -193,29 +55,41 @@ fn render_skills_market_catalog(
         market_page_slice(&skills.market_entries, skills.market_page, MARKET_PAGE_SIZE);
 
     if skills.market_loading && skills.market_entries.is_empty() {
-        let mut skel = view().w_full().flex_col().gap(px(10.0));
-        for _ in 0..4 {
-            skel = skel.child(
-                view()
-                    .w_full()
+        let mut skeleton_cards = Vec::with_capacity(6);
+        for _ in 0..6 {
+            skeleton_cards.push(
+                workbench_card(theme)
                     .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(theme.surface_card)
-                    .flex_row()
-                    .items_center()
                     .gap(px(12.0))
-                    .child(skeleton_bar(Some(38.0), 38.0, theme))
                     .child(
                         view()
-                            .flex_1()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(skeleton_bar(Some(36.0), 36.0, theme))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(skeleton_bar(Some(140.0), 13.0, theme))
+                                    .child(skeleton_bar(Some(88.0), 10.0, theme)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(skeleton_bar(Some(180.0), 13.0, theme))
-                            .child(skeleton_bar(None, 11.0, theme)),
-                    ),
+                            .child(skeleton_bar(None, 11.0, theme))
+                            .child(skeleton_bar(Some(180.0), 11.0, theme)),
+                    )
+                    .into_element(),
             );
         }
-        body_col = body_col.child(skel);
+        body_col = body_col.child(card_grid(skeleton_cards, columns, 14.0));
     } else if page_entries.is_empty() {
         body_col = body_col.child(empty_state(
             icons::sparkles(),
@@ -237,7 +111,7 @@ fn render_skills_market_catalog(
             theme,
         ));
     } else {
-        let mut grid = view().w_full().flex_row().flex_wrap().gap(px(10.0));
+        let mut cards = Vec::with_capacity(page_entries.len());
         for entry in page_entries {
             let origin = format!("market:{}", entry.id);
             let installed = skills
@@ -258,7 +132,7 @@ fn render_skills_market_catalog(
                 .and_then(|u| snap.market_icons.get(u))
                 .map(String::as_str);
 
-            grid = grid.child(render_skill_market_card(
+            cards.push(render_skill_market_card(
                 entry,
                 summary,
                 installed,
@@ -268,61 +142,59 @@ fn render_skills_market_catalog(
                 bridge.clone(),
             ));
         }
-        body_col = body_col.child(grid);
+        body_col = body_col.child(card_grid(cards, columns, 14.0));
     }
 
-    let total_pages = skills
-        .market_entries
-        .len()
-        .div_ceil(MARKET_PAGE_SIZE)
-        .max(1);
-    let b_page = bridge.clone();
-    let mut footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(10.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(view().flex_1().min_w(px(0.0)).child(pagination_bar(
-            skills.market_page,
-            total_pages,
-            Some(skills.market_entries.len()),
-            locale,
-            theme,
-            move |page| b_page.send(ManagementCommand::SetSkillMarketPage { page }),
-        )));
+    // In-flow pagination directly below the card grid (eliminates bottom black void).
+    if !skills.market_entries.is_empty() || skills.market_page > 1 {
+        let total_pages = skills
+            .market_entries
+            .len()
+            .div_ceil(MARKET_PAGE_SIZE)
+            .max(1);
+        let b_page = bridge.clone();
+        let mut pager_row = view()
+            .w_full()
+            .mt(px(8.0))
+            .pt(px(14.0))
+            .border_t_1()
+            .border_t_color(theme.divider_border)
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(view().flex_1().min_w(px(0.0)).child(pagination_bar(
+                skills.market_page,
+                total_pages,
+                Some(skills.market_entries.len()),
+                locale,
+                theme,
+                move |page| b_page.send(ManagementCommand::SetSkillMarketPage { page }),
+            )));
 
-    let browsing = skill_market_search_query(&local.market_query.get_untracked()).is_none();
-    if browsing && skills.market_next_cursor.is_some() {
-        let b_more = bridge;
-        footer = footer.child(secondary_btn(
-            if skills.market_loading_more {
-                locale.tr("Loading", "加载中", "載入中")
-            } else {
-                locale.tr("Load more", "加载更多", "載入更多")
-            },
-            None,
-            skills.market_loading_more || skills.market_loading,
-            false,
-            30.0,
-            theme,
-            move || b_more.send(ManagementCommand::LoadMoreSkillMarket),
-        ));
+        let browsing = skill_market_search_query(&local.market_query.get_untracked()).is_none();
+        if browsing && skills.market_next_cursor.is_some() {
+            let b_more = bridge;
+            pager_row = pager_row.child(secondary_btn(
+                if skills.market_loading_more {
+                    locale.tr("Loading", "加载中", "載入中")
+                } else {
+                    locale.tr("Load more", "加载更多", "載入更多")
+                },
+                None,
+                skills.market_loading_more || skills.market_loading,
+                false,
+                30.0,
+                theme,
+                move || b_more.send(ManagementCommand::LoadMoreSkillMarket),
+            ));
+        }
+
+        body_col = body_col.child(pager_row);
     }
 
-    view()
-        .size_full()
-        .flex_col()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body_col))
-        .child(footer)
-        .into_element()
+    body_col.into_element()
 }
 
 enum SkillSummaryState<'a> {
@@ -340,16 +212,20 @@ fn render_skill_market_card(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let hover_bg = mix_hsla(
-        theme.surface_card,
-        theme.fg,
-        if theme.dark { 0.06 } else { 0.035 },
-    );
+    let id_head = entry.id.clone();
+    let b_head = bridge.clone();
+    let id_body = entry.id.clone();
+    let b_body = bridge.clone();
+    let id_btn = entry.id.clone();
+    let b_btn = bridge;
 
-    let mut title_row = view()
+    // Header left (clickable): 36px hairline icon tile + single-line truncated title
+    // + at most one compact Official badge.
+    let mut name_row = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .flex_wrap()
         .gap(px(6.0))
         .child(
             text(entry.name.clone())
@@ -358,199 +234,168 @@ fn render_skill_market_card(
                 .text_color(theme.fg)
                 .truncate(),
         );
-
-    if installed {
-        title_row = title_row.child(status_badge(
-            locale.tr("Installed", "已安装", "已安裝"),
-            theme.success,
-        ));
-    }
     if entry.official {
-        title_row = title_row.child(status_badge(
+        name_row = name_row.child(status_badge(
             locale.tr("Official", "官方", "官方"),
             theme.info,
         ));
     }
 
-    let meta = if entry.installs > 0 {
-        format!(
-            "{} · {}",
-            entry.source,
-            locale.tr_fmt(
-                "{n} installs",
-                "{n} 次安装",
-                "{n} 次安裝",
-                &[("n", format_compact_number(entry.installs))],
-            )
+    let head_trigger = button()
+        .on_press(move || {
+            b_head.send(ManagementCommand::BeginSkillMarketInstall {
+                entry_id: id_head.clone(),
+            })
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .bg(rgba(0x00000000))
+        .child(resource_mark_slot(icon_uri, icons::sparkles(), 36.0, theme))
+        .child(name_row);
+
+    // Header right (sibling action button — never bubbles into card click).
+    let action_btn = if installed {
+        installed_capsule_btn(
+            locale.tr("Installed", "已安装", "已安裝"),
+            26.0,
+            theme,
+            move || {
+                b_btn.send(ManagementCommand::BeginSkillMarketInstall {
+                    entry_id: id_btn.clone(),
+                })
+            },
         )
     } else {
-        entry.source.clone()
+        outline_action_btn(
+            locale.tr("Install", "安装", "安裝"),
+            None,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_btn.send(ManagementCommand::BeginSkillMarketInstall {
+                    entry_id: id_btn.clone(),
+                })
+            },
+        )
     };
 
-    let desc_el = match summary {
+    let header_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(head_trigger)
+        .child(action_btn);
+
+    // Middle: 2-line description with generous line-height & zero vertical clipping.
+    let desc_el: AnyElement = match summary {
         SkillSummaryState::Loaded(s) => view()
             .w_full()
-            .max_h(px(35.0))
-            .overflow_hidden()
+            .min_h(px(40.0))
+            .pb(px(2.0))
             .child(
-                text(s.to_string())
+                text(clamp_card_summary(s, 84))
                     .text_size(px(12.0))
-                    .line_height(px(17.5))
+                    .line_height(px(19.0))
                     .text_color(theme.fg_secondary),
             )
             .into_element(),
         SkillSummaryState::Loading => view()
             .w_full()
-            .h(px(35.0))
+            .min_h(px(40.0))
             .flex_col()
             .justify_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .child(skeleton_bar(Some(210.0), 11.0, theme))
             .child(skeleton_bar(Some(140.0), 11.0, theme))
             .into_element(),
         SkillSummaryState::Empty => view()
             .w_full()
-            .max_h(px(35.0))
-            .overflow_hidden()
+            .min_h(px(40.0))
+            .pb(px(2.0))
             .child(
                 text(locale.tr(
-                    "No description published",
-                    "发布者未提供简介",
-                    "發布者未提供簡介",
+                    "No description published. Click to preview SKILL.md.",
+                    "发布者未提供简介，点击预览完整 SKILL.md。",
+                    "發布者未提供簡介，點擊預覽完整 SKILL.md。",
                 ))
                 .text_size(px(12.0))
-                .line_height(px(17.5))
+                .line_height(px(19.0))
                 .text_color(theme.fg_muted),
             )
             .into_element(),
     };
 
-    let mut card_body = view()
+    let middle_trigger = button()
+        .on_press(move || {
+            b_body.send(ManagementCommand::BeginSkillMarketInstall {
+                entry_id: id_body.clone(),
+            })
+        })
         .w_full()
+        .bg(rgba(0x00000000))
         .flex_col()
-        .gap(px(8.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_start()
-                .gap(px(10.0))
-                .child(resource_mark_slot(icon_uri, icons::sparkles(), 36.0, theme))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(title_row)
-                        .child(
-                            text(meta)
-                                .text_size(px(11.0))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                ),
-        )
+        .items_start()
         .child(desc_el);
 
-    if !entry.slug.trim().is_empty() {
-        card_body = card_body.child(
-            view()
-                .w_full()
-                .px(px(9.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(theme.nested_tile_bg())
-                .child(
-                    text(entry.slug.clone())
-                        .text_size(px(11.0))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_secondary)
-                        .truncate(),
-                ),
+    // Bottom: restrained 11px single-line engineering footnote.
+    let mut footnote = view()
+        .w_full()
+        .pt(px(9.0))
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(entry.source.clone())
+                .text_size(px(11.0))
+                .font_family(SharedString::from("monospace"))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    if entry.installs > 0 {
+        footnote = footnote.child(
+            text(locale.tr_fmt(
+                "{n} installs",
+                "{n} 次安装",
+                "{n} 次安裝",
+                &[("n", format_compact_number(entry.installs))],
+            ))
+            .text_size(px(11.0))
+            .tabular_nums()
+            .text_color(theme.fg_muted)
+            .flex_shrink_0(),
         );
     }
 
-    let mut links = view().flex_row().items_center().gap(px(4.0));
-    if let Some(repo_url) = skill_market_repo_url(entry) {
-        let u = repo_url.clone();
-        let b_link = bridge.clone();
-        links = links.child(
-            view()
-                .tooltip(tonal_tooltip(repo_url, theme))
-                .child(ghost_btn(
-                    locale.tr("Repository", "仓库", "儲存庫"),
-                    None,
-                    false,
-                    false,
-                    28.0,
-                    theme,
-                    move || b_link.send(ManagementCommand::OpenExternalUrl { url: u.clone() }),
-                )),
-        );
-    }
-
-    let id_card = entry.id.clone();
-    let b_card = bridge.clone();
-    let id_btn = entry.id.clone();
-    let b_btn = bridge;
-    let install_label = if installed {
-        locale.tr("Reinstall", "重新安装", "重新安裝")
-    } else {
-        locale.tr("Install", "安装", "安裝")
-    };
-
-    view()
-        .flex_1()
-        .min_w(px(280.0))
-        .rounded(px(12.0))
-        .bg(theme.surface_card)
+    workbench_card(theme)
         .p(px(14.0))
-        .flex_col()
         .justify_between()
         .gap(px(10.0))
         .child(
-            button()
-                .on_press(move || {
-                    b_card.send(ManagementCommand::BeginSkillMarketInstall {
-                        entry_id: id_card.clone(),
-                    })
-                })
-                .w_full()
-                .rounded(px(8.0))
-                .bg(rgba(0x00000000))
-                .transition_colors()
-                .duration(110.0)
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .child(card_body),
-        )
-        .child(
             view()
                 .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(links)
-                .child(secondary_btn(
-                    install_label,
-                    None,
-                    false,
-                    false,
-                    28.0,
-                    theme,
-                    move || {
-                        b_btn.send(ManagementCommand::BeginSkillMarketInstall {
-                            entry_id: id_btn.clone(),
-                        })
-                    },
-                )),
+                .flex_col()
+                .gap(px(10.0))
+                .child(header_row)
+                .child(middle_trigger),
         )
+        .child(footnote)
         .into_element()
 }
 
-fn render_skill_install_review(
+/// Centered (`max-w: 920px`) Skill Install Review page with breadcrumb back
+/// navigation, Repository link, full `SKILL.md` Markdown preview, bundled files
+/// list, and Agent enablement matrix.
+pub fn render_skill_install_review(
     snap: &ManagementSnapshot,
     target: SkillMarketEntry,
     local: SkillsLocalState,
@@ -574,45 +419,50 @@ fn render_skill_install_review(
     let b_back = bridge.clone();
     let repo_action = skill_market_repo_url(&target).map(|u| {
         let b_link = bridge.clone();
-        ghost_btn(
-            locale.tr("Repository", "仓库", "儲存庫"),
-            None,
-            false,
-            false,
-            28.0,
-            theme,
-            move || b_link.send(ManagementCommand::OpenExternalUrl { url: u.clone() }),
-        )
+        let tip = u.clone();
+        view()
+            .tooltip(tonal_tooltip(tip, theme))
+            .child(ghost_btn(
+                locale.tr("Repository", "仓库", "儲存庫"),
+                Some(icons::external_link()),
+                false,
+                false,
+                28.0,
+                theme,
+                move || b_link.send(ManagementCommand::OpenExternalUrl { url: u.clone() }),
+            ))
+            .into_element()
     });
 
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(12.0))
-        .child(breadcrumb_header(
-            vec![
-                locale
-                    .tr("Skill market", "Skill 市场", "Skill 市集")
-                    .to_string(),
-                target.name.clone(),
-            ],
-            repo_action,
-            theme,
-            move |idx| {
-                if idx == 0 {
-                    b_back.send(ManagementCommand::CancelSkillMarketInstall);
-                }
-            },
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            breadcrumb_header(
+                vec![
+                    format!("← {}", locale.tr("Skills", "Skills 技能", "Skills 技能")),
+                    locale
+                        .tr("Browse Catalog", "浏览目录", "瀏覽目錄")
+                        .to_string(),
+                    target.name.clone(),
+                ],
+                repo_action,
+                theme,
+                move |idx| {
+                    if idx == 0 {
+                        b_back.send(ManagementCommand::CloseSkillMarket);
+                    } else if idx == 1 {
+                        b_back.send(ManagementCommand::CancelSkillMarketInstall);
+                    }
+                },
+            ),
         ));
 
-    let mut body = view()
-        .w_full()
-        .px(px(24.0))
-        .pb(px(24.0))
-        .flex_col()
-        .gap(px(14.0));
+    let mut body = view().w_full().pb(px(28.0)).flex_col().gap(px(14.0));
 
     // Identity summary card
     let mut badges = view()
@@ -621,6 +471,9 @@ fn render_skill_install_review(
         .flex_wrap()
         .gap(px(6.0))
         .child(muted_pill(target.source.clone(), true, theme));
+    if !target.slug.trim().is_empty() {
+        badges = badges.child(muted_pill(target.slug.clone(), true, theme));
+    }
     if target.official {
         badges = badges.child(status_badge(
             locale.tr("Official", "官方", "官方"),
@@ -643,22 +496,24 @@ fn render_skill_install_review(
     body = body.child(
         view()
             .w_full()
-            .p(px(14.0))
+            .p(px(16.0))
             .rounded(px(12.0))
-            .bg(theme.surface_card)
+            .bg(theme.card_surface)
+            .border_1()
+            .border_color(theme.card_border)
             .flex_row()
             .items_center()
-            .gap(px(12.0))
-            .child(resource_mark_slot(icon_uri, icons::sparkles(), 40.0, theme))
+            .gap(px(14.0))
+            .child(resource_mark_slot(icon_uri, icons::sparkles(), 42.0, theme))
             .child(
                 view()
                     .flex_1()
                     .min_w(px(0.0))
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         text(target.name.clone())
-                            .text_size(px(15.0))
+                            .text_size(px(16.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.fg),
                     )
@@ -894,33 +749,42 @@ fn render_skill_install_review(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
         .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            busy,
-            false,
-            32.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::CancelSkillMarketInstall),
-        ))
-        .child(primary_btn(
-            install_label,
-            None,
-            install_disabled,
-            32.0,
-            theme,
-            move || {
-                let enable_agent_ids: Vec<String> =
-                    local.install_agents.get_untracked().into_iter().collect();
-                b_confirm.send(ManagementCommand::ConfirmSkillMarketInstall { enable_agent_ids });
-            },
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    busy,
+                    false,
+                    32.0,
+                    theme,
+                    move || b_cancel.send(ManagementCommand::CancelSkillMarketInstall),
+                ))
+                .child(primary_btn(
+                    install_label,
+                    None,
+                    install_disabled,
+                    32.0,
+                    theme,
+                    move || {
+                        let enable_agent_ids: Vec<String> =
+                            local.install_agents.get_untracked().into_iter().collect();
+                        b_confirm.send(ManagementCommand::ConfirmSkillMarketInstall {
+                            enable_agent_ids,
+                        });
+                    },
+                )),
         ));
 
     view()
@@ -929,7 +793,17 @@ fn render_skill_install_review(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    body,
+                )),
+        )
         .child(footer)
         .into_element()
 }

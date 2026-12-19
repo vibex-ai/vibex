@@ -1,7 +1,7 @@
-//! Shared borderless tonal widgets for Config Center resources (MCP, Skills,
+//! Shared precision workbench widgets for Config Center resources (MCP, Skills,
 //! Prompts): leading mark slots, agent logo clusters, agent enablement matrix
-//! cards, sidebar rows, skeletons, market entry banner, validation banners, and
-//! native import views.
+//! cards, sidebar rows, skeletons, validation banners, installed capsules, and
+//! centered native import views.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,16 +10,25 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{ResourceAgentMatrixSourceKind, ResourceDiscoveryStatus};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, agent_capsule, callout_banner, empty_state, ghost_btn, icons, mix_hsla,
-    muted_pill, primary_btn, secondary_btn, section_card, skeleton_bar, status_badge, tonal_tile,
-    tonal_tooltip, with_alpha,
+    NshLocale, NshTheme, agent_capsule, breadcrumb_header, callout_banner, centered_stage,
+    empty_state, ghost_btn, icons, mix_hsla, muted_pill, primary_btn, secondary_btn, section_card,
+    skeleton_bar, status_badge, tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{bridge::AgentTargetInfo, i18n};
 
-/// Fixed-size tonal leading mark slot (`box_px × box_px`) implementing the
-/// Config Center Leading Mark Spine. Renders a runtime-fetched data-URI image
-/// when available, falling back cleanly to a crisp monochrome SVG glyph.
+/// Centered single-canvas stage width for MCP & Skills workbench grids.
+pub const WORKBENCH_STAGE_MAX_WIDTH: f32 = 1120.0;
+
+/// Centered reading-width stage for detail, editor, import, and install review pages.
+pub const DETAIL_STAGE_MAX_WIDTH: f32 = 920.0;
+
+/// Horizontal breathing room inside centered stages.
+pub const STAGE_HORIZONTAL_PADDING: f32 = 28.0;
+
+/// Fixed-size Tier 2 leading mark slot (`box_px × box_px`) with crisp 1px
+/// inner hairline. Renders a runtime-fetched data-URI image when available,
+/// falling back cleanly to a crisp monochrome SVG glyph.
 pub fn resource_mark_slot(
     icon_data_uri: Option<&str>,
     fallback_icon: ImageSrc,
@@ -33,7 +42,9 @@ pub fn resource_mark_slot(
     let mut slot = view()
         .size(px(box_px))
         .rounded(px(radius))
-        .bg(theme.nested_tile_bg())
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -54,6 +65,51 @@ pub fn resource_mark_slot(
         );
     }
     slot
+}
+
+/// Soft semantic green `✓ Installed` capsule button for catalog cards.
+pub fn installed_capsule_btn(
+    label: impl Into<String>,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg = with_alpha(theme.success, if theme.dark { 0.14 } else { 0.10 });
+    let hover_bg = with_alpha(theme.success, if theme.dark { 0.22 } else { 0.16 });
+    let border = with_alpha(theme.success, if theme.dark { 0.34 } else { 0.28 });
+    let hover_border = with_alpha(theme.success, if theme.dark { 0.48 } else { 0.42 });
+
+    button()
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(height_px))
+        .px(px(9.0))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .child(
+            svg(icons::check())
+                .size(px(11.5))
+                .flex_shrink_0()
+                .text_color(theme.success),
+        )
+        .child(
+            text(label.into())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.success)
+                .truncate(),
+        )
+        .into_element()
 }
 
 /// Compact row of enabled Agent brand marks shown on MCP / Skills sidebar items.
@@ -461,10 +517,11 @@ pub struct ImportCandidateRow {
     pub can_import: bool,
 }
 
-/// Shared borderless Native Import workbench for discovering and importing
+/// Shared centered Native Import workbench for discovering and importing
 /// locally configured MCP servers or Skills from installed Agents.
 #[allow(clippy::too_many_arguments)]
 pub fn native_import_view(
+    section_label: &'static str,
     title: &'static str,
     subtitle: &'static str,
     discovering: bool,
@@ -472,35 +529,45 @@ pub fn native_import_view(
     rows: Vec<ImportCandidateRow>,
     locale: NshLocale,
     theme: NshTheme,
+    on_back: impl Fn() + 'static,
     on_detect: impl Fn() + 'static,
     on_import: impl Fn(String) + 'static,
 ) -> AnyElement {
     let on_import = Arc::new(on_import);
+    let on_back = Arc::new(on_back);
 
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(22.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(14.0))
-        .flex_col()
-        .gap(px(4.0))
-        .child(
-            text(title)
-                .text_size(px(17.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        )
-        .child(
-            text(subtitle)
-                .text_size(px(12.0))
-                .text_color(theme.fg_muted),
-        );
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(8.0))
+                .child(breadcrumb_header(
+                    vec![format!("← {section_label}"), title.to_string()],
+                    None,
+                    theme,
+                    move |idx| {
+                        if idx == 0 {
+                            on_back();
+                        }
+                    },
+                ))
+                .child(
+                    text(subtitle)
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                ),
+        ));
 
-    let body: AnyElement = if discovering {
+    let body_content: AnyElement = if discovering {
         view()
             .w_full()
-            .px(px(22.0))
             .py(px(8.0))
             .flex_col()
             .gap(px(10.0))
@@ -509,8 +576,7 @@ pub fn native_import_view(
     } else if rows.is_empty() {
         view()
             .w_full()
-            .px(px(22.0))
-            .py(px(16.0))
+            .py(px(12.0))
             .child(empty_state(
                 icons::download(),
                 locale.tr("No import candidates", "未发现可导入项", "未發現可匯入項"),
@@ -528,12 +594,7 @@ pub fn native_import_view(
             ))
             .into_element()
     } else {
-        let mut list = view()
-            .w_full()
-            .px(px(22.0))
-            .pb(px(16.0))
-            .flex_col()
-            .gap(px(8.0));
+        let mut list = view().w_full().pb(px(20.0)).flex_col().gap(px(10.0));
 
         for row in rows {
             let tone = match row.status {
@@ -611,7 +672,9 @@ pub fn native_import_view(
                     .w_full()
                     .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(theme.surface_card)
+                    .bg(theme.card_surface)
+                    .border_1()
+                    .border_color(theme.card_border)
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -627,35 +690,42 @@ pub fn native_import_view(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(22.0))
         .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            text(locale.tr(
-                "Scans installed local agents for native configurations.",
-                "扫描本机已安装 Agent 的原生配置文件。",
-                "掃描本機已安裝 Agent 的原生設定檔。",
-            ))
-            .text_size(px(11.5))
-            .text_color(theme.fg_muted)
-            .truncate(),
-        )
-        .child(secondary_btn(
-            if discovering {
-                locale.tr("Detecting", "检测中", "偵測中")
-            } else {
-                locale.tr("Detect", "重新检测", "重新偵測")
-            },
-            Some(icons::refresh()),
-            discovering,
-            true,
-            30.0,
-            theme,
-            on_detect,
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    text(locale.tr(
+                        "Scans installed local agents for native configurations.",
+                        "扫描本机已安装 Agent 的原生配置文件。",
+                        "掃描本機已安裝 Agent 的原生設定檔。",
+                    ))
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+                )
+                .child(secondary_btn(
+                    if discovering {
+                        locale.tr("Detecting", "检测中", "偵測中")
+                    } else {
+                        locale.tr("Detect", "重新检测", "重新偵測")
+                    },
+                    Some(icons::refresh()),
+                    discovering,
+                    true,
+                    30.0,
+                    theme,
+                    on_detect,
+                )),
         ));
 
     view()
@@ -664,7 +734,17 @@ pub fn native_import_view(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    body_content,
+                )),
+        )
         .child(footer)
         .into_element()
 }

@@ -21777,13 +21777,16 @@ fn save(cx: &mut Context<Self>) {
         for element in [
             "entry.name.clone()",
             "entry.source",
-            "entry.slug.clone()",
+            "target.slug.clone()",
             "format_compact_number(entry.installs)",
             ".icon_url",
             "market_summaries",
             "entry.official",
         ] {
-            assert!(market.contains(element), "the Skill card lost {element}");
+            assert!(
+                market.contains(element),
+                "the Skill market view lost {element}"
+            );
         }
     }
 
@@ -21922,20 +21925,24 @@ fn save(cx: &mut Context<Self>) {
             ),
         ] {
             assert!(
-                source.contains(".hover("),
-                "{name} clickable card must show hover feedback"
+                source.contains("workbench_card("),
+                "{name} catalog card must use the precision workbench_card primitive"
             );
             assert!(
                 source.contains("button()") && source.contains(".on_press("),
                 "{name} whole card body must be a pressable button"
             );
             assert!(
-                !source.contains(".border"),
-                "{name} market card must remain strictly borderless"
+                source.contains("card_grid("),
+                "{name} catalog must lay out cards inside the adaptive 1–3 column card_grid"
             );
             assert!(
                 source.contains("FontWeight::SEMIBOLD") && source.contains(".truncate()"),
                 "{name} entry name should outrank body text and truncate cleanly"
+            );
+            assert!(
+                source.contains("clamp_card_summary("),
+                "{name} catalog card should clamp summary lines without vertical clipping"
             );
         }
     }
@@ -25401,22 +25408,22 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn management_sidebars_hide_scrollbars_without_reserving_a_gutter() {
-        let nsh_sidebars = [
+        let nsh_scroll_surfaces = [
             (
                 "mcp",
                 include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs")
-                    .split_once("pub fn render_mcp_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\npub fn render_mcp_detail("))
+                    .split_once("pub fn render_mcp_workbench(")
+                    .and_then(|(_, tail)| tail.split_once("\nfn render_mcp_import("))
                     .map(|(body, _)| body)
-                    .expect("NSH MCP sidebar renderer should remain inspectable"),
+                    .expect("NSH MCP workbench renderer should remain inspectable"),
             ),
             (
                 "skills",
                 include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs")
-                    .split_once("pub fn render_skills_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\npub fn render_skills_detail("))
+                    .split_once("pub fn render_skills_workbench(")
+                    .and_then(|(_, tail)| tail.split_once("\nfn render_skills_import("))
                     .map(|(body, _)| body)
-                    .expect("NSH Skills sidebar renderer should remain inspectable"),
+                    .expect("NSH Skills workbench renderer should remain inspectable"),
             ),
             (
                 "prompts",
@@ -25432,14 +25439,14 @@ fn save(cx: &mut Context<Self>) {
             ),
         ];
 
-        for (name, sidebar) in nsh_sidebars {
+        for (name, surface) in nsh_scroll_surfaces {
             assert!(
-                sidebar.contains("scroll()"),
-                "{name} sidebar must use NSH scroll() without reserving a scrollbar gutter"
+                surface.contains("scroll()"),
+                "{name} surface must use NSH scroll() without reserving a scrollbar gutter"
             );
             assert!(
-                !sidebar.contains("scroll_gutter"),
-                "{name} sidebar must not reserve a scrollbar gutter"
+                !surface.contains("scroll_gutter"),
+                "{name} surface must not reserve a scrollbar gutter"
             );
         }
     }
@@ -25489,32 +25496,28 @@ fn save(cx: &mut Context<Self>) {
             .expect("the NSH resource card should remain inspectable");
         assert!(resource.contains("agent_logo_cluster(enabled_agent_ids, agents, theme)"));
 
-        let sidebars = [
+        let workbenches = [
             (
                 "MCP",
                 include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs")
-                    .split_once("pub fn render_mcp_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\npub fn render_mcp_detail("))
+                    .split_once("fn render_mcp_installed_card(")
+                    .and_then(|(_, tail)| tail.split_once("\nfn render_mcp_import("))
                     .map(|(body, _)| body)
-                    .expect("NSH MCP sidebar renderer should remain inspectable"),
+                    .expect("NSH MCP installed card renderer should remain inspectable"),
             ),
             (
                 "Skill",
                 include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs")
-                    .split_once("pub fn render_skills_sidebar(")
-                    .and_then(|(_, tail)| tail.split_once("\npub fn render_skills_detail("))
+                    .split_once("fn render_skill_installed_card(")
+                    .and_then(|(_, tail)| tail.split_once("\nfn render_skills_import("))
                     .map(|(body, _)| body)
-                    .expect("NSH Skills sidebar renderer should remain inspectable"),
+                    .expect("NSH Skills installed card renderer should remain inspectable"),
             ),
         ];
-        for (name, sidebar) in sidebars {
+        for (name, card_src) in workbenches {
             assert!(
-                sidebar.contains("&enabled_agents,"),
-                "{name} cards must hand the enabled Agents to the shared resource row"
-            );
-            assert!(
-                sidebar.contains("resource_sidebar_row("),
-                "{name} cards must use the shared resource_sidebar_row"
+                card_src.contains("agent_logo_cluster(&enabled_agents, &snap.agents, theme)"),
+                "{name} installed cards must render enabled Agents via agent_logo_cluster"
             );
         }
     }

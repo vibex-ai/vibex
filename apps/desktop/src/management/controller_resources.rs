@@ -105,6 +105,10 @@ impl ManagementCenter {
             ManagementCommand::OpenMcpImport => {
                 self.open_mcp_import(window, cx);
             }
+            ManagementCommand::CloseMcpImport => {
+                self.mcp_import_open = false;
+                cx.notify();
+            }
             ManagementCommand::DiscoverMcpServers => {
                 self.discover_mcp_servers(cx);
             }
@@ -114,6 +118,12 @@ impl ManagementCenter {
             ManagementCommand::OpenMcpMarket => {
                 self.open_mcp_market(cx);
                 self.nsh.bump_mcp_market_query();
+                cx.notify();
+            }
+            ManagementCommand::CloseMcpMarket => {
+                self.cancel_mcp_market_auto_search();
+                self.mcp_market_open = false;
+                self.mcp_market_install_target = None;
                 cx.notify();
             }
             ManagementCommand::McpMarketQueryChanged { query, immediate } => {
@@ -210,6 +220,10 @@ impl ManagementCenter {
             ManagementCommand::OpenSkillImport => {
                 self.open_skill_import(window, cx);
             }
+            ManagementCommand::CloseSkillImport => {
+                self.skill_import_open = false;
+                cx.notify();
+            }
             ManagementCommand::DiscoverSkills => {
                 self.discover_skills(cx);
             }
@@ -219,6 +233,14 @@ impl ManagementCenter {
             ManagementCommand::OpenSkillMarket => {
                 self.open_skill_market(cx);
                 self.nsh.bump_skill_market_query();
+                cx.notify();
+            }
+            ManagementCommand::CloseSkillMarket => {
+                self.cancel_skill_market_auto_search();
+                self.skill_market_open = false;
+                self.skill_market_install_target = None;
+                self.skill_market_document = None;
+                self.skill_market_install_armed = false;
                 cx.notify();
             }
             ManagementCommand::SkillMarketQueryChanged { query, immediate } => {

@@ -1,12 +1,13 @@
-//! Borderless Create / Edit MCP server form with local NSH draft Signals.
+//! Create / Edit MCP server form with local NSH draft Signals inside a
+//! centered reading-width workbench stage.
 
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_core::{McpServerScopeKind, McpServerTransportKind};
 use vibex_nsh_ui::{
-    NshTheme, SegmentItem, breadcrumb_header, callout_banner, icons, multiline_field, primary_btn,
-    secondary_btn, section_card, segmented_control, text_field,
+    NshTheme, SegmentItem, breadcrumb_header, callout_banner, centered_stage, icons,
+    multiline_field, primary_btn, secondary_btn, section_card, segmented_control, text_field,
 };
 
 use crate::{
@@ -15,6 +16,7 @@ use crate::{
         parse_mcp_header_lines,
     },
     mcp::McpLocalState,
+    shared::{DETAIL_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
 };
 
 fn field_block(
@@ -57,21 +59,24 @@ pub fn render_mcp_editor(
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(12.0))
-        .child(breadcrumb_header(
-            vec![
-                locale.tr("MCP", "MCP", "MCP").to_string(),
-                title.to_string(),
-            ],
-            None,
-            theme,
-            move |idx| {
-                if idx == 0 {
-                    b_back.send(ManagementCommand::CloseMcpEditor);
-                }
-            },
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            breadcrumb_header(
+                vec![
+                    format!("← {}", locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器")),
+                    title.to_string(),
+                ],
+                None,
+                theme,
+                move |idx| {
+                    if idx == 0 {
+                        b_back.send(ManagementCommand::CloseMcpEditor);
+                    }
+                },
+            ),
         ));
 
     let error_slot = dynamic(move || {
@@ -339,97 +344,104 @@ pub fn render_mcp_editor(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
         .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            false,
-            32.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::CloseMcpEditor),
-        ))
-        .child(primary_btn(
-            locale.tr("Save", "保存", "儲存"),
-            None,
-            snap.mcp.busy_action.is_some(),
-            32.0,
-            theme,
-            move || {
-                let name = local.draft_name.get_untracked();
-                let transport = local.draft_transport.get_untracked();
-                let command = local.draft_command.get_untracked();
-                let url = local.draft_url.get_untracked();
-                let headers_text = local.draft_headers.get_untracked();
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    false,
+                    false,
+                    32.0,
+                    theme,
+                    move || b_cancel.send(ManagementCommand::CloseMcpEditor),
+                ))
+                .child(primary_btn(
+                    locale.tr("Save", "保存", "儲存"),
+                    None,
+                    snap.mcp.busy_action.is_some(),
+                    32.0,
+                    theme,
+                    move || {
+                        let name = local.draft_name.get_untracked();
+                        let transport = local.draft_transport.get_untracked();
+                        let command = local.draft_command.get_untracked();
+                        let url = local.draft_url.get_untracked();
+                        let headers_text = local.draft_headers.get_untracked();
 
-                if name.trim().is_empty() {
-                    local.draft_error.set(Some(
-                        locale
-                            .tr(
-                                "Enter an MCP server name before saving.",
-                                "请先输入 MCP 服务器名称后再保存。",
-                                "請先輸入 MCP 伺服器名稱後再儲存。",
-                            )
-                            .to_string(),
-                    ));
-                    return;
-                }
-                if transport == McpServerTransportKind::Stdio && command.trim().is_empty() {
-                    local.draft_error.set(Some(
-                        locale
-                            .tr(
-                                "Enter a command for stdio MCP servers.",
-                                "请为 stdio MCP 服务器填写启动命令。",
-                                "請為 stdio MCP 伺服器填寫啟動指令。",
-                            )
-                            .to_string(),
-                    ));
-                    return;
-                }
-                if transport != McpServerTransportKind::Stdio {
-                    if url.trim().is_empty() {
-                        local.draft_error.set(Some(
-                            locale
-                                .tr(
-                                    "Enter a URL for HTTP/SSE MCP servers.",
-                                    "请为 HTTP/SSE MCP 服务器填写 URL。",
-                                    "請為 HTTP/SSE MCP 伺服器填寫 URL。",
-                                )
-                                .to_string(),
-                        ));
-                        return;
-                    }
-                    if let Err(line) = parse_mcp_header_lines(&headers_text) {
-                        local.draft_error.set(Some(locale.tr_fmt(
-                            "Header line {line} must use Key: Value or Key=Value.",
-                            "请求头第 {line} 行格式有误，请使用 Key: Value 或 Key=Value。",
-                            "請求標頭第 {line} 行格式有誤，請使用 Key: Value 或 Key=Value。",
-                            &[("line", line.to_string())],
-                        )));
-                        return;
-                    }
-                }
+                        if name.trim().is_empty() {
+                            local.draft_error.set(Some(
+                                locale
+                                    .tr(
+                                        "Enter an MCP server name before saving.",
+                                        "请先输入 MCP 服务器名称后再保存。",
+                                        "請先輸入 MCP 伺服器名稱後再儲存。",
+                                    )
+                                    .to_string(),
+                            ));
+                            return;
+                        }
+                        if transport == McpServerTransportKind::Stdio && command.trim().is_empty() {
+                            local.draft_error.set(Some(
+                                locale
+                                    .tr(
+                                        "Enter a command for stdio MCP servers.",
+                                        "请为 stdio MCP 服务器填写启动命令。",
+                                        "請為 stdio MCP 伺服器填寫啟動指令。",
+                                    )
+                                    .to_string(),
+                            ));
+                            return;
+                        }
+                        if transport != McpServerTransportKind::Stdio {
+                            if url.trim().is_empty() {
+                                local.draft_error.set(Some(
+                                    locale
+                                        .tr(
+                                            "Enter a URL for HTTP/SSE MCP servers.",
+                                            "请为 HTTP/SSE MCP 服务器填写 URL。",
+                                            "請為 HTTP/SSE MCP 伺服器填寫 URL。",
+                                        )
+                                        .to_string(),
+                                ));
+                                return;
+                            }
+                            if let Err(line) = parse_mcp_header_lines(&headers_text) {
+                                local.draft_error.set(Some(locale.tr_fmt(
+                                    "Header line {line} must use Key: Value or Key=Value.",
+                                    "请求头第 {line} 行格式有误，请使用 Key: Value 或 Key=Value。",
+                                    "請求標頭第 {line} 行格式有誤，請使用 Key: Value 或 Key=Value。",
+                                    &[("line", line.to_string())],
+                                )));
+                                return;
+                            }
+                        }
 
-                local.draft_error.set(None);
-                b_save.send(ManagementCommand::SaveMcpEditor(McpEditorSubmit {
-                    editing_id: local.draft_editing_id.get_untracked(),
-                    transport,
-                    scope: local.draft_scope.get_untracked(),
-                    name,
-                    command,
-                    args_text: local.draft_args.get_untracked(),
-                    url,
-                    env_text: local.draft_env.get_untracked(),
-                    headers_text,
-                    description: local.draft_description.get_untracked(),
-                }));
-            },
+                        local.draft_error.set(None);
+                        b_save.send(ManagementCommand::SaveMcpEditor(McpEditorSubmit {
+                            editing_id: local.draft_editing_id.get_untracked(),
+                            transport,
+                            scope: local.draft_scope.get_untracked(),
+                            name,
+                            command,
+                            args_text: local.draft_args.get_untracked(),
+                            url,
+                            env_text: local.draft_env.get_untracked(),
+                            headers_text,
+                            description: local.draft_description.get_untracked(),
+                        }));
+                    },
+                )),
         ));
 
     view()
@@ -439,17 +451,22 @@ pub fn render_mcp_editor(
         .min_w(px(0.0))
         .child(header)
         .child(
-            scroll().flex_1().min_h(px(0.0)).w_full().child(
-                view()
-                    .w_full()
-                    .px(px(24.0))
-                    .pb(px(24.0))
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(error_slot)
-                    .child(identity_card)
-                    .child(connection_card),
-            ),
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    view()
+                        .w_full()
+                        .pb(px(28.0))
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(error_slot)
+                        .child(identity_card)
+                        .child(connection_card),
+                )),
         )
         .child(footer)
         .into_element()

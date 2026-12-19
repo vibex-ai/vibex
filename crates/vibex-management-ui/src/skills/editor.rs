@@ -1,15 +1,16 @@
-//! Borderless Create / Edit Skill form (Name, Description, SKILL.md body).
+//! Centered Create / Edit Skill form (Name, Description, SKILL.md body).
 
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshTheme, breadcrumb_header, callout_banner, icons, multiline_field, primary_btn,
-    secondary_btn, section_card, text_field,
+    NshTheme, breadcrumb_header, callout_banner, centered_stage, icons, multiline_field,
+    primary_btn, secondary_btn, section_card, text_field,
 };
 
 use crate::{
     bridge::{ManagementBridge, ManagementCommand, ManagementSnapshot, SkillEditorSubmit},
+    shared::{DETAIL_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
     skills::SkillsLocalState,
 };
 
@@ -31,21 +32,24 @@ pub fn render_skill_editor(
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(12.0))
-        .child(breadcrumb_header(
-            vec![
-                locale.tr("Skills", "Skill", "Skill").to_string(),
-                title.to_string(),
-            ],
-            None,
-            theme,
-            move |idx| {
-                if idx == 0 {
-                    b_back.send(ManagementCommand::CloseSkillEditor);
-                }
-            },
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            breadcrumb_header(
+                vec![
+                    format!("← {}", locale.tr("Skills", "Skills 技能", "Skills 技能")),
+                    title.to_string(),
+                ],
+                None,
+                theme,
+                move |idx| {
+                    if idx == 0 {
+                        b_back.send(ManagementCommand::CloseSkillEditor);
+                    }
+                },
+            ),
         ));
 
     let error_slot = dynamic(move || {
@@ -155,50 +159,57 @@ pub fn render_skill_editor(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
         .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            false,
-            false,
-            32.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::CloseSkillEditor),
-        ))
-        .child(primary_btn(
-            locale.tr("Save", "保存", "儲存"),
-            None,
-            snap.skills.busy_action.is_some(),
-            32.0,
-            theme,
-            move || {
-                let name = local.draft_name.get_untracked();
-                if name.trim().is_empty() {
-                    local.draft_error.set(Some(
-                        locale
-                            .tr(
-                                "Enter a Skill name before saving.",
-                                "请先输入 Skill 名称后再保存。",
-                                "請先輸入 Skill 名稱後再儲存。",
-                            )
-                            .to_string(),
-                    ));
-                    return;
-                }
-                local.draft_error.set(None);
-                b_save.send(ManagementCommand::SaveSkillEditor(SkillEditorSubmit {
-                    editing_id: local.draft_editing_id.get_untracked(),
-                    name,
-                    description: local.draft_description.get_untracked(),
-                    body: local.draft_body.get_untracked(),
-                }));
-            },
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    false,
+                    false,
+                    32.0,
+                    theme,
+                    move || b_cancel.send(ManagementCommand::CloseSkillEditor),
+                ))
+                .child(primary_btn(
+                    locale.tr("Save", "保存", "儲存"),
+                    None,
+                    snap.skills.busy_action.is_some(),
+                    32.0,
+                    theme,
+                    move || {
+                        let name = local.draft_name.get_untracked();
+                        if name.trim().is_empty() {
+                            local.draft_error.set(Some(
+                                locale
+                                    .tr(
+                                        "Enter a Skill name before saving.",
+                                        "请先输入 Skill 名称后再保存。",
+                                        "請先輸入 Skill 名稱後再儲存。",
+                                    )
+                                    .to_string(),
+                            ));
+                            return;
+                        }
+                        local.draft_error.set(None);
+                        b_save.send(ManagementCommand::SaveSkillEditor(SkillEditorSubmit {
+                            editing_id: local.draft_editing_id.get_untracked(),
+                            name,
+                            description: local.draft_description.get_untracked(),
+                            body: local.draft_body.get_untracked(),
+                        }));
+                    },
+                )),
         ));
 
     view()
@@ -208,16 +219,21 @@ pub fn render_skill_editor(
         .min_w(px(0.0))
         .child(header)
         .child(
-            scroll().flex_1().min_h(px(0.0)).w_full().child(
-                view()
-                    .w_full()
-                    .px(px(24.0))
-                    .pb(px(24.0))
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(error_slot)
-                    .child(form_card),
-            ),
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    view()
+                        .w_full()
+                        .pb(px(28.0))
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(error_slot)
+                        .child(form_card),
+                )),
         )
         .child(footer)
         .into_element()

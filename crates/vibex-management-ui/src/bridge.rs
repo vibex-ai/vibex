@@ -1650,11 +1650,13 @@ pub enum ManagementCommand {
         enabled: bool,
     },
     OpenMcpImport,
+    CloseMcpImport,
     DiscoverMcpServers,
     ImportMcpDiscovery {
         discovery_id: String,
     },
     OpenMcpMarket,
+    CloseMcpMarket,
     McpMarketQueryChanged {
         query: String,
         immediate: bool,
@@ -1699,11 +1701,13 @@ pub enum ManagementCommand {
         enabled: bool,
     },
     OpenSkillImport,
+    CloseSkillImport,
     DiscoverSkills,
     ImportSkillDiscovery {
         discovery_id: String,
     },
     OpenSkillMarket,
+    CloseSkillMarket,
     SkillMarketQueryChanged {
         query: String,
         immediate: bool,

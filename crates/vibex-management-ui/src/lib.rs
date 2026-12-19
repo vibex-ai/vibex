@@ -118,146 +118,191 @@ impl Component for ManagementRoot {
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
             let icon_rail_only = !compact_stacked && width < NAV_RAIL_WIDE_MIN_WIDTH;
             let master_width = if icon_rail_only { 272.0 } else { 296.0 };
+            let workbench_width = compute_workbench_width(width);
 
-            let (master_view, detail_view) = match snap.active_section {
-                ManagementSection::Agents => (
-                    agents::render_agents_sidebar(
-                        snap.clone(),
-                        agents_local,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    agents::render_agents_detail(
-                        snap.clone(),
-                        agents_local,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ),
-                ),
-                ManagementSection::Providers | ManagementSection::Gateway => (
-                    providers::render_providers_sidebar(
-                        snap.clone(),
-                        providers_local,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    providers::render_providers_detail(
-                        snap.clone(),
-                        providers_local,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ),
-                ),
-                ManagementSection::Mcp => (
-                    mcp::render_mcp_sidebar(snap.clone(), mcp_local, theme, b_main.clone()),
-                    mcp::render_mcp_detail(
+            let body = if is_single_canvas_section(snap.active_section) {
+                let canvas_view = match snap.active_section {
+                    ManagementSection::Mcp => mcp::render_mcp_workbench(
                         snap.clone(),
                         mcp_local,
                         confirm_modal,
+                        workbench_width,
                         theme,
                         b_main.clone(),
                     ),
-                ),
-                ManagementSection::Skills => (
-                    skills::render_skills_sidebar(
-                        snap.clone(),
-                        skills_local,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    skills::render_skills_detail(
+                    ManagementSection::Skills => skills::render_skills_workbench(
                         snap.clone(),
                         skills_local,
                         confirm_modal,
+                        workbench_width,
                         theme,
                         b_main.clone(),
                     ),
-                ),
-                ManagementSection::PromptsHooks => (
-                    prompts::render_prompts_sidebar(
-                        snap.clone(),
-                        prompts_local,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    prompts::render_prompts_detail(
-                        snap.clone(),
-                        prompts_local,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ),
-                ),
-                _ => (
-                    view().size(px(0.0)).into_element(),
-                    view().size(px(0.0)).into_element(),
-                ),
-            };
+                    _ => view().size(px(0.0)).into_element(),
+                };
 
-            let body = if compact_stacked {
-                view()
-                    .size_full()
-                    .flex_col()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .child(render_compact_top_nav(
-                        &snap,
-                        prompts_local.dirty,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ))
-                    .child(
-                        view()
-                            .w_full()
-                            .h(px(230.0))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .child(master_view),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .w_full()
-                            .bg(theme.canvas_bg)
-                            .overflow_hidden()
-                            .child(detail_view),
-                    )
+                if compact_stacked {
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_compact_top_nav(
+                            &snap,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(canvas_view),
+                        )
+                } else {
+                    view()
+                        .size_full()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_nav_rail(
+                            &snap,
+                            icon_rail_only,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(0.0))
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(canvas_view),
+                        )
+                }
             } else {
-                view()
-                    .size_full()
-                    .flex_row()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .child(render_nav_rail(
-                        &snap,
-                        icon_rail_only,
-                        prompts_local.dirty,
-                        confirm_modal,
-                        theme,
-                        b_main.clone(),
-                    ))
-                    .child(
-                        view()
-                            .w(px(master_width))
-                            .h_full()
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .child(master_view),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .h_full()
-                            .min_w(px(0.0))
-                            .bg(theme.canvas_bg)
-                            .overflow_hidden()
-                            .child(detail_view),
-                    )
+                let (master_view, detail_view) = match snap.active_section {
+                    ManagementSection::Agents => (
+                        agents::render_agents_sidebar(
+                            snap.clone(),
+                            agents_local,
+                            theme,
+                            b_main.clone(),
+                        ),
+                        agents::render_agents_detail(
+                            snap.clone(),
+                            agents_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                    ),
+                    ManagementSection::Providers | ManagementSection::Gateway => (
+                        providers::render_providers_sidebar(
+                            snap.clone(),
+                            providers_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                        providers::render_providers_detail(
+                            snap.clone(),
+                            providers_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                    ),
+                    ManagementSection::PromptsHooks => (
+                        prompts::render_prompts_sidebar(
+                            snap.clone(),
+                            prompts_local,
+                            theme,
+                            b_main.clone(),
+                        ),
+                        prompts::render_prompts_detail(
+                            snap.clone(),
+                            prompts_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                    ),
+                    _ => (
+                        view().size(px(0.0)).into_element(),
+                        view().size(px(0.0)).into_element(),
+                    ),
+                };
+
+                if compact_stacked {
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_compact_top_nav(
+                            &snap,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(230.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(master_view),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(detail_view),
+                        )
+                } else {
+                    view()
+                        .size_full()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_nav_rail(
+                            &snap,
+                            icon_rail_only,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .w(px(master_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(master_view),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(0.0))
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(detail_view),
+                        )
+                }
             };
 
             let container = apply_ui_font(
@@ -309,85 +354,145 @@ impl Component for ManagementRoot {
     }
 }
 
+/// Returns true for Config Center sections that use a centered single-canvas
+/// workbench directly adjacent to the primary navigation rail (no permanent
+/// secondary sidebar).
+pub fn is_single_canvas_section(section: ManagementSection) -> bool {
+    matches!(section, ManagementSection::Mcp | ManagementSection::Skills)
+}
+
+/// Computes the available horizontal width for a single-canvas workbench pane
+/// after subtracting the active primary navigation rail.
+pub fn compute_workbench_width(root_width: f32) -> f32 {
+    if root_width < COMPACT_LAYOUT_MAX_WIDTH {
+        root_width.max(0.0)
+    } else if root_width < NAV_RAIL_WIDE_MIN_WIDTH {
+        (root_width - 56.0).max(0.0)
+    } else {
+        (root_width - 184.0).max(0.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vibex_core::{
-        McpMarketEntry, McpServerTransportKind, Prompt, PromptId, PromptKind, PromptScopeKind,
+        McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerId, McpServerScopeKind,
+        McpServerStatus, McpServerTransportKind, Prompt, PromptId, PromptKind, PromptScopeKind,
         PromptStatus, SkillMarketEntry,
     };
-    use vibex_nsh_ui::NshLocale;
+    use vibex_nsh_ui::{NshLocale, card_grid_columns};
 
     #[test]
-    fn borderless_tonal_design_forbids_all_border_calls() {
-        let forbidden = [
-            ".border(",
-            ".border_1(",
-            ".border_2(",
-            ".border_t(",
-            ".border_b(",
-            ".border_l(",
-            ".border_r(",
-            ".border_color(",
+    fn single_canvas_sections_skip_secondary_sidebar_and_cap_grid_columns() {
+        assert!(is_single_canvas_section(ManagementSection::Mcp));
+        assert!(is_single_canvas_section(ManagementSection::Skills));
+        assert!(!is_single_canvas_section(ManagementSection::Agents));
+        assert!(!is_single_canvas_section(ManagementSection::Providers));
+        assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
+
+        // Compact stacked: full width available to workbench
+        assert_eq!(compute_workbench_width(700.0), 700.0);
+        // Icon-only rail (56px)
+        assert_eq!(compute_workbench_width(960.0), 904.0);
+        // Wide rail (184px)
+        assert_eq!(compute_workbench_width(1440.0), 1256.0);
+        // Ultra-wide 4K viewport still clamps inside 1120px stage → strictly 3 columns max
+        let ultrawide_stage = (compute_workbench_width(3840.0)
+            .min(shared::WORKBENCH_STAGE_MAX_WIDTH)
+            - shared::STAGE_HORIZONTAL_PADDING * 2.0)
+            .max(0.0);
+        assert_eq!(card_grid_columns(ultrawide_stage), 3);
+    }
+
+    #[test]
+    fn mcp_installed_transport_filter_distinguishes_local_and_remote() {
+        let mk = |name: &str, transport: McpServerTransportKind| McpServer {
+            id: McpServerId::new(),
+            display_name: name.into(),
+            transport_kind: transport,
+            scope_kind: McpServerScopeKind::User,
+            project_id: None,
+            workspace_id: None,
+            status: McpServerStatus::Enabled,
+            command: (transport == McpServerTransportKind::Stdio).then(|| "npx".into()),
+            args: vec![],
+            url: (transport != McpServerTransportKind::Stdio)
+                .then(|| "https://mcp.example.com/sse".into()),
+            env: vec![],
+            headers: vec![],
+            description: None,
+            tags: vec![],
+            agent_matrix: vec![],
+            provider_matrix: vec![],
+            secret_references: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let servers = vec![
+            mk("Local FS", McpServerTransportKind::Stdio),
+            mk("Remote HTTP", McpServerTransportKind::Http),
+            mk("Remote SSE", McpServerTransportKind::Sse),
         ];
-        let sources: &[(&str, &str)] = &[
-            ("lib.rs", include_str!("lib.rs")),
-            ("nav.rs", include_str!("nav.rs")),
-            ("overlays.rs", include_str!("overlays.rs")),
-            ("shared.rs", include_str!("shared.rs")),
-            ("agents/mod.rs", include_str!("agents/mod.rs")),
-            ("agents/install.rs", include_str!("agents/install.rs")),
-            ("agents/auth.rs", include_str!("agents/auth.rs")),
-            ("agents/sources.rs", include_str!("agents/sources.rs")),
-            (
-                "agents/custom_agent.rs",
-                include_str!("agents/custom_agent.rs"),
-            ),
-            ("providers/mod.rs", include_str!("providers/mod.rs")),
-            ("providers/sidebar.rs", include_str!("providers/sidebar.rs")),
-            (
-                "providers/provider_form.rs",
-                include_str!("providers/provider_form.rs"),
-            ),
-            ("providers/create.rs", include_str!("providers/create.rs")),
-            (
-                "providers/model_editor.rs",
-                include_str!("providers/model_editor.rs"),
-            ),
-            (
-                "providers/provider_detail.rs",
-                include_str!("providers/provider_detail.rs"),
-            ),
-            (
-                "providers/route_group.rs",
-                include_str!("providers/route_group.rs"),
-            ),
-            (
-                "providers/route_stage_canvas.rs",
-                include_str!("providers/route_stage_canvas.rs"),
-            ),
-            (
-                "providers/routes_table.rs",
-                include_str!("providers/routes_table.rs"),
-            ),
-            ("providers/gateway.rs", include_str!("providers/gateway.rs")),
-            ("mcp/mod.rs", include_str!("mcp/mod.rs")),
-            ("mcp/editor.rs", include_str!("mcp/editor.rs")),
-            ("mcp/market.rs", include_str!("mcp/market.rs")),
-            ("skills/mod.rs", include_str!("skills/mod.rs")),
-            ("skills/editor.rs", include_str!("skills/editor.rs")),
-            ("skills/market.rs", include_str!("skills/market.rs")),
-            ("prompts/mod.rs", include_str!("prompts/mod.rs")),
-        ];
-        for (name, source) in sources {
-            let prod_src = source.split("#[cfg(test)]").next().unwrap_or(source);
-            for pat in forbidden {
-                assert!(
-                    !prod_src.contains(pat),
-                    "vibex-management-ui module `{name}` violates borderless tonal design: found `{pat}`"
-                );
-            }
-        }
+
+        assert_eq!(
+            mcp::filter_mcp_servers_with_transport(&servers, "", None).len(),
+            3
+        );
+        let local = mcp::filter_mcp_servers_with_transport(
+            &servers,
+            "",
+            Some(McpMarketTransportFilter::Local),
+        );
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].display_name, "Local FS");
+
+        let remote = mcp::filter_mcp_servers_with_transport(
+            &servers,
+            "",
+            Some(McpMarketTransportFilter::Remote),
+        );
+        assert_eq!(remote.len(), 2);
+    }
+
+    #[test]
+    fn mcp_catalog_card_origin_footnote_prefers_host_then_author_then_package() {
+        let mut entry = McpMarketEntry {
+            id: "test".into(),
+            name: "Test".into(),
+            description: None,
+            homepage: None,
+            transport: McpServerTransportKind::Http,
+            command: None,
+            args: vec![],
+            url: Some("https://ac.compare/mcp/v1?foo=bar".into()),
+            env: vec![],
+            version: Some("1.0.0".into()),
+            author: Some("acme".into()),
+            repository: None,
+            package_kind: Some("npm".into()),
+            status: None,
+            updated_at: None,
+            icon_url: None,
+        };
+        assert_eq!(
+            mcp::market::mcp_card_origin_footnote(&entry),
+            "HTTP · ac.compare"
+        );
+
+        entry.url = None;
+        entry.transport = McpServerTransportKind::Stdio;
+        assert_eq!(
+            mcp::market::mcp_card_origin_footnote(&entry),
+            "stdio · acme"
+        );
+
+        entry.author = None;
+        assert_eq!(mcp::market::mcp_card_origin_footnote(&entry), "stdio · npm");
+
+        entry.package_kind = None;
+        assert_eq!(mcp::market::mcp_card_origin_footnote(&entry), "stdio");
     }
 
     #[test]

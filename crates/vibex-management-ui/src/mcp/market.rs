@@ -1,16 +1,17 @@
-//! Official MCP Market catalog grid, transport filters, pager, and transparent
-//! install review form (command preview, env/header inputs, agent enablement).
+//! Official MCP catalog grid (1–3 equal-width engineering cards, in-flow
+//! pagination) and centered install review workbench (command/endpoint preview,
+//! external homepage/repository links, env/header inputs, agent enablement).
 
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
-use vibex_core::{MarketEnvTarget, McpMarketEntry, McpMarketTransportFilter};
+use vibex_core::{MarketEnvTarget, McpMarketEntry};
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, breadcrumb_header, callout_banner, empty_state,
-    filter_chip_bar, ghost_btn, icons, mix_hsla, muted_pill, pagination_bar, primary_btn,
-    secondary_btn, secret_field, section_card, skeleton_bar, status_badge, text_field,
-    text_field_interactive, tonal_tooltip,
+    NshLocale, NshTheme, breadcrumb_header, callout_banner, card_grid, centered_stage,
+    clamp_card_summary, empty_state, ghost_btn, icons, muted_pill, outline_action_btn,
+    pagination_bar, primary_btn, secondary_btn, secret_field, section_card, skeleton_bar,
+    status_badge, text_field, tonal_tile, tonal_tooltip, workbench_card,
 };
 
 use crate::{
@@ -20,134 +21,24 @@ use crate::{
     },
     i18n,
     mcp::McpLocalState,
-    shared::{MatrixAgentRow, agent_enablement_matrix_card, resource_mark_slot},
+    shared::{
+        DETAIL_STAGE_MAX_WIDTH, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
+        agent_enablement_matrix_card, installed_capsule_btn, resource_mark_slot,
+    },
 };
 
-/// Top-level MCP Market router (catalog grid vs install review).
-pub fn render_mcp_market(
-    snap: ManagementSnapshot,
-    local: McpLocalState,
-    theme: NshTheme,
-    bridge: Arc<ManagementBridge>,
-) -> AnyElement {
-    if let Some(target) = snap.mcp.market_install_target.clone() {
-        return render_mcp_install_review(&snap, target, local, theme, bridge);
-    }
-    render_mcp_market_catalog(&snap, local, theme, bridge)
-}
-
-fn render_mcp_market_catalog(
+/// Embedded MCP catalog body rendered inside the centered 1120px workbench
+/// scroll stream (strictly 1–3 columns + in-flow pagination bar).
+pub fn render_mcp_market_content(
     snap: &ManagementSnapshot,
-    local: McpLocalState,
+    columns: usize,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let mcp = &snap.mcp;
 
-    let b_change = bridge.clone();
-    let b_submit = bridge.clone();
-    let search_input = text_field_interactive(
-        move || local.market_query.get(),
-        locale.tr("Search MCP registry", "搜索 MCP 注册表", "搜尋 MCP 註冊表"),
-        false,
-        false,
-        false,
-        None,
-        false,
-        false,
-        theme,
-        move |val| {
-            local.market_query.set(val.clone());
-            b_change.send(ManagementCommand::McpMarketQueryChanged {
-                query: val,
-                immediate: false,
-            });
-        },
-        move |val| {
-            local.market_query.set(val.clone());
-            b_submit.send(ManagementCommand::McpMarketQueryChanged {
-                query: val,
-                immediate: true,
-            });
-        },
-    );
-
-    let active_transport = match mcp.market_transport {
-        None => "all",
-        Some(McpMarketTransportFilter::Local) => "local",
-        Some(McpMarketTransportFilter::Remote) => "remote",
-    };
-    let b_filter = bridge.clone();
-    let transport_chips = filter_chip_bar(
-        vec![
-            FilterChipItem::new("all", locale.tr("All", "全部", "全部")),
-            FilterChipItem::new(
-                "local",
-                locale.tr("Local (stdio)", "本地 (stdio)", "本地 (stdio)"),
-            ),
-            FilterChipItem::new(
-                "remote",
-                locale.tr("Remote (HTTP/SSE)", "远程 (HTTP/SSE)", "遠端 (HTTP/SSE)"),
-            ),
-        ],
-        active_transport,
-        theme,
-        move |id| {
-            let filter = match id.as_str() {
-                "local" => Some(McpMarketTransportFilter::Local),
-                "remote" => Some(McpMarketTransportFilter::Remote),
-                _ => None,
-            };
-            b_filter.send(ManagementCommand::SetMcpMarketTransport { transport: filter });
-        },
-    );
-
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
-        .pb(px(12.0))
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    text(locale.tr("MCP market", "MCP 市场", "MCP 市集"))
-                        .text_size(px(17.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Browse the official registry. The exact command is shown before anything is saved.",
-                        "浏览官方 MCP 注册表。保存前会完整展示将执行的命令或端点。",
-                        "瀏覽官方 MCP 註冊表。儲存前會完整顯示將執行的指令或端點。",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                ),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.0))
-                .child(view().flex_1().min_w(px(220.0)).child(search_input))
-                .child(transport_chips),
-        );
-
-    let mut body_col = view()
-        .w_full()
-        .px(px(24.0))
-        .pb(px(18.0))
-        .flex_col()
-        .gap(px(12.0));
+    let mut body_col = view().w_full().flex_col().gap(px(14.0));
 
     if let Some(err) = &mcp.market_error {
         body_col = body_col.child(callout_banner(
@@ -160,29 +51,41 @@ fn render_mcp_market_catalog(
     }
 
     if mcp.market_loading && mcp.market_entries.is_empty() {
-        let mut skel = view().w_full().flex_col().gap(px(10.0));
-        for _ in 0..4 {
-            skel = skel.child(
-                view()
-                    .w_full()
+        let mut skeleton_cards = Vec::with_capacity(6);
+        for _ in 0..6 {
+            skeleton_cards.push(
+                workbench_card(theme)
                     .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(theme.surface_card)
-                    .flex_row()
-                    .items_center()
                     .gap(px(12.0))
-                    .child(skeleton_bar(Some(38.0), 38.0, theme))
                     .child(
                         view()
-                            .flex_1()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(skeleton_bar(Some(36.0), 36.0, theme))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(skeleton_bar(Some(140.0), 13.0, theme))
+                                    .child(skeleton_bar(Some(88.0), 10.0, theme)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w_full()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(skeleton_bar(Some(180.0), 13.0, theme))
-                            .child(skeleton_bar(None, 11.0, theme)),
-                    ),
+                            .child(skeleton_bar(None, 11.0, theme))
+                            .child(skeleton_bar(Some(180.0), 11.0, theme)),
+                    )
+                    .into_element(),
             );
         }
-        body_col = body_col.child(skel);
+        body_col = body_col.child(card_grid(skeleton_cards, columns, 14.0));
     } else if mcp.market_entries.is_empty() {
         let clear_cta = mcp.market_transport.map(|_| {
             let b_clear = bridge.clone();
@@ -216,7 +119,7 @@ fn render_mcp_market_catalog(
             theme,
         ));
     } else {
-        let mut grid = view().w_full().flex_row().flex_wrap().gap(px(10.0));
+        let mut cards = Vec::with_capacity(mcp.market_entries.len());
         for entry in &mcp.market_entries {
             let installed = mcp.servers.iter().any(|s| s.display_name == entry.name);
             let icon_uri = snap
@@ -229,7 +132,7 @@ fn render_mcp_market_catalog(
                         .and_then(|u| snap.market_icons.get(u))
                 })
                 .map(String::as_str);
-            grid = grid.child(render_mcp_market_card(
+            cards.push(render_mcp_market_card(
                 entry,
                 installed,
                 icon_uri,
@@ -238,55 +141,51 @@ fn render_mcp_market_catalog(
                 bridge.clone(),
             ));
         }
-        body_col = body_col.child(grid);
+        body_col = body_col.child(card_grid(cards, columns, 14.0));
     }
 
-    let effective_total = if mcp.market_has_more {
-        mcp.market_total.max(mcp.market_page * MARKET_PAGE_SIZE) + MARKET_PAGE_SIZE
-    } else {
-        mcp.market_total.max(mcp.market_entries.len())
-    };
-    let total_pages = effective_total.div_ceil(MARKET_PAGE_SIZE).max(1);
-    let b_page = bridge;
+    // In-flow pagination directly below the card grid (eliminates bottom black void).
+    if !mcp.market_entries.is_empty() || mcp.market_page > 1 {
+        let effective_total = if mcp.market_has_more {
+            mcp.market_total.max(mcp.market_page * MARKET_PAGE_SIZE) + MARKET_PAGE_SIZE
+        } else {
+            mcp.market_total.max(mcp.market_entries.len())
+        };
+        let total_pages = effective_total.div_ceil(MARKET_PAGE_SIZE).max(1);
+        let b_page = bridge;
 
-    let mut footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(10.0))
-        .bg(theme.surface_card)
-        .flex_col()
-        .gap(px(4.0))
-        .child(pagination_bar(
-            mcp.market_page,
-            total_pages,
-            Some(mcp.market_total.max(mcp.market_entries.len())),
-            locale,
-            theme,
-            move |page| b_page.send(ManagementCommand::SetMcpMarketPage { page }),
-        ));
+        let mut pager_band = view()
+            .w_full()
+            .mt(px(8.0))
+            .pt(px(14.0))
+            .border_t_1()
+            .border_t_color(theme.divider_border)
+            .flex_col()
+            .gap(px(4.0))
+            .child(pagination_bar(
+                mcp.market_page,
+                total_pages,
+                Some(mcp.market_total.max(mcp.market_entries.len())),
+                locale,
+                theme,
+                move |page| b_page.send(ManagementCommand::SetMcpMarketPage { page }),
+            ));
 
-    if mcp.market_has_more {
-        footer = footer.child(
-            text(locale.tr(
-                "More results on the registry",
-                "注册表还有更多结果",
-                "註冊表還有更多結果",
-            ))
-            .text_size(px(11.0))
-            .text_color(theme.fg_muted),
-        );
+        if mcp.market_has_more {
+            pager_band = pager_band.child(
+                text(locale.tr(
+                    "More results on the registry",
+                    "注册表还有更多结果",
+                    "註冊表還有更多結果",
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            );
+        }
+        body_col = body_col.child(pager_band);
     }
 
-    view()
-        .size_full()
-        .flex_col()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body_col))
-        .child(footer)
-        .into_element()
+    body_col.into_element()
 }
 
 fn render_mcp_market_card(
@@ -297,47 +196,20 @@ fn render_mcp_market_card(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let hover_bg = mix_hsla(
-        theme.surface_card,
-        theme.fg,
-        if theme.dark { 0.06 } else { 0.035 },
-    );
+    let id_head = entry.id.clone();
+    let b_head = bridge.clone();
+    let id_body = entry.id.clone();
+    let b_body = bridge.clone();
+    let id_btn = entry.id.clone();
+    let b_btn = bridge;
 
-    let mut meta_parts = Vec::new();
-    if let Some(author) = entry.author.as_deref().filter(|s| !s.trim().is_empty()) {
-        meta_parts.push(author.trim().to_string());
-    }
-    if let Some(version) = entry.version.as_deref().filter(|s| !s.trim().is_empty()) {
-        meta_parts.push(format!("v{}", version.trim().trim_start_matches('v')));
-    }
-    if let Some(date) = entry.updated_at.as_deref().and_then(market_timestamp_date) {
-        meta_parts.push(locale.tr_fmt(
-            "Updated {date}",
-            "更新于 {date}",
-            "更新於 {date}",
-            &[("date", date.to_string())],
-        ));
-    }
-    if let Some(kind) = entry
-        .package_kind
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        meta_parts.push(kind.to_string());
-    }
-    let meta_line = meta_parts.join(" · ");
-
-    let command_preview = mcp_market_command_preview(entry);
-    let required_env_count = entry.env.iter().filter(|e| e.required).count();
-    let total_env_count = entry.env.len();
-
-    let id_card = entry.id.clone();
-    let b_card = bridge.clone();
-
-    let mut title_row = view()
+    // Header left (clickable): 36px hairline icon tile + single-line truncated title
+    // + at most one compact lifecycle badge.
+    let mut name_row = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .flex_wrap()
         .gap(px(6.0))
         .child(
             text(entry.name.clone())
@@ -345,190 +217,235 @@ fn render_mcp_market_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
                 .truncate(),
-        )
-        .child(muted_pill(
-            i18n::mcp_transport_label(entry.transport),
-            true,
-            theme,
-        ));
-
+        );
     if let Some((badge, tone)) = mcp_lifecycle_badge(entry.status.as_deref(), locale, theme) {
-        title_row = title_row.child(status_badge(badge, tone));
+        name_row = name_row.child(status_badge(badge, tone));
     }
 
-    if installed {
-        title_row = title_row.child(status_badge(
-            locale.tr("Installed", "已安装", "已安裝"),
-            theme.success,
-        ));
-    }
-    if required_env_count > 0 {
-        title_row = title_row.child(status_badge(
-            locale.tr_fmt(
-                "{n} env required",
-                "需配置 {n} 项参数",
-                "需設定 {n} 項參數",
-                &[("n", required_env_count.to_string())],
-            ),
-            theme.warning,
-        ));
-    } else if total_env_count > 0 {
-        title_row = title_row.child(muted_pill(
-            locale.tr_fmt(
-                "{n} optional env",
-                "{n} 项可选参数",
-                "{n} 項可選參數",
-                &[("n", total_env_count.to_string())],
-            ),
-            false,
-            theme,
-        ));
-    }
-
-    let mut head_text = view()
+    let head_trigger = button()
+        .on_press(move || {
+            b_head.send(ManagementCommand::BeginMcpMarketInstall {
+                entry_id: id_head.clone(),
+            })
+        })
         .flex_1()
         .min_w(px(0.0))
-        .flex_col()
-        .gap(px(2.0))
-        .child(title_row);
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .bg(rgba(0x00000000))
+        .child(resource_mark_slot(icon_uri, icons::plug(), 36.0, theme))
+        .child(name_row);
 
-    if !meta_line.is_empty() {
-        head_text = head_text.child(
-            text(meta_line)
-                .text_size(px(11.0))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        );
-    }
+    // Header right (sibling action button — never bubbles into card click).
+    let action_btn = if installed {
+        installed_capsule_btn(
+            locale.tr("Installed", "已安装", "已安裝"),
+            26.0,
+            theme,
+            move || {
+                b_btn.send(ManagementCommand::BeginMcpMarketInstall {
+                    entry_id: id_btn.clone(),
+                })
+            },
+        )
+    } else {
+        outline_action_btn(
+            locale.tr("Install", "安装", "安裝"),
+            None,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_btn.send(ManagementCommand::BeginMcpMarketInstall {
+                    entry_id: id_btn.clone(),
+                })
+            },
+        )
+    };
 
-    let mut card_body = view().w_full().flex_col().gap(px(8.0)).child(
-        view()
-            .w_full()
-            .flex_row()
-            .items_start()
-            .gap(px(10.0))
-            .child(resource_mark_slot(icon_uri, icons::plug(), 36.0, theme))
-            .child(head_text),
-    );
-
-    if let Some(desc) = entry
-        .description
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        card_body = card_body.child(
-            view().w_full().max_h(px(35.0)).overflow_hidden().child(
-                text(desc.to_string())
-                    .text_size(px(12.0))
-                    .line_height(px(17.5))
-                    .text_color(theme.fg_secondary),
-            ),
-        );
-    }
-
-    if !command_preview.is_empty() {
-        card_body = card_body.child(
-            view()
-                .w_full()
-                .px(px(9.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .bg(theme.nested_tile_bg())
-                .child(
-                    text(command_preview)
-                        .text_size(px(11.0))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_secondary)
-                        .truncate(),
-                ),
-        );
-    }
-
-    // Sibling footer actions so external links don't collide with card click
-    let mut actions = view()
+    let header_row = view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
-        .pt(px(2.0));
+        .gap(px(10.0))
+        .child(head_trigger)
+        .child(action_btn);
 
-    let mut links = view().flex_row().items_center().gap(px(4.0));
-    if let Some(url) = entry
-        .homepage
+    // Middle: 2-line description with generous line-height & zero vertical clipping.
+    let raw_desc = entry
+        .description
         .as_deref()
-        .or(entry.repository.as_deref())
-        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-    {
-        let u = url.to_string();
-        let b_link = bridge.clone();
-        links = links.child(
-            view()
-                .tooltip(tonal_tooltip(u.clone(), theme))
-                .child(ghost_btn(
-                    locale.tr("Homepage", "主页", "主頁"),
-                    None,
-                    false,
-                    false,
-                    28.0,
-                    theme,
-                    move || b_link.send(ManagementCommand::OpenExternalUrl { url: u.clone() }),
-                )),
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (desc_text, desc_color) = match raw_desc {
+        Some(desc) => (clamp_card_summary(desc, 84), theme.fg_secondary),
+        None => (
+            locale
+                .tr(
+                    "Official registry MCP server. Click to review details before install.",
+                    "官方注册表 MCP 服务器，点击查看完整命令与参数配置。",
+                    "官方註冊表 MCP 伺服器，點擊檢視完整指令與參數設定。",
+                )
+                .to_string(),
+            theme.fg_muted,
+        ),
+    };
+
+    let middle_trigger = button()
+        .on_press(move || {
+            b_body.send(ManagementCommand::BeginMcpMarketInstall {
+                entry_id: id_body.clone(),
+            })
+        })
+        .w_full()
+        .bg(rgba(0x00000000))
+        .flex_col()
+        .items_start()
+        .child(
+            view().w_full().min_h(px(40.0)).pb(px(2.0)).child(
+                text(desc_text)
+                    .text_size(px(12.0))
+                    .line_height(px(19.0))
+                    .text_color(desc_color),
+            ),
+        );
+
+    // Bottom: restrained 11px single-line engineering footnote.
+    let left_meta = mcp_card_origin_footnote(entry);
+    let (right_meta, right_color) = mcp_card_status_footnote(entry, locale, theme);
+
+    let mut footnote = view()
+        .w_full()
+        .pt(px(9.0))
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(left_meta)
+                .text_size(px(11.0))
+                .font_family(SharedString::from("monospace"))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    if let Some(right) = right_meta {
+        footnote = footnote.child(
+            text(right)
+                .text_size(px(11.0))
+                .tabular_nums()
+                .text_color(right_color)
+                .flex_shrink_0(),
         );
     }
 
-    let id_btn = entry.id.clone();
-    let b_btn = bridge;
-    let install_label = if installed {
-        locale.tr("Reinstall", "重新安装", "重新安裝")
-    } else {
-        locale.tr("Install", "安装", "安裝")
-    };
-
-    actions = actions.child(links).child(secondary_btn(
-        install_label,
-        None,
-        false,
-        false,
-        28.0,
-        theme,
-        move || {
-            b_btn.send(ManagementCommand::BeginMcpMarketInstall {
-                entry_id: id_btn.clone(),
-            })
-        },
-    ));
-
-    view()
-        .flex_1()
-        .min_w(px(280.0))
-        .rounded(px(12.0))
-        .bg(theme.surface_card)
+    workbench_card(theme)
         .p(px(14.0))
-        .flex_col()
         .justify_between()
         .gap(px(10.0))
         .child(
-            button()
-                .on_press(move || {
-                    b_card.send(ManagementCommand::BeginMcpMarketInstall {
-                        entry_id: id_card.clone(),
-                    })
-                })
+            view()
                 .w_full()
-                .rounded(px(8.0))
-                .bg(rgba(0x00000000))
-                .transition_colors()
-                .duration(110.0)
-                .ease_out()
-                .hover(move |s| s.bg(hover_bg))
-                .child(card_body),
+                .flex_col()
+                .gap(px(10.0))
+                .child(header_row)
+                .child(middle_trigger),
         )
-        .child(actions)
+        .child(footnote)
         .into_element()
 }
 
-fn render_mcp_install_review(
+/// Compact `TRANSPORT · host/author` engineering footnote for MCP catalog cards.
+pub(crate) fn mcp_card_origin_footnote(entry: &McpMarketEntry) -> String {
+    let transport = i18n::mcp_transport_label(entry.transport);
+    let host_or_author = entry
+        .url
+        .as_deref()
+        .and_then(extract_url_host)
+        .or_else(|| {
+            entry
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            entry
+                .package_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    match host_or_author {
+        Some(origin) => format!("{transport} · {origin}"),
+        None => transport.to_string(),
+    }
+}
+
+fn mcp_card_status_footnote(
+    entry: &McpMarketEntry,
+    locale: NshLocale,
+    theme: NshTheme,
+) -> (Option<String>, Hsla) {
+    let required_env = entry.env.iter().filter(|e| e.required).count();
+    let total_env = entry.env.len();
+    if required_env > 0 {
+        return (
+            Some(locale.tr_fmt(
+                "{n} required env",
+                "需配置 {n} 项参数",
+                "需設定 {n} 項參數",
+                &[("n", required_env.to_string())],
+            )),
+            theme.warning,
+        );
+    }
+    if total_env > 0 {
+        return (
+            Some(locale.tr_fmt(
+                "{n} optional env",
+                "{n} 项可选参数",
+                "{n} 項可選參數",
+                &[("n", total_env.to_string())],
+            )),
+            theme.fg_muted,
+        );
+    }
+    if let Some(date) = entry.updated_at.as_deref().and_then(market_timestamp_date) {
+        return (Some(date.to_string()), theme.fg_muted);
+    }
+    if let Some(version) = entry
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (
+            Some(format!("v{}", version.trim_start_matches('v'))),
+            theme.fg_muted,
+        );
+    }
+    (None, theme.fg_muted)
+}
+
+fn extract_url_host(raw: &str) -> Option<&str> {
+    let rest = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Centered (`max-w: 920px`) MCP Install Review page with breadcrumb back
+/// navigation, external Homepage / Repository links, command/endpoint preview,
+/// environment variable / header inputs, and Agent enablement matrix.
+pub fn render_mcp_install_review(
     snap: &ManagementSnapshot,
     target: McpMarketEntry,
     local: McpLocalState,
@@ -553,44 +470,78 @@ fn render_mcp_install_review(
         })
         .map(String::as_str);
 
-    let b_back = bridge.clone();
-    let header_actions = target
+    let mut ext_links = view().flex_row().items_center().gap(px(6.0));
+    let mut has_ext_links = false;
+    let homepage_url = target
         .homepage
         .as_deref()
-        .or(target.repository.as_deref())
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    let repo_url = target
+        .repository
+        .as_deref()
         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-        .map(|u| {
-            let url = u.to_string();
-            let b_link = bridge.clone();
+        .filter(|u| Some(*u) != homepage_url);
+
+    if let Some(u) = homepage_url {
+        has_ext_links = true;
+        let url = u.to_string();
+        let b_link = bridge.clone();
+        ext_links = ext_links.child(view().tooltip(tonal_tooltip(url.clone(), theme)).child(
             ghost_btn(
                 locale.tr("Homepage", "主页", "主頁"),
-                None,
+                Some(icons::external_link()),
                 false,
                 false,
                 28.0,
                 theme,
                 move || b_link.send(ManagementCommand::OpenExternalUrl { url: url.clone() }),
-            )
-        });
+            ),
+        ));
+    }
+    if let Some(u) = repo_url {
+        has_ext_links = true;
+        let url = u.to_string();
+        let b_link = bridge.clone();
+        ext_links = ext_links.child(view().tooltip(tonal_tooltip(url.clone(), theme)).child(
+            ghost_btn(
+                locale.tr("Repository", "仓库", "儲存庫"),
+                Some(icons::external_link()),
+                false,
+                false,
+                28.0,
+                theme,
+                move || b_link.send(ManagementCommand::OpenExternalUrl { url: url.clone() }),
+            ),
+        ));
+    }
 
+    let b_back = bridge.clone();
     let header = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
+        .pt(px(20.0))
         .pb(px(12.0))
-        .child(breadcrumb_header(
-            vec![
-                locale.tr("MCP market", "MCP 市场", "MCP 市集").to_string(),
-                target.name.clone(),
-            ],
-            header_actions,
-            theme,
-            move |idx| {
-                if idx == 0 {
-                    b_back.send(ManagementCommand::CancelMcpMarketInstall);
-                }
-            },
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            breadcrumb_header(
+                vec![
+                    format!("← {}", locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器")),
+                    locale
+                        .tr("Browse Catalog", "浏览目录", "瀏覽目錄")
+                        .to_string(),
+                    target.name.clone(),
+                ],
+                has_ext_links.then(|| ext_links.into_element()),
+                theme,
+                move |idx| {
+                    if idx == 0 {
+                        b_back.send(ManagementCommand::CloseMcpMarket);
+                    } else if idx == 1 {
+                        b_back.send(ManagementCommand::CancelMcpMarketInstall);
+                    }
+                },
+            ),
         ));
 
     let error_slot = dynamic(move || {
@@ -661,6 +612,7 @@ fn render_mcp_install_review(
                     .child(
                         text(target.description.clone().unwrap_or_default())
                             .text_size(px(12.0))
+                            .line_height(px(18.0))
                             .text_color(theme.fg_secondary),
                     ),
             )
@@ -684,17 +636,12 @@ fn render_mcp_install_review(
                     .text_color(theme.fg_muted),
                 )
                 .child(
-                    view()
-                        .w_full()
-                        .p(px(10.0))
-                        .rounded(px(8.0))
-                        .bg(theme.nested_tile_bg())
-                        .child(
-                            text(cmd_preview)
-                                .text_size(px(12.0))
-                                .font_family(SharedString::from("monospace"))
-                                .text_color(theme.fg),
-                        ),
+                    tonal_tile(theme).p(px(10.0)).child(
+                        text(cmd_preview)
+                            .text_size(px(12.0))
+                            .font_family(SharedString::from("monospace"))
+                            .text_color(theme.fg),
+                    ),
                 )
                 .into_element(),
         );
@@ -702,8 +649,7 @@ fn render_mcp_install_review(
 
     let mut body = view()
         .w_full()
-        .px(px(24.0))
-        .pb(px(24.0))
+        .pb(px(28.0))
         .flex_col()
         .gap(px(14.0))
         .child(error_slot)
@@ -885,56 +831,63 @@ fn render_mcp_install_review(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
         .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Cancel", "取消", "取消"),
-            None,
-            busy,
-            false,
-            32.0,
-            theme,
-            move || b_cancel.send(ManagementCommand::CancelMcpMarketInstall),
-        ))
-        .child(primary_btn(
-            if installed {
-                locale.tr("Reinstall", "重新安装", "重新安裝")
-            } else {
-                locale.tr("Install", "安装", "安裝")
-            },
-            None,
-            busy,
-            32.0,
-            theme,
-            move || {
-                let env_map = local.install_env.get_untracked();
-                let missing: Vec<&str> = required_keys
-                    .iter()
-                    .filter(|k| env_map.get(*k).is_none_or(|v| v.trim().is_empty()))
-                    .map(String::as_str)
-                    .collect();
-                if !missing.is_empty() {
-                    local.install_error.set(Some(locale.tr_fmt(
-                        "Fill in required values: {names}",
-                        "请先填写必填项：{names}",
-                        "請先填寫必填項：{names}",
-                        &[("names", missing.join(", "))],
-                    )));
-                    return;
-                }
-                local.install_error.set(None);
-                let enable_agent_ids: Vec<String> =
-                    local.install_agents.get_untracked().into_iter().collect();
-                b_confirm.send(ManagementCommand::ConfirmMcpMarketInstall {
-                    env_values: env_map,
-                    enable_agent_ids,
-                });
-            },
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_t_color(theme.divider_border)
+        .child(centered_stage(
+            DETAIL_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    locale.tr("Cancel", "取消", "取消"),
+                    None,
+                    busy,
+                    false,
+                    32.0,
+                    theme,
+                    move || b_cancel.send(ManagementCommand::CancelMcpMarketInstall),
+                ))
+                .child(primary_btn(
+                    if installed {
+                        locale.tr("Reinstall", "重新安装", "重新安裝")
+                    } else {
+                        locale.tr("Install", "安装", "安裝")
+                    },
+                    None,
+                    busy,
+                    32.0,
+                    theme,
+                    move || {
+                        let env_map = local.install_env.get_untracked();
+                        let missing: Vec<&str> = required_keys
+                            .iter()
+                            .filter(|k| env_map.get(*k).is_none_or(|v| v.trim().is_empty()))
+                            .map(String::as_str)
+                            .collect();
+                        if !missing.is_empty() {
+                            local.install_error.set(Some(locale.tr_fmt(
+                                "Fill in required values: {names}",
+                                "请先填写必填项：{names}",
+                                "請先填寫必填項：{names}",
+                                &[("names", missing.join(", "))],
+                            )));
+                            return;
+                        }
+                        local.install_error.set(None);
+                        let enable_agent_ids: Vec<String> =
+                            local.install_agents.get_untracked().into_iter().collect();
+                        b_confirm.send(ManagementCommand::ConfirmMcpMarketInstall {
+                            env_values: env_map,
+                            enable_agent_ids,
+                        });
+                    },
+                )),
         ));
 
     view()
@@ -943,7 +896,17 @@ fn render_mcp_install_review(
         .min_h(px(0.0))
         .min_w(px(0.0))
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(body))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    body,
+                )),
+        )
         .child(footer)
         .into_element()
 }
