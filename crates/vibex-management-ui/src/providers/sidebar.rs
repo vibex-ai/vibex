@@ -345,16 +345,21 @@ pub fn render_sidebar_with_width(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
                             view()
                                 .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
                                     text(p.gateway_display_name.clone())
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.fg)
@@ -369,6 +374,8 @@ pub fn render_sidebar_with_width(
                         )
                         .child(
                             text(gw_url)
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(11.5))
                                 .font_family(SharedString::from("monospace"))
                                 .text_color(theme.fg_muted)
@@ -1571,19 +1578,26 @@ fn render_recommendations_panel(
                 .child(
                     view()
                         .flex_1()
-                        .min_w(px(220.0))
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_col()
                         .gap(px(3.0))
                         .child(
                             view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
                                     text(rec.display_name.clone())
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg),
+                                        .text_color(theme.fg)
+                                        .truncate(),
                                 )
                                 .child(muted_pill(
                                     strategy_label(rec.strategy, locale),
@@ -1593,11 +1607,15 @@ fn render_recommendations_panel(
                         )
                         .child(
                             text(rec.reason.clone())
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(11.5))
                                 .text_color(theme.fg_muted),
                         )
                         .child(
                             text(rec.member_summaries.join(" → "))
+                                .w_full()
+                                .min_w(px(0.0))
                                 .text_size(px(11.0))
                                 .font_family(SharedString::from("monospace"))
                                 .text_color(theme.fg_secondary)

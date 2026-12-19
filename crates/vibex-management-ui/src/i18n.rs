@@ -16,12 +16,12 @@ pub fn config_center_title(locale: NshLocale) -> &'static str {
     locale.tr("Config Center", "配置中心", "設定中心")
 }
 
-pub fn nav_agents_label(locale: NshLocale) -> &'static str {
-    locale.tr("Agents", "Agents", "Agents")
+pub fn nav_agents_label(_locale: NshLocale) -> &'static str {
+    "Agents"
 }
 
-pub fn nav_providers_label(locale: NshLocale) -> &'static str {
-    locale.tr("Providers", "供应商", "供應商")
+pub fn nav_providers_label(_locale: NshLocale) -> &'static str {
+    "Provider"
 }
 
 pub fn nav_mcp_label(_locale: NshLocale) -> &'static str {
@@ -32,8 +32,8 @@ pub fn nav_skills_label(_locale: NshLocale) -> &'static str {
     "Skills"
 }
 
-pub fn nav_prompts_label(locale: NshLocale) -> &'static str {
-    locale.tr("Prompts", "提示词", "提示詞")
+pub fn nav_prompts_label(_locale: NshLocale) -> &'static str {
+    "Prompt"
 }
 
 pub fn mcp_scope_label(scope: McpServerScopeKind, locale: NshLocale) -> &'static str {

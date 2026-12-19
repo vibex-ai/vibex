@@ -54,12 +54,16 @@ pub fn render_provider_detail(
 
     // ── Sticky Identity Header ───────────────────────────────────────────
     let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
-        .flex_wrap()
         .gap(px(8.0))
         .child(
             text(detail.display_name.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
@@ -83,6 +87,8 @@ pub fn render_provider_detail(
     let health_color = health_tone_color(detail.health_tone, theme);
     let facts = vec![
         text(detail.endpoint_url.clone())
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .text_size(px(11.5))
             .font_family(SharedString::from("monospace"))
             .text_color(theme.fg_muted)
@@ -841,13 +847,22 @@ fn render_credential_row(
         theme,
     ));
 
-    let mut secret_line = view().flex_row().items_center().gap(px(6.0)).child(
-        text(display_secret)
-            .text_size(px(11.5))
-            .font_family(SharedString::from("monospace"))
-            .text_color(theme.fg_secondary)
-            .truncate(),
-    );
+    let mut secret_line = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(display_secret)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_family(SharedString::from("monospace"))
+                .text_color(theme.fg_secondary)
+                .truncate(),
+        );
     if cred.can_reveal {
         secret_line = secret_line.child(icon_btn(
             if revealed {

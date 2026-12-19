@@ -560,6 +560,8 @@ pub fn render_mcp_install_review(
                 .child(
                     tonal_tile(theme).px(px(10.0)).py(px(8.0)).child(
                         text(cmd_preview)
+                            .w_full()
+                            .min_w(px(0.0))
                             .text_size(px(12.0))
                             .font_family(SharedString::from("monospace"))
                             .text_color(theme.fg_secondary),

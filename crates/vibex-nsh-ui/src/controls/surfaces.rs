@@ -6,7 +6,7 @@ use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
-    controls::{attach_one_shot_reveal, take_pending_reveal},
+    controls::{attach_one_shot_reveal, take_pending_reveal, tonal_tooltip},
     icons,
     theme::{NshTheme, mix_hsla},
 };
@@ -16,6 +16,8 @@ pub fn tonal_card(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
@@ -28,6 +30,8 @@ pub fn tonal_tile(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(10.0))
         .bg(theme.tile_surface)
         .border_1()
@@ -95,12 +99,16 @@ pub fn section_heading(
     theme: NshTheme,
 ) -> View {
     let mut title_line = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_baseline()
         .gap(px(7.0))
-        .min_w(px(0.0))
         .child(
             text(title.into())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(15.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
@@ -121,6 +129,7 @@ pub fn section_heading(
     let mut left = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(3.0))
         .child(title_line);
@@ -128,6 +137,8 @@ pub fn section_heading(
     if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
         left = left.child(
             text(sub)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
@@ -508,12 +519,18 @@ pub fn setting_row(
         rgba(0x00000000).into()
     };
 
-    let mut label_col = view().flex_col().gap(px(2.5)).min_w(px(0.0));
+    let mut label_col = view()
+        .flex_col()
+        .gap(px(2.5))
+        .min_w(px(0.0))
+        .overflow_hidden();
     if !stacked {
         label_col = label_col.flex_1();
     }
     label_col = label_col.child(
         text(title_str)
+            .w_full()
+            .min_w(px(0.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.fg),
@@ -521,6 +538,8 @@ pub fn setting_row(
     if let Some(desc) = description.filter(|d| !d.is_empty()) {
         label_col = label_col.child(
             text(desc)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .line_height(px(16.5))
                 .text_color(theme.fg_muted),
@@ -529,6 +548,8 @@ pub fn setting_row(
 
     let mut row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(9.0))
@@ -585,6 +606,8 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: NshTheme) -> AnyE
     };
     let mut block = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(9.0))
@@ -599,14 +622,20 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: NshTheme) -> AnyE
 }
 
 /// Compact key-value metadata row (`label` on left, monospace or regular `value`
-/// on right).
+/// on right). Enforces strict shrink + clip so long paths/URLs truncate cleanly
+/// inside the right column without overlapping the left label.
 pub fn kv_row(
     label: impl Into<String>,
     value: impl Into<String>,
     monospace_value: bool,
     theme: NshTheme,
 ) -> AnyElement {
-    let mut val_text = text(value.into())
+    let val_str = value.into();
+    let show_tip = val_str.chars().count() >= 24;
+    let tip_text = val_str.clone();
+    let mut val_text = text(val_str)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
         .tabular_nums()
@@ -616,12 +645,25 @@ pub fn kv_row(
         val_text = val_text.font_family(SharedString::from("monospace"));
     }
 
+    let mut val_wrap = view()
+        .min_w(px(0.0))
+        .flex_1()
+        .overflow_hidden()
+        .flex_row()
+        .justify_end()
+        .child(val_text);
+    if show_tip {
+        val_wrap = val_wrap.tooltip(tonal_tooltip(tip_text, theme));
+    }
+
     view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(7.0))
@@ -631,14 +673,7 @@ pub fn kv_row(
                 .text_color(theme.fg_muted)
                 .flex_shrink_0(),
         )
-        .child(
-            view()
-                .min_w(px(0.0))
-                .flex_1()
-                .flex_row()
-                .justify_end()
-                .child(val_text),
-        )
+        .child(val_wrap)
         .into_element()
 }
 
@@ -652,6 +687,8 @@ pub fn callout_banner(
 ) -> AnyElement {
     let mut row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
@@ -667,9 +704,12 @@ pub fn callout_banner(
                 .gap(px(9.0))
                 .min_w(px(0.0))
                 .flex_1()
+                .overflow_hidden()
                 .child(svg(icon).size(px(14.0)).flex_shrink_0().text_color(accent))
                 .child(
                     text(message.into())
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(12.0))
                         .line_height(px(17.0))
                         .text_color(theme.fg),

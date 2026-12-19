@@ -223,6 +223,8 @@ impl FactItem {
         theme: NshTheme,
     ) -> Self {
         let mut t = text(value.into())
+            .w_full()
+            .min_w(px(0.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
@@ -469,7 +471,11 @@ pub fn sortable_table_header(
             theme.fg_muted
         };
 
-        let mut cell = view().flex_row().items_center().min_w(px(0.0));
+        let mut cell = view()
+            .flex_row()
+            .items_center()
+            .min_w(px(0.0))
+            .overflow_hidden();
         if let Some(w) = col.width_px {
             cell = cell.w(px(w)).flex_shrink_0();
         } else {
@@ -494,6 +500,8 @@ pub fn sortable_table_header(
                 .on_press(move || cb(key.clone(), next_dir))
                 .flex_row()
                 .items_center()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .gap(px(4.0))
                 .px(px(4.0))
                 .py(px(2.0))
@@ -504,6 +512,8 @@ pub fn sortable_table_header(
                 .hover(move |s| s.bg(hover))
                 .child(
                     text(col.label)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
@@ -520,6 +530,8 @@ pub fn sortable_table_header(
         } else {
             cell = cell.child(
                 text(col.label)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)

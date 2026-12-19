@@ -919,12 +919,15 @@ pub fn ws_stat_tile(
     view()
         .flex_1()
         .min_w(px(136.0))
+        .overflow_hidden()
         .px(px(16.0))
         .py(px(13.0))
         .flex_col()
         .gap(px(4.0))
         .child(
             text(label.into())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_muted)
@@ -932,6 +935,8 @@ pub fn ws_stat_tile(
         )
         .child(
             text(value.into())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .tabular_nums()
@@ -940,6 +945,8 @@ pub fn ws_stat_tile(
         )
         .child(
             text(caption.into())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
@@ -952,6 +959,8 @@ pub fn ws_stat_tile(
 pub fn ws_kpi_strip(tiles: Vec<AnyElement>, theme: NshTheme) -> AnyElement {
     let mut row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
@@ -1305,6 +1314,8 @@ pub fn ws_page_header(
 ) -> AnyElement {
     let mut facts_row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .flex_wrap()
@@ -1327,6 +1338,8 @@ pub fn ws_page_header(
 
     view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -1338,6 +1351,7 @@ pub fn ws_page_header(
                 .items_center()
                 .gap(px(12.0))
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_1()
                 .child(mark)
                 .child(
@@ -1345,6 +1359,7 @@ pub fn ws_page_header(
                         .flex_col()
                         .gap(px(3.0))
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_1()
                         .child(title)
                         .child(facts_row),

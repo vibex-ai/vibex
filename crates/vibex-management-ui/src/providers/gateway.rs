@@ -461,6 +461,8 @@ fn render_gateway_overview(
         vec![
             view()
                 .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .px(px(14.0))
                 .py(px(10.0))
                 .flex_row()
@@ -468,13 +470,11 @@ fn render_gateway_overview(
                 .justify_between()
                 .gap(px(10.0))
                 .child(
-                    text(
-                        gw.base_url
-                            .clone()
-                            .unwrap_or_else(|| {
-                                locale.tr("Not listening", "未监听", "未監聽").to_string()
-                            }),
-                    )
+                    text(gw.base_url.clone().unwrap_or_else(|| {
+                        locale.tr("Not listening", "未监听", "未監聽").to_string()
+                    }))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.5))
                     .font_family("monospace")
                     .text_color(theme.fg)
@@ -1159,19 +1159,28 @@ fn render_gateway_keys_tab(
                                     .gap(px(2.0))
                                     .min_w(px(0.0))
                                     .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
                                             .children(key.display_name.clone().map(|n| {
                                                 text(n)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.fg)
+                                                    .truncate()
                                             }))
                                             .child(
                                                 text(displayed_secret)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
                                                     .text_size(px(12.0))
                                                     .font_family("monospace")
                                                     .text_color(theme.fg_secondary)

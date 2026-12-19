@@ -634,6 +634,8 @@ pub fn render_skill_install_review(
                     .gap(px(8.0))
                     .child(
                         text(file.path.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
                             .text_size(px(12.0))
                             .font_family(SharedString::from("monospace"))
                             .text_color(theme.fg)
@@ -643,7 +645,8 @@ pub fn render_skill_install_review(
                         text(format_bytes(file.bytes))
                             .text_size(px(11.0))
                             .tabular_nums()
-                            .text_color(theme.fg_muted),
+                            .text_color(theme.fg_muted)
+                            .flex_shrink_0(),
                     )
                     .into_element(),
             );

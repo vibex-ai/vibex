@@ -331,12 +331,16 @@ pub fn render_agent_install_card(
                 .child(
                     view()
                         .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             text(cmd_text)
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .text_size(px(12.0))
                                 .font_family(SharedString::from("monospace"))
                                 .text_color(theme.fg)

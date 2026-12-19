@@ -1076,10 +1076,15 @@ mod tests {
         let providers_create = include_str!("providers/create.rs");
         let prompts_src = include_str!("prompts/mod.rs");
 
-        // Top navigation bar aligns to the 1120px stage with a subtle bottom hairline
+        // Top navigation bar matches Repo Hub's 52px pill-track chrome with English nav labels
         assert!(nav_src.contains("render_top_nav_bar"));
-        assert!(nav_src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
+        assert!(nav_src.contains("theme.pill_track"));
         assert!(nav_src.contains("border_b_1()"));
+        assert_eq!(i18n::nav_agents_label(NshLocale::ZhCn), "Agents");
+        assert_eq!(i18n::nav_providers_label(NshLocale::ZhCn), "Provider");
+        assert_eq!(i18n::nav_mcp_label(NshLocale::ZhCn), "MCP");
+        assert_eq!(i18n::nav_skills_label(NshLocale::ZhCn), "Skills");
+        assert_eq!(i18n::nav_prompts_label(NshLocale::ZhCn), "Prompt");
 
         // Shared card frame enforces strict flex shrink + clipping and aligned footer rail
         assert!(shared_src.contains("pub fn catalog_card_frame("));

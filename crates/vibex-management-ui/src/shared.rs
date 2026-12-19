@@ -80,20 +80,26 @@ pub fn workbench_section_header(
     let mut left = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .flex_wrap()
         .items_baseline()
         .gap(px(10.0))
         .child(
             text(title.into())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
+                .text_color(theme.fg)
+                .truncate(),
         );
 
     if let Some(sub) = summary.filter(|s| !s.trim().is_empty()) {
         left = left.child(
             text(sub)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(12.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
@@ -629,7 +635,12 @@ impl DetailSpecItem {
         monospace: bool,
         theme: NshTheme,
     ) -> Self {
-        let mut t = text(value.into())
+        let val_str = value.into();
+        let show_tip = val_str.chars().count() >= 22;
+        let tip_text = val_str.clone();
+        let mut t = text(val_str)
+            .w_full()
+            .min_w(px(0.0))
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
@@ -638,9 +649,20 @@ impl DetailSpecItem {
         if monospace {
             t = t.font_family(SharedString::from("monospace"));
         }
+        let el: AnyElement = if show_tip {
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .tooltip(tonal_tooltip(tip_text, theme))
+                .child(t)
+                .into_element()
+        } else {
+            t.into_element()
+        };
         Self {
             label: label.into(),
-            value: t.into_element(),
+            value: el,
         }
     }
 
@@ -666,23 +688,28 @@ pub fn detail_identity_plate(
 ) -> AnyElement {
     let mut title_row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
-        .items_center()
-        .flex_wrap()
+        .items_start()
         .gap(px(8.0))
         .child(
             text(title)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(19.0))
+                .line_height(px(26.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg),
         );
     if let Some(badge) = title_badge {
-        title_row = title_row.child(badge);
+        title_row = title_row.child(view().flex_shrink_0().pt(px(3.0)).child(badge));
     }
 
     let mut text_col = view()
         .flex_1()
-        .min_w(px(220.0))
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(4.0))
         .child(title_row);
@@ -690,6 +717,8 @@ pub fn detail_identity_plate(
     if let Some(meta) = meta_line.filter(|s| !s.trim().is_empty()) {
         text_col = text_col.child(
             text(meta)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .text_color(theme.fg_muted)
                 .truncate(),
@@ -698,17 +727,27 @@ pub fn detail_identity_plate(
 
     if let Some(desc) = summary.filter(|s| !s.trim().is_empty()) {
         text_col = text_col.child(
-            view().max_w(px(720.0)).pt(px(3.0)).child(
-                text(desc)
-                    .text_size(px(13.0))
-                    .line_height(px(20.0))
-                    .text_color(theme.fg_secondary),
-            ),
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(px(720.0))
+                .overflow_hidden()
+                .pt(px(3.0))
+                .child(
+                    text(desc)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(13.0))
+                        .line_height(px(20.0))
+                        .text_color(theme.fg_secondary),
+                ),
         );
     }
 
     let top = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_start()
         .gap(px(14.0))
@@ -1149,6 +1188,7 @@ pub fn native_import_view(
             let cb = on_import.clone();
             let discovery_id = row.discovery_id.clone();
 
+            let path_tip = row.source_path.clone();
             let mut info = view()
                 .flex_1()
                 .min_w(px(0.0))
@@ -1158,12 +1198,15 @@ pub fn native_import_view(
                 .child(
                     view()
                         .w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
-                        .flex_wrap()
                         .gap(px(6.0))
                         .child(
                             text(row.display_name)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.fg)
@@ -1176,17 +1219,27 @@ pub fn native_import_view(
                         )),
                 )
                 .child(
-                    text(row.source_path)
+                    view()
                         .w_full()
-                        .text_size(px(11.5))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .tooltip(tonal_tooltip(path_tip, theme))
+                        .child(
+                            text(row.source_path)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
                 );
 
             if let Some(detail) = row.detail.filter(|s| !s.trim().is_empty()) {
                 info = info.child(
                     text(detail)
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(12.0))
                         .text_color(theme.fg_secondary),
                 );

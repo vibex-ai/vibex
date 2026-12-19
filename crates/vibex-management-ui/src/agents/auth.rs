@@ -167,6 +167,8 @@ pub fn render_agent_auth_card(
     if let Some(summary) = auth.account_summary.as_deref() {
         status_col = status_col.child(
             text(summary.to_string())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_secondary)
@@ -557,7 +559,13 @@ fn render_auth_method_tile(
         tile = tile.opacity(0.6);
     }
 
-    let mut title_row = view().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
     if method.authenticated {
         title_row = title_row.child(
             svg(icons::check_circle())
@@ -568,6 +576,8 @@ fn render_auth_method_tile(
     }
     title_row = title_row.child(
         text(method.name.clone())
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if method.authenticated {
@@ -581,12 +591,15 @@ fn render_auth_method_tile(
     let mut heading_col = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(3.0))
         .child(title_row);
     if let Some(desc) = method.description.as_deref() {
         heading_col = heading_col.child(
             text(desc.to_string())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted),
         );
@@ -659,12 +672,16 @@ fn render_auth_method_tile(
             .gap(px(8.0));
 
         let mut badges = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .min_w(px(0.0))
             .child(
                 text(label)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_secondary)

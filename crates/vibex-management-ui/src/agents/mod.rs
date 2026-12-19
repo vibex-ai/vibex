@@ -1253,10 +1253,13 @@ fn render_agent_builtin_tools_section(
                             view()
                                 .flex_1()
                                 .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
                                     text(label)
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg)
@@ -1264,6 +1267,8 @@ fn render_agent_builtin_tools_section(
                                 )
                                 .child(
                                     text(tool.tooltip.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(11.5))
                                         .text_color(theme.fg_muted)
                                         .truncate(),

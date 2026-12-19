@@ -51,12 +51,16 @@ pub fn render_route_group_detail(
 
     // ── Sticky Identity Header ───────────────────────────────────────────
     let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .min_w(px(0.0))
         .child(
             text(detail.display_name.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
@@ -991,8 +995,11 @@ fn render_members_editor(
                                 .flex_col()
                                 .min_w(px(0.0))
                                 .flex_1()
+                                .overflow_hidden()
                                 .child(
                                     text(member.provider_name.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg)
@@ -1000,6 +1007,8 @@ fn render_members_editor(
                                 )
                                 .child(
                                     text(member.model_id.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(11.5))
                                         .font_family("monospace")
                                         .text_color(theme.fg_muted)
