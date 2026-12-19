@@ -10786,6 +10786,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "command-group",
  "embed-resource",
  "futures-channel",
  "futures-util",
