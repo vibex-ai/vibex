@@ -64,6 +64,8 @@ RelaySession::establish(local_keypair, remote_public_key_base64,
   -> RelaySession
 RelaySession::seal_json(kind, correlation_id, business_payload_json)
   -> RelayEncryptedFrame
+RelaySession::seal_json_with(kind, correlation_id, business_payload_json,
+  compressible) -> RelayEncryptedFrame
 RelaySession::seal_binary(kind, correlation_id, bytes) -> RelayEncryptedFrame
 RelaySession::open_json(RelayEncryptedFrame) -> RelayPlaintextEnvelope
 RelaySession::open_frame(RelayEncryptedFrame)
@@ -118,6 +120,19 @@ inflate_frame(bytes, max_bytes) -> Result<Vec<u8>, DeflateFrameError>
   chunks fall back to raw). The deflate codec (`deflate_frame` /
   `inflate_frame`) is the one Remote codec: Direct `frame_deflate_v1` frames
   use the same bytes.
+- Compression safety. `plaintext_deflate_v1` deflates only what the sender
+  marks compressible: `seal_json` deflates every frame (when the peer
+  advertised the capability), `seal_json_with(..., compressible: false)`
+  never does, so a frame that carries a secret is never compressed together
+  with text an attacker can influence. The desktop marks what it sends by
+  the Direct rule (`RelayRemoteOutbound::Json { message, compressible }`, see
+  below); a device marks what it sends by its own (`remote-mobile-transport.md`).
+- A plaintext carries either a JSON message or raw bytes, never both. The
+  desktop reads a Remote v2 message only from a frame without raw bytes, and
+  takes raw bytes only with the `remote_binary_raw` envelope
+  (`RELAY_BINARY_PLAINTEXT_ENCODING`); a frame that pairs raw bytes with any
+  other envelope (a JSON message, say) is refused (`relay_invalid_frame` to
+  the device) instead of the message being handled and its bytes dropped.
 - Relay E2EE does not create a `RemoteAuthContext`. After the PC Relay client
   decrypts a business payload, it must still pass the embedded `RemoteAuthProof`
   or v2 authenticated device session through `crates/remote` auth and permission
@@ -167,7 +182,8 @@ inflate_frame(bytes, max_bytes) -> Result<Vec<u8>, DeflateFrameError>
   `deflate_frames_round_trip_above_the_threshold_only_when_smaller`,
   `inflating_past_the_limit_is_refused`,
   `binary_plaintexts_carry_raw_bytes_only_when_enabled` and
-  `malformed_binary_plaintexts_are_rejected`.
+  `malformed_binary_plaintexts_are_rejected`, and
+  `frames_marked_not_compressible_are_sealed_uncompressed`.
 - Regression checks: `cargo test -p vibex-core remote`,
   `cargo test -p vibex-remote`, `cargo test -p vibex-relay`, and `pnpm check:rust`.
 
@@ -597,6 +613,47 @@ RelayClientStatus {
   pacer's frame budgets are unchanged, its estimate (lane thresholds,
   intake) drops the base64url step for such a peer, and the window and the
   buckets charge the exact sealed size as before.
+- Compressibility (`RelayRemoteOutbound::Json { message, compressible }`).
+  The gateway marks every JSON frame it hands a Relay session with the rule a
+  Direct socket uses for `frame_deflate_v1`: events, and control answers
+  other than `ServerInfo`, are compressible; an RPC answer is compressible
+  only when its request is read-only and outside device management
+  (`rpc_response_compressible`); device RPC requests never are. The desktop
+  seals with `seal_json_with` and that mark, so `plaintext_deflate_v1` no
+  longer compresses the secret-bearing answers (provider credential and
+  profile secret reads, operator token issue, rotate and reveal, pairing
+  offers and claims, LAN pairing status) or the device's own `ServerInfo`.
+  The rule is conservative: every answer to a request that is not provably
+  read-only (`ExportSessionCloneBundle` among them) is now sealed
+  uncompressed. Binary frames carry no credential and are deflated as
+  before.
+- Live event batching (`event_batch_v1`). When a device's Remote hello
+  advertised `event_batch_v1` (the gateway's `GatewaySubscriptions` records
+  it, and the desktop reads it once the hello is accepted), the paced writer
+  seals the events next to each other at the head of a peer's event lane
+  (lanes 3 and 5) as one `event_batch` frame: up to
+  `REMOTE_EVENT_BATCH_MAX_EVENTS` (64) events and
+  `REMOTE_EVENT_BATCH_MAX_BYTES` (256 KiB) of their estimated sealed size,
+  stopping at the first frame that is not an event (a `ResyncRequired`
+  notice, say), so nothing is reordered. The pacer weighs the batch as a
+  whole (`peek_next`), so the window and the buckets see its size, and a
+  batch is one sealed frame against the 64-frame window and the Relay's
+  128-frame queue. A lone event at the head of an event lane waits up to
+  `REMOTE_EVENT_BATCH_WINDOW_MS` (25 ms) from when it was queued for others
+  to join it (`PeerPacing::hold_until`), unless its batch is already full or
+  something that is not an event is queued behind it. Only the event lanes
+  wait, and only when nothing more urgent is queued for that peer: control
+  frames and interactive answers never wait for a batch, and a background
+  answer queued behind a waiting event waits at most that long. Collapsing
+  works on single events as before; a batch is formed only when frames
+  leave. A batch is compressible only if every event in it is. Any other
+  device gets one frame per event.
+- Chunked answers (`chunked_response_v1`, see `remote-mobile-transport.md`).
+  The gateway chunks a long answer for a device that advertised it before it
+  reaches the writer; every chunk is queued in the lane of its request (the
+  request is forgotten with the last chunk), keeps the answer's
+  compressibility, and is at most about 1 MiB of plaintext, so no answer
+  comes near the Relay's 3 MiB frame limit.
 - **Relay writer pacing** (`crates/desktop-runtime/src/relay_pacer.rs`). The
   Relay gives a sender no backpressure: a frame it cannot queue or afford is
   dropped and charged to the desktop's address, and a dropped encrypted frame
@@ -764,7 +821,10 @@ RelayClientStatus {
   `live_events_collapse_into_per_session_behind_markers`,
   `a_live_flood_on_any_channel_stays_bounded_and_collapses_in_linear_time`,
   `live_events_for_too_many_sessions_fold_into_one_domain_marker`,
-  `intake_waits_while_bulk_frames_back_up`, and
+  `intake_waits_while_bulk_frames_back_up`,
+  `queued_events_leave_in_batches_only_for_a_device_that_reads_them`,
+  `a_lone_event_waits_for_company_at_most_the_batch_window`,
+  `answer_chunks_share_their_request_lane`, and
   `a_slow_device_never_overflows_the_relay_queue` (a minute of simulated
   traffic at the official limits: no queue or bandwidth violation).
 - Writer tests (`relay`): `paced_writer_never_overflows_a_slow_devices_relay_queue`
@@ -775,8 +835,12 @@ RelayClientStatus {
   estimate following the encoding),
   `without_acknowledgements_a_slower_device_can_still_overflow`
   (the same device without `flow_ack_v1`),
-  `sender_feedback_resets_only_the_refused_peers_session`, and
+  `sender_feedback_resets_only_the_refused_peers_session`,
+  `only_frames_marked_compressible_are_deflated_for_the_relay`,
+  `a_frame_with_both_a_json_message_and_raw_bytes_is_refused`, and
   `bulk_backlog_never_holds_back_the_session_outbound`. Gateway:
+  `relay_frames_carry_the_direct_compression_rule`,
+  `relay_answers_keep_their_compressibility_and_chunk_when_long`,
   `relay_rpc_executes_asynchronously_without_blocking_device_rpc_and_enforces_slots`
   (with a bulk outbound set, background responses go there and interactive
   ones stay on the session outbound).

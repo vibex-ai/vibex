@@ -355,12 +355,26 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
     at least 1 KiB may travel as binary WebSocket frames holding `0x01` plus
     raw deflate, toward a peer that advertised it and only when smaller. The
     gateway deflates events, control answers and answers to read-only RPCs
-    outside device management; the client deflates device answers and
-    events only, because RPC requests carry the auth proof. Text frames stay
-    valid in both directions indefinitely.
+    outside device management; the client deflates device answers, device
+    events, control frames other than the hello, and read-only requests
+    outside device management once they leave their proof out
+    (`connection_auth_v1`). Text frames stay valid in both directions
+    indefinitely. On the Relay the same marks decide what
+    `plaintext_deflate_v1` may deflate, so secret-bearing answers are sealed
+    uncompressed there too.
   - `relay_binary_v1` (Relay only: the device's Relay hello, the Relay
     `ServerInfo`): binary frames are sealed as raw bytes instead of base64url
     inside the encrypted envelope, toward a peer that advertised it.
+  - `connection_auth_v1` (server, both routes): every RPC is authenticated
+    from the connection and its `data.auth` filled in from it on arrival, so
+    a client may leave the per-request `RemoteAuthProof` out.
+  - `event_batch_v1` (client hello, both routes): live events may arrive
+    several to an `event_batch` frame, consecutive and in order; the client
+    applies them one by one.
+  - `chunked_response_v1` (client hello, both routes): an answer whose JSON
+    is longer than 512 KiB arrives as ordered `rpc_response_chunk` frames,
+    reassembled within fixed limits (64 MiB and 128 chunks per answer,
+    128 MiB per connection, 120 s).
 - Bounded reads. Every remote read that can grow with the runtime is bounded
   on the server, for every client, without a capability, keeping the "at least
   one item" rule:
@@ -387,7 +401,9 @@ RemoteAuditRecord { ..., event_count }  // wire `eventCount`, omitted when 1
   - Not bounded here, because the response has no field to say it was cut:
     `GitStatus.changes`, `GitBranchList`, `GitCommitDetail.files`, the full
     payload of `FetchTimelineItem`, `ExportSessionCloneBundle`, and the Forge
-    PR file list. Chunked responses (#61 P4) are the place for those.
+    PR file list. For a client with `chunked_response_v1` these (and any
+    other long answer) travel as chunks of at most 512 KiB, so no single
+    frame grows with them; an older client still gets them whole.
 - Terminal binary frames carry raw bytes and sequence/generation. File binary
   framing is frozen but upload remains capability-gated until its transactional
   sink is implemented. Live attachments reauthenticate and validate their

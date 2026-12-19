@@ -11,6 +11,7 @@
 mod backend;
 mod binary;
 mod catalog;
+mod chunked;
 mod credentials;
 mod lan_pairing;
 mod pairing;
