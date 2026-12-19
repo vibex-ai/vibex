@@ -45,7 +45,7 @@ pub fn workbench_card(theme: NshTheme) -> View {
         .flex_col()
         .w_full()
         .h_full()
-        .rounded(px(14.0))
+        .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
@@ -64,7 +64,7 @@ pub fn grouped_list_card(rows: Vec<AnyElement>, inset_divider_px: f32, theme: Ns
     let mut card = view()
         .flex_col()
         .w_full()
-        .rounded(px(13.0))
+        .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
@@ -220,6 +220,108 @@ pub fn centered_stage(
             .min_w(px(0.0))
             .child(child),
     )
+}
+
+/// Sticky breadcrumb detail header bar (`‹ Parent / Current` + right action
+/// cluster) aligned to the centered workbench stage width.
+#[allow(clippy::too_many_arguments)]
+pub fn workbench_breadcrumb_bar(
+    parent_label: impl Into<String>,
+    current_label: impl Into<String>,
+    current_badge: Option<AnyElement>,
+    trailing_actions: Vec<AnyElement>,
+    stage_max_width_px: f32,
+    horizontal_padding_px: f32,
+    theme: NshTheme,
+    on_back: impl Fn() + 'static,
+) -> View {
+    let hover = theme.surface_hover;
+    let back_btn = button()
+        .on_press(on_back)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(28.0))
+        .pl(px(4.0))
+        .pr(px(8.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            svg(icons::chevron_left())
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text(parent_label.into())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    let mut crumb = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(back_btn)
+        .child(
+            text("/")
+                .text_size(px(12.5))
+                .text_color(theme.divider_border)
+                .flex_shrink_0(),
+        )
+        .child(
+            text(current_label.into())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if let Some(badge) = current_badge {
+        crumb = crumb.child(view().flex_shrink_0().child(badge));
+    }
+
+    let mut actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_shrink_0();
+    for act in trailing_actions {
+        actions = actions.child(act);
+    }
+
+    view()
+        .w_full()
+        .min_h(px(48.0))
+        .flex_shrink_0()
+        .bg(theme.canvas_bg)
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            stage_max_width_px,
+            horizontal_padding_px,
+            view()
+                .w_full()
+                .min_h(px(48.0))
+                .py(px(8.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(crumb)
+                .child(actions),
+        ))
 }
 
 /// Resolve the strict 1–3 column count for a workbench card grid given the

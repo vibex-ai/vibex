@@ -41,7 +41,7 @@ pub use overlays::{
 pub use surfaces::{
     callout_banner, card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
     empty_state, grouped_list_card, icon_tile, kv_row, section_card, section_heading, see_all_btn,
-    setting_row, skeleton_bar, tonal_card, tonal_tile, workbench_card,
+    setting_row, skeleton_bar, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 pub use tabs::{
     SegmentItem, SegmentedSlideState, UnderlineTabItem, breadcrumb_header,

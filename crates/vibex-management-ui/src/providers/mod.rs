@@ -25,9 +25,10 @@ use nsh_core::prelude::*;
 use vibex_core::{
     GatewayTokenWindow, ProviderModelWireApi, ProviderReasoningEffortLevel, RouteStrategy,
 };
+use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
-    segmented_control, tonal_tooltip, with_alpha,
+    segmented_control, tonal_tooltip, with_alpha, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -39,6 +40,7 @@ use crate::{
         TrafficRangeKind, format_compact_tokens,
     },
     overlays::ConfirmModalState,
+    shared::{PROVIDERS_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
 };
 
 /// Local NSH UI state for the Providers & Gateway workspace.
@@ -48,7 +50,11 @@ use crate::{
 /// runtime snapshots or high-frequency Gateway events.
 #[derive(Clone, Copy)]
 pub struct ProvidersLocalState {
-    // ── Sidebar state ────────────────────────────────────────────────────
+    // ── Overview / navigation state ──────────────────────────────────────
+    pub detail_open: Signal<bool>,
+    /// `0` = All, `1` = Providers, `2` = Route groups
+    pub overview_view: Signal<usize>,
+    pub last_synced_selection: Signal<Option<ProviderWorkspaceSelection>>,
     pub search_query: Signal<String>,
     pub selecting_mode: Signal<bool>,
     pub selected_provider_ids: Signal<BTreeSet<String>>,
@@ -313,6 +319,9 @@ impl ProvidersLocalState {
         default_categories.insert(PresetCategoryKind::UserDefined);
 
         Self {
+            detail_open: signal(false),
+            overview_view: signal(0),
+            last_synced_selection: signal(None),
             search_query: signal(String::new()),
             selecting_mode: signal(false),
             selected_provider_ids: signal(BTreeSet::new()),
@@ -427,6 +436,63 @@ impl ProvidersLocalState {
     /// in-progress user edits and IME composition across snapshot updates.
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let p = &snap.providers_section;
+
+        let prev_sel = self.last_synced_selection.get_untracked();
+        if prev_sel.as_ref() != Some(&p.selection) {
+            self.last_synced_selection.set(Some(p.selection.clone()));
+            match (&prev_sel, &p.selection) {
+                (None, _) => {
+                    if snap.active_section == ManagementSection::Gateway
+                        || matches!(
+                            p.selection,
+                            ProviderWorkspaceSelection::CreateProvider
+                                | ProviderWorkspaceSelection::CreateRouteGroup
+                        )
+                    {
+                        self.detail_open.set(true);
+                    }
+                }
+                (
+                    Some(
+                        ProviderWorkspaceSelection::CreateProvider
+                        | ProviderWorkspaceSelection::CreateRouteGroup,
+                    ),
+                    ProviderWorkspaceSelection::Gateway,
+                ) => {
+                    self.detail_open.set(false);
+                }
+                (
+                    _,
+                    ProviderWorkspaceSelection::Provider(_)
+                    | ProviderWorkspaceSelection::RouteGroup(_)
+                    | ProviderWorkspaceSelection::CreateProvider
+                    | ProviderWorkspaceSelection::CreateRouteGroup,
+                ) => {
+                    self.detail_open.set(true);
+                }
+                (_, ProviderWorkspaceSelection::Gateway)
+                    if snap.active_section == ManagementSection::Gateway =>
+                {
+                    self.detail_open.set(true);
+                }
+                _ => {}
+            }
+        } else if snap.active_section == ManagementSection::Gateway {
+            self.detail_open.set(true);
+        }
+
+        // If the currently viewed record was removed, return cleanly to overview.
+        if self.detail_open.get_untracked() {
+            match &p.selection {
+                ProviderWorkspaceSelection::Provider(_) if p.selected_provider.is_none() => {
+                    self.detail_open.set(false);
+                }
+                ProviderWorkspaceSelection::RouteGroup(_) if p.selected_route_group.is_none() => {
+                    self.detail_open.set(false);
+                }
+                _ => {}
+            }
+        }
 
         // Prune stale batch-selection IDs for providers/routes deleted externally or via batch delete.
         let cur_sel_providers = self.selected_provider_ids.get_untracked();
@@ -590,7 +656,121 @@ impl ProvidersLocalState {
     }
 }
 
-/// Entrypoint for the Providers & Gateway master sidebar column.
+/// Unified full-canvas Providers, Route Groups & Gateway workbench router.
+///
+/// Opens to the `1120px` overview grid matching Agents, MCP, Skills, and
+/// Prompts, and drills cleanly into full-canvas detail / authoring views with
+/// a sticky breadcrumb bar.
+pub fn render_providers_workbench(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    dynamic(move || {
+        let sel = &snap.providers_section.selection;
+        let in_create = matches!(
+            sel,
+            ProviderWorkspaceSelection::CreateProvider
+                | ProviderWorkspaceSelection::CreateRouteGroup
+        );
+        if in_create || local.detail_open.get() {
+            return render_providers_detail_with_bar(
+                snap.clone(),
+                local,
+                confirm_modal,
+                theme,
+                bridge.clone(),
+            );
+        }
+        sidebar::render_sidebar_with_width(
+            snap.clone(),
+            local,
+            confirm_modal,
+            workbench_width,
+            theme,
+            bridge.clone(),
+        )
+    })
+    .into_element()
+}
+
+fn render_providers_detail_with_bar(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let p = &snap.providers_section;
+
+    let current_label: String = match &p.selection {
+        ProviderWorkspaceSelection::CreateProvider => locale
+            .tr("New Provider", "新建供应商", "新增供應商")
+            .to_string(),
+        ProviderWorkspaceSelection::CreateRouteGroup => locale
+            .tr("New route group", "新建路由组", "新增路由組")
+            .to_string(),
+        ProviderWorkspaceSelection::Provider(_) => p
+            .selected_provider
+            .as_ref()
+            .map(|d| d.display_name.clone())
+            .unwrap_or_else(|| p.gateway_display_name.clone()),
+        ProviderWorkspaceSelection::RouteGroup(_) => p
+            .selected_route_group
+            .as_ref()
+            .map(|d| d.display_name.clone())
+            .unwrap_or_else(|| p.gateway_display_name.clone()),
+        ProviderWorkspaceSelection::Gateway => p.gateway_display_name.clone(),
+    };
+
+    let sel_for_back = p.selection.clone();
+    let b_back = bridge.clone();
+    let bar = workbench_breadcrumb_bar(
+        locale.tr("Providers", "供应商", "供應商"),
+        current_label,
+        None,
+        Vec::new(),
+        PROVIDERS_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || {
+            local.detail_open.set(false);
+            match sel_for_back {
+                ProviderWorkspaceSelection::CreateProvider => {
+                    b_back.send(ManagementCommand::CancelCreateProviderPage);
+                }
+                ProviderWorkspaceSelection::CreateRouteGroup => {
+                    b_back.send(ManagementCommand::CancelCreateRouteGroupPage);
+                }
+                _ => {}
+            }
+        },
+    );
+
+    let body = render_providers_detail(snap, local, confirm_modal, theme, bridge);
+
+    view()
+        .size_full()
+        .flex_col()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(bar)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .child(body),
+        )
+        .into_element()
+}
+
+/// Entrypoint for the Providers & Gateway overview surface.
 pub fn render_providers_sidebar(
     snap: ManagementSnapshot,
     local: ProvidersLocalState,
@@ -772,7 +952,7 @@ pub fn ws_stat_tile(
 pub fn ws_kpi_strip(tiles: Vec<AnyElement>, theme: NshTheme) -> AnyElement {
     let mut row = view()
         .w_full()
-        .rounded(px(13.0))
+        .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)

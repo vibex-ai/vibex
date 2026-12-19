@@ -1,7 +1,7 @@
-//! Centered single-canvas Agents workbench: calm 1–3 column overview grid with
-//! segmented mode toggle + inverted category filter pills, open-canvas detail
-//! hero with hairline-divided 4-column facts strip and asymmetric 2-column
-//! inspector layout, plus Custom ACP Agent creator.
+//! Unified full-canvas Agents workbench: compact header + single-row filter
+//! dock + 3-column precision workbench cards (full-width title, 2-line summary,
+//! aligned metadata/action rail), sticky breadcrumb detail page with framed
+//! identity plate, and Custom ACP Agent creator.
 
 pub mod auth;
 pub mod custom_agent;
@@ -14,12 +14,12 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{AgentBuiltinTool, AgentManagedInstallStatus};
 use vibex_nsh_ui::{
-    FactItem, FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, brand_mark_slot,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, brand_mark_slot,
     callout_banner, card_grid, card_grid_columns, centered_stage, clamp_card_summary, danger_btn,
-    empty_state, facts_strip, grouped_list_card, icons, muted_pill, outline_action_btn,
-    pill_filter_bar, quiet_back_btn, search_bar, secondary_btn, section_heading, segmented_control,
-    skeleton_bar, status_badge, status_pill, toggle_switch, tonal_card, tonal_tile, tonal_tooltip,
-    with_alpha,
+    empty_state, grouped_list_card, icons, muted_pill, outline_action_btn, pill_filter_bar,
+    search_bar, secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge,
+    status_pill, toggle_switch, tonal_card, tonal_tile, with_alpha, workbench_breadcrumb_bar,
+    workbench_card,
 };
 
 use crate::{
@@ -29,9 +29,10 @@ use crate::{
     },
     overlays::ConfirmModalState,
     shared::{
-        DETAIL_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH,
-        asymmetric_detail_columns, card_summary_text, catalog_card_frame, catalog_card_skeleton,
-        detail_hero_header,
+        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
+        WORKBENCH_STAGE_MAX_WIDTH, card_footer_meta_text, card_summary_text, catalog_card_frame,
+        catalog_card_skeleton, detail_identity_plate, toolbar_divider, workbench_section_header,
+        workbench_toolbar_dock,
     },
 };
 
@@ -231,7 +232,7 @@ pub fn agent_card_summary(item: &AgentSidebarItem, locale: NshLocale) -> String 
     clamp_card_summary(fallback, 96)
 }
 
-fn agent_card_subtitle(item: &AgentSidebarItem, locale: NshLocale) -> String {
+fn agent_card_footer_meta(item: &AgentSidebarItem, locale: NshLocale) -> String {
     let origin = if item.is_custom {
         locale.tr("Custom ACP", "自定义 ACP", "自訂 ACP")
     } else if item.managed {
@@ -240,16 +241,18 @@ fn agent_card_subtitle(item: &AgentSidebarItem, locale: NshLocale) -> String {
         locale.tr("Local CLI", "本地 CLI", "本機 CLI")
     };
 
-    if item.added && item.supports_model_providers && item.provider_profile_count > 0 {
-        let cfg = locale.tr_fmt(
-            "{n} configs",
-            "{n} 个配置",
-            "{n} 個設定",
-            &[("n", item.provider_profile_count.to_string())],
-        );
-        format!("{origin} · {cfg}")
-    } else if item.added {
-        format!("{origin} · {}", item.status_label)
+    if item.added {
+        if item.supports_model_providers && item.provider_profile_count > 0 {
+            let cfg = locale.tr_fmt(
+                "{n} configs",
+                "{n} 个配置",
+                "{n} 個設定",
+                &[("n", item.provider_profile_count.to_string())],
+            );
+            format!("{origin} · {cfg}")
+        } else {
+            format!("{origin} · {}", item.status_label)
+        }
     } else {
         origin.to_string()
     }
@@ -271,14 +274,7 @@ pub fn render_agents_workbench(
     }
 
     if agents.detail_open {
-        return render_agent_detail_stage(
-            &snap,
-            local,
-            confirm_modal,
-            workbench_width,
-            theme,
-            bridge,
-        );
+        return render_agent_detail_stage(&snap, local, confirm_modal, theme, bridge);
     }
 
     render_agents_overview(&snap, local, workbench_width, theme, bridge)
@@ -297,6 +293,7 @@ fn render_agents_overview(
         (workbench_width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
     let columns = card_grid_columns(grid_inner_width);
 
+    let total_count = agents.items.len();
     let enabled_count = agents
         .items
         .iter()
@@ -313,21 +310,23 @@ fn render_agents_overview(
         .iter()
         .any(|item| !item.managed && !item.is_custom);
 
-    // Tier 1: Calm Page Header (clean title + secondary toolbar action)
-    let b_custom = bridge.clone();
-    let header_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .child(
-            text(locale.tr("Agents", "Agents", "Agents"))
-                .text_size(px(24.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
+    let summary = (total_count > 0).then(|| {
+        locale.tr_fmt(
+            "{enabled} enabled · {total} total",
+            "已启用 {enabled} 个 · 共 {total} 个",
+            "已啟用 {enabled} 個 · 共 {total} 個",
+            &[
+                ("enabled", enabled_count.to_string()),
+                ("total", total_count.to_string()),
+            ],
         )
-        .child(secondary_btn(
+    });
+
+    let b_custom = bridge.clone();
+    let header_row = workbench_section_header(
+        locale.tr("Agents", "Agents", "Agents"),
+        summary,
+        vec![secondary_btn(
             locale.tr("Add custom Agent", "添加自定义 Agent", "新增自訂 Agent"),
             Some(icons::plus()),
             agents.busy,
@@ -335,14 +334,15 @@ fn render_agents_overview(
             30.0,
             theme,
             move || b_custom.send(ManagementCommand::OpenCustomAgentEditor),
-        ));
+        )],
+        theme,
+    );
 
-    // Tier 2: Space switcher (All | Enabled) + Search bar
     let active_tab_sig = local.active_tab;
     let category_sig = local.category_filter;
     let search_sig = local.search_query;
 
-    let search = view().w(px(260.0)).flex_shrink_0().child(search_bar(
+    let search = view().w(px(252.0)).flex_shrink_0().child(search_bar(
         search_sig,
         locale.tr("Search Agents", "搜索 Agent", "搜尋 Agent"),
         false,
@@ -351,8 +351,9 @@ fn render_agents_overview(
         move |v| search_sig.set(v),
     ));
 
-    let control_bar = dynamic(move || {
+    let toolbar_dock = dynamic(move || {
         let active_tab = active_tab_sig.get();
+        let active_cat = category_sig.get();
         let enabled_label = if enabled_count > 0 {
             format!(
                 "{} {}",
@@ -375,27 +376,9 @@ fn render_agents_overview(
             move |idx| active_tab_sig.set(idx),
         );
 
-        view()
-            .w_full()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(switcher)
-            .child(search.clone())
-            .into_element()
-    });
-
-    // Tier 3: Borderless inverted category filter pills
-    let category_bar = dynamic(move || {
-        let active_cat = category_sig.get();
         let mut chips = vec![
             FilterChipItem::new("all", locale.tr("All", "全部", "全部")),
-            FilterChipItem::new(
-                "managed",
-                locale.tr("Managed", "托管运行时", "託管執行階段"),
-            ),
+            FilterChipItem::new("managed", locale.tr("Managed", "托管", "託管")),
         ];
         if has_local_cli {
             chips.push(FilterChipItem::new(
@@ -416,9 +399,24 @@ fn render_agents_overview(
             );
         }
 
-        pill_filter_bar(chips, active_cat.as_id(), theme, move |id| {
-            category_sig.set(AgentCategoryFilter::from_id(&id));
-        })
+        let left = view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(switcher)
+            .child(toolbar_divider(theme))
+            .child(pill_filter_bar(
+                chips,
+                active_cat.as_id(),
+                theme,
+                move |id| {
+                    category_sig.set(AgentCategoryFilter::from_id(&id));
+                },
+            ))
+            .into_element();
+
+        workbench_toolbar_dock(left, search.clone().into_element())
     });
 
     let agents_for_grid = agents.clone();
@@ -504,7 +502,6 @@ fn render_agents_overview(
             return empty_state(icons::bot(), title, Some(desc.to_string()), action, theme);
         }
 
-        // Searching or filtering into Enabled/Category shows one flat crisp grid
         if enabled_only || !query.trim().is_empty() || category != AgentCategoryFilter::All {
             let cards: Vec<AnyElement> = filtered
                 .iter()
@@ -518,11 +515,11 @@ fn render_agents_overview(
                     )
                 })
                 .collect();
-            return card_grid(cards, columns, 12.0).into_element();
+            return card_grid(cards, columns, 16.0).into_element();
         }
 
         let (enabled_group, available_group) = partition_agent_groups(&filtered);
-        let mut sections = view().w_full().flex_col().gap(px(28.0));
+        let mut sections = view().w_full().flex_col().gap(px(26.0));
 
         if !enabled_group.is_empty() {
             let cards: Vec<AnyElement> = enabled_group
@@ -549,7 +546,7 @@ fn render_agents_overview(
                         None,
                         theme,
                     ))
-                    .child(card_grid(cards, columns, 12.0)),
+                    .child(card_grid(cards, columns, 16.0)),
             );
         }
 
@@ -578,7 +575,7 @@ fn render_agents_overview(
                         None,
                         theme,
                     ))
-                    .child(card_grid(cards, columns, 12.0)),
+                    .child(card_grid(cards, columns, 16.0)),
             );
         }
 
@@ -587,8 +584,8 @@ fn render_agents_overview(
 
     let mut stage = view()
         .w_full()
-        .pt(px(28.0))
-        .pb(px(56.0))
+        .pt(px(22.0))
+        .pb(px(48.0))
         .flex_col()
         .gap(px(16.0));
     if let Some(err) = agents.error.as_deref() {
@@ -612,9 +609,8 @@ fn render_agents_overview(
 
     stage = stage
         .child(header_row)
-        .child(control_bar)
-        .child(category_bar)
-        .child(view().w_full().pt(px(4.0)).child(grid_body));
+        .child(toolbar_dock)
+        .child(view().w_full().pt(px(2.0)).child(grid_body));
 
     scroll()
         .size_full()
@@ -634,21 +630,12 @@ fn render_agent_status_card(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    let _ = workbench_card;
     let update_available = has_agent_update(item);
     let row_disabled = global_busy || item.pending;
 
     let title_badge = update_available.then(|| {
-        let tip = locale.tr("Update available", "有可用更新", "有可用更新");
-        view()
-            .tooltip(tonal_tooltip(tip, theme))
-            .child(
-                view()
-                    .size(px(7.0))
-                    .rounded_full()
-                    .bg(theme.success)
-                    .flex_shrink_0(),
-            )
-            .into_element()
+        status_badge(locale.tr("Update", "可更新", "可更新"), theme.success).into_element()
     });
 
     let trailing: AnyElement = if !item.added {
@@ -696,17 +683,20 @@ fn render_agent_status_card(
 
     let summary_text = agent_card_summary(item, locale);
     let body = card_summary_text(&summary_text, item.description.is_none(), theme);
-    let subtitle = agent_card_subtitle(item, locale);
-    let icon = brand_mark_slot(&item.id, false, 40.0, 22.0, theme).into_element();
+    let footer_meta =
+        card_footer_meta_text(agent_card_footer_meta(item, locale), false, None, theme);
+    let icon = brand_mark_slot(&item.id, false, 36.0, 20.0, theme).into_element();
 
     let id_open = item.id.clone();
     catalog_card_frame(
         icon,
         item.label.clone(),
         title_badge,
-        subtitle,
-        trailing,
+        None,
+        None,
         body,
+        footer_meta,
+        trailing,
         theme,
         move || {
             bridge.send(ManagementCommand::SelectAgent {
@@ -726,23 +716,23 @@ fn render_custom_agent_stage(
     let agents = &snap.agents_section;
     let b_back = bridge.clone();
 
+    let bar = workbench_breadcrumb_bar(
+        locale.tr("Agents", "Agents", "Agents"),
+        locale.tr("Add custom Agent", "添加自定义 Agent", "新增自訂 Agent"),
+        None,
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseCustomAgentEditor),
+    );
+
     let mut stage = view()
         .w_full()
-        .pt(px(24.0))
+        .pt(px(20.0))
         .pb(px(48.0))
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .child(quiet_back_btn(
-                    locale.tr("Agents", "Agents", "Agents"),
-                    theme,
-                    move || b_back.send(ManagementCommand::CloseCustomAgentEditor),
-                )),
-        );
+        .gap(px(16.0));
 
     if let Some(err) = agents.error.as_deref() {
         stage = stage.child(callout_banner(
@@ -771,14 +761,16 @@ fn render_custom_agent_stage(
         bridge,
     ));
 
-    scroll()
+    view()
         .size_full()
+        .flex_col()
         .min_h(px(0.0))
-        .child(centered_stage(
+        .child(bar)
+        .child(scroll().flex_1().min_h(px(0.0)).child(centered_stage(
             DETAIL_STAGE_MAX_WIDTH,
             STAGE_HORIZONTAL_PADDING,
             stage,
-        ))
+        )))
         .into_element()
 }
 
@@ -786,33 +778,55 @@ fn render_agent_detail_stage(
     snap: &ManagementSnapshot,
     local: AgentsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
-    workbench_width: f32,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let agents = &snap.agents_section;
-    let inner_width =
-        (workbench_width.min(DETAIL_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+
+    let current_name = agents
+        .selected_detail
+        .as_ref()
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| {
+            locale
+                .tr("Agent detail", "Agent 详情", "Agent 詳情")
+                .to_string()
+        });
+
+    let bar_actions: Vec<AnyElement> = agents
+        .selected_detail
+        .as_ref()
+        .map(|detail| {
+            agent_detail_header_actions(
+                detail,
+                agents.busy,
+                confirm_modal,
+                locale,
+                theme,
+                bridge.clone(),
+            )
+        })
+        .unwrap_or_default();
 
     let b_back = bridge.clone();
+    let bar = workbench_breadcrumb_bar(
+        locale.tr("Agents", "Agents", "Agents"),
+        current_name,
+        None,
+        bar_actions,
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseAgentDetail),
+    );
+
     let mut stage = view()
         .w_full()
-        .pt(px(24.0))
+        .pt(px(20.0))
         .pb(px(56.0))
         .flex_col()
-        .gap(px(20.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .child(quiet_back_btn(
-                    locale.tr("Agents", "Agents", "Agents"),
-                    theme,
-                    move || b_back.send(ManagementCommand::CloseAgentDetail),
-                )),
-        );
+        .gap(px(18.0));
 
     if let Some(err) = agents.error.as_deref() {
         stage = stage.child(callout_banner(
@@ -835,7 +849,7 @@ fn render_agent_detail_stage(
 
     if agents.loading && !agents.details_ready {
         stage = stage.child(render_agent_detail_skeleton(theme));
-        return wrap_detail_centered(stage);
+        return wrap_detail_with_bar(bar, stage);
     }
 
     let Some(detail) = agents.selected_detail.as_ref() else {
@@ -863,90 +877,14 @@ fn render_agent_detail_stage(
             )),
             theme,
         ));
-        return wrap_detail_centered(stage);
+        return wrap_detail_with_bar(bar, stage);
     };
 
-    // Open-canvas Hero Header
-    stage = stage.child(render_agent_identity_hero(
-        detail,
-        agents.busy,
-        confirm_modal,
-        locale,
-        theme,
-        bridge.clone(),
-    ));
-
-    // Hairline-bounded 4-column Metadata Facts Strip
-    let runtime_fact = match detail.install.current_version.as_deref() {
-        Some(ver) if detail.managed => format!("{} v{ver}", locale.tr("Managed", "托管", "託管")),
-        Some(ver) => format!("CLI v{ver}"),
-        None if detail.is_custom => locale
-            .tr("Custom ACP", "自定义 ACP", "自訂 ACP")
-            .to_string(),
-        None if detail.managed => locale
-            .tr("Managed", "托管运行时", "託管執行階段")
-            .to_string(),
-        None => locale.tr("Local CLI", "本地 CLI", "本機 CLI").to_string(),
-    };
-    let sources_fact = if detail.supports_model_providers {
-        locale.tr_fmt(
-            "{p} providers · {r} routes",
-            "{p} 配置 · {r} 路由组",
-            "{p} 設定 · {r} 路由組",
-            &[
-                ("p", detail.provider_profiles.len().to_string()),
-                ("r", detail.route_groups.len().to_string()),
-            ],
-        )
-    } else {
-        locale
-            .tr("Built-in models", "内置模型", "內建模型")
-            .to_string()
-    };
-
-    let status_tone = if detail.enabled && detail.added {
-        theme.success
-    } else if detail.added {
-        theme.warning
-    } else {
-        theme.fg_muted
-    };
-
-    stage = stage.child(facts_strip(
-        vec![
-            FactItem::custom(
-                locale.tr("Status", "运行状态", "執行狀態"),
-                status_pill(detail.status_label.clone(), status_tone, true, theme),
-            ),
-            FactItem::text(
-                locale.tr("Runtime", "运行时", "執行階段"),
-                runtime_fact,
-                false,
-                theme,
-            ),
-            FactItem::text(
-                locale.tr("Credentials", "原生账号", "原生帳號"),
-                if detail.auth.status_label.is_empty() {
-                    "—".to_string()
-                } else {
-                    detail.auth.status_label.clone()
-                },
-                false,
-                theme,
-            ),
-            FactItem::text(
-                locale.tr("Model sources", "模型来源", "模型來源"),
-                sources_fact,
-                false,
-                theme,
-            ),
-        ],
-        theme,
-    ));
+    stage = stage.child(render_agent_identity_hero(detail, locale, theme));
 
     if detail.installation_pending {
         stage = stage.child(render_install_loading_card(detail, theme));
-        return wrap_detail_centered(stage);
+        return wrap_detail_with_bar(bar, stage);
     }
 
     if !detail.added {
@@ -989,22 +927,10 @@ fn render_agent_detail_stage(
                 theme,
             ));
         }
-        return wrap_detail_centered(stage);
+        return wrap_detail_with_bar(bar, stage);
     }
 
-    // Asymmetric 2-column body: main workflows on left, Installation/Version inspector on right
-    let mut main_col = view().w_full().flex_col().gap(px(20.0));
-
-    if !detail.tools.is_empty() {
-        main_col = main_col.child(render_agent_builtin_tools_section(
-            detail,
-            locale,
-            theme,
-            bridge.clone(),
-        ));
-    }
-
-    main_col = main_col.child(auth::render_agent_auth_card(
+    stage = stage.child(auth::render_agent_auth_card(
         detail,
         local,
         locale,
@@ -1013,7 +939,7 @@ fn render_agent_detail_stage(
     ));
 
     if detail.supports_model_providers {
-        main_col = main_col.child(sources::render_agent_sources_card(
+        stage = stage.child(sources::render_agent_sources_card(
             detail,
             confirm_modal,
             locale,
@@ -1022,24 +948,127 @@ fn render_agent_detail_stage(
         ));
     }
 
-    let side_col = install::render_agent_install_card(detail, confirm_modal, locale, theme, bridge);
+    if !detail.tools.is_empty() {
+        stage = stage.child(render_agent_builtin_tools_section(
+            detail,
+            locale,
+            theme,
+            bridge.clone(),
+        ));
+    }
 
-    stage = stage.child(asymmetric_detail_columns(
-        inner_width,
-        main_col.into_element(),
-        side_col,
+    stage = stage.child(install::render_agent_install_card(
+        detail,
+        confirm_modal,
+        locale,
+        theme,
+        bridge,
     ));
 
-    wrap_detail_centered(stage)
+    wrap_detail_with_bar(bar, stage)
 }
 
-fn render_agent_identity_hero(
+fn agent_detail_header_actions(
     detail: &SelectedAgentDetailView,
     global_busy: bool,
     confirm_modal: Signal<Option<ConfirmModalState>>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
+) -> Vec<AnyElement> {
+    let disabled = global_busy || detail.mutating;
+    let mut actions: Vec<AnyElement> = Vec::new();
+
+    if !detail.added {
+        let b = bridge.clone();
+        let id = detail.id.clone();
+        actions.push(accent_cta_btn(
+            locale.tr("Add Agent", "添加 Agent", "新增 Agent"),
+            Some(icons::plus()),
+            disabled,
+            30.0,
+            theme,
+            move || {
+                b.send(ManagementCommand::SetAgentAdded {
+                    agent_id: id.clone(),
+                    added: true,
+                });
+            },
+        ));
+    } else if detail.show_install_prompt {
+        let b = bridge.clone();
+        let id = detail.id.clone();
+        actions.push(accent_cta_btn(
+            locale.tr("Install", "安装", "安裝"),
+            None,
+            disabled,
+            30.0,
+            theme,
+            move || {
+                b.send(ManagementCommand::ProbeAgent {
+                    agent_id: id.clone(),
+                });
+            },
+        ));
+    } else {
+        let b = bridge;
+        let id = detail.id.clone();
+        let next = !detail.enabled;
+        actions.push(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    text(if detail.enabled {
+                        locale.tr("Enabled", "已启用", "已啟用")
+                    } else {
+                        locale.tr("Disabled", "已停用", "已停用")
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if detail.enabled {
+                        theme.fg_secondary
+                    } else {
+                        theme.fg_muted
+                    }),
+                )
+                .child(toggle_switch(detail.enabled, disabled, theme, move || {
+                    b.send(ManagementCommand::ToggleAgentEnabled {
+                        agent_id: id.clone(),
+                        enabled: next,
+                    });
+                }))
+                .into_element(),
+        );
+    }
+
+    if detail.is_custom {
+        let id = detail.id.clone();
+        let name = detail.label.clone();
+        actions.push(danger_btn(
+            locale.tr("Delete", "删除", "刪除"),
+            Some(icons::trash()),
+            false,
+            disabled,
+            28.0,
+            theme,
+            move || {
+                confirm_modal.set(Some(ConfirmModalState::DeleteCustomAgent {
+                    id: id.clone(),
+                    name: name.clone(),
+                }));
+            },
+        ));
+    }
+
+    actions
+}
+
+fn render_agent_identity_hero(
+    detail: &SelectedAgentDetailView,
+    locale: NshLocale,
+    theme: NshTheme,
 ) -> AnyElement {
     let origin = if detail.is_custom {
         locale.tr("Custom ACP Agent", "自定义 ACP Agent", "自訂 ACP Agent")
@@ -1063,106 +1092,79 @@ fn render_agent_identity_hero(
             })
         });
 
-    let disabled = global_busy || detail.mutating;
-    let mut actions: Vec<AnyElement> = Vec::new();
+    let runtime_fact = match detail.install.current_version.as_deref() {
+        Some(ver) if detail.managed => format!("{} v{ver}", locale.tr("Managed", "托管", "託管")),
+        Some(ver) => format!("CLI v{ver}"),
+        None if detail.is_custom => locale
+            .tr("Custom ACP", "自定义 ACP", "自訂 ACP")
+            .to_string(),
+        None if detail.managed => locale
+            .tr("Managed", "托管运行时", "託管執行階段")
+            .to_string(),
+        None => locale.tr("Local CLI", "本地 CLI", "本機 CLI").to_string(),
+    };
 
-    if !detail.added {
-        let b = bridge.clone();
-        let id = detail.id.clone();
-        actions.push(accent_cta_btn(
-            locale.tr("Add Agent", "添加 Agent", "新增 Agent"),
-            Some(icons::plus()),
-            disabled,
-            32.0,
-            theme,
-            move || {
-                b.send(ManagementCommand::SetAgentAdded {
-                    agent_id: id.clone(),
-                    added: true,
-                });
-            },
-        ));
-    } else if detail.show_install_prompt {
-        let b = bridge.clone();
-        let id = detail.id.clone();
-        actions.push(accent_cta_btn(
-            locale.tr("Install", "安装", "安裝"),
-            None,
-            disabled,
-            32.0,
-            theme,
-            move || {
-                b.send(ManagementCommand::ProbeAgent {
-                    agent_id: id.clone(),
-                });
-            },
-        ));
+    let sources_fact = if detail.supports_model_providers {
+        locale.tr_fmt(
+            "{p} providers · {r} routes",
+            "{p} 个配置 · {r} 个路由组",
+            "{p} 個設定 · {r} 個路由組",
+            &[
+                ("p", detail.provider_profiles.len().to_string()),
+                ("r", detail.route_groups.len().to_string()),
+            ],
+        )
     } else {
-        let b = bridge;
-        let id = detail.id.clone();
-        let next = !detail.enabled;
-        actions.push(
-            view()
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(theme.card_surface)
-                .border_1()
-                .border_color(theme.card_border)
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(if detail.enabled {
-                        locale.tr("Enabled", "已启用", "已啟用")
-                    } else {
-                        locale.tr("Disabled", "已停用", "已停用")
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if detail.enabled {
-                        theme.fg
-                    } else {
-                        theme.fg_muted
-                    }),
-                )
-                .child(toggle_switch(detail.enabled, disabled, theme, move || {
-                    b.send(ManagementCommand::ToggleAgentEnabled {
-                        agent_id: id.clone(),
-                        enabled: next,
-                    });
-                }))
-                .into_element(),
-        );
-    }
+        locale
+            .tr("Built-in models", "内置模型", "內建模型")
+            .to_string()
+    };
 
-    if detail.is_custom {
-        let id = detail.id.clone();
-        let name = detail.label.clone();
-        actions.push(danger_btn(
-            locale.tr("Delete", "删除", "刪除"),
-            Some(icons::trash()),
+    let status_tone = if detail.enabled && detail.added {
+        theme.success
+    } else if detail.added {
+        theme.warning
+    } else {
+        theme.fg_muted
+    };
+
+    let specs = vec![
+        DetailSpecItem::custom(
+            locale.tr("Status", "运行状态", "執行狀態"),
+            status_pill(detail.status_label.clone(), status_tone, true, theme),
+        ),
+        DetailSpecItem::text(
+            locale.tr("Runtime", "运行时", "執行階段"),
+            runtime_fact,
             false,
-            disabled,
-            32.0,
             theme,
-            move || {
-                confirm_modal.set(Some(ConfirmModalState::DeleteCustomAgent {
-                    id: id.clone(),
-                    name: name.clone(),
-                }));
+        ),
+        DetailSpecItem::text(
+            locale.tr("Credentials", "原生凭证", "原生憑證"),
+            if detail.auth.status_label.is_empty() {
+                "—".to_string()
+            } else {
+                detail.auth.status_label.clone()
             },
-        ));
-    }
+            false,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("Model sources", "模型来源", "模型來源"),
+            sources_fact,
+            false,
+            theme,
+        ),
+    ];
 
-    let icon = brand_mark_slot(&detail.id, false, 56.0, 30.0, theme).into_element();
-    detail_hero_header(
+    let icon = brand_mark_slot(&detail.id, false, 48.0, 26.0, theme).into_element();
+    detail_identity_plate(
         icon,
         detail.label.clone(),
         title_badge,
         Some(origin.to_string()),
         detail.description.clone(),
-        actions,
+        specs,
         theme,
     )
 }
@@ -1238,7 +1240,7 @@ fn render_agent_builtin_tools_section(
                         .child(
                             view()
                                 .size(px(32.0))
-                                .rounded(px(9.0))
+                                .rounded(px(8.0))
                                 .bg(if active {
                                     with_alpha(theme.info, if theme.dark { 0.16 } else { 0.10 })
                                 } else {
@@ -1307,7 +1309,7 @@ fn render_install_loading_card(detail: &SelectedAgentDetailView, theme: NshTheme
                 .child(
                     view()
                         .size(px(36.0))
-                        .rounded(px(10.0))
+                        .rounded(px(8.0))
                         .bg(theme.accent_cta_bg())
                         .flex_shrink_0()
                         .flex_row()
@@ -1344,7 +1346,7 @@ fn render_install_loading_card(detail: &SelectedAgentDetailView, theme: NshTheme
 
 fn render_agents_grid_skeleton(columns: usize, theme: NshTheme) -> AnyElement {
     let cards: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
-    card_grid(cards, columns, 12.0).into_element()
+    card_grid(cards, columns, 16.0).into_element()
 }
 
 fn render_agent_detail_skeleton(theme: NshTheme) -> AnyElement {
@@ -1367,14 +1369,16 @@ fn render_agent_detail_skeleton(theme: NshTheme) -> AnyElement {
     col.into_element()
 }
 
-fn wrap_detail_centered(content: View) -> AnyElement {
-    scroll()
+fn wrap_detail_with_bar(bar: View, content: View) -> AnyElement {
+    view()
         .size_full()
+        .flex_col()
         .min_h(px(0.0))
-        .child(centered_stage(
+        .child(bar)
+        .child(scroll().flex_1().min_h(px(0.0)).child(centered_stage(
             DETAIL_STAGE_MAX_WIDTH,
             STAGE_HORIZONTAL_PADDING,
             content,
-        ))
+        )))
         .into_element()
 }

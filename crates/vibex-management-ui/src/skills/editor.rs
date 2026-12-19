@@ -5,7 +5,7 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
     NshTheme, accent_cta_btn, callout_banner, centered_stage, icons, multiline_field,
-    quiet_back_btn, secondary_btn, section_card, text_field,
+    secondary_btn, section_card, text_field, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -29,36 +29,16 @@ pub fn render_skill_editor(
     };
 
     let b_back = bridge.clone();
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(24.0))
-        .pb(px(14.0))
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .child(quiet_back_btn(
-                            locale.tr("Skills", "Skills", "Skills"),
-                            theme,
-                            move || b_back.send(ManagementCommand::CloseSkillEditor),
-                        )),
-                )
-                .child(
-                    text(title)
-                        .text_size(px(22.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                ),
-        ));
+    let header = workbench_breadcrumb_bar(
+        locale.tr("Skills", "Skills", "Skills"),
+        title,
+        None,
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseSkillEditor),
+    );
 
     let error_slot = dynamic(move || {
         if let Some(err) = local.draft_error.get() {

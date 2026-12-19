@@ -302,21 +302,21 @@ impl NshTheme {
 
         let (card_surface, card_hover_bg, tile_surface) = if p.dark {
             (
-                mix_hsla(canvas_bg, fg, 0.044),
-                mix_hsla(canvas_bg, fg, 0.070),
-                mix_hsla(canvas_bg, fg, 0.088),
+                mix_hsla(canvas_bg, fg, 0.052),
+                mix_hsla(canvas_bg, fg, 0.078),
+                mix_hsla(canvas_bg, fg, 0.095),
             )
         } else {
-            let card = mix_hsla(surface_tile, surface_card, 0.18);
-            (card, mix_hsla(card, fg, 0.020), mix_hsla(card, fg, 0.042))
+            let card = mix_hsla(surface_tile, surface_card, 0.14);
+            (card, mix_hsla(card, fg, 0.024), mix_hsla(card, fg, 0.048))
         };
 
-        let card_border = with_alpha(fg, if p.dark { 0.075 } else { 0.085 });
-        let card_hover_border = with_alpha(fg, if p.dark { 0.16 } else { 0.18 });
-        let tile_border = with_alpha(fg, if p.dark { 0.10 } else { 0.09 });
-        let divider_border = with_alpha(fg, 0.07);
-        let input_border = with_alpha(fg, if p.dark { 0.09 } else { 0.10 });
-        let control_border = with_alpha(fg, if p.dark { 0.10 } else { 0.11 });
+        let card_border = with_alpha(fg, if p.dark { 0.082 } else { 0.090 });
+        let card_hover_border = with_alpha(fg, if p.dark { 0.175 } else { 0.195 });
+        let tile_border = with_alpha(fg, if p.dark { 0.105 } else { 0.095 });
+        let divider_border = with_alpha(fg, if p.dark { 0.075 } else { 0.080 });
+        let input_border = with_alpha(fg, if p.dark { 0.095 } else { 0.110 });
+        let control_border = with_alpha(fg, if p.dark { 0.110 } else { 0.120 });
 
         Self {
             dark: p.dark,
@@ -558,6 +558,32 @@ impl NshTheme {
     #[inline]
     pub fn accent_cta_border(&self) -> Hsla {
         with_alpha(self.info, if self.dark { 0.30 } else { 0.24 })
+    }
+
+    /// Tinted accent fill for active filter chips and quiet inline tabs.
+    #[inline]
+    pub fn chip_active_bg(&self) -> Hsla {
+        mix_hsla(
+            self.canvas_bg,
+            self.info,
+            if self.dark { 0.16 } else { 0.10 },
+        )
+    }
+
+    /// Subtle hairline framing [`Self::chip_active_bg`].
+    #[inline]
+    pub fn chip_active_border(&self) -> Hsla {
+        with_alpha(self.info, if self.dark { 0.34 } else { 0.28 })
+    }
+
+    /// Readable ink color paired with [`Self::chip_active_bg`].
+    #[inline]
+    pub fn chip_active_fg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.info, self.fg, 0.36)
+        } else {
+            self.info
+        }
     }
 
     /// High-contrast inverted pill fill for selected filter chips.

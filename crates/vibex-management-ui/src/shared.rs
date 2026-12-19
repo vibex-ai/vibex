@@ -1,7 +1,8 @@
-//! Shared Config Center visual primitives: identity icon tiles, strict
-//! zero-overlap 2-row catalog cards, calm grouped management rows, detail hero
-//! headers, asymmetric 2-column detail layouts, inspector side cards, agent
-//! enablement matrices, skeletons, validation callouts, and native import views.
+//! Shared Config Center visual primitives: unified 1120px workbench geometry,
+//! compact section headers and filter docks, Vibex precision workbench cards
+//! (full-width title + clamped body + aligned metadata/action footer rail),
+//! framed detail identity plates, agent logo clusters, enablement matrices,
+//! skeletons, validation banners, and native import views.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -11,36 +12,37 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{ResourceAgentMatrixSourceKind, ResourceDiscoveryStatus};
 use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, agent_capsule, callout_banner, centered_stage,
-    clamp_card_summary, empty_state, ghost_btn, icons, mix_hsla, muted_pill, quiet_back_btn,
-    secondary_btn, section_card, skeleton_bar, status_badge, tonal_tooltip, with_alpha,
+    clamp_card_summary, empty_state, ghost_btn, icons, muted_pill, secondary_btn, section_card,
+    skeleton_bar, status_badge, tonal_card, tonal_tooltip, with_alpha, workbench_breadcrumb_bar,
     workbench_card,
 };
 
 use crate::{bridge::AgentTargetInfo, i18n};
 
-/// Centered single-canvas stage width shared across Agents, MCP, and Skills
-/// grids and detail views (`1024px` outer minus `2 × 32px` padding = `960px`
-/// inner column, yielding 3 crisp `312px` cards on desktop).
-pub const WORKBENCH_STAGE_MAX_WIDTH: f32 = 1024.0;
+/// Unified centered single-canvas stage width shared across all five Config
+/// Center sections (`1120px` outer minus `2 × 28px` padding = `1064px` inner
+/// column, yielding 3 balanced `344px` cards with `16px` gaps on desktop).
+pub const WORKBENCH_STAGE_MAX_WIDTH: f32 = 1120.0;
 
-/// Centered detail & routing stage width for Providers & Gateway.
-pub const PROVIDERS_STAGE_MAX_WIDTH: f32 = 1080.0;
+/// Unified detail & routing stage width for Providers & Gateway (matches
+/// `WORKBENCH_STAGE_MAX_WIDTH` so all five sections share identical optical
+/// rails and zero width jump).
+pub const PROVIDERS_STAGE_MAX_WIDTH: f32 = 1120.0;
 
-/// Centered reading-width stage for editors, imports, and detail sub-pages
-/// (matches `WORKBENCH_STAGE_MAX_WIDTH` so list → detail transitions never jump).
-pub const DETAIL_STAGE_MAX_WIDTH: f32 = 1024.0;
+/// Centered reading-width stage for editors, imports, and detail sub-pages.
+pub const DETAIL_STAGE_MAX_WIDTH: f32 = 1120.0;
 
 /// Centered editorial writing canvas width for Prompts.
-pub const PROMPT_WRITING_STAGE_MAX_WIDTH: f32 = 860.0;
+pub const PROMPT_WRITING_STAGE_MAX_WIDTH: f32 = 900.0;
 
 /// Horizontal breathing room inside centered stages.
-pub const STAGE_HORIZONTAL_PADDING: f32 = 32.0;
+pub const STAGE_HORIZONTAL_PADDING: f32 = 28.0;
 
-/// Breakpoint above which detail views render an asymmetric 2-column body.
+/// Breakpoint above which multi-panel detail layouts sit side-by-side.
 pub const DETAIL_TWO_COL_MIN_WIDTH: f32 = 820.0;
 
-/// Full-height centered workbench stage (`flex_1`, `min_h(0)`) for split views
-/// whose inner editor or list fills the remaining viewport height.
+/// Full-height centered workbench stage (`flex_1`, `min_h(0)`) for writing and
+/// scrolling workbenches whose inner editor fills the remaining viewport.
 pub fn centered_full_height_stage(
     max_width_px: f32,
     horizontal_padding_px: f32,
@@ -67,6 +69,91 @@ pub fn centered_full_height_stage(
         )
 }
 
+/// Compact one-row section header shared by all five Config Center overviews:
+/// `20px` SemiBold title + inline muted summary on the left, actions on the right.
+pub fn workbench_section_header(
+    title: impl Into<String>,
+    summary: Option<String>,
+    actions: Vec<AnyElement>,
+    theme: NshTheme,
+) -> AnyElement {
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .gap(px(10.0))
+        .child(
+            text(title.into())
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        );
+
+    if let Some(sub) = summary.filter(|s| !s.trim().is_empty()) {
+        left = left.child(
+            text(sub)
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    let mut right = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_shrink_0();
+    for act in actions {
+        right = right.child(act);
+    }
+
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(left)
+        .child(right)
+        .into_element()
+}
+
+/// Subtle `1px × 16px` vertical separator inside unified horizontal toolbar docks.
+pub fn toolbar_divider(theme: NshTheme) -> AnyElement {
+    view()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx(px(2.0))
+        .bg(theme.divider_border)
+        .flex_shrink_0()
+        .into_element()
+}
+
+/// Unified single-row filter & search dock shared by all five section overviews.
+pub fn workbench_toolbar_dock(left_controls: AnyElement, search_control: AnyElement) -> AnyElement {
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .min_w(px(0.0))
+                .child(left_controls),
+        )
+        .child(search_control)
+        .into_element()
+}
+
 /// Fixed-size Tier 2 leading mark slot (`box_px × box_px`) with crisp 1px
 /// inner hairline. Renders a runtime-fetched data-URI image when available,
 /// falling back cleanly to a crisp monochrome SVG glyph.
@@ -76,9 +163,9 @@ pub fn resource_mark_slot(
     box_px: f32,
     theme: NshTheme,
 ) -> View {
-    let radius = (box_px * 0.27).clamp(7.0, 15.0);
-    let inner_px = (box_px * 0.72).clamp(18.0, 38.0);
-    let glyph_px = (box_px * 0.48).clamp(15.0, 26.0);
+    let radius = (box_px * 0.23).clamp(7.0, 12.0);
+    let inner_px = (box_px * 0.68).clamp(18.0, 34.0);
+    let glyph_px = (box_px * 0.46).clamp(15.0, 24.0);
 
     let mut slot = view()
         .size(px(box_px))
@@ -96,7 +183,7 @@ pub fn resource_mark_slot(
         slot = slot.child(
             image(ImageSrc::from(uri.to_string()))
                 .size(px(inner_px))
-                .rounded(px((radius - 3.0).max(5.0))),
+                .rounded(px((radius - 2.0).max(5.0))),
         );
     } else {
         slot = slot.child(
@@ -108,671 +195,7 @@ pub fn resource_mark_slot(
     slot
 }
 
-/// Expressive identity tile for catalog items (MCP servers & Skills).
-///
-/// Renders the item's fetched icon when available; otherwise derives a calm,
-/// theme-aware tinted surface from `seed` with a crisp monogram or fallback
-/// glyph so dense catalogs stay immediately scannable instead of uniform gray.
-pub fn catalog_identity_tile(
-    seed: &str,
-    display_name: &str,
-    icon_data_uri: Option<&str>,
-    fallback_icon: ImageSrc,
-    box_px: f32,
-    theme: NshTheme,
-) -> View {
-    if icon_data_uri.is_some_and(|s| !s.is_empty()) {
-        return resource_mark_slot(icon_data_uri, fallback_icon, box_px, theme);
-    }
-
-    let radius = (box_px * 0.27).clamp(8.0, 15.0);
-    let accent = deterministic_tile_accent(seed, theme);
-    let bg = mix_hsla(
-        theme.card_surface,
-        accent,
-        if theme.dark { 0.20 } else { 0.12 },
-    );
-    let border = with_alpha(accent, if theme.dark { 0.28 } else { 0.22 });
-    let fg = if theme.dark {
-        mix_hsla(accent, theme.fg, 0.35)
-    } else {
-        accent
-    };
-
-    let inner: AnyElement = if let Some(monogram) = extract_tile_monogram(display_name) {
-        let font_px = (box_px * 0.38).clamp(13.0, 22.0);
-        text(monogram)
-            .text_size(px(font_px))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .into_element()
-    } else {
-        let glyph_px = (box_px * 0.48).clamp(16.0, 26.0);
-        svg(fallback_icon)
-            .size(px(glyph_px))
-            .text_color(fg)
-            .into_element()
-    };
-
-    view()
-        .size(px(box_px))
-        .rounded(px(radius))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .overflow_hidden()
-        .child(inner)
-}
-
-fn deterministic_tile_accent(seed: &str, theme: NshTheme) -> Hsla {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in seed.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    theme.chart_color((hash as usize) % 6)
-}
-
-fn extract_tile_monogram(raw: &str) -> Option<String> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches('@')
-        .split(['/', ':'])
-        .next_back()
-        .unwrap_or(raw)
-        .trim();
-
-    let mut words = cleaned
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty());
-
-    let first = words.next()?;
-    let c1 = first.chars().next()?;
-    if !c1.is_ascii_alphabetic() {
-        return None;
-    }
-
-    if let Some(second) = words.next()
-        && let Some(c2) = second.chars().next()
-        && c2.is_ascii_alphabetic()
-    {
-        return Some(format!(
-            "{}{}",
-            c1.to_ascii_uppercase(),
-            c2.to_ascii_uppercase()
-        ));
-    }
-
-    Some(c1.to_ascii_uppercase().to_string())
-}
-
-/// Quiet non-box `✓ Installed` indicator for catalog cards so grids stay calm
-/// when many entries are already installed.
-pub fn quiet_installed_indicator(
-    label: impl Into<String>,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let hover = theme.surface_hover;
-    button()
-        .on_press(on_press)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .h(px(26.0))
-        .px(px(7.0))
-        .rounded(px(7.0))
-        .flex_shrink_0()
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover))
-        .child(
-            svg(icons::check())
-                .size(px(13.0))
-                .flex_shrink_0()
-                .text_color(theme.success),
-        )
-        .child(
-            text(label.into())
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_muted)
-                .truncate(),
-        )
-        .into_element()
-}
-
-/// Soft semantic green `✓ Installed` capsule button kept for detail/pill contexts.
-pub fn installed_capsule_btn(
-    label: impl Into<String>,
-    height_px: f32,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let bg = with_alpha(theme.success, if theme.dark { 0.14 } else { 0.10 });
-    let hover_bg = with_alpha(theme.success, if theme.dark { 0.22 } else { 0.16 });
-    let border = with_alpha(theme.success, if theme.dark { 0.30 } else { 0.24 });
-
-    button()
-        .on_press(on_press)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(4.0))
-        .h(px(height_px))
-        .px(px(9.0))
-        .rounded_full()
-        .flex_shrink_0()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .transition_colors()
-        .duration(120.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg))
-        .child(
-            svg(icons::check())
-                .size(px(11.5))
-                .flex_shrink_0()
-                .text_color(theme.success),
-        )
-        .child(
-            text(label.into())
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.success)
-                .truncate(),
-        )
-        .into_element()
-}
-
-/// Strict 2-row, zero-overlap card frame shared by Agents, MCP Discover, and
-/// Skills Discover.
-///
-/// Layout invariants:
-/// - Leading `40px` icon tile + flex-shrinking identity stack (`min_w(0)` +
-///   `overflow_hidden()`) so long titles NEVER collide with badges or actions.
-/// - Trailing action control sits as an independent sibling (`flex_shrink_0`)
-///   so action clicks never bubble into card navigation.
-/// - Body renders a clean 2-line clamped description with zero internal
-///   dividers or noisy footer strips.
-#[allow(clippy::too_many_arguments)]
-pub fn catalog_card_frame(
-    icon_tile: AnyElement,
-    title: String,
-    title_badge: Option<AnyElement>,
-    subtitle: String,
-    trailing_action: AnyElement,
-    body_element: AnyElement,
-    theme: NshTheme,
-    on_open: impl Fn() + 'static,
-) -> AnyElement {
-    let on_open = Arc::new(on_open);
-    let on_open_head = on_open.clone();
-    let on_open_body = on_open;
-
-    let mut title_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .child(
-            text(title.clone())
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .truncate(),
-        );
-
-    if let Some(badge) = title_badge {
-        title_row = title_row.child(view().flex_shrink_0().child(badge));
-    }
-
-    let identity_col = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .flex_col()
-        .gap(px(2.0))
-        .child(title_row)
-        .child(
-            text(subtitle)
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        );
-
-    let head_trigger = button()
-        .on_press(move || on_open_head())
-        .flex_1()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .bg(rgba(0x00000000))
-        .flex_row()
-        .items_center()
-        .gap(px(11.0))
-        .child(view().flex_shrink_0().child(icon_tile))
-        .child(identity_col);
-
-    let header_row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(head_trigger)
-        .child(view().flex_shrink_0().child(trailing_action));
-
-    let body_trigger = button()
-        .on_press(move || on_open_body())
-        .w_full()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .bg(rgba(0x00000000))
-        .flex_col()
-        .items_start()
-        .child(body_element);
-
-    workbench_card(theme)
-        .p(px(15.0))
-        .gap(px(10.0))
-        .overflow_hidden()
-        .child(header_row)
-        .child(body_trigger)
-        .into_element()
-}
-
-/// Standard 2-line clamped description element for [`catalog_card_frame`].
-pub fn card_summary_text(summary: &str, muted: bool, theme: NshTheme) -> AnyElement {
-    let clamped = clamp_card_summary(summary, 96);
-    view()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(38.0))
-        .overflow_hidden()
-        .child(
-            text(clamped)
-                .w_full()
-                .text_size(px(12.5))
-                .line_height(px(19.0))
-                .number_of_lines(2u32)
-                .text_overflow(nsh_core::EllipsizeMode::Tail)
-                .text_color(if muted {
-                    theme.fg_muted
-                } else {
-                    theme.fg_secondary
-                }),
-        )
-        .into_element()
-}
-
-/// Calm single-column management row rendered inside `grouped_list_card` for
-/// Installed MCP servers and Installed Skills.
-#[allow(clippy::too_many_arguments)]
-pub fn installed_list_row(
-    icon_tile: AnyElement,
-    title: String,
-    subtitle: String,
-    trailing_meta: Option<AnyElement>,
-    status_el: AnyElement,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let hover = theme.card_hover_bg;
-
-    let mut right = view()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0))
-        .flex_shrink_0();
-    if let Some(meta) = trailing_meta {
-        right = right.child(meta);
-    }
-    right = right.child(status_el).child(
-        svg(icons::chevron_right())
-            .size(px(14.0))
-            .flex_shrink_0()
-            .text_color(theme.fg_muted),
-    );
-
-    button()
-        .on_press(on_press)
-        .w_full()
-        .min_h(px(62.0))
-        .px(px(16.0))
-        .py(px(11.0))
-        .bg(rgba(0x00000000))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(view().flex_shrink_0().child(icon_tile))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .flex_col()
-                        .gap(px(2.5))
-                        .child(
-                            text(title)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(
-                            text(subtitle)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .text_size(px(12.0))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(right)
-        .into_element()
-}
-
-/// Open-canvas detail hero header (`56px` icon tile + `22px` title + meta line
-/// + readable `580px`-capped summary + right action cluster).
-#[allow(clippy::too_many_arguments)]
-pub fn detail_hero_header(
-    icon_tile: AnyElement,
-    title: String,
-    title_badge: Option<AnyElement>,
-    meta_line: Option<String>,
-    summary: Option<String>,
-    actions: Vec<AnyElement>,
-    theme: NshTheme,
-) -> AnyElement {
-    let mut title_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(8.0))
-        .child(
-            text(title)
-                .text_size(px(22.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        );
-    if let Some(badge) = title_badge {
-        title_row = title_row.child(badge);
-    }
-
-    let mut text_col = view()
-        .flex_1()
-        .min_w(px(220.0))
-        .flex_col()
-        .gap(px(4.0))
-        .child(title_row);
-
-    if let Some(meta) = meta_line.filter(|s| !s.trim().is_empty()) {
-        text_col = text_col.child(
-            text(meta)
-                .text_size(px(12.5))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        );
-    }
-
-    if let Some(desc) = summary.filter(|s| !s.trim().is_empty()) {
-        text_col = text_col.child(
-            view().max_w(px(580.0)).pt(px(3.0)).child(
-                text(desc)
-                    .text_size(px(13.5))
-                    .line_height(px(20.5))
-                    .text_color(theme.fg_secondary),
-            ),
-        );
-    }
-
-    let mut actions_row = view()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(2.0))
-        .flex_shrink_0();
-    for act in actions {
-        actions_row = actions_row.child(act);
-    }
-
-    view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .gap(px(16.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(260.0))
-                .flex_row()
-                .items_start()
-                .gap(px(16.0))
-                .child(view().flex_shrink_0().child(icon_tile))
-                .child(text_col),
-        )
-        .child(actions_row)
-        .into_element()
-}
-
-/// Asymmetric 2-column detail body pairing a `1fr` primary reading and
-/// configuration column with a `292px` right inspector sidebar on wide
-/// viewports, stacking cleanly into one column on narrower windows.
-pub fn asymmetric_detail_columns(
-    available_width_px: f32,
-    main: AnyElement,
-    sidebar: AnyElement,
-) -> AnyElement {
-    if available_width_px >= DETAIL_TWO_COL_MIN_WIDTH {
-        view()
-            .w_full()
-            .flex_row()
-            .items_start()
-            .gap(px(28.0))
-            .child(view().flex_1().min_w(px(0.0)).flex_col().child(main))
-            .child(
-                view()
-                    .w(px(292.0))
-                    .flex_shrink_0()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(sidebar),
-            )
-            .into_element()
-    } else {
-        view()
-            .w_full()
-            .flex_col()
-            .gap(px(20.0))
-            .child(main)
-            .child(sidebar)
-            .into_element()
-    }
-}
-
-/// Right-hand inspector box card (`Before you install`, `Publisher`, `Runtime`).
-pub fn inspector_card(title: &str, rows: Vec<AnyElement>, theme: NshTheme) -> AnyElement {
-    let mut body = view().w_full().flex_col();
-    for (idx, row) in rows.into_iter().enumerate() {
-        if idx > 0 {
-            body = body.child(view().w_full().h(px(1.0)).bg(theme.divider_border));
-        }
-        body = body.child(row);
-    }
-
-    view()
-        .w_full()
-        .p(px(15.0))
-        .rounded(px(13.0))
-        .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
-        .flex_col()
-        .gap(px(10.0))
-        .child(
-            text(title.to_string())
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        )
-        .child(body)
-        .into_element()
-}
-
-/// One structured note row inside an [`inspector_card`] (icon + title + detail).
-pub fn inspector_note_row(
-    icon: ImageSrc,
-    icon_color: Hsla,
-    title: impl Into<String>,
-    detail: impl Into<String>,
-    theme: NshTheme,
-) -> AnyElement {
-    view()
-        .w_full()
-        .py(px(9.0))
-        .flex_row()
-        .items_start()
-        .gap(px(10.0))
-        .child(
-            view().pt(px(2.0)).flex_shrink_0().child(
-                svg(icon)
-                    .size(px(14.0))
-                    .flex_shrink_0()
-                    .text_color(icon_color),
-            ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(title.into())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(detail.into())
-                        .text_size(px(11.5))
-                        .line_height(px(17.0))
-                        .text_color(theme.fg_muted),
-                ),
-        )
-        .into_element()
-}
-
-/// Compact inline stack of Agent brand marks + summary label for detail
-/// `facts_strip` cells.
-pub fn facts_agents_summary(
-    enabled_agent_ids: &[String],
-    agents: &[AgentTargetInfo],
-    locale: NshLocale,
-    theme: NshTheme,
-) -> AnyElement {
-    let added_agents: Vec<&AgentTargetInfo> = agents.iter().filter(|a| a.added).collect();
-    let display_ids: Vec<&str> = if enabled_agent_ids.is_empty() {
-        Vec::new()
-    } else {
-        enabled_agent_ids.iter().map(String::as_str).collect()
-    };
-
-    let all_added_enabled = !added_agents.is_empty()
-        && added_agents
-            .iter()
-            .all(|a| display_ids.contains(&a.id.as_str()));
-
-    let label = if display_ids.is_empty() {
-        locale
-            .tr("No agents", "未分配 Agent", "未分配 Agent")
-            .to_string()
-    } else if all_added_enabled {
-        locale
-            .tr("All added agents", "所有已添加 Agent", "所有已新增 Agent")
-            .to_string()
-    } else {
-        locale.tr_fmt(
-            "{n} agents",
-            "{n} 个 Agent",
-            "{n} 個 Agent",
-            &[("n", display_ids.len().to_string())],
-        )
-    };
-
-    let agent_map: BTreeMap<&str, &AgentTargetInfo> =
-        agents.iter().map(|a| (a.id.as_str(), a)).collect();
-
-    let mut row = view().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
-
-    if !display_ids.is_empty() {
-        let mut marks = view()
-            .flex_row()
-            .items_center()
-            .gap(px(3.0))
-            .flex_shrink_0();
-        for id in display_ids.iter().take(4) {
-            let identity = agent_map
-                .get(*id)
-                .map(|a| a.brand_identity.as_str())
-                .unwrap_or(*id);
-            marks = marks.child(icons::agent_brand_logo(
-                identity,
-                false,
-                14.0,
-                theme.fg,
-                theme.fg_muted,
-            ));
-        }
-        row = row.child(marks);
-    }
-
-    row.child(
-        text(label)
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.fg)
-            .truncate(),
-    )
-    .into_element()
-}
-
-/// Compact row of enabled Agent brand marks shown on MCP / Skills sidebar items.
+/// Compact row of enabled Agent brand marks shown on Provider, MCP, and Skill cards.
 pub fn agent_logo_cluster(
     enabled_agent_ids: &[String],
     agents: &[AgentTargetInfo],
@@ -842,7 +265,7 @@ pub fn agent_logo_cluster(
     row.into_element()
 }
 
-/// Quiet borderless sidebar list row for Prompts and single-sidebar workspaces.
+/// Precision hairline sidebar card row retained for compact secondary lists.
 #[allow(clippy::too_many_arguments)]
 pub fn resource_sidebar_row(
     title: String,
@@ -857,14 +280,15 @@ pub fn resource_sidebar_row(
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
     let base_bg: Hsla = if selected {
-        theme.surface_active
+        theme.card_hover_bg
     } else {
-        rgba(0x00000000).into()
+        theme.card_surface
     };
-    let hover_bg = if selected {
-        theme.surface_active
+    let hover_bg = theme.card_hover_bg;
+    let border = if selected {
+        theme.card_hover_border
     } else {
-        theme.surface_hover
+        theme.card_border
     };
     let dot_color = if enabled {
         theme.success
@@ -893,9 +317,9 @@ pub fn resource_sidebar_row(
                         .min_w(px(0.0))
                         .text_size(px(13.0))
                         .font_weight(if selected {
-                            FontWeight::MEDIUM
+                            FontWeight::SEMIBOLD
                         } else {
-                            FontWeight::NORMAL
+                            FontWeight::MEDIUM
                         })
                         .text_color(theme.fg)
                         .truncate(),
@@ -921,51 +345,528 @@ pub fn resource_sidebar_row(
         text_col = text_col.child(agent_logo_cluster(enabled_agent_ids, agents, theme));
     }
 
-    let leading: AnyElement = if icon_uri.is_some() {
-        resource_mark_slot(icon_uri, fallback_icon, 30.0, theme).into_element()
-    } else {
-        view()
-            .pt(px(2.0))
-            .flex_shrink_0()
-            .child(
-                svg(fallback_icon)
-                    .size(px(15.0))
-                    .flex_shrink_0()
-                    .text_color(if selected { theme.fg } else { theme.fg_muted }),
-            )
-            .into_element()
-    };
-
     button()
         .on_press(on_press)
         .w_full()
-        .px(px(10.0))
-        .py(px(9.0))
-        .rounded(px(9.0))
+        .px(px(11.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
         .bg(base_bg)
+        .border_1()
+        .border_color(border)
         .flex_row()
         .items_start()
-        .gap(px(9.0))
+        .gap(px(10.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
-        .child(leading)
+        .child(resource_mark_slot(icon_uri, fallback_icon, 36.0, theme))
         .child(text_col)
         .into_element()
 }
 
-/// Equal-height tonal skeleton placeholders shown while a resource list loads.
+/// Full-width tonal action button helper reserved for compact utility slots.
+pub fn quiet_installed_indicator(
+    label: impl Into<String>,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover = theme.surface_hover;
+    button()
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            svg(icons::check())
+                .size(px(12.5))
+                .flex_shrink_0()
+                .text_color(theme.success),
+        )
+        .child(
+            text(label.into())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted)
+                .truncate(),
+        )
+        .into_element()
+}
+
+/// Soft semantic green `✓ Installed` capsule button for detail/pill contexts.
+pub fn installed_capsule_btn(
+    label: impl Into<String>,
+    height_px: f32,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let bg = with_alpha(theme.success, if theme.dark { 0.14 } else { 0.10 });
+    let hover_bg = with_alpha(theme.success, if theme.dark { 0.22 } else { 0.16 });
+    let border = with_alpha(theme.success, if theme.dark { 0.30 } else { 0.24 });
+
+    button()
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .h(px(height_px))
+        .px(px(9.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .transition_colors()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            svg(icons::check())
+                .size(px(11.5))
+                .flex_shrink_0()
+                .text_color(theme.success),
+        )
+        .child(
+            text(label.into())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.success)
+                .truncate(),
+        )
+        .into_element()
+}
+
+/// Original Vibex precision workbench card shared across all five Config
+/// Center sections (Agents, Providers, Route Groups, MCP, Skills, Prompts).
+///
+/// Anatomy:
+/// - **Top row**: `36px` concentric icon tile + full-width title stack
+///   (`min_w(0)` + `flex_shrink(1.0)` + `overflow_hidden()`) + optional compact
+///   utility icon (`top_trailing`, e.g. favorite star or batch checkbox).
+/// - **Middle**: clean 2-line description or endpoint/agent preview.
+/// - **Bottom rail**: delicate top hairline pinning structured metadata on the
+///   left and the isolated interactive action (`Toggle`, `Install`, `✓`) on the
+///   right so every column aligns horizontally.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_card_frame(
+    icon_tile: AnyElement,
+    title: String,
+    title_badge: Option<AnyElement>,
+    subtitle: Option<String>,
+    top_trailing: Option<AnyElement>,
+    body_element: AnyElement,
+    footer_meta: AnyElement,
+    trailing_action: AnyElement,
+    theme: NshTheme,
+    on_open: impl Fn() + 'static,
+) -> AnyElement {
+    let on_open = Arc::new(on_open);
+    let on_open_head = on_open.clone();
+    let on_open_body = on_open.clone();
+    let on_open_meta = on_open;
+
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(title)
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if let Some(badge) = title_badge {
+        title_row = title_row.child(view().flex_shrink_0().child(badge));
+    }
+
+    let mut identity_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .gap(px(2.0))
+        .child(title_row);
+
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        identity_col = identity_col.child(
+            text(sub)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    let head_trigger = button()
+        .on_press(move || on_open_head())
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .bg(rgba(0x00000000))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(view().flex_shrink_0().child(icon_tile))
+        .child(identity_col);
+
+    let mut top_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(head_trigger);
+
+    if let Some(util) = top_trailing {
+        top_row = top_row.child(view().flex_shrink_0().child(util));
+    }
+
+    let body_trigger = button()
+        .on_press(move || on_open_body())
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .bg(rgba(0x00000000))
+        .flex_col()
+        .items_start()
+        .child(body_element);
+
+    let top_content = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(10.0))
+        .child(top_row)
+        .child(body_trigger);
+
+    let footer_meta_trigger = button()
+        .on_press(move || on_open_meta())
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .bg(rgba(0x00000000))
+        .flex_row()
+        .items_center()
+        .child(footer_meta);
+
+    let footer_rail = view()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(with_alpha(theme.fg, if theme.dark { 0.06 } else { 0.07 }))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(footer_meta_trigger)
+        .child(view().flex_shrink_0().child(trailing_action));
+
+    workbench_card(theme)
+        .p(px(15.0))
+        .gap(px(12.0))
+        .justify_between()
+        .overflow_hidden()
+        .child(top_content)
+        .child(footer_rail)
+        .into_element()
+}
+
+/// Standard 2-line clamped description element for [`catalog_card_frame`].
+pub fn card_summary_text(summary: &str, muted: bool, theme: NshTheme) -> AnyElement {
+    let clamped = clamp_card_summary(summary, 96);
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(38.0))
+        .overflow_hidden()
+        .child(
+            text(clamped)
+                .w_full()
+                .text_size(px(12.5))
+                .line_height(px(19.0))
+                .number_of_lines(2u32)
+                .text_overflow(nsh_core::EllipsizeMode::Tail)
+                .text_color(if muted {
+                    theme.fg_muted
+                } else {
+                    theme.fg_secondary
+                }),
+        )
+        .into_element()
+}
+
+/// Compact footer metadata text for [`catalog_card_frame`].
+pub fn card_footer_meta_text(
+    label: impl Into<String>,
+    monospace: bool,
+    accent: Option<Hsla>,
+    theme: NshTheme,
+) -> AnyElement {
+    let mut t = text(label.into())
+        .w_full()
+        .min_w(px(0.0))
+        .text_size(px(11.5))
+        .tabular_nums()
+        .text_color(accent.unwrap_or(theme.fg_muted))
+        .truncate();
+    if monospace {
+        t = t.font_family(SharedString::from("monospace"));
+    }
+    t.into_element()
+}
+
+/// One key-value specification inside a framed [`detail_identity_plate`].
+pub struct DetailSpecItem {
+    pub label: String,
+    pub value: AnyElement,
+}
+
+impl DetailSpecItem {
+    pub fn text(
+        label: impl Into<String>,
+        value: impl Into<String>,
+        monospace: bool,
+        theme: NshTheme,
+    ) -> Self {
+        let mut t = text(value.into())
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums()
+            .text_color(theme.fg)
+            .truncate();
+        if monospace {
+            t = t.font_family(SharedString::from("monospace"));
+        }
+        Self {
+            label: label.into(),
+            value: t.into_element(),
+        }
+    }
+
+    pub fn custom(label: impl Into<String>, value: impl IntoElement) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into_element(),
+        }
+    }
+}
+
+/// Unified framed identity banner plate rendered at the top of detail views
+/// directly below [`workbench_breadcrumb_bar`].
+#[allow(clippy::too_many_arguments)]
+pub fn detail_identity_plate(
+    icon_tile: AnyElement,
+    title: String,
+    title_badge: Option<AnyElement>,
+    meta_line: Option<String>,
+    summary: Option<String>,
+    specs: Vec<DetailSpecItem>,
+    theme: NshTheme,
+) -> AnyElement {
+    let mut title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            text(title)
+                .text_size(px(19.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        );
+    if let Some(badge) = title_badge {
+        title_row = title_row.child(badge);
+    }
+
+    let mut text_col = view()
+        .flex_1()
+        .min_w(px(220.0))
+        .flex_col()
+        .gap(px(4.0))
+        .child(title_row);
+
+    if let Some(meta) = meta_line.filter(|s| !s.trim().is_empty()) {
+        text_col = text_col.child(
+            text(meta)
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    if let Some(desc) = summary.filter(|s| !s.trim().is_empty()) {
+        text_col = text_col.child(
+            view().max_w(px(720.0)).pt(px(3.0)).child(
+                text(desc)
+                    .text_size(px(13.0))
+                    .line_height(px(20.0))
+                    .text_color(theme.fg_secondary),
+            ),
+        );
+    }
+
+    let top = view()
+        .w_full()
+        .flex_row()
+        .items_start()
+        .gap(px(14.0))
+        .child(view().flex_shrink_0().child(icon_tile))
+        .child(text_col);
+
+    let mut plate = tonal_card(theme).p(px(18.0)).gap(px(14.0)).child(top);
+
+    if !specs.is_empty() {
+        let mut spec_row = view()
+            .w_full()
+            .pt(px(12.0))
+            .border_t_1()
+            .border_color(theme.divider_border)
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .gap_x(px(28.0))
+            .gap_y(px(10.0));
+
+        for spec in specs {
+            spec_row = spec_row.child(
+                view()
+                    .min_w(px(110.0))
+                    .max_w(px(260.0))
+                    .overflow_hidden()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        text(spec.label)
+                            .text_size(px(11.0))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .child(spec.value),
+                    ),
+            );
+        }
+
+        plate = plate.child(spec_row);
+    }
+
+    plate.into_element()
+}
+
+/// Compact inline stack of Agent brand marks + summary label for detail spec items.
+pub fn facts_agents_summary(
+    enabled_agent_ids: &[String],
+    agents: &[AgentTargetInfo],
+    locale: NshLocale,
+    theme: NshTheme,
+) -> AnyElement {
+    let added_agents: Vec<&AgentTargetInfo> = agents.iter().filter(|a| a.added).collect();
+    let display_ids: Vec<&str> = if enabled_agent_ids.is_empty() {
+        Vec::new()
+    } else {
+        enabled_agent_ids.iter().map(String::as_str).collect()
+    };
+
+    let all_added_enabled = !added_agents.is_empty()
+        && added_agents
+            .iter()
+            .all(|a| display_ids.contains(&a.id.as_str()));
+
+    let label = if display_ids.is_empty() {
+        locale
+            .tr("No agents", "未分配 Agent", "未分配 Agent")
+            .to_string()
+    } else if all_added_enabled {
+        locale
+            .tr("All added agents", "所有已添加 Agent", "所有已新增 Agent")
+            .to_string()
+    } else {
+        locale.tr_fmt(
+            "{n} agents",
+            "{n} 个 Agent",
+            "{n} 個 Agent",
+            &[("n", display_ids.len().to_string())],
+        )
+    };
+
+    let agent_map: BTreeMap<&str, &AgentTargetInfo> =
+        agents.iter().map(|a| (a.id.as_str(), a)).collect();
+
+    let mut row = view().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
+
+    if !display_ids.is_empty() {
+        let mut marks = view()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
+            .flex_shrink_0();
+        for id in display_ids.iter().take(4) {
+            let identity = agent_map
+                .get(*id)
+                .map(|a| a.brand_identity.as_str())
+                .unwrap_or(*id);
+            marks = marks.child(icons::agent_brand_logo(
+                identity,
+                false,
+                14.0,
+                theme.fg,
+                theme.fg_muted,
+            ));
+        }
+        row = row.child(marks);
+    }
+
+    row.child(
+        text(label)
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg)
+            .truncate(),
+    )
+    .into_element()
+}
+
+/// Equal-height tonal skeleton placeholders shown while a list loads.
 pub fn resource_sidebar_skeleton(count: usize, theme: NshTheme) -> AnyElement {
-    let mut col = view().w_full().flex_col().gap(px(6.0));
+    let mut col = view().w_full().flex_col().gap(px(8.0));
     for _ in 0..count {
         col = col.child(
             view()
                 .w_full()
-                .px(px(10.0))
-                .py(px(9.0))
-                .rounded(px(9.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(10.0))
                 .bg(theme.card_surface)
+                .border_1()
+                .border_color(theme.card_border)
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
@@ -976,15 +877,15 @@ pub fn resource_sidebar_skeleton(count: usize, theme: NshTheme) -> AnyElement {
                         .min_w(px(0.0))
                         .flex_col()
                         .gap(px(6.0))
-                        .child(skeleton_bar(Some(120.0), 12.0, theme))
-                        .child(skeleton_bar(Some(84.0), 10.0, theme)),
+                        .child(skeleton_bar(Some(140.0), 12.0, theme))
+                        .child(skeleton_bar(Some(96.0), 10.0, theme)),
                 ),
         );
     }
     col.into_element()
 }
 
-/// Geometry-matched catalog card skeletons for Agents, MCP, and Skills grids.
+/// Geometry-matched precision card skeletons for all five section grids.
 pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
     workbench_card(theme)
         .p(px(15.0))
@@ -994,16 +895,16 @@ pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
                 .w_full()
                 .flex_row()
                 .items_center()
-                .gap(px(11.0))
-                .child(skeleton_bar(Some(40.0), 40.0, theme))
+                .gap(px(10.0))
+                .child(skeleton_bar(Some(36.0), 36.0, theme))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex_col()
                         .gap(px(6.0))
-                        .child(skeleton_bar(Some(132.0), 13.0, theme))
-                        .child(skeleton_bar(Some(84.0), 10.0, theme)),
+                        .child(skeleton_bar(Some(148.0), 13.0, theme))
+                        .child(skeleton_bar(Some(88.0), 10.0, theme)),
                 ),
         )
         .child(
@@ -1012,7 +913,19 @@ pub fn catalog_card_skeleton(theme: NshTheme) -> AnyElement {
                 .flex_col()
                 .gap(px(6.0))
                 .child(skeleton_bar(None, 11.0, theme))
-                .child(skeleton_bar(Some(170.0), 11.0, theme)),
+                .child(skeleton_bar(Some(180.0), 11.0, theme)),
+        )
+        .child(
+            view()
+                .w_full()
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(skeleton_bar(Some(100.0), 10.0, theme))
+                .child(skeleton_bar(Some(52.0), 22.0, theme)),
         )
         .into_element()
 }
@@ -1194,58 +1107,28 @@ pub fn native_import_view(
 ) -> AnyElement {
     let on_import = Arc::new(on_import);
 
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(24.0))
-        .pb(px(16.0))
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(quiet_back_btn(section_label, theme, on_back))
-                        .child(secondary_btn(
-                            if discovering {
-                                locale.tr("Detecting", "检测中", "偵測中")
-                            } else {
-                                locale.tr("Detect again", "重新检测", "重新偵測")
-                            },
-                            Some(icons::refresh()),
-                            discovering,
-                            false,
-                            28.0,
-                            theme,
-                            on_detect,
-                        )),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            text(title)
-                                .text_size(px(22.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(
-                            text(subtitle)
-                                .text_size(px(12.5))
-                                .text_color(theme.fg_muted),
-                        ),
-                ),
-        ));
+    let bar = workbench_breadcrumb_bar(
+        section_label,
+        title,
+        None,
+        vec![secondary_btn(
+            if discovering {
+                locale.tr("Detecting", "检测中", "偵測中")
+            } else {
+                locale.tr("Detect again", "重新检测", "重新偵測")
+            },
+            Some(icons::refresh()),
+            discovering,
+            false,
+            28.0,
+            theme,
+            on_detect,
+        )],
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        on_back,
+    );
 
     let body_content: AnyElement = if discovering {
         view()
@@ -1377,7 +1260,7 @@ pub fn native_import_view(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .child(header)
+        .child(bar)
         .child(
             scroll()
                 .flex_1()
@@ -1386,7 +1269,18 @@ pub fn native_import_view(
                 .child(centered_stage(
                     DETAIL_STAGE_MAX_WIDTH,
                     STAGE_HORIZONTAL_PADDING,
-                    body_content,
+                    view()
+                        .w_full()
+                        .pt(px(20.0))
+                        .pb(px(32.0))
+                        .flex_col()
+                        .gap(px(14.0))
+                        .child(
+                            text(subtitle)
+                                .text_size(px(12.5))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(body_content),
                 )),
         )
         .into_element()

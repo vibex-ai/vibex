@@ -122,11 +122,12 @@ pub fn filter_chip_bar(
     row.into_element()
 }
 
-/// Borderless pill filter bar with crisp high-contrast inverted active pills.
+/// Refined tonal-accent horizontal filter chip bar.
 ///
-/// Unselected pills stay quiet on the canvas (`fg_muted`, gentle hover wash),
-/// while the selected pill uses an inverted solid fill (`inverted_chip_bg` +
-/// `inverted_chip_fg`) for instant scannability without border clutter.
+/// Inactive chips rest quietly on the canvas (`fg_muted`, soft hover lift);
+/// the active chip uses a calm tinted accent surface with a crisp 1px border
+/// and `7px` concentric radius so toolbars stay cohesive across dark and light
+/// themes without high-glare inverted capsules.
 pub fn pill_filter_bar(
     items: Vec<FilterChipItem>,
     active_id: &str,
@@ -134,49 +135,56 @@ pub fn pill_filter_bar(
     on_select: impl Fn(String) + 'static,
 ) -> AnyElement {
     let on_select = Arc::new(on_select);
-    let mut row = view().flex_row().items_center().flex_wrap().gap(px(6.0));
+    let mut row = view().flex_row().items_center().flex_wrap().gap(px(4.0));
 
     for item in items {
         let selected = item.id == active_id;
         let cb = on_select.clone();
         let id = item.id;
-        let bg = if selected {
-            theme.inverted_chip_bg()
+        let bg: Hsla = if selected {
+            theme.chip_active_bg()
+        } else {
+            rgba(0x00000000).into()
+        };
+        let border: Hsla = if selected {
+            theme.chip_active_border()
         } else {
             rgba(0x00000000).into()
         };
         let hover = if selected {
-            theme.inverted_chip_bg()
+            theme.chip_active_bg()
         } else {
             theme.surface_hover
         };
         let fg = if selected {
-            theme.inverted_chip_fg()
+            theme.chip_active_fg()
         } else {
             theme.fg_muted
         };
         let count_fg = if selected {
-            with_alpha(theme.inverted_chip_fg(), 0.72)
+            with_alpha(theme.chip_active_fg(), 0.78)
         } else {
-            theme.fg_muted
+            with_alpha(theme.fg_muted, 0.78)
         };
 
-        let mut pill = button()
+        let mut chip = button()
             .on_press(move || cb(id.clone()))
             .flex_row()
             .items_center()
             .gap(px(5.0))
             .h(px(28.0))
-            .px(px(11.0))
-            .rounded_full()
+            .px(px(10.0))
+            .rounded(px(7.0))
             .bg(bg)
+            .border_1()
+            .border_color(border)
             .transition_colors()
             .duration(110.0)
             .ease_out()
             .hover(move |s| s.bg(hover))
             .child(
                 text(item.label)
-                    .text_size(px(12.5))
+                    .text_size(px(12.0))
                     .font_weight(if selected {
                         FontWeight::MEDIUM
                     } else {
@@ -187,15 +195,15 @@ pub fn pill_filter_bar(
             );
 
         if let Some(count) = item.count {
-            pill = pill.child(
+            chip = chip.child(
                 text(count.to_string())
-                    .text_size(px(11.5))
+                    .text_size(px(11.0))
                     .tabular_nums()
                     .text_color(count_fg),
             );
         }
 
-        row = row.child(pill);
+        row = row.child(chip);
     }
 
     row.into_element()

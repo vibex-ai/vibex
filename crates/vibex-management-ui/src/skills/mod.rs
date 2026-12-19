@@ -1,7 +1,7 @@
-//! Skills single-canvas workspace: discovery-first catalog & calm grouped
-//! management list for installed Skills, open-canvas detail hero with 4-column
-//! facts strip and asymmetric 2-column inspector, inline SKILL.md editor,
-//! native import, and install review.
+//! Unified full-canvas Skills workspace: compact header + single-row filter/
+//! search dock, 3-column precision workbench cards for both catalog discovery
+//! and installed Skills, sticky breadcrumb detail views with framed identity
+//! plates, inline SKILL.md editor, native import, and install review.
 
 pub mod editor;
 pub mod market;
@@ -12,10 +12,10 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{ResourceDiscoveryStatus, Skill, SkillMarketSort, SkillStatus};
 use vibex_nsh_ui::{
-    FactItem, FilterChipItem, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
-    centered_stage, danger_btn, empty_state, facts_strip, grouped_list_card, icons, kv_row,
-    markdown_view, muted_pill, pill_filter_bar, quiet_back_btn, search_bar, search_bar_submit,
-    secondary_btn, section_card, segmented_control, status_pill, tonal_tile, tonal_tooltip,
+    FilterChipItem, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
+    centered_stage, danger_btn, empty_state, icons, markdown_view, muted_pill, pill_filter_bar,
+    search_bar, search_bar_submit, secondary_btn, section_card, segmented_control, status_pill,
+    tonal_tile, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -26,11 +26,12 @@ use crate::{
     i18n,
     overlays::ConfirmModalState,
     shared::{
-        DETAIL_STAGE_MAX_WIDTH, ImportCandidateRow, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
-        WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card, agent_logo_cluster,
-        asymmetric_detail_columns, catalog_card_skeleton, catalog_identity_tile,
-        detail_hero_header, facts_agents_summary, inspector_card, inspector_note_row,
-        installed_list_row, native_import_view, validation_result_banner,
+        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, ImportCandidateRow, MatrixAgentRow,
+        STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card,
+        agent_logo_cluster, card_footer_meta_text, catalog_card_frame, catalog_card_skeleton,
+        detail_identity_plate, facts_agents_summary, native_import_view, resource_mark_slot,
+        toolbar_divider, validation_result_banner, workbench_section_header,
+        workbench_toolbar_dock,
     },
 };
 
@@ -39,7 +40,6 @@ use crate::{
 pub struct SkillsLocalState {
     pub installed_search: Signal<String>,
     pub detail_id: Signal<Option<String>>,
-    pub market_expanded_group: Signal<Option<&'static str>>,
     pub editor_nonce: Signal<u64>,
     pub draft_editing_id: Signal<Option<String>>,
     pub draft_name: Signal<String>,
@@ -57,7 +57,6 @@ impl SkillsLocalState {
         Self {
             installed_search: signal(String::new()),
             detail_id: signal(None),
-            market_expanded_group: signal(None),
             editor_nonce: signal(0),
             draft_editing_id: signal(None),
             draft_name: signal(String::new()),
@@ -87,7 +86,6 @@ impl SkillsLocalState {
         if self.market_query_nonce.get_untracked() != skills.market_query_nonce {
             self.market_query_nonce.set(skills.market_query_nonce);
             self.market_query.set(skills.market_query_seed.clone());
-            self.market_expanded_group.set(None);
         }
 
         if self.install_nonce.get_untracked() != skills.market_install_nonce {
@@ -143,14 +141,7 @@ pub fn render_skills_workbench(
     if snap.skills.market_open
         && let Some(target) = snap.skills.market_install_target.clone()
     {
-        return market::render_skill_install_review(
-            &snap,
-            target,
-            local,
-            workbench_width,
-            theme,
-            bridge,
-        );
+        return market::render_skill_install_review(&snap, target, local, theme, bridge);
     }
 
     dynamic(move || {
@@ -162,15 +153,7 @@ pub fn render_skills_workbench(
                 .iter()
                 .find(|s| s.id.as_str() == detail_id.as_str())
         {
-            return render_skill_detail(
-                &snap,
-                skill,
-                local,
-                confirm_modal,
-                workbench_width,
-                theme,
-                bridge.clone(),
-            );
+            return render_skill_detail(&snap, skill, local, confirm_modal, theme, bridge.clone());
         }
         render_skills_canvas(&snap, local, workbench_width, theme, bridge.clone())
     })
@@ -193,54 +176,55 @@ fn render_skills_canvas(
     let b_import = bridge.clone();
     let b_new = bridge.clone();
 
-    // Tier 1: Calm page header
-    let header_row = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .child(
-            text(locale.tr("Skills", "Skills", "Skills"))
-                .text_size(px(24.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
+    let installed_count = snap.skills.skills.len();
+    let summary = Some(if installed_count > 0 {
+        locale.tr_fmt(
+            "{n} installed · reusable SKILL.md bundles",
+            "已安装 {n} 个 · 可复用 SKILL.md 指令包",
+            "已安裝 {n} 個 · 可重複使用 SKILL.md 指令包",
+            &[("n", installed_count.to_string())],
         )
-        .child(
+    } else {
+        locale
+            .tr(
+                "Reusable SKILL.md instruction bundles synced across Agents",
+                "跨 Agent 复用的 SKILL.md 能力与指令集",
+                "跨 Agent 重複使用的 SKILL.md 能力與指令集",
+            )
+            .to_string()
+    });
+
+    let header_row = workbench_section_header(
+        locale.tr("Skills", "Skills", "Skills"),
+        summary,
+        vec![
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .flex_shrink_0()
-                .child(
-                    view()
-                        .tooltip(tonal_tooltip(
-                            locale.tr("Import existing Skills", "导入现有 Skill", "匯入現有 Skill"),
-                            theme,
-                        ))
-                        .child(secondary_btn(
-                            locale.tr("Import", "导入", "匯入"),
-                            Some(icons::import()),
-                            false,
-                            false,
-                            30.0,
-                            theme,
-                            move || b_import.send(ManagementCommand::OpenSkillImport),
-                        )),
-                )
+                .tooltip(tonal_tooltip(
+                    locale.tr("Import existing Skills", "导入现有 Skill", "匯入現有 Skill"),
+                    theme,
+                ))
                 .child(secondary_btn(
-                    locale.tr("Add", "添加", "新增"),
-                    Some(icons::plus()),
+                    locale.tr("Import", "导入", "匯入"),
+                    Some(icons::import()),
                     false,
                     false,
                     30.0,
                     theme,
-                    move || b_new.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
-                )),
-        );
+                    move || b_import.send(ManagementCommand::OpenSkillImport),
+                ))
+                .into_element(),
+            accent_cta_btn(
+                locale.tr("New Skill", "新建 Skill", "新增 Skill"),
+                Some(icons::plus()),
+                false,
+                30.0,
+                theme,
+                move || b_new.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
+            ),
+        ],
+        theme,
+    );
 
-    // Tier 2: Spring-sliding space switcher (Discover | Installed N) + Search
-    let installed_count = snap.skills.skills.len();
     let installed_label = if installed_count > 0 {
         format!(
             "{} {}",
@@ -254,7 +238,7 @@ fn render_skills_canvas(
     let b_space = bridge.clone();
     let space_switcher = segmented_control(
         vec![
-            SegmentItem::text(locale.tr("Discover", "发现", "探索")),
+            SegmentItem::text(locale.tr("Catalog", "目录", "目錄")),
             SegmentItem::text(installed_label),
         ],
         active_space,
@@ -264,7 +248,6 @@ fn render_skills_canvas(
         theme,
         move |idx| {
             local.detail_id.set(None);
-            local.market_expanded_group.set(None);
             if idx == 0 {
                 b_space.send(ManagementCommand::OpenSkillMarket);
             } else {
@@ -277,23 +260,25 @@ fn render_skills_canvas(
         let b_change = bridge.clone();
         let b_submit = bridge.clone();
         view()
-            .w(px(264.0))
+            .w(px(252.0))
             .flex_shrink_0()
             .child(search_bar_submit(
                 local.market_query,
-                locale.tr("Search Skills", "搜索 Skills", "搜尋 Skills"),
+                locale.tr(
+                    "Search Skills catalog",
+                    "搜索 Skills 目录",
+                    "搜尋 Skills 目錄",
+                ),
                 false,
                 32.0,
                 theme,
                 move |val| {
-                    local.market_expanded_group.set(None);
                     b_change.send(ManagementCommand::SkillMarketQueryChanged {
                         query: val,
                         immediate: false,
                     });
                 },
                 move |val| {
-                    local.market_expanded_group.set(None);
                     b_submit.send(ManagementCommand::SkillMarketQueryChanged {
                         query: val,
                         immediate: true,
@@ -303,7 +288,7 @@ fn render_skills_canvas(
             .into_element()
     } else {
         view()
-            .w(px(264.0))
+            .w(px(252.0))
             .flex_shrink_0()
             .child(search_bar(
                 local.installed_search,
@@ -316,33 +301,14 @@ fn render_skills_canvas(
             .into_element()
     };
 
-    let control_bar = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(space_switcher)
-        .child(search_control);
-
-    // Tier 3: Sort / filter pills in Discover
-    let sort_bar: Option<AnyElement> = in_catalog.then(|| {
+    let left_controls: AnyElement = if in_catalog {
         let b_sort = bridge.clone();
         let active_sort = snap.skills.market_sort;
-        dynamic(move || {
+        let sort_inline = dynamic(move || {
             let raw = local.market_query.get();
             let trimmed_len = raw.trim().chars().count();
             if skill_market_search_query(&raw).is_some() {
-                return view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .child(muted_pill(
-                        locale.tr("Ranked by relevance", "按相关性排序", "依相關性排序"),
-                        false,
-                        theme,
-                    ))
+                return muted_pill(locale.tr("Relevance", "按相关性", "依相關性"), false, theme)
                     .into_element();
             }
             let sort_id = match active_sort {
@@ -351,11 +317,10 @@ fn render_skills_canvas(
             };
             let cb = b_sort.clone();
             let mut row = view()
-                .w_full()
                 .flex_row()
                 .items_center()
                 .flex_wrap()
-                .gap(px(10.0))
+                .gap(px(8.0))
                 .child(pill_filter_bar(
                     vec![
                         FilterChipItem::new(
@@ -370,7 +335,6 @@ fn render_skills_canvas(
                     sort_id,
                     theme,
                     move |id| {
-                        local.market_expanded_group.set(None);
                         let next = if id == "installs" {
                             SkillMarketSort::Installs
                         } else {
@@ -382,35 +346,47 @@ fn render_skills_canvas(
             if trimmed_len == 1 {
                 row = row.child(
                     text(locale.tr(
-                        "Type 2+ characters to search",
-                        "至少输入 2 个字符开始搜索",
-                        "至少輸入 2 個字元開始搜尋",
+                        "Type 2+ chars to search",
+                        "至少输入 2 个字符搜索",
+                        "至少輸入 2 個字元搜尋",
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
                 );
             }
             row.into_element()
-        })
-        .into_element()
-    });
+        });
+
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(space_switcher)
+            .child(toolbar_divider(theme))
+            .child(sort_inline)
+            .into_element()
+    } else {
+        space_switcher
+    };
+
+    let toolbar_dock = workbench_toolbar_dock(left_controls, search_control);
 
     let main_body = if in_catalog {
-        market::render_skills_market_content(snap, local, columns, theme, bridge)
+        market::render_skills_market_content(snap, columns, theme, bridge)
     } else {
         render_skills_installed_list(snap, local, columns, theme, bridge)
     };
 
     let stage_content = view()
         .w_full()
-        .pt(px(28.0))
-        .pb(px(56.0))
+        .pt(px(22.0))
+        .pb(px(48.0))
         .flex_col()
         .gap(px(16.0))
         .child(header_row)
-        .child(control_bar)
-        .children(sort_bar)
-        .child(view().w_full().pt(px(4.0)).child(main_body));
+        .child(toolbar_dock)
+        .child(view().w_full().pt(px(2.0)).child(main_body));
 
     scroll()
         .size_full()
@@ -441,7 +417,7 @@ fn render_skills_installed_list(
         if skills.loading && skills.skills.is_empty() {
             let skeletons: Vec<AnyElement> =
                 (0..3).map(|_| catalog_card_skeleton(theme)).collect();
-            return card_grid(skeletons, columns, 12.0).into_element();
+            return card_grid(skeletons, columns, 16.0).into_element();
         }
 
         let filtered = filter_skills(&skills.skills, &query);
@@ -454,7 +430,7 @@ fn render_skills_installed_list(
                     .items_center()
                     .gap(px(8.0))
                     .child(accent_cta_btn(
-                        locale.tr("Browse directory", "浏览发现", "瀏覽探索"),
+                        locale.tr("Browse catalog", "浏览目录", "瀏覽目錄"),
                         None,
                         false,
                         32.0,
@@ -479,8 +455,8 @@ fn render_skills_installed_list(
                         locale
                             .tr(
                                 "Browse the catalog to preview and install published Skills, import from local agents, or author your own.",
-                                "可从发现页预览并安装公开 Skill、导入本地 Agent 已有技能，或手动创建自定义 SKILL.md。",
-                                "可從探索頁預覽並安裝公開 Skill、匯入本地 Agent 已有技能，或手動建立自訂 SKILL.md。",
+                                "可从目录预览并安装公开 Skill、导入本地 Agent 已有技能，或手动创建自定义 SKILL.md。",
+                                "可從目錄預覽並安裝公開 Skill、匯入本機 Agent 已有技能，或手動建立自訂 SKILL.md。",
                             )
                             .to_string(),
                     ),
@@ -519,22 +495,16 @@ fn render_skills_installed_list(
             );
         }
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(filtered.len());
-        for skill in filtered {
-            rows.push(render_skill_installed_row(
-                &snap,
-                skill,
-                local,
-                theme,
-                bridge.clone(),
-            ));
-        }
-        grouped_list_card(rows, 68.0, theme).into_element()
+        let cards: Vec<AnyElement> = filtered
+            .iter()
+            .map(|skill| render_skill_installed_card(&snap, skill, local, theme, bridge.clone()))
+            .collect();
+        card_grid(cards, columns, 16.0).into_element()
     })
     .into_element()
 }
 
-fn render_skill_installed_row(
+fn render_skill_installed_card(
     snap: &ManagementSnapshot,
     skill: &Skill,
     local: SkillsLocalState,
@@ -566,37 +536,47 @@ fn render_skill_installed_row(
         SkillStatus::Disabled => theme.fg_muted,
     };
 
-    let subtitle = skill
+    let mut body = view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(40.0))
+        .flex_col()
+        .gap(px(6.0));
+    if let Some(desc) = skill
         .description
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|d| {
-            format!(
-                "{} · {d}",
-                i18n::skill_source_kind_label(skill.source_kind, locale)
-            )
-        })
-        .unwrap_or_else(|| {
-            format!(
-                "{} · {}",
-                i18n::skill_source_kind_label(skill.source_kind, locale),
-                i18n::skill_scope_label(skill.scope_kind, locale)
-            )
-        });
+    {
+        body = body.child(
+            text(desc.to_string())
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .text_color(theme.fg_secondary)
+                .truncate(),
+        );
+    }
+    if !enabled_agents.is_empty() {
+        body = body.child(agent_logo_cluster(&enabled_agents, &snap.agents, theme));
+    } else {
+        body = body.child(
+            text(locale.tr("No agents enabled", "未分配给 Agent", "未分配給 Agent"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+    }
 
-    let trailing_meta = (!enabled_agents.is_empty())
-        .then(|| agent_logo_cluster(&enabled_agents, &snap.agents, theme));
-
-    let icon = catalog_identity_tile(
-        skill.id.as_str(),
-        &skill.display_name,
-        icon_uri,
-        icons::sparkles(),
-        40.0,
+    let footer_meta = card_footer_meta_text(
+        format!(
+            "{} · {}",
+            i18n::skill_source_kind_label(skill.source_kind, locale),
+            i18n::skill_scope_label(skill.scope_kind, locale),
+        ),
+        false,
+        None,
         theme,
-    )
-    .into_element();
+    );
 
     let status_el = status_pill(
         i18n::skill_status_label(skill.status, locale),
@@ -606,12 +586,16 @@ fn render_skill_installed_row(
     )
     .into_element();
 
+    let icon = resource_mark_slot(icon_uri, icons::sparkles(), 36.0, theme).into_element();
     let id_click = id;
-    installed_list_row(
+    catalog_card_frame(
         icon,
         skill.display_name.clone(),
-        subtitle,
-        trailing_meta,
+        None,
+        None,
+        None,
+        body.into_element(),
+        footer_meta,
         status_el,
         theme,
         move || {
@@ -690,7 +674,6 @@ fn render_skill_detail(
     skill: &Skill,
     local: SkillsLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
-    workbench_width: f32,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
@@ -703,8 +686,6 @@ fn render_skill_detail(
         SkillStatus::Enabled => theme.success,
         SkillStatus::Disabled => theme.fg_muted,
     };
-    let inner_width =
-        (workbench_width.min(DETAIL_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
 
     let icon_uri = resource_market_icon_url(&skill.tags)
         .and_then(|url| snap.market_icons.get(url))
@@ -731,13 +712,13 @@ fn render_skill_detail(
     let id_del = skill_id.clone();
     let name_del = skill.display_name.clone();
 
-    let actions = vec![
+    let bar_actions = vec![
         secondary_btn(
             locale.tr("Edit", "编辑", "編輯"),
             Some(icons::pencil()),
             busy,
             false,
-            30.0,
+            28.0,
             theme,
             move || {
                 b_edit.send(ManagementCommand::OpenSkillEditor {
@@ -754,7 +735,7 @@ fn render_skill_detail(
             Some(icons::activity()),
             busy,
             false,
-            30.0,
+            28.0,
             theme,
             move || b_val.send(ManagementCommand::ValidateSkill { id: id_val.clone() }),
         ),
@@ -763,7 +744,7 @@ fn render_skill_detail(
             Some(icons::trash()),
             false,
             busy,
-            30.0,
+            28.0,
             theme,
             move || {
                 confirm_modal.set(Some(ConfirmModalState::DeleteSkill {
@@ -774,23 +755,8 @@ fn render_skill_detail(
         ),
     ];
 
-    let icon = catalog_identity_tile(
-        skill.id.as_str(),
-        &skill.display_name,
-        icon_uri,
-        icons::sparkles(),
-        56.0,
-        theme,
-    )
-    .into_element();
-
-    let meta_line = format!(
-        "{} · {}",
-        i18n::skill_source_kind_label(skill.source_kind, locale),
-        i18n::skill_scope_label(skill.scope_kind, locale),
-    );
-    let hero = detail_hero_header(
-        icon,
+    let bar = workbench_breadcrumb_bar(
+        locale.tr("Skills", "Skills", "Skills"),
         skill.display_name.clone(),
         Some(
             status_pill(
@@ -801,82 +767,64 @@ fn render_skill_detail(
             )
             .into_element(),
         ),
-        Some(meta_line),
+        bar_actions,
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || local.detail_id.set(None),
+    );
+
+    let specs = vec![
+        DetailSpecItem::custom(
+            locale.tr("Agents", "适用 Agent", "適用 Agent"),
+            facts_agents_summary(&enabled_agent_ids, &snap.agents, locale, theme),
+        ),
+        DetailSpecItem::text(
+            locale.tr("Source", "来源", "來源"),
+            i18n::skill_source_kind_label(skill.source_kind, locale),
+            false,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("Scope", "作用域", "作用域"),
+            i18n::skill_scope_label(skill.scope_kind, locale),
+            false,
+            theme,
+        ),
+        DetailSpecItem::text(
+            locale.tr("Origin", "源标识", "來源識別"),
+            skill.source_uri.as_deref().unwrap_or("Local"),
+            true,
+            theme,
+        ),
+    ];
+
+    let identity_plate = detail_identity_plate(
+        resource_mark_slot(icon_uri, icons::sparkles(), 48.0, theme).into_element(),
+        skill.display_name.clone(),
+        None,
+        Some(format!(
+            "{} · {}",
+            i18n::skill_source_kind_label(skill.source_kind, locale),
+            i18n::skill_scope_label(skill.scope_kind, locale),
+        )),
         skill.description.clone(),
-        actions,
+        specs,
         theme,
     );
 
-    let facts = facts_strip(
-        vec![
-            FactItem::custom(
-                locale.tr("Works with", "适用 Agent", "適用 Agent"),
-                facts_agents_summary(&enabled_agent_ids, &snap.agents, locale, theme),
-            ),
-            FactItem::text(
-                locale.tr("Source", "来源", "來源"),
-                i18n::skill_source_kind_label(skill.source_kind, locale),
-                false,
-                theme,
-            ),
-            FactItem::text(
-                locale.tr("Scope", "作用域", "作用域"),
-                i18n::skill_scope_label(skill.scope_kind, locale),
-                false,
-                theme,
-            ),
-            FactItem::text(
-                locale.tr("Origin", "源标识", "來源識別"),
-                skill.source_uri.as_deref().unwrap_or("Local"),
-                true,
-                theme,
-            ),
-        ],
-        theme,
-    );
-
-    let mut main_col = view().w_full().flex_col().gap(px(20.0));
+    let mut stage = view()
+        .w_full()
+        .pt(px(20.0))
+        .pb(px(56.0))
+        .flex_col()
+        .gap(px(18.0))
+        .child(identity_plate);
 
     if let Some((val_id, msg, failed)) = &snap.skills.validation
         && val_id == &skill_id
     {
-        main_col = main_col.child(validation_result_banner(msg, *failed, locale, theme));
-    }
-
-    let body_text = skill
-        .body
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            skill
-                .content_preview
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        });
-    if let Some(markdown) = body_text {
-        let b_md = bridge.clone();
-        main_col = main_col.child(section_card(
-            Some(locale.tr(
-                "Instructions (SKILL.md)",
-                "技能说明（SKILL.md）",
-                "技能說明（SKILL.md）",
-            )),
-            None,
-            None,
-            vec![
-                tonal_tile(theme)
-                    .max_h(px(360.0))
-                    .p(px(14.0))
-                    .child(scroll().w_full().max_h(px(332.0)).child(markdown_view(
-                        markdown.to_string(),
-                        "",
-                        theme,
-                        move |url| b_md.send(ManagementCommand::OpenExternalUrl { url }),
-                    )))
-                    .into_element(),
-            ],
-            theme,
-        ));
+        stage = stage.child(validation_result_banner(msg, *failed, locale, theme));
     }
 
     let matrix_rows: Vec<MatrixAgentRow> = snap
@@ -901,9 +849,9 @@ fn render_skill_detail(
     let id_one = skill_id.clone();
     let b_one = bridge.clone();
     let id_all = skill_id;
-    let b_all = bridge;
+    let b_all = bridge.clone();
 
-    main_col = main_col.child(agent_enablement_matrix_card(
+    stage = stage.child(agent_enablement_matrix_card(
         matrix_rows,
         busy,
         locale,
@@ -923,79 +871,62 @@ fn render_skill_detail(
         },
     ));
 
-    let mut side_rows: Vec<AnyElement> = vec![
-        inspector_note_row(
-            icons::file_text(),
-            theme.fg_muted,
-            locale.tr("Instruction bundle", "指令集文件", "指令集檔案"),
-            locale.tr(
+    let body_text = skill
+        .body
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            skill
+                .content_preview
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if let Some(markdown) = body_text {
+        let b_md = bridge;
+        stage = stage.child(section_card(
+            Some(locale.tr(
+                "Instructions (SKILL.md)",
+                "技能说明（SKILL.md）",
+                "技能說明（SKILL.md）",
+            )),
+            Some(locale.tr(
                 "Delivered as Markdown instructions to enabled agents without spawning background processes.",
                 "作为 Markdown 指令集同步给已启用的 Agent，不启动额外后台进程。",
                 "作為 Markdown 指令集同步給已啟用的 Agent，不啟動額外背景處理程序。",
-            ),
-            theme,
-        ),
-        kv_row(
-            locale.tr("Source", "来源", "來源"),
-            i18n::skill_source_kind_label(skill.source_kind, locale),
-            false,
-            theme,
-        ),
-        kv_row(
-            locale.tr("Scope", "作用域", "作用域"),
-            i18n::skill_scope_label(skill.scope_kind, locale),
-            false,
-            theme,
-        ),
-    ];
-    if let Some(uri) = skill.source_uri.as_deref().filter(|s| !s.trim().is_empty()) {
-        side_rows.push(kv_row(
-            locale.tr("Origin", "源地址", "來源位址"),
-            uri,
-            true,
+            )),
+            None,
+            vec![
+                tonal_tile(theme)
+                    .max_h(px(420.0))
+                    .p(px(14.0))
+                    .child(scroll().w_full().max_h(px(392.0)).child(markdown_view(
+                        markdown.to_string(),
+                        "",
+                        theme,
+                        move |url| b_md.send(ManagementCommand::OpenExternalUrl { url }),
+                    )))
+                    .into_element(),
+            ],
             theme,
         ));
     }
 
-    let side_col = inspector_card(
-        locale.tr("Skill info", "技能信息", "技能資訊"),
-        side_rows,
-        theme,
-    );
-
-    let stage = view()
-        .w_full()
-        .pt(px(24.0))
-        .pb(px(56.0))
-        .flex_col()
-        .gap(px(20.0))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .child(quiet_back_btn(
-                    locale.tr("Installed", "已安装", "已安裝"),
-                    theme,
-                    move || local.detail_id.set(None),
-                )),
-        )
-        .child(hero)
-        .child(facts)
-        .child(asymmetric_detail_columns(
-            inner_width,
-            main_col.into_element(),
-            side_col,
-        ));
-
-    scroll()
+    view()
         .size_full()
+        .flex_col()
         .min_h(px(0.0))
         .w_full()
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            stage,
-        ))
+        .child(bar)
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(centered_stage(
+                    DETAIL_STAGE_MAX_WIDTH,
+                    STAGE_HORIZONTAL_PADDING,
+                    stage,
+                )),
+        )
         .into_element()
 }

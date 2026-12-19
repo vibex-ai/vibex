@@ -114,143 +114,99 @@ impl Component for ManagementRoot {
 
             let theme = NshTheme::from_palette(snap.theme);
             let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
-            let master_width = if width < 1040.0 { 252.0 } else { 272.0 };
             let workbench_width = compute_workbench_width(width);
 
+            let b_reset = b_main.clone();
             let top_nav = render_top_nav_bar(
                 &snap,
                 compact_stacked,
                 prompts_local.dirty,
                 confirm_modal,
+                providers_local.detail_open,
                 theme,
                 b_main.clone(),
+                move |section| match section {
+                    ManagementSection::Agents => {
+                        b_reset.send(ManagementCommand::CloseAgentDetail);
+                        b_reset.send(ManagementCommand::CloseCustomAgentEditor);
+                    }
+                    ManagementSection::Providers | ManagementSection::Gateway => {
+                        providers_local.detail_open.set(false);
+                        b_reset.send(ManagementCommand::CancelCreateProviderPage);
+                        b_reset.send(ManagementCommand::CancelCreateRouteGroupPage);
+                    }
+                    ManagementSection::Mcp => {
+                        mcp_local.detail_id.set(None);
+                        b_reset.send(ManagementCommand::CloseMcpEditor);
+                        b_reset.send(ManagementCommand::CloseMcpImport);
+                        b_reset.send(ManagementCommand::CancelMcpMarketInstall);
+                    }
+                    ManagementSection::Skills => {
+                        skills_local.detail_id.set(None);
+                        b_reset.send(ManagementCommand::CloseSkillEditor);
+                        b_reset.send(ManagementCommand::CloseSkillImport);
+                        b_reset.send(ManagementCommand::CancelSkillMarketInstall);
+                    }
+                    ManagementSection::PromptsHooks => {
+                        prompts_local.editor_open.set(false);
+                    }
+                    _ => {}
+                },
             );
 
-            let workspace = if is_single_canvas_section(snap.active_section) {
-                let canvas_view = match snap.active_section {
-                    ManagementSection::Agents => agents::render_agents_workbench(
+            let canvas_view = match snap.active_section {
+                ManagementSection::Agents => agents::render_agents_workbench(
+                    snap.clone(),
+                    agents_local,
+                    confirm_modal,
+                    workbench_width,
+                    theme,
+                    b_main.clone(),
+                ),
+                ManagementSection::Providers | ManagementSection::Gateway => {
+                    providers::render_providers_workbench(
                         snap.clone(),
-                        agents_local,
+                        providers_local,
                         confirm_modal,
                         workbench_width,
                         theme,
                         b_main.clone(),
-                    ),
-                    ManagementSection::Mcp => mcp::render_mcp_workbench(
-                        snap.clone(),
-                        mcp_local,
-                        confirm_modal,
-                        workbench_width,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    ManagementSection::Skills => skills::render_skills_workbench(
-                        snap.clone(),
-                        skills_local,
-                        confirm_modal,
-                        workbench_width,
-                        theme,
-                        b_main.clone(),
-                    ),
-                    _ => view().size(px(0.0)).into_element(),
-                };
-
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .bg(theme.canvas_bg)
-                    .overflow_hidden()
-                    .child(canvas_view)
-            } else {
-                let (master_view, detail_view) = match snap.active_section {
-                    ManagementSection::Providers | ManagementSection::Gateway => (
-                        providers::render_providers_sidebar(
-                            snap.clone(),
-                            providers_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                        providers::render_providers_detail(
-                            snap.clone(),
-                            providers_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                    ),
-                    ManagementSection::PromptsHooks => (
-                        prompts::render_prompts_sidebar(
-                            snap.clone(),
-                            prompts_local,
-                            theme,
-                            b_main.clone(),
-                        ),
-                        prompts::render_prompts_detail(
-                            snap.clone(),
-                            prompts_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                    ),
-                    _ => (
-                        view().size(px(0.0)).into_element(),
-                        view().size(px(0.0)).into_element(),
-                    ),
-                };
-
-                if compact_stacked {
-                    view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(220.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(master_view),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(detail_view),
-                        )
-                } else {
-                    view()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .w_full()
-                        .flex_row()
-                        .min_w(px(0.0))
-                        .child(
-                            view()
-                                .w(px(master_width))
-                                .h_full()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(master_view),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(detail_view),
-                        )
+                    )
                 }
+                ManagementSection::Mcp => mcp::render_mcp_workbench(
+                    snap.clone(),
+                    mcp_local,
+                    confirm_modal,
+                    workbench_width,
+                    theme,
+                    b_main.clone(),
+                ),
+                ManagementSection::Skills => skills::render_skills_workbench(
+                    snap.clone(),
+                    skills_local,
+                    confirm_modal,
+                    workbench_width,
+                    theme,
+                    b_main.clone(),
+                ),
+                ManagementSection::PromptsHooks => prompts::render_prompts_workbench(
+                    snap.clone(),
+                    prompts_local,
+                    confirm_modal,
+                    workbench_width,
+                    theme,
+                    b_main.clone(),
+                ),
+                _ => view().size(px(0.0)).into_element(),
             };
+
+            let workspace = view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .bg(theme.canvas_bg)
+                .overflow_hidden()
+                .child(canvas_view);
 
             let body = view()
                 .size_full()
@@ -282,7 +238,14 @@ impl Component for ManagementRoot {
         let modal_layer = dynamic(move || {
             let snap = snap_sig.get();
             let theme = NshTheme::from_palette(snap.theme);
-            let confirm = render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone());
+            let confirm = render_confirm_modal(
+                confirm_modal,
+                prompts_local.editor_open,
+                prompts_local.dirty,
+                snap.locale,
+                theme,
+                b_modal.clone(),
+            );
             let native_import_overlay = render_native_import_modal(
                 snap.clone(),
                 native_import_local,
@@ -309,13 +272,17 @@ impl Component for ManagementRoot {
     }
 }
 
-/// Returns true for Config Center sections that use a centered single-canvas
-/// workbench directly adjacent to the primary navigation rail (no permanent
-/// secondary sidebar).
+/// Returns true for Config Center sections that use the unified full-canvas
+/// overview → detail workbench layout (all five sections).
 pub fn is_single_canvas_section(section: ManagementSection) -> bool {
     matches!(
         section,
-        ManagementSection::Agents | ManagementSection::Mcp | ManagementSection::Skills
+        ManagementSection::Agents
+            | ManagementSection::Providers
+            | ManagementSection::Gateway
+            | ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks
     )
 }
 
@@ -338,16 +305,17 @@ mod tests {
     #[test]
     fn single_canvas_sections_skip_secondary_sidebar_and_cap_grid_columns() {
         assert!(is_single_canvas_section(ManagementSection::Agents));
+        assert!(is_single_canvas_section(ManagementSection::Providers));
+        assert!(is_single_canvas_section(ManagementSection::Gateway));
         assert!(is_single_canvas_section(ManagementSection::Mcp));
         assert!(is_single_canvas_section(ManagementSection::Skills));
-        assert!(!is_single_canvas_section(ManagementSection::Providers));
-        assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
+        assert!(is_single_canvas_section(ManagementSection::PromptsHooks));
 
-        // Top-bar shell gives single-canvas sections full viewport width
+        // Top-bar shell gives all five sections full viewport width
         assert_eq!(compute_workbench_width(700.0), 700.0);
         assert_eq!(compute_workbench_width(960.0), 960.0);
         assert_eq!(compute_workbench_width(1440.0), 1440.0);
-        // Ultra-wide 4K viewport still clamps inside 1024px stage (960px inner) → strictly 3 columns max
+        // Ultra-wide 4K viewport still clamps inside 1120px stage (1064px inner) → strictly 3 columns max
         let ultrawide_stage = (compute_workbench_width(3840.0)
             .min(shared::WORKBENCH_STAGE_MAX_WIDTH)
             - shared::STAGE_HORIZONTAL_PADDING * 2.0)
@@ -1025,15 +993,15 @@ mod tests {
 
     #[test]
     fn config_center_stage_widths_preserve_reading_and_workbench_hierarchy() {
-        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1024.0);
-        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 1024.0);
-        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1080.0);
-        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 860.0);
-        // Writing canvas stays narrower than unified workbench/detail stage, which stays narrower than providers routing stage
+        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 900.0);
+        // Writing canvas stays focused and narrower than the unified 1120px five-section stage
         const {
             assert!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH < shared::DETAIL_STAGE_MAX_WIDTH);
             assert!(shared::DETAIL_STAGE_MAX_WIDTH == shared::WORKBENCH_STAGE_MAX_WIDTH);
-            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH < shared::PROVIDERS_STAGE_MAX_WIDTH);
+            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH == shared::PROVIDERS_STAGE_MAX_WIDTH);
         }
     }
 
@@ -1079,9 +1047,12 @@ mod tests {
         let prompts_src = include_str!("prompts/mod.rs");
         assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
         assert!(prompts_src.contains("centered_full_height_stage("));
-        assert!(prompts_src.contains("border_r_1()"));
-        assert!(prompts_src.contains("border_b_1()"));
+        assert!(prompts_src.contains("workbench_breadcrumb_bar("));
         assert!(prompts_src.contains("let toolbar = view()"));
+        assert!(
+            !prompts_src.contains("border_r_1()"),
+            "Prompts uses unified full-canvas overview → editor layout without split sidebars"
+        );
         assert!(
             !prompts_src.contains("let footer = view()"),
             "Prompts actions must be unified in the top toolbar rather than a detached bottom footer"
@@ -1097,6 +1068,7 @@ mod tests {
         let mcp_market = include_str!("mcp/market.rs");
         let skills_src = include_str!("skills/mod.rs");
         let skills_market = include_str!("skills/market.rs");
+        let providers_mod = include_str!("providers/mod.rs");
         let providers_sidebar = include_str!("providers/sidebar.rs");
         let providers_detail = include_str!("providers/provider_detail.rs");
         let providers_gateway = include_str!("providers/gateway.rs");
@@ -1104,31 +1076,44 @@ mod tests {
         let providers_create = include_str!("providers/create.rs");
         let prompts_src = include_str!("prompts/mod.rs");
 
-        // Top navigation bar uses subtle bottom hairline (zero double-sidebar rail)
+        // Top navigation bar aligns to the 1120px stage with a subtle bottom hairline
         assert!(nav_src.contains("render_top_nav_bar"));
+        assert!(nav_src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
         assert!(nav_src.contains("border_b_1()"));
 
-        // Shared card frame enforces strict flex shrink + clipping so titles never overlap actions
+        // Shared card frame enforces strict flex shrink + clipping and aligned footer rail
         assert!(shared_src.contains("pub fn catalog_card_frame("));
+        assert!(shared_src.contains("pub fn detail_identity_plate("));
         assert!(shared_src.contains(".overflow_hidden()"));
         assert!(shared_src.contains(".flex_shrink(1.0)"));
 
-        // Single-canvas workbenches (Agents, MCP, Skills) share 1024px stage,
-        // calm card frames, 4-column facts strips, and asymmetric 2-column details
-        for src in [agents_src, mcp_src, skills_src] {
+        // All five sections share the unified full-canvas overview header, toolbar dock,
+        // 1120px stage width, and precision workbench cards (zero split-pane sidebars)
+        for src in [
+            agents_src,
+            providers_sidebar,
+            mcp_src,
+            skills_src,
+            prompts_src,
+        ] {
             assert!(src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
-            assert!(src.contains("facts_strip("));
-            assert!(src.contains("asymmetric_detail_columns("));
-        }
-        for src in [agents_src, mcp_market, skills_market] {
+            assert!(src.contains("workbench_section_header("));
+            assert!(src.contains("workbench_toolbar_dock("));
             assert!(src.contains("catalog_card_frame("));
+            assert!(!src.contains("border_r_1()"));
         }
-        // Installed MCP & Skills use calm grouped list rows rather than heavy catalog cards
-        assert!(mcp_src.contains("grouped_list_card("));
-        assert!(skills_src.contains("grouped_list_card("));
+        for src in [mcp_market, skills_market] {
+            assert!(src.contains("catalog_card_frame("));
+            assert!(src.contains("detail_identity_plate("));
+            assert!(src.contains("workbench_breadcrumb_bar("));
+        }
 
-        // Providers & Gateway master-detail uses single hairline sidebar + hairline KPI strips
-        assert!(providers_sidebar.contains("border_r_1()"));
+        // All five detail/drill-in flows share the sticky breadcrumb header
+        for src in [agents_src, providers_mod, mcp_src, skills_src, prompts_src] {
+            assert!(src.contains("workbench_breadcrumb_bar("));
+        }
+
+        // Providers & Gateway keep hairline KPI strips and unified 1120px detail stages
         assert!(providers_gateway.contains("ws_kpi_strip("));
         assert!(providers_detail.contains("ws_kpi_strip("));
         assert!(providers_route_group.contains("ws_kpi_strip("));
@@ -1141,9 +1126,5 @@ mod tests {
             assert!(src.contains("PROVIDERS_STAGE_MAX_WIDTH"));
             assert!(src.contains("centered_stage("));
         }
-
-        // Prompts master-detail uses single hairline sidebar + centered writing canvas
-        assert!(prompts_src.contains("border_r_1()"));
-        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
     }
 }

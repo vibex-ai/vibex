@@ -47,6 +47,7 @@ pub enum ConfirmModalState {
     DiscardPromptChanges {
         target_section: ManagementSection,
     },
+    DiscardPromptBackToList,
     // Phase 3: Providers, Route Groups & Gateway
     DeleteSharedProvider {
         profile_id: String,
@@ -82,6 +83,8 @@ pub enum ConfirmModalState {
 /// Render the active confirmation dialog in the NSH root overlay portal.
 pub fn render_confirm_modal(
     modal_state: Signal<Option<ConfirmModalState>>,
+    prompts_editor_open: Signal<bool>,
+    prompts_dirty: Signal<bool>,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -209,6 +212,24 @@ pub fn render_confirm_modal(
                 )
                 .to_string(),
             locale.tr("Discard and switch", "放弃并切换", "放棄並切換"),
+            locale.tr("Keep editing", "继续编辑", "繼續編輯"),
+        ),
+        ConfirmModalState::DiscardPromptBackToList => (
+            locale
+                .tr(
+                    "Discard unsaved Prompt changes?",
+                    "放弃未保存的提示词修改？",
+                    "放棄未儲存的提示詞修改？",
+                )
+                .to_string(),
+            locale
+                .tr(
+                    "You have unsaved edits in this Prompt. Returning to the Prompts list will discard them.",
+                    "当前提示词还有尚未保存的修改，返回列表将会丢弃这些改动。",
+                    "目前提示詞還有尚未儲存的修改，返回列表將會丟棄這些改動。",
+                )
+                .to_string(),
+            locale.tr("Discard and return", "放弃并返回", "放棄並返回"),
             locale.tr("Keep editing", "继续编辑", "繼續編輯"),
         ),
         ConfirmModalState::DeleteSharedProvider { name, .. } => (
@@ -392,14 +413,24 @@ pub fn render_confirm_modal(
                     b_confirm.send(ManagementCommand::DeleteSkill { id: id.clone() });
                 }
                 ConfirmModalState::DeletePrompt { id, .. } => {
+                    prompts_dirty.set(false);
+                    prompts_editor_open.set(false);
+                    b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
                     b_confirm.send(ManagementCommand::DeletePrompt { id: id.clone() });
                 }
                 ConfirmModalState::DiscardPromptChanges { target_section } => {
+                    prompts_dirty.set(false);
+                    prompts_editor_open.set(false);
                     b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
                     b_confirm.send(ManagementCommand::SelectSection {
                         section: *target_section,
                         discard_dirty: true,
                     });
+                }
+                ConfirmModalState::DiscardPromptBackToList => {
+                    prompts_dirty.set(false);
+                    prompts_editor_open.set(false);
+                    b_confirm.send(ManagementCommand::SetPromptDirty { dirty: false });
                 }
                 ConfirmModalState::DeleteSharedProvider { profile_id, .. } => {
                     b_confirm.send(ManagementCommand::DeleteSharedProvider {

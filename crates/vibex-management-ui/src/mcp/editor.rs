@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use vibex_core::{McpServerScopeKind, McpServerTransportKind};
 use vibex_nsh_ui::{
     NshTheme, SegmentItem, accent_cta_btn, callout_banner, centered_stage, icons, multiline_field,
-    quiet_back_btn, secondary_btn, section_card, segmented_control, text_field,
+    secondary_btn, section_card, segmented_control, text_field, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -56,36 +56,16 @@ pub fn render_mcp_editor(
     };
 
     let b_back = bridge.clone();
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(24.0))
-        .pb(px(14.0))
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .child(quiet_back_btn(
-                            locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"),
-                            theme,
-                            move || b_back.send(ManagementCommand::CloseMcpEditor),
-                        )),
-                )
-                .child(
-                    text(title)
-                        .text_size(px(22.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                ),
-        ));
+    let header = workbench_breadcrumb_bar(
+        locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"),
+        title,
+        None,
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseMcpEditor),
+    );
 
     let error_slot = dynamic(move || {
         if let Some(err) = local.draft_error.get() {

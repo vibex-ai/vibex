@@ -32,7 +32,7 @@ pub use controls::{
     segmented_control, select_dropdown, setting_row, side_drawer, skeleton_bar, slider_control,
     sortable_table_header, spinning_icon_btn, status_badge, status_pill, text_field,
     text_field_interactive, toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs,
-    workbench_card, workbench_underline_tabs,
+    workbench_breadcrumb_bar, workbench_card, workbench_underline_tabs,
 };
 pub use format::{
     format_bytes, format_compact_number, format_duration_ms, format_latency_ms,
