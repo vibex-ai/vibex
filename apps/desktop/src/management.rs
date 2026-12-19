@@ -132,13 +132,6 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT: f32 = 260.0;
 /// Releasing the drag below this closes the drawer, the way the changed-files
 /// drawer does, so a suggestion panel can be thrown away with the seam alone.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD: f32 = 172.0;
-#[cfg(test)]
-/// The fixed leading slot every management sidebar card reserves for its mark.
-///
-/// Keeping the slot identical across Agents, Providers, MCP servers, Skills,
-/// and Prompts makes their text columns share one spine even when the mark
-/// itself is a brand image, a market icon, or a bundled glyph.
-const MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE: f32 = 36.0;
 const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// How long a draft waits after the last keystroke before it fetches models.
 ///
@@ -13951,18 +13944,6 @@ impl ManagementCenter {
             .or_else(|| vibex_core::provider_preset(preset_id))
     }
 
-    #[cfg(test)]
-    /// The saved Provider a user-defined template was built from.
-    fn user_defined_preset_source(
-        &self,
-        preset: &vibex_core::ProviderPreset,
-    ) -> Option<&vibex_core::ModelProviderProfile> {
-        let source_id = preset.source_provider_id.as_deref()?;
-        self.providers
-            .iter()
-            .find(|profile| profile.id.as_str() == source_id)
-    }
-
     /// The record kind a preset describes, before the library heading is
     /// decided.
     ///
@@ -18077,28 +18058,7 @@ impl ProviderPresetCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderSort {
     Name,
-    RecentlyUpdated,
-    MostAgents,
     Health,
-}
-
-#[cfg(test)]
-impl ProviderSort {
-    const ALL: [Self; 4] = [
-        Self::Name,
-        Self::RecentlyUpdated,
-        Self::MostAgents,
-        Self::Health,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Name => management_locale_text("Name", "名称", "名稱"),
-            Self::RecentlyUpdated => management_locale_text("Updated", "最近更新", "最近更新"),
-            Self::MostAgents => management_locale_text("Agents", "Agent 数", "Agent 數"),
-            Self::Health => management_locale_text("Health", "健康", "健康"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18177,34 +18137,7 @@ enum ProviderDetailTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderListFilter {
     All,
-    Enabled,
-    Disabled,
     NeedsKey,
-    Warning,
-    Shared,
-}
-
-#[cfg(test)]
-impl ProviderListFilter {
-    const ALL: [Self; 6] = [
-        Self::All,
-        Self::Enabled,
-        Self::Disabled,
-        Self::NeedsKey,
-        Self::Warning,
-        Self::Shared,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::All => management_locale_text("All", "全部", "全部"),
-            Self::Enabled => management_locale_text("Enabled", "已启用", "已啟用"),
-            Self::Disabled => management_locale_text("Disabled", "已停用", "已停用"),
-            Self::NeedsKey => management_locale_text("Needs key", "缺 Key", "缺 Key"),
-            Self::Warning => management_locale_text("Needs attention", "需关注", "需關注"),
-            Self::Shared => management_locale_text("Shared", "共享", "共用"),
-        }
-    }
 }
 
 /// One row of the global route-group list.
@@ -18984,6 +18917,7 @@ fn management_market_error_text(code: &str, message: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 /// The two shortcuts that answer a whole Agent audience at once.
 ///
 /// The per-Agent capsules remain the precise control; these are the same answer
@@ -23007,34 +22941,6 @@ fn save(cx: &mut Context<Self>) {
             wire_api: None,
             capabilities: Default::default(),
         }
-    }
-
-    /// One installed Agent as the snapshot lists it, enough for the page's
-    /// "which Agent answers this fetch" lookup.
-    fn test_agent_entry(id: &str) -> vibex_core::AgentSnapshotEntry {
-        serde_json::from_value(serde_json::json!({
-            "id": id,
-            "label": id,
-            "runtimeKind": "acp",
-            "sourceKind": "builtin",
-            "added": true,
-            "enabled": true,
-            "orderIndex": 0,
-            "installed": true,
-            "configured": true,
-            "installStatus": "installed",
-            "managedInstall": {"managed": true, "status": "installed"},
-            "configStatus": "configured",
-            "runtimeStatus": "ready",
-            "models": [],
-            "modes": [],
-            "capabilityHints": [],
-            "env": {},
-            "params": {},
-            "diagnostics": [],
-            "nativeConfigPaths": []
-        }))
-        .expect("agent fixture")
     }
 
     /// A projection that exposes the credential, endpoint, and Model controls,
