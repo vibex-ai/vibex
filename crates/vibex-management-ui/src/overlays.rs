@@ -24,6 +24,10 @@ pub enum ConfirmModalState {
         id: String,
         name: String,
     },
+    DeleteCustomAgent {
+        id: String,
+        name: String,
+    },
     DeleteProviderProfile {
         id: String,
         name: String,
@@ -102,6 +106,23 @@ pub fn render_confirm_modal(
                 )
                 .to_string(),
             locale.tr("Uninstall", "卸载", "解除安裝"),
+            locale.tr("Cancel", "取消", "取消"),
+        ),
+        ConfirmModalState::DeleteCustomAgent { name, .. } => (
+            locale.tr_fmt(
+                "Delete {name}?",
+                "删除 {name}？",
+                "刪除 {name}？",
+                &[("name", name.clone())],
+            ),
+            locale
+                .tr(
+                    "This removes this custom ACP Agent from Vibex. Your existing session history is preserved.",
+                    "此操作将从 Vibex 中删除此自定义 ACP Agent 配置，既有会话历史将被保留。",
+                    "此操作將從 Vibex 中刪除此自訂 ACP Agent 設定，既有工作階段歷史將被保留。",
+                )
+                .to_string(),
+            locale.tr("Delete", "删除", "刪除"),
             locale.tr("Cancel", "取消", "取消"),
         ),
         ConfirmModalState::DeleteProviderProfile { name, .. } => (
@@ -351,6 +372,12 @@ pub fn render_confirm_modal(
                 ConfirmModalState::UninstallAgent { id, .. } => {
                     b_confirm.send(ManagementCommand::UninstallManagedAgent {
                         agent_id: id.clone(),
+                    });
+                }
+                ConfirmModalState::DeleteCustomAgent { id, .. } => {
+                    b_confirm.send(ManagementCommand::SetAgentAdded {
+                        agent_id: id.clone(),
+                        added: false,
                     });
                 }
                 ConfirmModalState::DeleteProviderProfile { id, .. } => {

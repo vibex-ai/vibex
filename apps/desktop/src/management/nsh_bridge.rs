@@ -60,6 +60,7 @@ use super::{
 #[derive(Default)]
 pub(super) struct ManagementNshState {
     pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
+    pub agent_detail_open: bool,
     pub custom_agent_editor_nonce: u64,
     pub auth_callback_handoff_nonce: u64,
     pub auth_terminal_modal_open: bool,
@@ -724,6 +725,7 @@ impl ManagementCenter {
                     enabled: agent.enabled,
                     installed: agent.installed,
                     managed,
+                    is_custom: agent.source_kind == AgentSourceKind::Custom,
                     install_status: agent.install_status,
                     managed_status: agent.managed_install.status,
                     status_label: management_agent_status_label(agent).to_string(),
@@ -746,6 +748,7 @@ impl ManagementCenter {
                     .find(|agent| agent.id.as_str() == sel_id)
             })
             .map(|agent| self.build_selected_agent_detail(agent, locale));
+        let detail_open = self.nsh.agent_detail_open && selected_detail.is_some();
 
         AgentsSlice {
             loading: self.loading,
@@ -754,6 +757,7 @@ impl ManagementCenter {
             items,
             selected_agent_id: self.selected_agent_id.clone(),
             selected_detail,
+            detail_open,
             custom_agent_editor_open: self.custom_agent_editor_open,
             custom_agent_editor_nonce: self.nsh.custom_agent_editor_nonce,
             error: self.effective_error(),
@@ -910,6 +914,9 @@ impl ManagementCenter {
         let default_source = self.build_agent_default_source_view(&id, locale);
         let route_groups = self.build_agent_route_groups_view(&id);
         let provider_profiles = self.build_agent_provider_profiles_view(&id);
+        let tools = self.build_agent_builtin_tools(&id);
+        let show_install_prompt =
+            agent.added && !state.managed && agent.install_status == AgentInstallStatus::Missing;
 
         SelectedAgentDetailView {
             id: id.clone(),
@@ -919,11 +926,14 @@ impl ManagementCenter {
             enabled: agent.enabled,
             status_label: management_agent_status_label(agent).to_string(),
             managed: state.managed,
+            is_custom: agent.source_kind == AgentSourceKind::Custom,
+            show_install_prompt,
             supports_model_providers: self.model_provider_agent_ids.contains(&id),
             supports_native_provider_import: vibex_core::supports_native_provider_import(&agent.id),
             installation_pending,
             installation_pending_title,
             installation_pending_subtitle,
+            tools,
             install,
             auth,
             default_source,

@@ -1,4 +1,5 @@
-//! Borderless tonal Custom ACP Agent creation form.
+//! Custom ACP Agent creation form rendered inside a centered reading-width
+//! workbench stage.
 
 use std::sync::Arc;
 
@@ -12,7 +13,7 @@ use crate::{
     bridge::{CustomAgentSubmit, ManagementBridge, ManagementCommand},
 };
 
-/// Render the full-width borderless Custom ACP Agent creation workbench.
+/// Render the Custom ACP Agent creation form card.
 pub fn render_custom_agent_editor(
     local: AgentsLocalState,
     busy: bool,
@@ -147,7 +148,9 @@ pub fn render_custom_agent_editor(
 
     let footer = view()
         .w_full()
-        .pt(px(8.0))
+        .pt(px(12.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
         .flex_row()
         .items_center()
         .justify_end()

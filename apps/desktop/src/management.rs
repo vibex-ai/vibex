@@ -2020,6 +2020,8 @@ impl ManagementCenter {
 
     pub fn show_agent_authentication(&mut self, agent_id: AgentId, cx: &mut Context<Self>) {
         self.navigation.active = ManagementSection::Agents;
+        self.custom_agent_editor_open = false;
+        self.nsh.agent_detail_open = true;
         let agent_id = agent_id.as_str().to_string();
         if self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
             self.selected_provider_profile_id = None;
@@ -4341,7 +4343,7 @@ impl ManagementCenter {
         let previous_agent_id = self.selected_agent_id.clone();
         if !self.snapshot.agents.iter().any(|agent| {
             self.selected_agent_id.as_deref() == Some(agent.id.as_str())
-                && (agent.added || agent.managed_install.managed)
+                && (self.nsh.agent_detail_open || agent.added || agent.managed_install.managed)
         }) {
             self.selected_agent_id = self
                 .snapshot
@@ -4349,6 +4351,9 @@ impl ManagementCenter {
                 .iter()
                 .find(|agent| agent.added)
                 .map(|agent| agent.id.as_str().to_string());
+            if self.nsh.agent_detail_open {
+                self.nsh.agent_detail_open = false;
+            }
         }
         if previous_agent_id != self.selected_agent_id {
             self.selected_provider_profile_id = None;
@@ -7548,6 +7553,8 @@ impl ManagementCenter {
         };
         if added {
             self.selected_agent_id = Some(agent_id.clone());
+        } else if custom && self.selected_agent_id.as_deref() == Some(agent_id.as_str()) {
+            self.nsh.agent_detail_open = false;
         }
         let active_locale = locale::current_locale();
         self.begin_simple_task(
@@ -25454,8 +25461,9 @@ fn save(cx: &mut Context<Self>) {
     #[test]
     fn management_sidebar_cards_share_the_agent_row_geometry_and_states() {
         let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
-        assert!(agents_ui.contains("fn render_agent_sidebar_row("));
-        assert!(!agents_ui.contains(".border"));
+        assert!(agents_ui.contains("fn render_agent_status_card("));
+        assert!(agents_ui.contains("workbench_card(theme)"));
+        assert!(agents_ui.contains("brand_mark_slot(&item.id, false, 36.0, 20.0, theme)"));
 
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
         let resource = shared
@@ -25581,12 +25589,13 @@ fn save(cx: &mut Context<Self>) {
         assert!(agents_ui.contains("scroll()"));
         assert!(!agents_ui.contains("scroll_gutter"));
         assert!(agents_ui.contains("ManagementCommand::SelectAgent"));
+        assert!(agents_ui.contains("ManagementCommand::CloseAgentDetail"));
         assert!(agents_ui.contains("ManagementCommand::SetAgentAdded"));
         assert!(agents_ui.contains("ManagementCommand::ToggleAgentEnabled"));
         assert!(agents_ui.contains("ManagementCommand::OpenCustomAgentEditor"));
         assert!(nsh_bridge.contains("ordered_agent_ids("));
         assert!(nsh_bridge.contains("management_agent_group("));
-        assert!(!agents_ui.contains(".border"));
+        assert!(agents_ui.contains("workbench_card(theme)"));
     }
 
     #[test]

@@ -39,8 +39,15 @@ impl ManagementCenter {
             }
             ManagementCommand::SelectAgent { agent_id } => {
                 self.custom_agent_editor_open = false;
+                self.nsh.agent_detail_open = true;
                 self.nsh.inline_agent_auth_error = None;
                 self.select_management_agent(agent_id, cx);
+                cx.notify();
+            }
+            ManagementCommand::CloseAgentDetail => {
+                self.custom_agent_editor_open = false;
+                self.nsh.agent_detail_open = false;
+                cx.notify();
             }
             ManagementCommand::ToggleAgentEnabled { agent_id, enabled } => {
                 self.toggle_agent(agent_id, enabled, cx);
@@ -63,12 +70,14 @@ impl ManagementCenter {
             }
             ManagementCommand::OpenCustomAgentEditor => {
                 self.custom_agent_editor_open = true;
+                self.nsh.agent_detail_open = false;
                 self.selected_agent_id = None;
                 self.nsh.bump_custom_agent_editor();
                 cx.notify();
             }
             ManagementCommand::CloseCustomAgentEditor => {
                 self.custom_agent_editor_open = false;
+                self.nsh.agent_detail_open = false;
                 cx.notify();
             }
             ManagementCommand::CreateCustomAgent(submit) => {
@@ -372,6 +381,7 @@ impl ManagementCenter {
         let active_locale = locale::current_locale();
         let selected_id = agent_id.as_str().to_string();
         self.custom_agent_editor_open = false;
+        self.nsh.agent_detail_open = true;
         self.selected_agent_id = Some(selected_id.clone());
         self.begin_simple_task(
             ManagementMutation::AgentToggle(format!("custom:{selected_id}")),

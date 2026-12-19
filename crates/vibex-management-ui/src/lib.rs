@@ -122,6 +122,14 @@ impl Component for ManagementRoot {
 
             let body = if is_single_canvas_section(snap.active_section) {
                 let canvas_view = match snap.active_section {
+                    ManagementSection::Agents => agents::render_agents_workbench(
+                        snap.clone(),
+                        agents_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_main.clone(),
+                    ),
                     ManagementSection::Mcp => mcp::render_mcp_workbench(
                         snap.clone(),
                         mcp_local,
@@ -189,21 +197,6 @@ impl Component for ManagementRoot {
                 }
             } else {
                 let (master_view, detail_view) = match snap.active_section {
-                    ManagementSection::Agents => (
-                        agents::render_agents_sidebar(
-                            snap.clone(),
-                            agents_local,
-                            theme,
-                            b_main.clone(),
-                        ),
-                        agents::render_agents_detail(
-                            snap.clone(),
-                            agents_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                    ),
                     ManagementSection::Providers | ManagementSection::Gateway => (
                         providers::render_providers_sidebar(
                             snap.clone(),
@@ -358,7 +351,10 @@ impl Component for ManagementRoot {
 /// workbench directly adjacent to the primary navigation rail (no permanent
 /// secondary sidebar).
 pub fn is_single_canvas_section(section: ManagementSection) -> bool {
-    matches!(section, ManagementSection::Mcp | ManagementSection::Skills)
+    matches!(
+        section,
+        ManagementSection::Agents | ManagementSection::Mcp | ManagementSection::Skills
+    )
 }
 
 /// Computes the available horizontal width for a single-canvas workbench pane
@@ -385,9 +381,9 @@ mod tests {
 
     #[test]
     fn single_canvas_sections_skip_secondary_sidebar_and_cap_grid_columns() {
+        assert!(is_single_canvas_section(ManagementSection::Agents));
         assert!(is_single_canvas_section(ManagementSection::Mcp));
         assert!(is_single_canvas_section(ManagementSection::Skills));
-        assert!(!is_single_canvas_section(ManagementSection::Agents));
         assert!(!is_single_canvas_section(ManagementSection::Providers));
         assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
 
@@ -505,6 +501,7 @@ mod tests {
             enabled: true,
             installed: true,
             managed: true,
+            is_custom: false,
             install_status: vibex_core::AgentInstallStatus::Installed,
             managed_status: vibex_core::AgentManagedInstallStatus::Installed,
             status_label: "Enabled".into(),
@@ -529,6 +526,103 @@ mod tests {
         assert_eq!(
             reorder_ids_by_step(&ids, 1, false),
             Some(vec!["a".to_string(), "c".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn agents_overview_partitions_enabled_first_and_filters_tabs_and_updates() {
+        let mk = |id: &str,
+                  label: &str,
+                  added: bool,
+                  enabled: bool,
+                  is_custom: bool,
+                  managed_status: vibex_core::AgentManagedInstallStatus| {
+            AgentSidebarItem {
+                id: id.into(),
+                label: label.into(),
+                description: None,
+                added,
+                enabled,
+                installed: added,
+                managed: !is_custom,
+                is_custom,
+                install_status: vibex_core::AgentInstallStatus::Installed,
+                managed_status,
+                status_label: if enabled { "Enabled" } else { "Available" }.into(),
+                supports_model_providers: true,
+                provider_profile_count: 1,
+                show_install_prompt: false,
+                pending: false,
+                tools: vec![],
+            }
+        };
+
+        let items = vec![
+            mk(
+                "claude",
+                "Claude Code",
+                true,
+                true,
+                false,
+                vibex_core::AgentManagedInstallStatus::UpdateAvailable,
+            ),
+            mk(
+                "codex",
+                "Codex CLI",
+                true,
+                false,
+                false,
+                vibex_core::AgentManagedInstallStatus::Installed,
+            ),
+            mk(
+                "custom-acp",
+                "Custom ACP",
+                true,
+                true,
+                true,
+                vibex_core::AgentManagedInstallStatus::External,
+            ),
+            mk(
+                "gemini",
+                "Gemini CLI",
+                false,
+                false,
+                false,
+                vibex_core::AgentManagedInstallStatus::NotInstalled,
+            ),
+        ];
+
+        // "All" tab partitions enabled agents into top group and remaining into available group
+        let all = agents::filter_agent_items(&items, "", false, false);
+        let (enabled, available) = agents::partition_agent_groups(&all);
+        assert_eq!(
+            enabled.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude", "custom-acp"]
+        );
+        assert_eq!(
+            available.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["codex", "gemini"]
+        );
+
+        // "Enabled" tab excludes disabled and unadded agents
+        let only_enabled = agents::filter_agent_items(&items, "", true, false);
+        assert_eq!(only_enabled.len(), 2);
+
+        // Updates filter narrows to agents with UpdateAvailable
+        let updates = agents::filter_agent_items(&items, "", false, true);
+        assert_eq!(
+            updates.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude"]
+        );
+
+        // Fallback summary covers custom, managed, and local CLI cleanly
+        assert!(
+            agents::agent_card_summary(&items[2], NshLocale::En).contains("Custom ACP"),
+            "custom agents should render a clear local ACP summary"
+        );
+        assert!(
+            agents::agent_card_summary(&items[0], NshLocale::En).contains("Vibex-managed"),
+            "managed agents without description should render a managed summary"
         );
     }
 

@@ -44,6 +44,10 @@ impl ManagementCenter {
                 discard_dirty,
             } => {
                 self.nsh.clear_inline_feedback();
+                if section == vibex_desktop_model::ManagementSection::Agents {
+                    self.nsh.agent_detail_open = false;
+                    self.custom_agent_editor_open = false;
+                }
                 self.select_section(section, discard_dirty, cx);
             }
             ManagementCommand::RefreshAll => {
