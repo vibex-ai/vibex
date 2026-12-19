@@ -27,6 +27,18 @@ use crate::runtime_selection::RuntimeSelectionService;
 /// lifecycle service hands the session to the runtime selection service once.
 pub(crate) const STALE_AUTH_SOURCE_REVISION_CODE: &str = "runtime_auth_source_revision_stale";
 
+/// Returns whether a materialization failure means the current binding's native
+/// session can no longer be restored in place and should be replaced via a
+/// durable fresh-session switch with a context bridge.
+pub(crate) fn is_unrestorable_current_binding_error(error: &VibexError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "acp_restore_fresh_allowed"
+            | "acp_restore_fatal_failure"
+            | "runtime_switch_restore_native_session_missing"
+    )
+}
+
 pub const DEFAULT_RUNTIME_CLIENT_HEARTBEAT: Duration = Duration::from_secs(30);
 pub const DEFAULT_RUNTIME_CLIENT_TTL: Duration = Duration::from_secs(90);
 pub const DEFAULT_RUNTIME_EVENT_CAPACITY: usize = 256;
@@ -472,10 +484,19 @@ impl RuntimeLifecycleService {
             ));
         }
         let scope = bounded_scope(scope.into())?;
+        let before_binding_id = self.current_binding_id(&request.session_id);
         match self.attach_locked(&request, &scope).await {
             Err(error) if error.code == STALE_AUTH_SOURCE_REVISION_CODE => {
                 self.refresh_stale_runtime_selection(&request.session_id)
                     .await?;
+                self.attach_locked(&request, &scope).await
+            }
+            Err(error) if is_unrestorable_current_binding_error(&error) => {
+                self.recover_unrestorable_runtime_selection(
+                    &request.session_id,
+                    before_binding_id.as_ref(),
+                )
+                .await?;
                 self.attach_locked(&request, &scope).await
             }
             result => result,
@@ -575,6 +596,7 @@ impl RuntimeLifecycleService {
             ));
         }
         let holder = holder.into();
+        let before_binding_id = self.current_binding_id(&session_id);
         match self
             .materialize_internal_locked(&session_id, role, &holder)
             .await
@@ -585,6 +607,19 @@ impl RuntimeLifecycleService {
                 // lifecycle locks itself, so release them before re-selecting
                 // and then materialize the replacement exactly once.
                 self.refresh_stale_runtime_selection(&session_id).await?;
+                self.materialize_internal_locked(&session_id, role, &holder)
+                    .await
+            }
+            Err(error) if is_unrestorable_current_binding_error(&error) => {
+                // A durable binding whose native session can no longer be
+                // restored (e.g. after an adapter upgrade or native session
+                // eviction) is replaced via a durable fresh-session switch with
+                // a context bridge, outside the lifecycle locks.
+                self.recover_unrestorable_runtime_selection(
+                    &session_id,
+                    before_binding_id.as_ref(),
+                )
+                .await?;
                 self.materialize_internal_locked(&session_id, role, &holder)
                     .await
             }
@@ -618,15 +653,8 @@ impl RuntimeLifecycleService {
         self.acquire_internal_locked(session_id.clone(), target, role, holder)
     }
 
-    /// Hands a session whose durable binding is stale to the runtime selection
-    /// service, which drives the durable switch that replaces the binding. The
-    /// lifecycle locks must not be held: the switch machinery takes them itself.
-    async fn refresh_stale_runtime_selection(
-        &self,
-        session_id: &VibexSessionId,
-    ) -> VibexResult<()> {
-        let runtime_selection = self
-            .inner
+    fn runtime_selection_service(&self) -> VibexResult<Arc<RuntimeSelectionService>> {
+        self.inner
             .runtime_selection
             .lock()
             .map_err(|_| lifecycle_lock_error("runtimeSelection"))?
@@ -637,9 +665,44 @@ impl RuntimeLifecycleService {
                     "runtime_selection_service_unavailable",
                     "runtime selection service is unavailable to refresh the session runtime",
                 )
-            })?;
+            })
+    }
+
+    fn current_binding_id(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<vibex_core::RuntimeBindingId> {
+        self.runtime_selection_service()
+            .ok()
+            .and_then(|service| service.get_selection_state(session_id).ok())
+            .and_then(|state| state.current_binding_id)
+    }
+
+    /// Hands a session whose durable binding is stale to the runtime selection
+    /// service, which drives the durable switch that replaces the binding. The
+    /// lifecycle locks must not be held: the switch machinery takes them itself.
+    async fn refresh_stale_runtime_selection(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<()> {
+        let runtime_selection = self.runtime_selection_service()?;
         runtime_selection
             .refresh_stale_auth_source_revision(session_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Hands a session whose durable current binding can no longer restore its
+    /// native session to the runtime selection service so a durable
+    /// fresh-session switch (with context bridge) replaces the binding once.
+    async fn recover_unrestorable_runtime_selection(
+        &self,
+        session_id: &VibexSessionId,
+        expected_binding_id: Option<&vibex_core::RuntimeBindingId>,
+    ) -> VibexResult<()> {
+        let runtime_selection = self.runtime_selection_service()?;
+        runtime_selection
+            .recover_unrestorable_current_binding(session_id, expected_binding_id)
             .await?;
         Ok(())
     }

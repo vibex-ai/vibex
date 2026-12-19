@@ -6336,8 +6336,10 @@ impl AcpSessionAttachment {
         let generation = self.activation_generation();
         let mut runtime_snapshot = None;
         if let Ok(mut state) = self.state.lock() {
-            let current_model =
-                extract_current_model_id(update).map(|model| process.product_model_id(&model));
+            let raw_current_model = extract_current_model_id(update);
+            let current_model = raw_current_model
+                .as_deref()
+                .map(|model| process.product_model_id(model));
             let current_mode = process
                 .startup_mode
                 .clone()
@@ -6406,7 +6408,7 @@ impl AcpSessionAttachment {
                 .unwrap_or_default();
 
             if let Some(planner) = state.session_config_planner.take() {
-                let planner = planner.with_options(options.clone());
+                let mut planner = planner.with_options(options.clone());
                 let previous = state.session_runtime_config_state.clone();
                 let mut next = previous.clone();
                 if process.agent_id.as_str() == PI_AGENT_ID {
@@ -6431,6 +6433,8 @@ impl AcpSessionAttachment {
                     .or_else(|| next.effective_model.clone());
                 next.effective_mode = state.current_mode_id.clone();
                 next.effective_reasoning_effort = None;
+                let mut raw_option_model = None;
+                let mut saw_reasoning_effort_option = false;
                 for option in &options {
                     let Ok(key) = planner.option_key_for_option(option) else {
                         continue;
@@ -6443,10 +6447,12 @@ impl AcpSessionAttachment {
                             // binding and the turn execution fence — compares
                             // product ids, so project it here exactly like the
                             // discovered model catalog above.
+                            raw_option_model = effective.as_ref().map(|value| value.value.clone());
                             next.effective_model =
                                 effective.map(|value| process.product_model_id(&value.value));
                         }
                         crate::session_config::CANONICAL_REASONING_EFFORT => {
+                            saw_reasoning_effort_option = true;
                             next.effective_reasoning_effort = effective.map(|value| value.value);
                         }
                         "mode" => {
@@ -6465,6 +6471,26 @@ impl AcpSessionAttachment {
                                 .effective = effective;
                         }
                     }
+                }
+                if !saw_reasoning_effort_option {
+                    reconcile_antigravity_model_and_reasoning_effort(
+                        &process,
+                        raw_option_model.as_deref().or(raw_current_model.as_deref()),
+                        previous.effective_reasoning_effort.as_deref(),
+                        &mut next,
+                        false,
+                    );
+                }
+                if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    && !planner.advertises_reasoning_effort()
+                    && next
+                        .effective_model
+                        .as_deref()
+                        .or(next.preferred_model.as_deref())
+                        .or_else(|| process.startup_model())
+                        .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+                {
+                    planner = planner.with_antigravity_reasoning_model_bridge();
                 }
                 // An Agent-pushed option update reports effective values; it is
                 // not a competing writer. `state_revision` fences mutations
@@ -17868,16 +17894,36 @@ impl AcpRuntimeClient {
         payload: &AcpSessionAttachment,
         planner: SessionConfigPlanner,
     ) -> SessionConfigPlanner {
-        let options = payload.state.lock().ok().and_then(|state| {
-            state
-                .session_config_state
-                .as_ref()
-                .map(|discovery| discovery.options.clone())
+        let state_info = payload.state.lock().ok().map(|state| {
+            (
+                state
+                    .session_config_state
+                    .as_ref()
+                    .map(|discovery| discovery.options.clone()),
+                state.current_model_id.clone(),
+                state.session_runtime_config_state.effective_model.clone(),
+                state.session_runtime_config_state.preferred_model.clone(),
+            )
         });
-        let Some(options) = options else {
+        let Some((options, current_model, effective_model, preferred_model)) = state_info else {
             return planner;
         };
-        let planner = planner.with_options(options);
+        let mut planner = match options {
+            Some(options) => planner.with_options(options),
+            None => planner,
+        };
+        let process = payload.process();
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && current_model
+                .as_deref()
+                .or(effective_model.as_deref())
+                .or(preferred_model.as_deref())
+                .or_else(|| process.startup_model())
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
         payload.set_session_config_planner(planner.clone());
         planner
     }
@@ -19583,7 +19629,8 @@ impl AcpRuntimeClient {
             updated_at_ms: unix_timestamp_ms(),
             metadata: Vec::new(),
         });
-        let planner = self.session_config_planner_for_attachment(&process, generation, &discovery);
+        let mut planner =
+            self.session_config_planner_for_attachment(&process, generation, &discovery);
         let binding_id = attachment.fence().binding_id.clone();
         let mut runtime_state = self
             .runtime_config_states
@@ -19600,6 +19647,15 @@ impl AcpRuntimeClient {
             runtime_state.effective_mode = None;
         }
         collapse_legacy_parameterized_model_ids(&process.agent_id, &discovery, &mut runtime_state);
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && runtime_state
+                .preferred_model
+                .as_deref()
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
 
         // A new generation starts from the values explicitly reported by the
         // Agent. Never carry an old effective value as if it were confirmed.
@@ -19625,6 +19681,8 @@ impl AcpRuntimeClient {
         if runtime_state.preferred_mode.is_none() {
             runtime_state.preferred_mode = runtime_state.effective_mode.clone();
         }
+        let mut raw_option_model = None;
+        let mut saw_reasoning_effort_option = false;
         for option in &discovery.options {
             let Ok(key) = planner.option_key_for_option(option) else {
                 continue;
@@ -19633,7 +19691,13 @@ impl AcpRuntimeClient {
                 || key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT
                 || key.as_str() == "mode"
             {
-                if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                if key.as_str() == crate::session_config::CANONICAL_MODEL {
+                    raw_option_model = option
+                        .current_value
+                        .as_ref()
+                        .map(|value| value.value.clone());
+                } else if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                    saw_reasoning_effort_option = true;
                     let effective = option
                         .current_value
                         .as_ref()
@@ -19667,6 +19731,19 @@ impl AcpRuntimeClient {
             if entry.preferred.is_none() {
                 entry.preferred = entry.effective.clone();
             }
+        }
+        if !saw_reasoning_effort_option {
+            let reported_model = raw_option_model
+                .as_deref()
+                .or(runtime_state.effective_model.as_deref())
+                .map(str::to_string);
+            reconcile_antigravity_model_and_reasoning_effort(
+                &process,
+                reported_model.as_deref(),
+                None,
+                &mut runtime_state,
+                true,
+            );
         }
         runtime_state.applied_activation_generation = None;
         runtime_state.mark_generation_if_converged(generation);
@@ -19734,6 +19811,59 @@ fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(suffix, effort)| model.ends_with(suffix).then_some(effort))
+}
+
+/// Reconciles Antigravity's model-suffixed reasoning effort (`-extra_high`,
+/// `-high`, etc.) when the server publishes no separate `reasoning_effort`
+/// config option.
+///
+/// Without this, any `config_option_update` or `session/load` wipes
+/// `effective_reasoning_effort` to `None` (and leaves `effective_model`
+/// suffixed while `preferred_model` is the base family), clearing
+/// `applied_activation_generation` and causing subsequent prompt dispatch to
+/// fail with `session_config_not_converged` / `PRE_DISPATCH_ERROR_DETAIL`.
+fn reconcile_antigravity_model_and_reasoning_effort(
+    process: &AcpProcess,
+    reported_raw_model: Option<&str>,
+    previous_effective_reasoning_effort: Option<&str>,
+    state: &mut SessionRuntimeConfigState,
+    mirror_preferred_effort: bool,
+) {
+    if process.agent_id.as_str() != ANTIGRAVITY_AGENT_ID {
+        return;
+    }
+    let Some(raw_model) = reported_raw_model else {
+        if let Some(prev_effort) = previous_effective_reasoning_effort {
+            state.effective_reasoning_effort = Some(prev_effort.to_string());
+        }
+        return;
+    };
+    if let Some(effort) = antigravity_model_reasoning_effort(raw_model) {
+        state.effective_reasoning_effort = Some(effort.to_string());
+        if mirror_preferred_effort && state.preferred_reasoning_effort.is_none() {
+            state.preferred_reasoning_effort = Some(effort.to_string());
+        }
+        if let Some(preferred_model) = state.preferred_model.clone()
+            && state.effective_model.as_deref() != Some(preferred_model.as_str())
+            && runtime_config_model_matches(process, &preferred_model, raw_model)
+            && state
+                .preferred_reasoning_effort
+                .as_deref()
+                .is_none_or(|preferred_effort| preferred_effort == effort)
+        {
+            state.effective_model = Some(preferred_model);
+        }
+    } else if let Some(prev_effort) = previous_effective_reasoning_effort
+        && let Some(reported_family) = vibex_config_switch::antigravity_thinking_family(raw_model)
+        && state
+            .preferred_model
+            .as_deref()
+            .and_then(vibex_config_switch::antigravity_thinking_family)
+            == Some(reported_family)
+        && vibex_config_switch::antigravity_thinking_levels(reported_family).contains(&prev_effort)
+    {
+        state.effective_reasoning_effort = Some(prev_effort.to_string());
+    }
 }
 
 fn antigravity_runtime_model_id(model: &str, effort: &str) -> String {
@@ -29298,6 +29428,88 @@ mod tests {
             ),
             Some("acp_session_config_response_mismatch")
         );
+    }
+
+    #[test]
+    fn reconcile_antigravity_model_and_reasoning_effort_preserves_convergence() {
+        let account_antigravity = test_process_with_agent_and_projection(
+            AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+
+        // 1. Suffixed runtime model reported by Antigravity (`gemini-4-neon-extra_high`)
+        //    reconciles both `effective_reasoning_effort` and `effective_model` back to
+        //    the preferred bare family (`gemini-4-neon` + `extra_high`), staying converged.
+        let mut state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-extra_high".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-extra_high"),
+            None,
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 2. Mode-only update (no model reported) keeps previously confirmed effort.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            None,
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 3. Bare family update preserves valid previously confirmed effort on the same family.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 4. Real drift to a different effort (`low`) is surfaced instead of masked.
+        state.effective_model = Some("gemini-4-neon-low".to_string());
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-low"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_reasoning_effort.as_deref(), Some("low"));
+        assert!(!state.is_converged());
     }
 
     #[test]

@@ -533,6 +533,10 @@ pub struct BotSpaceSnapshot {
     pub direct_session_running: Option<bool>,
     pub creating_bot: Option<BotCreatingSnapshot>,
     pub action_error: Option<String>,
+    /// Monotonic counter incremented each time the host records a new
+    /// `action_error`, so consecutive failures with identical error messages
+    /// are still distinguished from the baseline error visible before send.
+    pub action_error_revision: u64,
     pub copy_notice: Option<String>,
     pub export_notice: Option<String>,
 

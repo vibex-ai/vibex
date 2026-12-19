@@ -2534,12 +2534,23 @@ struct PendingOutgoingState {
     saw_backend_activity: bool,
     saw_bot_working: bool,
     baseline_error: Option<String>,
+    baseline_error_revision: u64,
+    suppressed_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EffectivePendingView {
     optimistic_messages: Vec<OptimisticUserMessage>,
     awaiting_reply: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PendingReconcileOutcome {
+    changed: bool,
+    /// Unsent optimistic user messages rejected before they were persisted to
+    /// the timeline, so the composer can restore them instead of swallowing
+    /// user input.
+    rejected_messages: Vec<OptimisticUserMessage>,
 }
 
 impl PendingOutgoingState {
@@ -2550,6 +2561,7 @@ impl PendingOutgoingState {
         persisted_user_count: usize,
         persisted_reply_count: usize,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) {
         let expected_user_count = persisted_user_count + self.pending_messages.len() + 1;
         self.pending_messages.push((
@@ -2561,6 +2573,12 @@ impl PendingOutgoingState {
         self.saw_backend_activity = false;
         self.saw_bot_working = false;
         self.baseline_error = action_error.map(str::to_string);
+        self.baseline_error_revision = action_error_revision;
+        self.suppressed_error = None;
+    }
+
+    fn suppress_action_error(&mut self, message: String) {
+        self.suppressed_error = Some(message);
     }
 
     fn clear(&mut self) {
@@ -2570,6 +2588,33 @@ impl PendingOutgoingState {
         self.saw_backend_activity = false;
         self.saw_bot_working = false;
         self.baseline_error = None;
+        self.baseline_error_revision = 0;
+        self.suppressed_error = None;
+    }
+
+    fn detect_new_error(
+        &mut self,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+        saw_activity: bool,
+    ) -> bool {
+        if let Some(err) = action_error
+            && self.suppressed_error.as_deref() == Some(err)
+        {
+            self.baseline_error = self.suppressed_error.take();
+            self.baseline_error_revision = action_error_revision;
+            return false;
+        }
+        if action_error.is_none() && saw_activity {
+            // Once the host clears the previous error toast after accepting the
+            // new send, a subsequent identical error string is a fresh failure.
+            self.baseline_error = None;
+            self.baseline_error_revision = action_error_revision;
+            return false;
+        }
+        action_error.is_some()
+            && (action_error_revision != self.baseline_error_revision
+                || action_error != self.baseline_error.as_deref())
     }
 
     fn effective_direct(
@@ -2579,6 +2624,7 @@ impl PendingOutgoingState {
         has_active_streaming: bool,
         backend_busy: bool,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) -> EffectivePendingView {
         let mut next = self.clone();
         next.reconcile_direct(
@@ -2587,6 +2633,7 @@ impl PendingOutgoingState {
             has_active_streaming,
             backend_busy,
             action_error,
+            action_error_revision,
         );
         EffectivePendingView {
             optimistic_messages: next
@@ -2605,19 +2652,28 @@ impl PendingOutgoingState {
         has_active_streaming: bool,
         backend_busy: bool,
         action_error: Option<&str>,
-    ) -> bool {
+        action_error_revision: u64,
+    ) -> PendingReconcileOutcome {
         let before = self.clone();
         self.pending_messages
             .retain(|(_, expected)| persisted_user_count < *expected);
+        let mut rejected_messages = Vec::new();
 
         if self.awaiting_reply {
-            let new_error =
-                action_error.is_some() && action_error != self.baseline_error.as_deref();
             if backend_busy || has_active_streaming {
                 self.saw_backend_activity = true;
             }
+            let new_error = self.detect_new_error(
+                action_error,
+                action_error_revision,
+                self.saw_backend_activity,
+            );
             if new_error {
-                self.pending_messages.clear();
+                rejected_messages = self
+                    .pending_messages
+                    .drain(..)
+                    .map(|(msg, _)| msg)
+                    .collect();
             }
             if has_active_streaming
                 || persisted_reply_count > self.baseline_reply_count
@@ -2629,7 +2685,10 @@ impl PendingOutgoingState {
             }
         }
 
-        *self != before
+        PendingReconcileOutcome {
+            changed: *self != before,
+            rejected_messages,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2642,6 +2701,7 @@ impl PendingOutgoingState {
         working_count: usize,
         is_sending: bool,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) -> EffectivePendingView {
         let mut next = self.clone();
         next.reconcile_room(
@@ -2652,6 +2712,7 @@ impl PendingOutgoingState {
             working_count,
             is_sending,
             action_error,
+            action_error_revision,
         );
         EffectivePendingView {
             optimistic_messages: next
@@ -2673,22 +2734,31 @@ impl PendingOutgoingState {
         working_count: usize,
         is_sending: bool,
         action_error: Option<&str>,
-    ) -> bool {
+        action_error_revision: u64,
+    ) -> PendingReconcileOutcome {
         let before = self.clone();
         self.pending_messages
             .retain(|(_, expected)| persisted_user_count < *expected);
+        let mut rejected_messages = Vec::new();
 
         if self.awaiting_reply {
-            let new_error =
-                action_error.is_some() && action_error != self.baseline_error.as_deref();
             if is_sending || working_count > 0 || has_active_streaming {
                 self.saw_backend_activity = true;
             }
             if working_count > 0 {
                 self.saw_bot_working = true;
             }
+            let new_error = self.detect_new_error(
+                action_error,
+                action_error_revision,
+                self.saw_backend_activity,
+            );
             if new_error {
-                self.pending_messages.clear();
+                rejected_messages = self
+                    .pending_messages
+                    .drain(..)
+                    .map(|(msg, _)| msg)
+                    .collect();
             }
             let unrouted_done =
                 self.pending_messages.is_empty() && !is_sending && latest_user_routed_empty;
@@ -2707,7 +2777,72 @@ impl PendingOutgoingState {
             }
         }
 
-        *self != before
+        PendingReconcileOutcome {
+            changed: *self != before,
+            rejected_messages,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_rejected_bot_messages_to_composer(
+    scope_key: &str,
+    mut rejected_messages: Vec<OptimisticUserMessage>,
+    staged_attachments_empty: bool,
+    composer_text: Signal<String>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_input_ref: ElementRef,
+    bridge: &Arc<BotSpaceBridge>,
+) {
+    if rejected_messages.is_empty()
+        || !staged_attachments_empty
+        || !composer_text.with_untracked(|t| t.trim().is_empty())
+    {
+        return;
+    }
+    let (restored_text, attachments) = if rejected_messages.len() == 1 {
+        let msg = rejected_messages.remove(0);
+        let restored = inline_attachments.with(|state| {
+            state.rehydrate_from_queued_message(scope_key, &msg.text, &msg.attachments)
+        });
+        (restored, msg.attachments)
+    } else {
+        let mut combined_text = String::new();
+        let mut combined_attachments = Vec::new();
+        for msg in rejected_messages {
+            if !msg.text.trim().is_empty() {
+                if !combined_text.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(&msg.text);
+            }
+            for mut att in msg.attachments {
+                att.inline_text_offset = None;
+                combined_attachments.push(att);
+            }
+        }
+        let restored = inline_attachments.with(|state| {
+            state.rehydrate_from_queued_message(scope_key, &combined_text, &combined_attachments)
+        });
+        (restored, combined_attachments)
+    };
+    if restored_text.trim().is_empty() && attachments.is_empty() {
+        return;
+    }
+    let caret_end = u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
+    composer_caret_utf16.with(|c| c.set(caret_end));
+    composer_text.set(restored_text.clone());
+    composer_input_ref.set_selection(caret_end, caret_end);
+    bridge.send(BotSpaceCommand::SetComposerDraft {
+        scope_key: scope_key.to_string(),
+        text: restored_text,
+    });
+    if !attachments.is_empty() {
+        bridge.send(BotSpaceCommand::RestoreComposerAttachments {
+            scope_key: scope_key.to_string(),
+            attachments,
+        });
     }
 }
 
@@ -3348,6 +3483,7 @@ fn direct_stream_memo(
         has_active_streaming,
         is_working,
         snap.action_error.as_deref(),
+        snap.action_error_revision,
     );
     let user_reactions = if snap.appearance.message_reactions_enabled {
         collect_user_message_reactions(&snap.direct_timeline)
@@ -3796,6 +3932,7 @@ fn room_stream_memo(
         working_count,
         is_sending_room,
         snap.action_error.as_deref(),
+        snap.action_error_revision,
     );
 
     let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
@@ -4093,6 +4230,7 @@ pub fn render_direct_chat_stage(
     // newly completed assistant replies with a brief joyful avatar hop.
     {
         let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
         let reply_tracker = Rc::new(RefCell::new((
             Option::<VibexSessionId>::None,
             false,
@@ -4112,24 +4250,44 @@ pub fn render_direct_chat_stage(
                 snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
-                probe.reconcile_direct(
-                    persisted_user_count,
-                    persisted_reply_count,
-                    has_active_streaming,
-                    backend_busy,
-                    snap.action_error.as_deref(),
-                )
-            });
-            if changed {
-                pending_outgoing.update(|state| {
-                    state.reconcile_direct(
+                probe
+                    .reconcile_direct(
                         persisted_user_count,
                         persisted_reply_count,
                         has_active_streaming,
                         backend_busy,
                         snap.action_error.as_deref(),
-                    );
+                        snap.action_error_revision,
+                    )
+                    .changed
+            });
+            if changed {
+                let mut rejected_messages = Vec::new();
+                pending_outgoing.update(|state| {
+                    rejected_messages = state
+                        .reconcile_direct(
+                            persisted_user_count,
+                            persisted_reply_count,
+                            has_active_streaming,
+                            backend_busy,
+                            snap.action_error.as_deref(),
+                            snap.action_error_revision,
+                        )
+                        .rejected_messages;
                 });
+                if !rejected_messages.is_empty() {
+                    let scope_key = snap.direct_scope_key_for(&bot_id);
+                    restore_rejected_bot_messages_to_composer(
+                        &scope_key,
+                        rejected_messages,
+                        snap.staged_attachments_for(&scope_key).is_empty(),
+                        composer_text,
+                        inline_attachments,
+                        composer_caret_utf16,
+                        composer_input_ref,
+                        &bridge,
+                    );
+                }
             }
 
             let awaiting_now = pending_outgoing.with_untracked(|s| s.awaiting_reply);
@@ -4204,7 +4362,7 @@ pub fn render_direct_chat_stage(
                     if is_busy {
                         let message = direct_reset_busy_error_message(locale).to_string();
                         pending_outgoing.update(|state| {
-                            state.baseline_error = Some(message.clone());
+                            state.suppress_action_error(message.clone());
                         });
                         bridge.send(BotSpaceCommand::ShowActionError { message });
                     } else if let Some(session_id) = active_session_id {
@@ -4328,6 +4486,7 @@ pub fn render_direct_chat_stage(
                 persisted_reply_count,
                 desired_runtime,
                 action_error,
+                action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
                 let (u, r) = direct_timeline_counts(&snap.direct_timeline);
@@ -4342,7 +4501,14 @@ pub fn render_direct_chat_stage(
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
-                (u, r, rt, snap.action_error.clone(), busy)
+                (
+                    u,
+                    r,
+                    rt,
+                    snap.action_error.clone(),
+                    snap.action_error_revision,
+                    busy,
+                )
             });
 
             if !trimmed.is_empty() {
@@ -4378,6 +4544,7 @@ pub fn render_direct_chat_stage(
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
+                        action_error_revision,
                     );
                 });
             }
@@ -4519,6 +4686,7 @@ pub fn render_direct_chat_stage(
                     has_active_streaming,
                     is_working,
                     snap.action_error.as_deref(),
+                    snap.action_error_revision,
                 );
                 let show_typing =
                     (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
@@ -9099,6 +9267,8 @@ pub fn render_room_chat_stage(
     // Reconcile optimistic user messages and awaiting-reply indicator as snapshots arrive.
     {
         let room_id = room_id.clone();
+        let scope_key = room_scope_key.clone();
+        let bridge = bridge.clone();
         effect(move || {
             let snap = snapshot.get();
             let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
@@ -9124,19 +9294,8 @@ pub fn render_room_chat_stage(
                 room_message_counts(&snap.room_messages);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
-                probe.reconcile_room(
-                    persisted_user_count,
-                    persisted_reply_count,
-                    latest_user_routed_empty,
-                    has_active_streaming,
-                    working_count,
-                    is_sending_room,
-                    snap.action_error.as_deref(),
-                )
-            });
-            if changed {
-                pending_outgoing.update(|state| {
-                    state.reconcile_room(
+                probe
+                    .reconcile_room(
                         persisted_user_count,
                         persisted_reply_count,
                         latest_user_routed_empty,
@@ -9144,8 +9303,38 @@ pub fn render_room_chat_stage(
                         working_count,
                         is_sending_room,
                         snap.action_error.as_deref(),
-                    );
+                        snap.action_error_revision,
+                    )
+                    .changed
+            });
+            if changed {
+                let mut rejected_messages = Vec::new();
+                pending_outgoing.update(|state| {
+                    rejected_messages = state
+                        .reconcile_room(
+                            persisted_user_count,
+                            persisted_reply_count,
+                            latest_user_routed_empty,
+                            has_active_streaming,
+                            working_count,
+                            is_sending_room,
+                            snap.action_error.as_deref(),
+                            snap.action_error_revision,
+                        )
+                        .rejected_messages;
                 });
+                if !rejected_messages.is_empty() {
+                    restore_rejected_bot_messages_to_composer(
+                        &scope_key,
+                        rejected_messages,
+                        snap.staged_attachments_for(&scope_key).is_empty(),
+                        composer_text,
+                        inline_attachments,
+                        composer_caret_utf16,
+                        composer_input_ref,
+                        &bridge,
+                    );
+                }
             }
         });
     }
@@ -9192,7 +9381,7 @@ pub fn render_room_chat_stage(
                 popover_dismissed_text.set(None);
                 popover_selected_idx.set(0);
                 pending_outgoing.update(|state| {
-                    state.baseline_error = Some(message.clone());
+                    state.suppress_action_error(message.clone());
                 });
                 bridge.send(BotSpaceCommand::ShowActionError { message });
                 return;
@@ -9210,13 +9399,24 @@ pub fn render_room_chat_stage(
             };
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
-            let (persisted_user_count, persisted_reply_count, action_error, is_generating) =
-                snapshot.with_untracked(|snap| {
-                    let (u, r, _) = room_message_counts(&snap.room_messages);
-                    let busy = snap.is_room_generating(&room_id)
-                        || pending_outgoing.with_untracked(|p| p.awaiting_reply);
-                    (u, r, snap.action_error.clone(), busy)
-                });
+            let (
+                persisted_user_count,
+                persisted_reply_count,
+                action_error,
+                action_error_revision,
+                is_generating,
+            ) = snapshot.with_untracked(|snap| {
+                let (u, r, _) = room_message_counts(&snap.room_messages);
+                let busy = snap.is_room_generating(&room_id)
+                    || pending_outgoing.with_untracked(|p| p.awaiting_reply);
+                (
+                    u,
+                    r,
+                    snap.action_error.clone(),
+                    snap.action_error_revision,
+                    busy,
+                )
+            });
             if !trimmed.is_empty() {
                 composer_history.with(|h| h.record(trimmed));
             }
@@ -9243,6 +9443,7 @@ pub fn render_room_chat_stage(
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
+                        action_error_revision,
                     );
                 });
             }
@@ -13474,11 +13675,11 @@ mod tests {
         let mut pending = PendingOutgoingState::default();
 
         // User sends message when snapshot has 1 user msg & 1 bot reply.
-        pending.record_send("hi there".into(), Vec::new(), 1, 1, None);
+        pending.record_send("hi there".into(), Vec::new(), 1, 1, None, 0);
 
         // 0ms after send (before backend even marks busy): optimistic bubble + typing dots both show.
         assert_eq!(
-            pending.effective_direct(1, 1, false, false, None),
+            pending.effective_direct(1, 1, false, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: "hi there".into(),
@@ -13490,9 +13691,9 @@ mod tests {
 
         // Backend marks busy and persists the UserMessage (user_count = 2):
         // optimistic bubble deduplicates seamlessly while typing dots stay visible.
-        assert!(pending.reconcile_direct(2, 1, false, true, None));
+        assert!(pending.reconcile_direct(2, 1, false, true, None, 0).changed);
         assert_eq!(
-            pending.effective_direct(2, 1, false, true, None),
+            pending.effective_direct(2, 1, false, true, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: true,
@@ -13500,25 +13701,87 @@ mod tests {
         );
 
         // First streamed FinalAnswer token arrives -> typing dots hand off to streaming bubble.
-        assert!(pending.reconcile_direct(2, 1, true, true, None));
+        assert!(pending.reconcile_direct(2, 1, true, true, None, 0).changed);
         assert_eq!(
-            pending.effective_direct(2, 1, true, true, None),
+            pending.effective_direct(2, 1, true, true, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,
             }
         );
 
-        // Second send where backend fails with a new action error -> clears both optimistic bubble & dots.
-        pending.record_send("retry".into(), Vec::new(), 2, 2, None);
-        assert!(pending.reconcile_direct(2, 2, false, false, Some("network timeout")));
+        // Second send where backend fails before persisting -> clears optimistic bubble & dots
+        // and returns the rejected message so the composer can restore it.
+        pending.record_send("retry".into(), Vec::new(), 2, 2, None, 0);
+        let failed = pending.reconcile_direct(2, 2, false, false, Some("network timeout"), 1);
+        assert!(failed.changed);
         assert_eq!(
-            pending.effective_direct(2, 2, false, false, Some("network timeout")),
+            failed.rejected_messages,
+            vec![OptimisticUserMessage {
+                text: "retry".into(),
+                attachments: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            pending.effective_direct(2, 2, false, false, Some("network timeout"), 1),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,
             }
         );
+    }
+
+    #[test]
+    fn pending_outgoing_direct_repeated_identical_error_clears_optimistic_and_returns_draft() {
+        use super::{EffectivePendingView, OptimisticUserMessage, PendingOutgoingState};
+
+        let mut pending = PendingOutgoingState::default();
+        let err = "message submission could not be prepared for dispatch";
+
+        // User sends a second message while the previous identical error toast is still open.
+        pending.record_send("hi".into(), Vec::new(), 2, 2, Some(err), 1);
+
+        // Before the host processes the send, the stale error at revision 1 must not cancel it.
+        let stale = pending.reconcile_direct(2, 2, false, false, Some(err), 1);
+        assert!(!stale.changed);
+        assert!(stale.rejected_messages.is_empty());
+        assert!(pending.awaiting_reply);
+
+        // Even if the intermediate `action_error = None` frame is coalesced, a bumped
+        // revision with the identical error text must clear `hi` + typing dots and hand
+        // the unsent message back for composer restoration.
+        let failed = pending.reconcile_direct(2, 2, false, false, Some(err), 2);
+        assert!(failed.changed);
+        assert_eq!(
+            failed.rejected_messages,
+            vec![OptimisticUserMessage {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            pending.effective_direct(2, 2, false, false, Some(err), 2),
+            EffectivePendingView {
+                optimistic_messages: Vec::new(),
+                awaiting_reply: false,
+            }
+        );
+
+        // A failure AFTER the user message persisted must NOT return it for draft restoration.
+        pending.record_send("persisted".into(), Vec::new(), 2, 2, Some(err), 2);
+        assert!(pending.reconcile_direct(3, 2, false, true, None, 2).changed);
+        let post_persist_fail = pending.reconcile_direct(3, 2, false, false, Some(err), 3);
+        assert!(post_persist_fail.changed);
+        assert!(post_persist_fail.rejected_messages.is_empty());
+        assert!(!pending.awaiting_reply);
+
+        // A suppressed local warning (like `/reset` while busy) must not cancel an active send.
+        pending.record_send("active".into(), Vec::new(), 3, 2, None, 3);
+        pending.suppress_action_error("wait for turn".into());
+        let suppressed = pending.reconcile_direct(3, 2, false, true, Some("wait for turn"), 4);
+        assert!(suppressed.changed);
+        assert!(suppressed.rejected_messages.is_empty());
+        assert!(pending.awaiting_reply);
     }
 
     #[test]
@@ -13535,9 +13798,9 @@ mod tests {
         };
 
         // Image-only send (empty text) still produces an optimistic bubble with thumbnail & chip.
-        pending.record_send(String::new(), vec![img.clone()], 0, 0, None);
+        pending.record_send(String::new(), vec![img.clone()], 0, 0, None, 0);
         assert_eq!(
-            pending.effective_direct(0, 0, false, false, None),
+            pending.effective_direct(0, 0, false, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: String::new(),
@@ -13547,10 +13810,10 @@ mod tests {
             }
         );
         // Persisted user message deduplicates seamlessly once saved.
-        assert!(pending.reconcile_direct(1, 0, false, true, None));
+        assert!(pending.reconcile_direct(1, 0, false, true, None, 0).changed);
         assert!(
             pending
-                .effective_direct(1, 0, false, true, None)
+                .effective_direct(1, 0, false, true, None, 0)
                 .optimistic_messages
                 .is_empty()
         );
@@ -13587,9 +13850,9 @@ mod tests {
         let mut pending = PendingOutgoingState::default();
 
         // Send a routed message in a group room.
-        pending.record_send("@alpha check status".into(), Vec::new(), 2, 3, None);
+        pending.record_send("@alpha check status".into(), Vec::new(), 2, 3, None, 0);
         assert_eq!(
-            pending.effective_room(2, 3, false, false, 0, false, None),
+            pending.effective_room(2, 3, false, false, 0, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: "@alpha check status".into(),
@@ -13600,9 +13863,13 @@ mod tests {
         );
 
         // Persisted user message lands (count = 3) and 1 bot starts working.
-        assert!(pending.reconcile_room(3, 3, false, false, 1, false, None));
+        assert!(
+            pending
+                .reconcile_room(3, 3, false, false, 1, false, None, 0)
+                .changed
+        );
         assert_eq!(
-            pending.effective_room(3, 3, false, false, 1, false, None),
+            pending.effective_room(3, 3, false, false, 1, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: true,
@@ -13610,14 +13877,22 @@ mod tests {
         );
 
         // Bot posts reply (reply_count = 4) -> typing dots clear.
-        assert!(pending.reconcile_room(3, 4, false, false, 0, false, None));
+        assert!(
+            pending
+                .reconcile_room(3, 4, false, false, 0, false, None, 0)
+                .changed
+        );
         assert!(!pending.awaiting_reply);
 
         // Send an unrouted message (no @mention and no default responder) -> clears once persisted.
-        pending.record_send("just a note".into(), Vec::new(), 3, 4, None);
-        assert!(pending.reconcile_room(4, 4, true, false, 0, false, None));
+        pending.record_send("just a note".into(), Vec::new(), 3, 4, None, 0);
+        assert!(
+            pending
+                .reconcile_room(4, 4, true, false, 0, false, None, 0)
+                .changed
+        );
         assert_eq!(
-            pending.effective_room(4, 4, true, false, 0, false, None),
+            pending.effective_room(4, 4, true, false, 0, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,

@@ -360,6 +360,10 @@ pub(super) struct BotShellState {
     pub export_notice: Option<String>,
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
+    /// Monotonic revision incremented every time a new `action_error` is
+    /// recorded, so consecutive identical errors are still detected by the Bot
+    /// NSH chat composer's optimistic state machine.
+    pub action_error_revision: u64,
     /// Per-Bot in-flight direct send tracking (fallback when no session exists yet).
     pub sending_bot_ids: HashSet<BotId>,
     /// Per-topic-session in-flight direct send tracking so parallel topics of
@@ -453,7 +457,24 @@ pub(super) struct BotShellState {
     pub home_sessions_refresh_task: Option<Task<()>>,
 }
 
+pub(super) fn format_bot_backend_error(err: &vibex_backend::BackendError) -> String {
+    let code = err.code.trim();
+    let msg = err.message.trim();
+    if code.is_empty() || msg.contains(code) {
+        err.message.clone()
+    } else if msg.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {msg}")
+    }
+}
+
 impl BotShellState {
+    pub fn set_action_error(&mut self, error: String) {
+        self.action_error = Some(error);
+        self.action_error_revision = self.action_error_revision.wrapping_add(1).max(1);
+    }
+
     pub fn any_sending(&self) -> bool {
         !self.sending_bot_ids.is_empty()
             || !self.sending_session_ids.is_empty()
@@ -718,7 +739,7 @@ impl BotShellState {
     /// state, records `action_error`, and preserves all queued items and pause state.
     pub fn fail_queue_steer_interrupt(&mut self, scope_key: &str, error_message: String) {
         self.clear_queue_steer_for_scope(scope_key);
-        self.action_error = Some(error_message);
+        self.set_action_error(error_message);
     }
 
     /// Finishes the interrupt RPC for an armed steer. If the turn has already
@@ -2486,11 +2507,18 @@ impl VibexWorkbench {
 
         self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
 
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(&bot_id, Some(session_id));
+        let persisted_user_count_before = self.count_persisted_user_messages(session_id);
+        let submitted_text = text_msg.to_string();
+        let submitted_attachments = attachments.to_vec();
+
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: Some(session_id.clone()),
-            text: text_msg.to_string(),
-            attachments: attachments.to_vec(),
+            text: submitted_text.clone(),
+            attachments: submitted_attachments.clone(),
             sender_label: Some("Owner (Desktop)".to_string()),
             desired_runtime,
         };
@@ -2530,14 +2558,33 @@ impl VibexWorkbench {
                         this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
-                        this.agent_error = Some(err.message.clone());
-                        this.bot_shell.action_error = Some(err.message);
+                        let msg = format_bot_backend_error(&err);
+                        this.agent_error = Some(msg.clone());
+                        this.bot_shell.set_action_error(msg);
+                        if this.count_persisted_user_messages(&task_sid)
+                            <= persisted_user_count_before
+                        {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                         cx.notify();
                     }
                     Err(err) => {
                         let msg = err.to_string();
                         this.agent_error = Some(msg.clone());
-                        this.bot_shell.action_error = Some(msg);
+                        this.bot_shell.set_action_error(msg);
+                        if this.count_persisted_user_messages(&task_sid)
+                            <= persisted_user_count_before
+                        {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                         cx.notify();
                     }
                 }
@@ -6836,6 +6883,42 @@ mod tests {
         assert_eq!(
             shell.session_control_kind(&bot_active_sid),
             SidebarSessionControlKind::user_only(),
+        );
+    }
+
+    #[test]
+    fn bot_shell_action_error_revision_bumps_and_formats_backend_error_code() {
+        let mut shell = BotShellState::default();
+        assert_eq!(shell.action_error_revision, 0);
+
+        let err = vibex_backend::BackendError::new(
+            vibex_backend::BackendErrorKind::Failed,
+            "acp_restore_fresh_allowed",
+            "message submission could not be prepared for dispatch",
+        );
+        let formatted = format_bot_backend_error(&err);
+        assert_eq!(
+            formatted,
+            "acp_restore_fresh_allowed: message submission could not be prepared for dispatch"
+        );
+        shell.set_action_error(formatted.clone());
+        assert_eq!(shell.action_error.as_deref(), Some(formatted.as_str()));
+        assert_eq!(shell.action_error_revision, 1);
+
+        // Setting the exact same error text again still advances the revision.
+        shell.action_error = None;
+        shell.set_action_error(formatted);
+        assert_eq!(shell.action_error_revision, 2);
+
+        // Already-prefixed or code-free messages are not duplicated.
+        let dup = vibex_backend::BackendError::new(
+            vibex_backend::BackendErrorKind::Failed,
+            "bot_paused",
+            "bot_paused: automated turns are skipped",
+        );
+        assert_eq!(
+            format_bot_backend_error(&dup),
+            "bot_paused: automated turns are skipped"
         );
     }
 }
