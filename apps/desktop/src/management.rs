@@ -8660,7 +8660,9 @@ impl ManagementCenter {
         };
 
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             hint_layer::push(
                 window,
                 notification

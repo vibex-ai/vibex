@@ -454,6 +454,35 @@ impl HoverFades {
             schedule(owner);
         }
     }
+
+    /// Per-owner twin of [`Self::tick_at`]: advances and prunes only `owner`'s
+    /// hover fades so an isolated or spliced view keeps its blends running even
+    /// when the window root does not re-render.
+    pub fn tick_owner_at(
+        &mut self,
+        owner: EntityId,
+        now: Instant,
+        mut schedule: impl FnMut(EntityId),
+    ) {
+        let duration = Self::duration();
+        let mut active = false;
+        self.entries.retain(|_, entry| {
+            if entry.owner != owner {
+                return true;
+            }
+            if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
+                return false;
+            }
+            let settled = entry.settled(now, duration);
+            if !settled {
+                active = true;
+            }
+            !(settled && entry.target == 0.0)
+        });
+        if active {
+            schedule(owner);
+        }
+    }
 }
 
 thread_local! {
@@ -542,6 +571,20 @@ pub fn schedule_hover_frames(window: &mut Window) {
         fades.borrow_mut().tick_at(Instant::now(), |owner| {
             window.on_next_frame(move |_, cx| cx.notify(owner));
         });
+    });
+}
+
+/// Per-view hover frame drive: call from an isolated host view's `render`
+/// (`SidebarView`, `TimelineView`, `TimelineSurfaceView`, etc.) so its blends
+/// advance even when `VibexWorkbench` is retained or spliced without running
+/// `VibexWorkbench::render`.
+pub fn schedule_hover_frames_for(owner: EntityId, window: &mut Window) {
+    HOVER_FADES.with(|fades| {
+        fades
+            .borrow_mut()
+            .tick_owner_at(owner, Instant::now(), |owner| {
+                window.on_next_frame(move |_, cx| cx.notify(owner));
+            });
     });
 }
 

@@ -1,7 +1,11 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui::{
-    AnyElement, App, BorderStyle, Context, Element, Hsla, InteractiveElement, Interactivity,
-    IntoElement, ParentElement, Pixels, RenderOnce, SharedString, StatefulInteractiveElement,
-    StyleRefinement, Styled, Window, WindowAppearance, div, px,
+    AnyElement, App, AppContext as _, BorderStyle, Context, Element, Entity, Hsla,
+    InteractiveElement, Interactivity, IntoElement, ParentElement, Pixels, RenderOnce,
+    SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window, WindowAppearance,
+    div, px,
 };
 use gpui_base::Selectable;
 use gpui_component::{
@@ -153,16 +157,91 @@ pub struct PinnedScrollbarBox<E> {
     /// The stationary viewport: the scroller's layout slot plus the bar.
     outer: gpui::Stateful<gpui::Div>,
     scroller: E,
-    bar: Option<gpui_base::Scrollbar>,
+    build_bar: Option<Rc<dyn Fn() -> gpui_base::Scrollbar>>,
     /// The id the bar's own view is keyed by.
     ///
-    /// It has to be one per call site. Keyed state is global to the window, so a
-    /// single `"scrollbar-overlay"` key gave every pinned region in the window the
-    /// *same* overlay entity: the first region to render created it with its bar,
-    /// every other region's bar was built and dropped, and only one scrollbar in
-    /// the window could ever draw. That is how the transcript and the sidebar
-    /// both lost theirs.
+    /// It has to be one per call site. Element state is keyed by global id, so
+    /// a unique key per region gives every pinned region in the window its own
+    /// overlay entity instead of colliding with sibling regions.
     overlay_key: gpui::ElementId,
+}
+
+/// Mounts a standalone pinned [`gpui_base::Scrollbar`] overlay in its own
+/// `.cached()` [`ScrollbarOverlay`] view without observing it from the parent.
+///
+/// Keeping the overlay out of the scrollable content's `.cached()` view keeps
+/// `Scrollbar`'s scroll-offset reads out of that content view's retained
+/// dependencies, so `gpui-fast`'s `splice_cached` can splice nested animations
+/// (shimmer labels, activity indicators, spinners) inside the content view
+/// without rebuilding the list or rows.
+pub(crate) fn mount_scrollbar_overlay(
+    window: &mut Window,
+    cx: &mut App,
+    overlay_key: gpui::ElementId,
+    build_bar: Rc<dyn Fn() -> gpui_base::Scrollbar>,
+) -> AnyElement {
+    type SharedBarBuilder = Rc<RefCell<Rc<dyn Fn() -> gpui_base::Scrollbar>>>;
+    // Deliberately use `with_element_state` rather than `Window::use_keyed_state`:
+    // `use_keyed_state` attaches `observe_keyed_state`, which observes the
+    // overlay and calls `cx.notify(parent_view)` on every scrollbar fade frame
+    // (`Window::request_animation_frame`), busting the parent's cache and
+    // demoting scroll layers.
+    //
+    // Store the mutable builder slot alongside the entity handle so updating it
+    // never calls `overlay.read(cx)`, `overlay.update(cx, ...)`, or `cx.notify`
+    // during draw — keeping `overlay` completely out of the parent view's
+    // recorded entity dependencies and preventing self-retriggering frames.
+    let pending = RefCell::new(Some(build_bar));
+    let overlay = window.with_global_id(overlay_key, |global_id, window| {
+        window.with_element_state::<(Entity<ScrollbarOverlay>, SharedBarBuilder), _>(
+            global_id,
+            |state, _| match state {
+                Some((entity, shared_builder)) => {
+                    if let Some(build_bar) = pending.borrow_mut().take() {
+                        *shared_builder.borrow_mut() = build_bar;
+                    }
+                    (entity.clone(), (entity, shared_builder))
+                }
+                None => {
+                    let build_bar = pending.borrow_mut().take().expect("initial bar builder");
+                    let shared_builder = Rc::new(RefCell::new(build_bar));
+                    let overlay_builder = shared_builder.clone();
+                    let entity = cx.new(|_| ScrollbarOverlay {
+                        build_bar: overlay_builder,
+                    });
+                    (entity.clone(), (entity, shared_builder))
+                }
+            },
+        )
+    });
+    div()
+        .absolute()
+        .inset_0()
+        .child(overlay.cached(StyleRefinement::default().size_full()))
+        .into_any_element()
+}
+
+/// A standalone pinned scrollbar overlay for a handle whose scrollable content
+/// sits in a sibling `.cached()` view.
+#[track_caller]
+pub(crate) fn pinned_scrollbar_overlay(
+    id: impl Into<gpui::ElementId>,
+    handle: &(impl gpui_base::ScrollbarHandle + Clone),
+    axis: ScrollbarAxis,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let id = id.into();
+    let overlay_key = scrollbar_overlay_key(&id);
+    let bar_handle = handle.clone();
+    let bar_id = id;
+    let build_bar: Rc<dyn Fn() -> gpui_base::Scrollbar> = Rc::new(move || {
+        gpui_base::Scrollbar::new(&bar_handle)
+            .id(bar_id.clone())
+            .axis(axis)
+            .viewport_from_layout()
+    });
+    mount_scrollbar_overlay(window, cx, overlay_key, build_bar)
 }
 
 /// The key one pinned region's bar view is stored under.
@@ -220,14 +299,18 @@ where
             .min_h_0()
             .min_w_0()
             .refine_style(&outer_style);
-        let bar = gpui_base::Scrollbar::new(handle)
-            .id(id)
-            .axis(axis)
-            .viewport_from_layout();
+        let bar_handle = handle.clone();
+        let bar_id = id;
+        let build_bar: Rc<dyn Fn() -> gpui_base::Scrollbar> = Rc::new(move || {
+            gpui_base::Scrollbar::new(&bar_handle)
+                .id(bar_id.clone())
+                .axis(axis)
+                .viewport_from_layout()
+        });
         Self {
             outer,
             scroller: scroller.flex_1().min_h_0().min_w_0(),
-            bar: Some(bar),
+            build_bar: Some(build_bar),
             overlay_key,
         }
     }
@@ -286,29 +369,17 @@ where
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let scroller = self.scroller;
         let mut outer = self.outer.child(scroller);
-        if let Some(bar) = self.bar.take() {
+        if let Some(build_bar) = self.build_bar.take() {
             // The bar gets a view of its own: see [`ScrollbarOverlay`]. It is a
             // sibling placed after the scroller, so it paints over the rows,
             // and `inset_0` pins it to the viewport while
             // `viewport_from_layout` makes it measure against the same box.
-            // The bar is rebuilt every frame from the live handle, so the view is
-            // handed this frame's bar rather than the one it was created with.
-            // Handing it over once — inside the `use_keyed_state` closure — left
-            // the view painting the placeholder it swaps in after rendering,
-            // which is a bar bound to an empty handle: no thumb, no scrollbar,
-            // from the second frame on.
-            let overlay =
-                window.use_keyed_state(self.overlay_key, cx, |_, _| ScrollbarOverlay { bar: None });
-            overlay.update(cx, |overlay, cx| {
-                overlay.bar = Some(bar);
-                cx.notify();
-            });
-            outer = outer.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(overlay.cached(StyleRefinement::default().size_full())),
-            );
+            outer = outer.child(mount_scrollbar_overlay(
+                window,
+                cx,
+                self.overlay_key,
+                build_bar,
+            ));
         }
         outer
     }
@@ -321,14 +392,11 @@ where
 /// `window.current_view()`. Painted as a child of the view that holds the
 /// scroller, that view is the one a list's layer belongs to, and the layer is
 /// refused for as long as the fade runs — every scrolled frame. A view of its
-/// own moves the attribution off the scroller's owner.
+/// own moves the attribution off the scroller's owner, and storing a reusable
+/// builder lets the overlay repaint its own fade frames independently without
+/// notifying or waiting on the parent.
 struct ScrollbarOverlay {
-    /// This frame's bar, put back by [`PinnedScrollbarBox::render`] before the
-    /// view draws.
-    ///
-    /// `Scrollbar` is consumed by `render`, so it is taken here and left `None`
-    /// until the next frame fills it.
-    bar: Option<gpui_base::Scrollbar>,
+    build_bar: Rc<RefCell<Rc<dyn Fn() -> gpui_base::Scrollbar>>>,
 }
 
 impl gpui::Render for ScrollbarOverlay {
@@ -337,7 +405,7 @@ impl gpui::Render for ScrollbarOverlay {
             .absolute()
             .inset_0()
             .debug_selector(|| "scrollbar-overlay".to_string())
-            .children(self.bar.take())
+            .child((self.build_bar.borrow())())
     }
 }
 
@@ -1261,6 +1329,274 @@ mod tests {
                 after_right_click < after_wheel,
                 "clicking the right column's trailing edge should scroll the right column: \
                  before={after_wheel:?} after={after_right_click:?}"
+            );
+        }
+
+        /// Scrolling and scrollbar fade animation frames must repaint only
+        /// `ScrollbarOverlay`, never notifying the parent view that mounted
+        /// `.pinned_scrollbar(...)` and never rebuilding a `.cached()` list
+        /// view inside it.
+        #[gpui::test]
+        fn pinned_scrollbar_overlay_fade_does_not_rebuild_parent_view(cx: &mut TestAppContext) {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            use std::time::Duration;
+
+            use gpui::{AppContext as _, Entity, StyleRefinement};
+
+            struct CachedScrollList {
+                scroll: ScrollHandle,
+                renders: Rc<Cell<usize>>,
+            }
+
+            impl Render for CachedScrollList {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.renders.set(self.renders.get() + 1);
+                    v_flex()
+                        .id("fade-probe-list")
+                        .debug_selector(|| "fade-probe-list".to_string())
+                        .size_full()
+                        .track_scroll(&self.scroll)
+                        .overflow_y_scroll()
+                        .children((0..40).map(|_| div().h(px(20.0)).flex_none()))
+                }
+            }
+
+            struct FadeParent {
+                scroll: ScrollHandle,
+                list: Entity<CachedScrollList>,
+                renders: Rc<Cell<usize>>,
+            }
+
+            impl Render for FadeParent {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.renders.set(self.renders.get() + 1);
+                    div()
+                        .id("fade-probe-container")
+                        .w(px(240.0))
+                        .h(px(120.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            self.list
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .pinned_scrollbar(
+                            &self.scroll,
+                            gpui_component::scroll::ScrollbarAxis::Vertical,
+                        )
+                }
+            }
+
+            cx.update(gpui_component::init);
+            let parent_renders = Rc::new(Cell::new(0));
+            let list_renders = Rc::new(Cell::new(0));
+            let parent_notifications = Rc::new(Cell::new(0));
+            let (parent, cx) = cx.add_window_view(|_, cx| {
+                let scroll = ScrollHandle::new();
+                let list = cx.new(|_| CachedScrollList {
+                    scroll: scroll.clone(),
+                    renders: list_renders.clone(),
+                });
+                FadeParent {
+                    scroll,
+                    list,
+                    renders: parent_renders.clone(),
+                }
+            });
+            let notif_counter = parent_notifications.clone();
+            cx.update(|_, cx| {
+                cx.observe(&parent, move |_, _| {
+                    notif_counter.set(notif_counter.get() + 1);
+                })
+                .detach();
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(parent_renders.get(), 1);
+            assert_eq!(list_renders.get(), 1);
+
+            let list_bounds = cx
+                .debug_bounds("fade-probe-list")
+                .expect("scroll list should be laid out");
+            cx.simulate_event(gpui::ScrollEvent {
+                position: list_bounds.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-40.0))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let after_wheel_list_renders = list_renders.get();
+            for _ in 0..4 {
+                cx.background_executor
+                    .advance_clock(Duration::from_millis(100));
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+            assert_eq!(
+                parent_notifications.get(),
+                0,
+                "scrollbar fade frames must never notify the parent view"
+            );
+            assert_eq!(
+                list_renders.get(),
+                after_wheel_list_renders,
+                "scrollbar fade frames must not rebuild the cached scroll list view"
+            );
+
+            // Once the fade finishes, steady-state draws must not self-retrigger.
+            cx.background_executor.advance_clock(Duration::from_secs(3));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            let settled_parent_renders = parent_renders.get();
+            cx.background_executor
+                .advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert_eq!(
+                parent_renders.get(),
+                settled_parent_renders,
+                "settled pinned scrollbar must not retrigger parent renders"
+            );
+        }
+
+        /// Mounting `pinned_scrollbar_overlay` as a sibling outside a
+        /// `.cached()` scrollable content view keeps `Scrollbar`'s offset
+        /// reads out of the content view so `gpui-fast`'s `splice_cached` can
+        /// splice nested animations in place without rebuilding the list.
+        #[gpui::test]
+        fn sibling_scrollbar_overlay_allows_cached_content_view_to_splice_nested_animations(
+            cx: &mut TestAppContext,
+        ) {
+            use std::cell::{Cell, RefCell};
+            use std::rc::Rc;
+
+            use gpui::{AppContext as _, Entity, StyleRefinement};
+
+            use crate::gpui_ext::pinned_scrollbar_overlay;
+
+            struct TickerView {
+                renders: Rc<Cell<usize>>,
+                tick: usize,
+            }
+
+            impl Render for TickerView {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.renders.set(self.renders.get() + 1);
+                    div().size_full().child(format!("tick-{}", self.tick))
+                }
+            }
+
+            struct ScrollContentView {
+                scroll: ScrollHandle,
+                ticker: Entity<TickerView>,
+                renders: Rc<Cell<usize>>,
+            }
+
+            impl Render for ScrollContentView {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    self.renders.set(self.renders.get() + 1);
+                    v_flex()
+                        .id("splice-content-list")
+                        .size_full()
+                        .track_scroll(&self.scroll)
+                        .overflow_y_scroll()
+                        .child(
+                            self.ticker
+                                .clone()
+                                .cached(StyleRefinement::default().w_full().h(px(24.0))),
+                        )
+                        .children((0..30).map(|_| div().h(px(20.0)).flex_none()))
+                }
+            }
+
+            struct ShellView {
+                scroll: ScrollHandle,
+                content: Entity<ScrollContentView>,
+            }
+
+            impl Render for ShellView {
+                fn render(
+                    &mut self,
+                    window: &mut Window,
+                    cx: &mut Context<Self>,
+                ) -> impl IntoElement {
+                    div()
+                        .relative()
+                        .w(px(240.0))
+                        .h(px(120.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            self.content
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .child(pinned_scrollbar_overlay(
+                            "splice-test-bar",
+                            &self.scroll,
+                            gpui_component::scroll::ScrollbarAxis::Vertical,
+                            window,
+                            cx,
+                        ))
+                }
+            }
+
+            cx.update(gpui_component::init);
+            let content_renders = Rc::new(Cell::new(0));
+            let ticker_renders = Rc::new(Cell::new(0));
+            let ticker_slot: Rc<RefCell<Option<Entity<TickerView>>>> = Rc::new(RefCell::new(None));
+            let (_, cx) = cx.add_window_view(|_, cx| {
+                let scroll = ScrollHandle::new();
+                let ticker = cx.new(|_| TickerView {
+                    renders: ticker_renders.clone(),
+                    tick: 0,
+                });
+                *ticker_slot.borrow_mut() = Some(ticker.clone());
+                let content = cx.new(|_| ScrollContentView {
+                    scroll: scroll.clone(),
+                    ticker,
+                    renders: content_renders.clone(),
+                });
+                ShellView { scroll, content }
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(content_renders.get(), 1);
+            assert_eq!(ticker_renders.get(), 1);
+
+            let ticker = ticker_slot.borrow().clone().expect("ticker mounted");
+            cx.update(|_, cx| {
+                ticker.update(cx, |this, cx| {
+                    this.tick += 1;
+                    cx.notify();
+                });
+            });
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+
+            assert_eq!(ticker_renders.get(), 2, "nested ticker must repaint");
+            assert_eq!(
+                content_renders.get(),
+                1,
+                "cached scroll content view must splice the nested ticker without rebuilding itself"
             );
         }
     }

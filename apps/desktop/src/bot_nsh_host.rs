@@ -553,7 +553,7 @@ impl VibexWorkbench {
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
-            .child(sidebar_view)
+            .child(sidebar_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 
@@ -616,7 +616,7 @@ impl VibexWorkbench {
                     }
                 }
             }))
-            .child(main_view)
+            .child(main_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 

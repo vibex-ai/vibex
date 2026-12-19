@@ -1674,12 +1674,16 @@ fn team_tree_collapse_and_keyboard_order_follow_grouped_and_compact_rows(cx: &mu
     draw(cx);
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
-            window.focus(&workbench.delegated_row_focus[session(0).id.as_str()], cx);
+            let focus = workbench.delegated_row_focus.borrow()[session(0).id.as_str()].clone();
+            window.focus(&focus, cx);
         });
     });
     cx.simulate_keystrokes("down");
     cx.update(|window, cx| {
-        assert!(workbench.read(cx).delegated_row_focus[session(1).id.as_str()].is_focused(window))
+        assert!(
+            workbench.read(cx).delegated_row_focus.borrow()[session(1).id.as_str()]
+                .is_focused(window)
+        )
     });
     for hierarchy in [
         SidebarHierarchyMode::Compact,

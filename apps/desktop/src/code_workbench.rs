@@ -274,7 +274,9 @@ fn push_git_mutation_result_notice(kind: GitMutationKind, window: &mut Window, c
     let Some(message) = git_mutation_result_notice(kind) else {
         return;
     };
-    Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    if Theme::global(cx).notification.placement != Anchor::TopCenter {
+        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    }
     hint_layer::push(
         window,
         hint_notification(NotificationType::Success, message)
@@ -285,7 +287,9 @@ fn push_git_mutation_result_notice(kind: GitMutationKind, window: &mut Window, c
 }
 
 fn push_git_mutation_warning_notice(message: String, window: &mut Window, cx: &mut App) {
-    Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    if Theme::global(cx).notification.placement != Anchor::TopCenter {
+        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    }
     hint_layer::push(
         window,
         hint_notification(NotificationType::Warning, message)
@@ -310,7 +314,9 @@ fn push_git_mutation_failure_notice(
     let Some(label) = git_mutation_failure_label(kind) else {
         return false;
     };
-    Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    if Theme::global(cx).notification.placement != Anchor::TopCenter {
+        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+    }
     hint_layer::push(
         window,
         hint_notification(
@@ -2698,7 +2704,9 @@ impl CodeWorkbench {
             return;
         };
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             hint_layer::push(
                 window,
                 hint_notification(
@@ -2725,7 +2733,9 @@ impl CodeWorkbench {
             return;
         };
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             hint_layer::push(
                 window,
                 hint_notification(
@@ -2749,7 +2759,9 @@ impl CodeWorkbench {
             return;
         };
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             hint_layer::push(
                 window,
                 hint_notification(NotificationType::Warning, warning)
@@ -8993,7 +9005,9 @@ impl CodeWorkbench {
         {
             return;
         }
-        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+        if Theme::global(cx).notification.placement != Anchor::TopCenter {
+            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+        }
         let workbench = cx.entity().downgrade();
         let opened = origin.clone();
         hint_layer::push(
@@ -9539,8 +9553,36 @@ impl CodeWorkbench {
         let advanced_find_decorations = input.update(cx, |state, cx| {
             state.create_decorations_collection(Vec::new(), cx)
         });
+        // Only notify `CodeWorkbench` when editor metrics rendered in the
+        // workbench chrome (cursor position, line count, selection range)
+        // actually change. Blindly forwarding every `EditorState` notify
+        // rebuilds the entire `.cached()` `CodeWorkbench` on every 2 Hz cursor
+        // blink and scroll tick.
+        let mut last_editor_metrics = {
+            let state = input.read(cx);
+            let cursor = state.cursor_position();
+            (
+                cursor.line,
+                cursor.character,
+                state.text().lines_len(),
+                state.selected_range(),
+            )
+        };
         self.editor_subscriptions
-            .push(cx.observe(&input, |_, _, cx| cx.notify()));
+            .push(cx.observe(&input, move |_, input, cx| {
+                let state = input.read(cx);
+                let cursor = state.cursor_position();
+                let next = (
+                    cursor.line,
+                    cursor.character,
+                    state.text().lines_len(),
+                    state.selected_range(),
+                );
+                if next != last_editor_metrics {
+                    last_editor_metrics = next;
+                    cx.notify();
+                }
+            }));
         let subscription =
             cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
                 this.sync_editor_selection_mirror(input, window, cx);
@@ -28150,9 +28192,17 @@ impl CodeRightRail {
                     .flex_1()
                     .min_h_0()
                     .on_prepaint(move |bounds, _, cx| {
-                        let _ = body_size_target.update(cx, |this, cx| {
-                            this.record_history_body_height(f32::from(bounds.size.height), cx)
-                        });
+                        let height = f32::from(bounds.size.height);
+                        if !height.is_finite() || height <= 0.0 {
+                            return;
+                        }
+                        let Some(target) = body_size_target.upgrade() else {
+                            return;
+                        };
+                        if (target.read(cx).history_body_height - height).abs() < f32::EPSILON {
+                            return;
+                        }
+                        target.update(cx, |this, cx| this.record_history_body_height(height, cx));
                     })
                     .child(history_body),
             )

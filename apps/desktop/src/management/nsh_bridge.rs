@@ -348,7 +348,7 @@ impl ManagementCenter {
             .min_w_0()
             .min_h_0()
             .bg(cx.theme().background)
-            .child(view)
+            .child(view.cached(gpui::StyleRefinement::default().size_full()))
             .children(auth_terminal_overlay)
             .into_any_element()
     }
