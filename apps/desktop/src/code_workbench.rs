@@ -15371,18 +15371,19 @@ impl CodeWorkbench {
                                             "側聊",
                                         ))
                                         .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/message-square.svg"),
+                                            Icon::default().path("icons/vibex/message-square.svg"),
                                         )
                                         .disabled(!side_chat_available)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = sc_entity.update(cx, |this, cx| {
-                                                this.request_open_side_chat(
-                                                    Some(sc_pane_id.clone()),
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = sc_entity.update(cx, |this, cx| {
+                                                    this.request_open_side_chat(
+                                                        Some(sc_pane_id.clone()),
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15594,8 +15595,7 @@ impl CodeWorkbench {
                                         .compact()
                                         .size(px(26.0))
                                         .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/message-square.svg"),
+                                            Icon::default().path("icons/vibex/message-square.svg"),
                                         )
                                         .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
                                         .accessibility_label(locale::text(
@@ -16617,9 +16617,7 @@ impl CodeWorkbench {
                         let close_all_pane = context_pane_id.clone();
                         let delete_side_chat_entity = context_entity.clone();
                         let delete_side_chat_id = side_chat_session_id.clone();
-                        let mut menu = menu
-                            .min_w(px(208.0))
-                            .max_w(px(208.0));
+                        let mut menu = menu.min_w(px(208.0)).max_w(px(208.0));
                         if let Some(session_id) = delete_side_chat_id {
                             menu = menu
                                 .item(
@@ -16629,11 +16627,17 @@ impl CodeWorkbench {
                                         "刪除側聊",
                                     ))
                                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = delete_side_chat_entity.update(cx, |this, cx| {
-                                            this.request_delete_side_chat(session_id.clone(), cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let _ =
+                                                delete_side_chat_entity.update(cx, |this, cx| {
+                                                    this.request_delete_side_chat(
+                                                        session_id.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                        },
+                                    ),
                                 )
                                 .separator();
                         }

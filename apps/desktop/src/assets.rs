@@ -2475,9 +2475,9 @@ pub(crate) fn agent_brand_asset(identity: &str) -> Option<BrandAsset> {
             uses_current_color: true,
         }
     } else {
-        return CATALOG_AGENT_BRANDS
-            .iter()
-            .find_map(|(needle, asset)| agent_keyword_matches(&identity, needle).then_some(*asset));
+        return CATALOG_AGENT_BRANDS.iter().find_map(|(needle, asset)| {
+            agent_keyword_matches(&identity, needle).then_some(*asset)
+        });
     };
     Some(asset)
 }

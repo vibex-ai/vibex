@@ -13625,7 +13625,8 @@ fn save(cx: &mut Context<Self>) {
             .map(|(body, _)| body)
             .expect("shared catalog_card_frame should remain inspectable");
         assert!(
-            card_frame.contains("workbench_card(theme)") && card_frame.contains(".on_press(on_open)"),
+            card_frame.contains("workbench_card(theme)")
+                && card_frame.contains(".on_press(on_open)"),
             "catalog_card_frame must build a pressable workbench_card chooser"
         );
         assert!(
@@ -15146,7 +15147,8 @@ fn save(cx: &mut Context<Self>) {
             );
         }
         assert!(
-            sources_ui.contains("brand_mark_slot(") && sources_ui.contains("&profile.brand_identity"),
+            sources_ui.contains("brand_mark_slot(")
+                && sources_ui.contains("&profile.brand_identity"),
             "Provider rows should render their brand glyph via brand_mark_slot"
         );
     }
@@ -17820,7 +17822,8 @@ mod gateway_surface_tests {
     /// there is no step behind the surface.
     #[test]
     fn escape_steps_back_before_it_closes_the_overlay() {
-        let modal = include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
+        let modal =
+            include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
         assert!(modal.contains("self.from_picker.set(true);"));
         assert!(modal.contains("self.step_in_form.set(true);"));
 
