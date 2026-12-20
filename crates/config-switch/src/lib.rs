@@ -854,8 +854,6 @@ impl ProviderConfigService {
             }
             if matches!(agent_id.as_str(), "antigravity" | "kimi") {
                 runtime_config.terminal_tools = true;
-            }
-            if agent_id.as_str() == "kimi" {
                 runtime_config.terminal_auth = true;
             }
             runtime_config.models = configured_acp_model_ids(
@@ -4601,6 +4599,95 @@ fn fallback_agent_roots(agent_id: &AgentId) -> Vec<PathBuf> {
                     .unwrap_or_else(|| home.join(".config").join("openclaw")),
             );
         }
+        "qoder" => {
+            roots.push(
+                non_empty_env_path("QODER_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder")),
+            );
+        }
+        "qoder-cn" => {
+            roots.push(
+                non_empty_env_path("QODERCN_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder-cn")),
+            );
+        }
+        "trae" => {
+            roots.push(non_empty_env_path("TRAE_HOME").unwrap_or_else(|| home.join(".trae")));
+            if let Some(cli_home) = non_empty_env_path("TRAECLI_HOME") {
+                roots.push(cli_home);
+            }
+        }
+        "omp" => {
+            roots.push(
+                non_empty_env_path("OMP_CONFIG_DIR")
+                    .or_else(|| non_empty_env_path("XDG_CONFIG_HOME").map(|path| path.join("omp")))
+                    .unwrap_or_else(|| home.join(".config").join("omp")),
+            );
+            roots.push(home.join(".omp"));
+        }
+        "kimchi" => {
+            roots.push(
+                non_empty_env_path("KIMCHI_CODING_AGENT_DIR")
+                    .unwrap_or_else(|| home.join(".config").join("kimchi").join("harness")),
+            );
+        }
+        "muse-code" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("muse"))
+                    .unwrap_or_else(|| home.join(".config").join("muse")),
+            );
+        }
+        "sigit" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("sigit"))
+                    .unwrap_or_else(|| home.join(".config").join("sigit")),
+            );
+        }
+        "openhands" => {
+            roots.push(
+                non_empty_env_path("OPENHANDS_HOME").unwrap_or_else(|| home.join(".openhands")),
+            );
+        }
+        "cagent" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("cagent"))
+                    .unwrap_or_else(|| home.join(".config").join("cagent")),
+            );
+        }
+        "blackbox" => {
+            roots.push(home.join(".blackbox"));
+            roots.push(home.join(".blackbox-cli-v2"));
+        }
+        "gitlab-duo" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("gitlab-duo"))
+                    .unwrap_or_else(|| home.join(".config").join("gitlab-duo")),
+            );
+        }
+        "kiro" => {
+            roots.push(home.join(".kiro"));
+        }
+        "factory-droid" => {
+            roots.push(home.join(".factory"));
+        }
+        "auggie" => {
+            roots.push(home.join(".augment"));
+        }
+        "mistral-vibe" => {
+            roots.push(non_empty_env_path("VIBE_HOME").unwrap_or_else(|| home.join(".vibe")));
+        }
+        "crush" => {
+            roots.push(
+                non_empty_env_path("XDG_CONFIG_HOME")
+                    .map(|path| path.join("crush"))
+                    .unwrap_or_else(|| home.join(".config").join("crush")),
+            );
+        }
+        "aider" => {
+            roots.push(home.join(".aider"));
+        }
         _ => {
             roots.push(
                 non_empty_env_path(&format!("{}_HOME", agent_env_prefix(agent_id.as_str())))
@@ -5462,6 +5549,29 @@ fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'stat
         "poolside" => Some(&["pool"]),
         "stakpak" => Some(&["stakpak"]),
         "vtcode" => Some(&["vtcode"]),
+        "autohand" => Some(&["autohand"]),
+        "bob" => Some(&["bob"]),
+        "cortex-code" => Some(&["cortex"]),
+        "gitlab-duo" => Some(&["duo", "gitlab-duo"]),
+        "harn" => Some(&["harn"]),
+        "kimchi" => Some(&["kimchi"]),
+        "muse-code" => Some(&["muse"]),
+        "sigit" => Some(&["sigit"]),
+        "trae" => Some(&["traecli", "traex"]),
+        "qoder" => Some(&["qodercli", "qoder"]),
+        "qoder-cn" => Some(&["qoderclicn", "qodercn"]),
+        "kiro" => Some(&["kiro-cli"]),
+        "junie" => Some(&["junie"]),
+        "auggie" => Some(&["auggie"]),
+        "omp" => Some(&["omp"]),
+        "openhands" => Some(&["openhands"]),
+        "cagent" => Some(&["cagent", "docker-agent"]),
+        "blackbox" => Some(&["blackbox"]),
+        "openclaw" => Some(&["openclaw"]),
+        "command-code" => Some(&["cmd", "command-code", "commandcode"]),
+        "autodev" => Some(&["autodev", "xiuper"]),
+        "crush" => Some(&["crush", "crush-acp"]),
+        "aider" => Some(&["aider"]),
         _ => None,
     }
 }
@@ -5540,7 +5650,7 @@ fn resolve_agent_cli_binary(
     let native_commands: &[&str] = match snapshot.id.as_str() {
         "claude" => &["claude"],
         "codex" => &["codex"],
-        "antigravity" => &["agy"],
+        "antigravity" => &["agy", "antigravity"],
         _ => &[],
     };
     native_commands
@@ -6123,11 +6233,10 @@ fn generic_acp_catalog_preset(entry: &AcpAgentCatalogEntry) -> AcpProviderCatalo
             .retain(|feature| !matches!(feature.as_str(), "mcp" | "mcp_servers"));
     }
     if matches!(entry.id, "antigravity" | "kimi") {
-        // Both Agents route shell tools through ACP terminal/* callbacks.
+        // Both Agents route shell tools through ACP terminal/* callbacks and
+        // expose a first-class ACP terminal login method (Antigravity 1.5.x
+        // `antigravity acp --login` and Kimi terminal login).
         preset.default_config.terminal_tools = true;
-    }
-    if entry.id == "kimi" {
-        // Kimi additionally exposes a first-class terminal login method.
         preset.default_config.terminal_auth = true;
     }
     preset
@@ -6166,7 +6275,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     let mut preset = acp_catalog_preset(
         "claude-agent-acp",
         "Claude Code (ACP)",
-        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.117.0 Adapter managed by the Compatibility Registry.",
+        "Claude Code through the fixed @agentclientprotocol/claude-agent-acp@0.118.1 Adapter managed by the Compatibility Registry.",
         "claude-agent-acp",
         &[],
         &["local", "acp", "claude"],
@@ -6175,7 +6284,7 @@ fn claude_acp_preset() -> AcpProviderCatalogPreset {
     // leave them enabled; gated modes (bypassPermissions, and `auto` when
     // `disableAutoMode` is set) are discovered live by the runtime option
     // catalog probe instead of being promised here. `auto` keeps the same id
-    // through 0.117.0, and the bridge still clamps it per-model.
+    // through 0.118.1, and the bridge still clamps it per-model.
     preset.default_config.modes = ["default", "acceptEdits", "plan", "auto"]
         .into_iter()
         .map(ToString::to_string)
@@ -6187,7 +6296,7 @@ fn codex_acp_preset() -> AcpProviderCatalogPreset {
     let mut preset = acp_catalog_preset(
         "codex-acp",
         "Codex (ACP)",
-        "Codex through the fixed @agentclientprotocol/codex-acp@2.12.0 Adapter managed by the Compatibility Registry.",
+        "Codex through the fixed @agentclientprotocol/codex-acp@2.16.1 Adapter managed by the Compatibility Registry.",
         "codex-acp",
         &[],
         &["local", "acp", "codex"],
@@ -6203,7 +6312,7 @@ fn zcode_acp_preset() -> AcpProviderCatalogPreset {
     acp_catalog_preset(
         "zcode-acp-server",
         "ZCode (ACP)",
-        "ZCode through the fixed zcode-acp-server@0.94.0 Adapter managed by the Compatibility Registry.",
+        "ZCode through the fixed zcode-acp-server@0.118.3 Adapter managed by the Compatibility Registry.",
         "zcode-acp-server",
         &[],
         &["local", "acp", "zcode"],
@@ -10190,7 +10299,7 @@ mod tests {
             (
                 "gemini",
                 "npx",
-                &["-y", "@google/gemini-cli@0.71.1", "--acp"][..],
+                &["-y", "@google/gemini-cli@0.74.1", "--acp"][..],
             ),
             (
                 "qwen-code",
@@ -10221,7 +10330,7 @@ mod tests {
             .find(|preset| preset.preset_id == "antigravity")
             .unwrap();
         assert!(antigravity.default_config.terminal_tools);
-        assert!(!antigravity.default_config.terminal_auth);
+        assert!(antigravity.default_config.terminal_auth);
 
         let auggie = presets
             .iter()
@@ -12647,7 +12756,37 @@ mod tests {
             })
             .unwrap();
 
-        for agent_id in ["claude", "codex", "antigravity"] {
+        // Antigravity 1.5.x's unified `agy` CLI natively serves `agy acp`.
+        let agy_refreshed = service
+            .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
+                agent_id: AgentId::parse("antigravity").unwrap(),
+                cwd_scope: None,
+            })
+            .unwrap();
+        assert_eq!(
+            agy_refreshed.agent.install_status,
+            AgentInstallStatus::Installed
+        );
+        assert_eq!(
+            agy_refreshed.agent.runtime_status,
+            AgentRuntimeStatus::Ready
+        );
+        assert!(
+            agy_refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "binaryPath")
+        );
+        assert!(
+            !agy_refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.value == "acp_runtime_command_missing")
+        );
+
+        for agent_id in ["claude", "codex"] {
             let refreshed = service
                 .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
                     agent_id: AgentId::parse(agent_id).unwrap(),
@@ -12679,27 +12818,24 @@ mod tests {
         }
 
         write_fake_executable(&bin_dir, "codex-acp");
-        write_fake_executable(&bin_dir, "agy_acp_server");
-        for agent_id in ["codex", "antigravity"] {
-            let refreshed = service
-                .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
-                    agent_id: AgentId::parse(agent_id).unwrap(),
-                    cwd_scope: None,
-                })
-                .unwrap();
-            assert_eq!(
-                refreshed.agent.install_status,
-                AgentInstallStatus::Installed
-            );
-            assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
-            assert!(
-                refreshed
-                    .agent
-                    .diagnostics
-                    .iter()
-                    .any(|entry| entry.key == "runtimeBinaryPath")
-            );
-        }
+        let refreshed = service
+            .refresh_agent_snapshot(AgentRefreshSnapshotRequest {
+                agent_id: AgentId::parse("codex").unwrap(),
+                cwd_scope: None,
+            })
+            .unwrap();
+        assert_eq!(
+            refreshed.agent.install_status,
+            AgentInstallStatus::Installed
+        );
+        assert_eq!(refreshed.agent.runtime_status, AgentRuntimeStatus::Ready);
+        assert!(
+            refreshed
+                .agent
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "runtimeBinaryPath")
+        );
     }
 
     #[test]

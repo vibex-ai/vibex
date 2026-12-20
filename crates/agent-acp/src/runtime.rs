@@ -47,15 +47,15 @@ use vibex_agent::runtime_switch::{
 use vibex_agent::{
     ActiveWorkGate, ActiveWorkSnapshot, AgentManager, AgentUsageTelemetryEvent,
     ContextBridgeService, JournaledOperation, OperationReconcileOutcome,
-    PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment, PreparedProcess, ProviderEvent,
-    ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
-    ProviderSessionEvent, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
-    ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection, RestoreAssessment,
-    RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget, RuntimeLifecycleBackend,
-    RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel,
-    RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability,
-    RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent,
-    SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
+    PROVIDER_SELECTED_MODE_METADATA_KEY, PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment,
+    PreparedProcess, ProviderEvent, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
+    ProviderRuntimeResources, ProviderSessionEvent, ProviderTurnAttachment,
+    ProviderTurnExecutionIdentity, ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection,
+    RestoreAssessment, RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget,
+    RuntimeLifecycleBackend, RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext,
+    RuntimeLogLevel, RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult,
+    RuntimeObservability, RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy,
+    SwitchIntent, SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
 };
 use vibex_config_switch::{
     CODEX_MODEL_PROVIDER_ID_OPTION_KEY, LegacyAgentProviderModelIdProjection,
@@ -113,11 +113,13 @@ use vibex_db::{
 };
 
 use crate::antigravity::{
-    ANTIGRAVITY_AGENT_ID, AntigravityBackgroundContinuationResult,
+    ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_SKIP_PERMISSIONS_ARG, ANTIGRAVITY_YOLO_MODE_ID,
+    ANTIGRAVITY_YOLO_MODE_LABEL, AntigravityBackgroundContinuationResult,
     AntigravityBackgroundContinuationStatus, AntigravityOrphanedTaskOutcome,
     AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline, antigravity_gemini_home,
-    detect_antigravity_orphaned_task_completion, format_antigravity_orphaned_tasks_prompt_notice,
-    inspect_antigravity_background_continuation, lookup_antigravity_step_description,
+    detect_antigravity_orphaned_task_completion, ensure_antigravity_yolo_mode,
+    format_antigravity_orphaned_tasks_prompt_notice, inspect_antigravity_background_continuation,
+    is_antigravity_unified_cli_acp, lookup_antigravity_step_description,
     prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
     session_request_meta as antigravity_session_request_meta,
 };
@@ -591,6 +593,50 @@ pub(crate) fn startup_model_from_config(
                 .filter(|model| !model.is_empty())
                 .map(ToString::to_string);
         }
+    }
+    None
+}
+
+/// Applies a process-scoped mode flag when the Agent cannot toggle that mode
+/// over live ACP `session/set_mode`.
+///
+/// Antigravity's unified CLI ACP server (`antigravity acp` / `agy acp`,
+/// `1.5.x+`) rejects `session/set_mode("yolo")` and instead exposes
+/// `--dangerously-skip-permissions` as a process startup flag. Legacy
+/// `agy_acp_server` (`<= 1.5.2`) handles `yolo` natively over `session/set_mode`
+/// and does not accept that flag, so it is left untouched.
+pub(crate) fn apply_startup_mode_to_config(
+    config: &mut AcpProviderConfig,
+    agent_id: &str,
+    mode: Option<&str>,
+) {
+    if agent_id != ANTIGRAVITY_AGENT_ID || !is_antigravity_unified_cli_acp(config) {
+        return;
+    }
+    if mode.map(str::trim) == Some(ANTIGRAVITY_YOLO_MODE_ID)
+        && !config
+            .args
+            .iter()
+            .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+    {
+        config
+            .args
+            .push(ANTIGRAVITY_SKIP_PERMISSIONS_ARG.to_string());
+    }
+}
+
+pub(crate) fn startup_mode_from_config(
+    config: &AcpProviderConfig,
+    agent_id: &str,
+) -> Option<String> {
+    if agent_id == ANTIGRAVITY_AGENT_ID
+        && is_antigravity_unified_cli_acp(config)
+        && config
+            .args
+            .iter()
+            .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+    {
+        return Some(ANTIGRAVITY_YOLO_MODE_ID.to_string());
     }
     None
 }
@@ -3981,6 +4027,8 @@ pub(crate) struct AcpProcess {
     command_display: String,
     args_display: String,
     startup_model: Option<String>,
+    startup_mode: Option<String>,
+    antigravity_unified_cli_acp: bool,
     /// Agent-specific `_meta` attached to every `session/new`, `session/load`,
     /// and `session/resume` request on this process: Claude's programmatic
     /// settings tier (applied after `~/.claude/settings.json`) or Antigravity's
@@ -6288,14 +6336,26 @@ impl AcpSessionAttachment {
         let generation = self.activation_generation();
         let mut runtime_snapshot = None;
         if let Ok(mut state) = self.state.lock() {
-            let current_model =
-                extract_current_model_id(update).map(|model| process.product_model_id(&model));
-            let current_mode = extract_current_mode_id_for_agent(update, &process.agent_id);
+            let raw_current_model = extract_current_model_id(update);
+            let current_model = raw_current_model
+                .as_deref()
+                .map(|model| process.product_model_id(model));
+            let current_mode = process
+                .startup_mode
+                .clone()
+                .or_else(|| extract_current_mode_id_for_agent(update, &process.agent_id));
             let mut models = extract_config_values(model_candidates(update));
             for model in &mut models {
                 model.value = process.product_model_id(&model.value);
             }
-            let modes = extract_modes_for_agent(update, &process.agent_id);
+            let mut modes = extract_modes_for_agent(update, &process.agent_id);
+            if process.startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID) {
+                ensure_antigravity_yolo_mode(&mut modes);
+                override_mode_config_options_for_startup_mode(
+                    &mut options,
+                    ANTIGRAVITY_YOLO_MODE_ID,
+                );
+            }
             {
                 let discovery =
                     state
@@ -6348,7 +6408,7 @@ impl AcpSessionAttachment {
                 .unwrap_or_default();
 
             if let Some(planner) = state.session_config_planner.take() {
-                let planner = planner.with_options(options.clone());
+                let mut planner = planner.with_options(options.clone());
                 let previous = state.session_runtime_config_state.clone();
                 let mut next = previous.clone();
                 if process.agent_id.as_str() == PI_AGENT_ID {
@@ -6373,6 +6433,8 @@ impl AcpSessionAttachment {
                     .or_else(|| next.effective_model.clone());
                 next.effective_mode = state.current_mode_id.clone();
                 next.effective_reasoning_effort = None;
+                let mut raw_option_model = None;
+                let mut saw_reasoning_effort_option = false;
                 for option in &options {
                     let Ok(key) = planner.option_key_for_option(option) else {
                         continue;
@@ -6385,18 +6447,22 @@ impl AcpSessionAttachment {
                             // binding and the turn execution fence — compares
                             // product ids, so project it here exactly like the
                             // discovered model catalog above.
+                            raw_option_model = effective.as_ref().map(|value| value.value.clone());
                             next.effective_model =
                                 effective.map(|value| process.product_model_id(&value.value));
                         }
                         crate::session_config::CANONICAL_REASONING_EFFORT => {
+                            saw_reasoning_effort_option = true;
                             next.effective_reasoning_effort = effective.map(|value| value.value);
                         }
                         "mode" => {
-                            next.effective_mode = normalize_reported_effective_mode(
-                                &process.agent_id,
-                                previous.preferred_mode.as_deref(),
-                                effective.map(|value| value.value),
-                            );
+                            next.effective_mode = process.startup_mode.clone().or_else(|| {
+                                normalize_reported_effective_mode(
+                                    &process.agent_id,
+                                    previous.preferred_mode.as_deref(),
+                                    effective.map(|value| value.value),
+                                )
+                            });
                         }
                         _ => {
                             next.config_values
@@ -6405,6 +6471,26 @@ impl AcpSessionAttachment {
                                 .effective = effective;
                         }
                     }
+                }
+                if !saw_reasoning_effort_option {
+                    reconcile_antigravity_model_and_reasoning_effort(
+                        &process,
+                        raw_option_model.as_deref().or(raw_current_model.as_deref()),
+                        previous.effective_reasoning_effort.as_deref(),
+                        &mut next,
+                        false,
+                    );
+                }
+                if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    && !planner.advertises_reasoning_effort()
+                    && next
+                        .effective_model
+                        .as_deref()
+                        .or(next.preferred_model.as_deref())
+                        .or_else(|| process.startup_model())
+                        .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+                {
+                    planner = planner.with_antigravity_reasoning_model_bridge();
                 }
                 // An Agent-pushed option update reports effective values; it is
                 // not a competing writer. `state_revision` fences mutations
@@ -6875,6 +6961,11 @@ impl AcpSessionAttachment {
                     .map(bounded_text)
                     .filter(|value| !value.is_empty());
                 if let Some(mode) = mode {
+                    if self.process().startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID)
+                        && mode != ANTIGRAVITY_YOLO_MODE_ID
+                    {
+                        return;
+                    }
                     if let Ok(mut state) = self.state.lock() {
                         state.current_mode_id = Some(mode.clone());
                     }
@@ -7083,11 +7174,21 @@ fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
     }
     let kind = snapshot.kind.trim().to_ascii_lowercase();
     let title = snapshot.title.trim().to_ascii_lowercase();
+    let tool_name = snapshot
+        .meta
+        .get("tool_name")
+        .map(|value| value.trim().to_ascii_lowercase());
+    if tool_name.as_deref() == Some("call_mcp_tool") {
+        return false;
+    }
     kind == "execute"
         || kind == "run_command"
         || kind == "shell"
+        || matches!(tool_name.as_deref(), Some("run_command" | "shell"))
         || title == "running run_command"
         || title == "running shell"
+        || title == "run run_command"
+        || title == "run shell"
         || snapshot.meta.contains_key("mcp_tool")
 }
 
@@ -7152,6 +7253,20 @@ fn merge_tool_call_snapshot(
     }
     if let Some(tool_kind) = update.get("kind").and_then(Value::as_str) {
         snapshot.kind = tool_kind.to_string();
+    }
+    // Adapters such as Antigravity 1.5.x unified CLI emit the concrete tool
+    // identifier on a top-level `name` field alongside ACP `kind` (`"other"`,
+    // `"execute"`, `"edit"`, ...). Record it under `meta["tool_name"]` so
+    // enrichers can classify tools without overloading ACP `kind`.
+    if let Some(name) = update
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        snapshot
+            .meta
+            .insert("tool_name".to_string(), bounded_session_content(name));
     }
     if let Some(raw_input) = update.get("rawInput") {
         snapshot.raw_input = Some(raw_input.clone());
@@ -7244,6 +7359,10 @@ fn merge_tool_call_snapshot(
 impl AcpProcess {
     pub(crate) fn startup_model(&self) -> Option<&str> {
         self.startup_model.as_deref()
+    }
+
+    pub(crate) fn startup_mode(&self) -> Option<&str> {
+        self.startup_mode.as_deref()
     }
 
     /// Agent-specific `_meta` this process must attach to every `session/new`,
@@ -10260,6 +10379,11 @@ impl AcpRuntimeSwitchBridge {
             selection.agent_id.as_str(),
             selection.model_id(),
         );
+        apply_startup_mode_to_config(
+            &mut config,
+            selection.agent_id.as_str(),
+            selection.mode_id.as_deref(),
+        );
         let cwd = AcpRuntimeClient::resolve_workspace_cwd(&config, &session.workspace_root)
             .map_err(|error| workspace_launch_failure(error, &session.workspace_root))?;
         let (process_strategy_effective, pool_fallback_reason) = self
@@ -11785,6 +11909,27 @@ impl RuntimeSelectionResolver for AcpRuntimeSwitchBridge {
                 mode = normalized;
                 supported = true;
                 effective_selection.mode_id = Some(mode.clone());
+            }
+            if !supported
+                && context.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                && mode == ANTIGRAVITY_YOLO_MODE_ID
+                && is_antigravity_unified_cli_acp(&context.config)
+            {
+                let has_any_modes = if selection.auth_context_id().is_some() {
+                    match selection.model {
+                        RuntimeModelSelection::Explicit { .. } => {
+                            selected_account_model.is_some_and(|model| !model.modes.is_empty())
+                        }
+                        RuntimeModelSelection::AgentDefault => account_snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.default_modes.is_empty()),
+                    }
+                } else {
+                    advertised_modes
+                };
+                if has_any_modes {
+                    supported = true;
+                }
             }
             if !supported {
                 return Err(runtime_configuration_unavailable("mode_unavailable"));
@@ -13455,9 +13600,24 @@ impl AcpRuntimeClient {
             command: config.command.clone(),
             args: config.args.clone(),
         };
-        let managed_version = self
+        let mut managed_version = self
             .config_service
             .managed_agent_runtime_version(agent_id, &command)?;
+        if managed_version.is_none()
+            && agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && command
+                .args
+                .iter()
+                .any(|arg| arg == ANTIGRAVITY_SKIP_PERMISSIONS_ARG)
+        {
+            let mut base_command = command.clone();
+            base_command
+                .args
+                .retain(|arg| arg != ANTIGRAVITY_SKIP_PERMISSIONS_ARG);
+            managed_version = self
+                .config_service
+                .managed_agent_runtime_version(agent_id, &base_command)?;
+        }
         let descriptor = self.compatibility_registry.for_agent(agent_id);
 
         if let Some(version) = managed_version {
@@ -16175,6 +16335,9 @@ impl AcpRuntimeClient {
         let agent_id = agent_id.clone();
         let adapter_identity = self.effective_adapter_identity(&agent_id, config)?;
         let startup_model = startup_model_from_config(config, agent_id.as_str());
+        let startup_mode = startup_mode_from_config(config, agent_id.as_str());
+        let antigravity_unified_cli_acp =
+            agent_id.as_str() == ANTIGRAVITY_AGENT_ID && is_antigravity_unified_cli_acp(config);
         let mut session_request_meta = build_agent_session_request_meta(&agent_id, config);
         let claude_alias_slots = claude_session::model_alias_slots(&agent_id, config);
         let model_id_projection = match auth_source {
@@ -16497,6 +16660,8 @@ impl AcpRuntimeClient {
             command_display: config.command.clone(),
             args_display: display_args_summary(&process_args),
             startup_model,
+            startup_mode,
+            antigravity_unified_cli_acp,
             session_request_meta,
             provider_auth_method,
             outbound: Mutex::new(Some(outbound_tx)),
@@ -16987,6 +17152,7 @@ impl AcpRuntimeClient {
         // the durable runtime fence can converge without a live set-model
         // request that Copilot cannot satisfy.
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id,
             state,
@@ -17138,6 +17304,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id,
             state,
@@ -17189,6 +17356,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id: native_session_id.to_string(),
             state,
@@ -17273,6 +17441,7 @@ impl AcpRuntimeClient {
             state.available_commands = Some(commands);
         }
         apply_startup_model_to_attachment_state(process, &mut state);
+        apply_startup_mode_to_attachment_state(process, &mut state);
         Ok(OpenedAcpSession {
             native_session_id: native_session_id.to_string(),
             state,
@@ -17749,16 +17918,36 @@ impl AcpRuntimeClient {
         payload: &AcpSessionAttachment,
         planner: SessionConfigPlanner,
     ) -> SessionConfigPlanner {
-        let options = payload.state.lock().ok().and_then(|state| {
-            state
-                .session_config_state
-                .as_ref()
-                .map(|discovery| discovery.options.clone())
+        let state_info = payload.state.lock().ok().map(|state| {
+            (
+                state
+                    .session_config_state
+                    .as_ref()
+                    .map(|discovery| discovery.options.clone()),
+                state.current_model_id.clone(),
+                state.session_runtime_config_state.effective_model.clone(),
+                state.session_runtime_config_state.preferred_model.clone(),
+            )
         });
-        let Some(options) = options else {
+        let Some((options, current_model, effective_model, preferred_model)) = state_info else {
             return planner;
         };
-        let planner = planner.with_options(options);
+        let mut planner = match options {
+            Some(options) => planner.with_options(options),
+            None => planner,
+        };
+        let process = payload.process();
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && current_model
+                .as_deref()
+                .or(effective_model.as_deref())
+                .or(preferred_model.as_deref())
+                .or_else(|| process.startup_model())
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
         payload.set_session_config_planner(planner.clone());
         planner
     }
@@ -18213,7 +18402,7 @@ impl AcpRuntimeClient {
             projected.value = field.value.as_deref().and_then(|effort| {
                 effective_model
                     .or(process.startup_model.as_deref())
-                    .map(|model| antigravity_runtime_model_id(model, effort))
+                    .map(|model| antigravity_runtime_model_id_for_process(process, model, effort))
             });
             Some(projected)
         } else {
@@ -18741,6 +18930,11 @@ impl AcpRuntimeClient {
             agent_id.as_str(),
             selected_model_from_binding(binding).as_deref(),
         );
+        apply_startup_mode_to_config(
+            &mut config,
+            agent_id.as_str(),
+            selected_mode_from_binding(binding).as_deref(),
+        );
         let cwd = Self::resolve_workspace_cwd(&config, workspace_root)
             .map_err(|error| workspace_launch_failure(error, workspace_root))?;
         let (process_strategy_effective, pool_fallback_reason) =
@@ -18780,9 +18974,17 @@ impl AcpRuntimeClient {
                     .is_none_or(|native_session_id| {
                         current.payload().native_session_id == native_session_id
                     });
+            let startup_mode_matches = !process.antigravity_unified_cli_acp
+                || process.startup_mode()
+                    == startup_mode_from_config(
+                        &launch_context.config,
+                        launch_context.agent_id.as_str(),
+                    )
+                    .as_deref();
             if process.auth_source == launch_context.auth_source
                 && process.auth_source_revision == launch_context.auth_source_revision
                 && native_matches
+                && startup_mode_matches
             {
                 self.apply_requested_model_to_attachment(
                     &current,
@@ -18816,6 +19018,7 @@ impl AcpRuntimeClient {
             })
             .await?;
         let selected_model = selected_model_from_binding(binding);
+        let selected_mode = selected_mode_from_binding(binding);
         let stored_native = binding.native.native_session_id.clone();
         let attachment = if stored_native.is_some() {
             let restore_identity = identity.clone();
@@ -18893,7 +19096,9 @@ impl AcpRuntimeClient {
             )
             .await?
         };
-        self.apply_mode_ceiling_to_attachment(&attachment).await;
+        if selected_mode.is_none() {
+            self.apply_mode_ceiling_to_attachment(&attachment).await;
+        }
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, selected_model.as_deref())
             .await
@@ -19085,6 +19290,27 @@ fn selected_model_from_binding(binding: &ProviderBinding) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn selected_mode_from_binding(binding: &ProviderBinding) -> Option<String> {
+    binding
+        .native
+        .redacted_metadata
+        .iter()
+        .find(|entry| entry.key == PROVIDER_SELECTED_MODE_METADATA_KEY)
+        .map(|entry| entry.value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            binding
+                .native
+                .session_config_state
+                .as_ref()
+                .and_then(|state| state.current_mode.as_ref())
+                .map(|mode| mode.value.trim())
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
 pub(crate) fn validate_restore_response(
     operation: AcpOperation,
     response: &Value,
@@ -19180,11 +19406,56 @@ fn apply_startup_model_to_attachment_state(process: &AcpProcess, state: &mut Acp
     }
 }
 
+fn override_mode_config_options_for_startup_mode(
+    options: &mut [ProviderSessionConfigOption],
+    startup_mode: &str,
+) {
+    for option in options {
+        let is_mode_option = option
+            .category
+            .as_deref()
+            .is_some_and(|category| category.eq_ignore_ascii_case("mode"))
+            || option.id.eq_ignore_ascii_case("mode");
+        if !is_mode_option {
+            continue;
+        }
+        if startup_mode == ANTIGRAVITY_YOLO_MODE_ID {
+            ensure_antigravity_yolo_mode(&mut option.values);
+        }
+        option.current_value = Some(ProviderSessionConfigValue {
+            value: startup_mode.to_string(),
+            label: (startup_mode == ANTIGRAVITY_YOLO_MODE_ID)
+                .then(|| ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+        });
+    }
+}
+
+fn apply_startup_mode_to_attachment_state(process: &AcpProcess, state: &mut AcpAttachmentShared) {
+    let Some(mode) = process.startup_mode.as_deref() else {
+        return;
+    };
+    state.current_mode_id = Some(mode.to_string());
+    if let Some(config) = state.session_config_state.as_mut() {
+        if mode == ANTIGRAVITY_YOLO_MODE_ID {
+            ensure_antigravity_yolo_mode(&mut config.modes);
+        }
+        config.current_mode = Some(ProviderSessionConfigValue {
+            value: mode.to_string(),
+            label: (mode == ANTIGRAVITY_YOLO_MODE_ID)
+                .then(|| ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+        });
+        override_mode_config_options_for_startup_mode(&mut config.options, mode);
+    }
+}
+
 fn add_dialect_session_config_aliases(
     agent_id: &AgentId,
     aliases: &mut BTreeMap<String, Vec<String>>,
 ) {
-    if matches!(agent_id.as_str(), PI_AGENT_ID | "codebuddy-code") {
+    if matches!(
+        agent_id.as_str(),
+        PI_AGENT_ID | "codebuddy-code" | ANTIGRAVITY_AGENT_ID
+    ) {
         let reasoning_aliases = aliases
             .entry(crate::session_config::CANONICAL_REASONING_EFFORT.to_string())
             .or_default();
@@ -19304,6 +19575,11 @@ impl AcpRuntimeClient {
         {
             planner = planner.with_antigravity_reasoning_model_bridge();
         }
+        if process.antigravity_unified_cli_acp {
+            planner = planner.with_antigravity_yolo_startup_mode_bridge(
+                process.startup_mode.as_deref() == Some(ANTIGRAVITY_YOLO_MODE_ID),
+            );
+        }
         if config_option_needs_raw_fallback {
             let fallback = SessionConfigOperationEvidence {
                 support: CapabilitySupport::Supported,
@@ -19380,7 +19656,8 @@ impl AcpRuntimeClient {
             updated_at_ms: unix_timestamp_ms(),
             metadata: Vec::new(),
         });
-        let planner = self.session_config_planner_for_attachment(&process, generation, &discovery);
+        let mut planner =
+            self.session_config_planner_for_attachment(&process, generation, &discovery);
         let binding_id = attachment.fence().binding_id.clone();
         let mut runtime_state = self
             .runtime_config_states
@@ -19397,6 +19674,15 @@ impl AcpRuntimeClient {
             runtime_state.effective_mode = None;
         }
         collapse_legacy_parameterized_model_ids(&process.agent_id, &discovery, &mut runtime_state);
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && runtime_state
+                .preferred_model
+                .as_deref()
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
 
         // A new generation starts from the values explicitly reported by the
         // Agent. Never carry an old effective value as if it were confirmed.
@@ -19422,6 +19708,8 @@ impl AcpRuntimeClient {
         if runtime_state.preferred_mode.is_none() {
             runtime_state.preferred_mode = runtime_state.effective_mode.clone();
         }
+        let mut raw_option_model = None;
+        let mut saw_reasoning_effort_option = false;
         for option in &discovery.options {
             let Ok(key) = planner.option_key_for_option(option) else {
                 continue;
@@ -19430,7 +19718,13 @@ impl AcpRuntimeClient {
                 || key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT
                 || key.as_str() == "mode"
             {
-                if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                if key.as_str() == crate::session_config::CANONICAL_MODEL {
+                    raw_option_model = option
+                        .current_value
+                        .as_ref()
+                        .map(|value| value.value.clone());
+                } else if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                    saw_reasoning_effort_option = true;
                     let effective = option
                         .current_value
                         .as_ref()
@@ -19464,6 +19758,19 @@ impl AcpRuntimeClient {
             if entry.preferred.is_none() {
                 entry.preferred = entry.effective.clone();
             }
+        }
+        if !saw_reasoning_effort_option {
+            let reported_model = raw_option_model
+                .as_deref()
+                .or(runtime_state.effective_model.as_deref())
+                .map(str::to_string);
+            reconcile_antigravity_model_and_reasoning_effort(
+                &process,
+                reported_model.as_deref(),
+                None,
+                &mut runtime_state,
+                true,
+            );
         }
         runtime_state.applied_activation_generation = None;
         runtime_state.mark_generation_if_converged(generation);
@@ -19518,12 +19825,27 @@ struct RuntimeConfigSubstitutions<'a> {
     mode: Option<&'a str>,
 }
 
+fn antigravity_reasoning_effort_matches(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (left, right),
+            ("xhigh", "extra_high") | ("extra_high", "xhigh")
+        )
+}
+
+fn antigravity_thinking_levels_allow_effort(model_or_family: &str, effort: &str) -> bool {
+    vibex_config_switch::antigravity_thinking_levels(model_or_family)
+        .iter()
+        .any(|level| antigravity_reasoning_effort_matches(level, effort))
+}
+
 fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     if !vibex_config_switch::antigravity_supports_thinking_suffix(model) {
         return None;
     }
     [
         ("-extra_high", "extra_high"),
+        ("-xhigh", "xhigh"),
         ("-high", "high"),
         ("-medium", "medium"),
         ("-low", "low"),
@@ -19533,11 +19855,87 @@ fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     .find_map(|(suffix, effort)| model.ends_with(suffix).then_some(effort))
 }
 
+/// Reconciles Antigravity's model-suffixed reasoning effort (`-extra_high`,
+/// `-xhigh`, `-high`, etc.) when the server publishes no separate
+/// `reasoning_effort` config option.
+///
+/// Without this, any `config_option_update` or `session/load` wipes
+/// `effective_reasoning_effort` to `None` (and leaves `effective_model`
+/// suffixed while `preferred_model` is the base family), clearing
+/// `applied_activation_generation` and causing subsequent prompt dispatch to
+/// fail with `session_config_not_converged` / `PRE_DISPATCH_ERROR_DETAIL`.
+fn reconcile_antigravity_model_and_reasoning_effort(
+    process: &AcpProcess,
+    reported_raw_model: Option<&str>,
+    previous_effective_reasoning_effort: Option<&str>,
+    state: &mut SessionRuntimeConfigState,
+    mirror_preferred_effort: bool,
+) {
+    if process.agent_id.as_str() != ANTIGRAVITY_AGENT_ID {
+        return;
+    }
+    let Some(raw_model) = reported_raw_model else {
+        if let Some(prev_effort) = previous_effective_reasoning_effort {
+            state.effective_reasoning_effort = Some(prev_effort.to_string());
+        }
+        return;
+    };
+    if let Some(effort) = antigravity_model_reasoning_effort(raw_model) {
+        let reconciled_effort = match state.preferred_reasoning_effort.as_deref() {
+            Some(preferred) if antigravity_reasoning_effort_matches(preferred, effort) => {
+                preferred.to_string()
+            }
+            _ => effort.to_string(),
+        };
+        state.effective_reasoning_effort = Some(reconciled_effort.clone());
+        if mirror_preferred_effort && state.preferred_reasoning_effort.is_none() {
+            state.preferred_reasoning_effort = Some(reconciled_effort);
+        }
+        if let Some(preferred_model) = state.preferred_model.clone()
+            && state.effective_model.as_deref() != Some(preferred_model.as_str())
+            && runtime_config_model_matches(process, &preferred_model, raw_model)
+            && state
+                .preferred_reasoning_effort
+                .as_deref()
+                .is_none_or(|preferred_effort| {
+                    antigravity_reasoning_effort_matches(preferred_effort, effort)
+                })
+        {
+            state.effective_model = Some(preferred_model);
+        }
+    } else if let Some(prev_effort) = previous_effective_reasoning_effort
+        && let Some(reported_family) = vibex_config_switch::antigravity_thinking_family(raw_model)
+        && state
+            .preferred_model
+            .as_deref()
+            .and_then(vibex_config_switch::antigravity_thinking_family)
+            == Some(reported_family)
+        && antigravity_thinking_levels_allow_effort(reported_family, prev_effort)
+    {
+        state.effective_reasoning_effort = Some(prev_effort.to_string());
+    }
+}
+
 fn antigravity_runtime_model_id(model: &str, effort: &str) -> String {
     let Some(family) = vibex_config_switch::antigravity_thinking_family(model) else {
         return model.to_string();
     };
     format!("{family}-{effort}")
+}
+
+fn antigravity_runtime_model_id_for_process(
+    process: &AcpProcess,
+    model: &str,
+    effort: &str,
+) -> String {
+    let normalized = if process.antigravity_unified_cli_acp && effort == "extra_high" {
+        "xhigh"
+    } else if !process.antigravity_unified_cli_acp && effort == "xhigh" {
+        "extra_high"
+    } else {
+        effort
+    };
+    antigravity_runtime_model_id(model, normalized)
 }
 
 fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffort> {
@@ -19550,7 +19948,7 @@ fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffor
         .map(|value| AgentReasoningEffort {
             value: (*value).to_string(),
             description: Some(match *value {
-                "extra_high" => "Extra High".to_string(),
+                "extra_high" | "xhigh" => "Extra High".to_string(),
                 other => other[..1].to_uppercase() + &other[1..],
             }),
         })
@@ -19811,26 +20209,20 @@ fn runtime_config_option_params(
     )
 }
 
-/// Rewrites a Boolean option's legacy `on`/`off` spelling to `true`/`false`.
+/// Rewrites legacy Boolean/Select spellings across Adapter migrations.
 ///
-/// A Boolean config option has two vocabularies and the Adapter picks one per
-/// release: without the client Boolean capability it publishes the option as a
-/// two-row `select` whose values are `on` and `off`, and with it as
-/// `type: "boolean"` carrying `true`/`false`. Claude Code's `fast` and
-/// `ultracode` moved from the first to the second, and it refuses the spelling
-/// it is not currently advertising ("Config option ultracode takes a boolean
-/// value, but received: \"off\"").
+/// 1. Select -> Boolean: Claude Code's `fast` and `ultracode` moved from a
+///    two-row `select` (`on`/`off`) to `type: "boolean"` (`true`/`false`) when
+///    the client advertises Boolean config options.
+/// 2. Boolean -> Select: Codex 2.16.0+ (`codex-acp@2.16.1`) promoted
+///    `fast-mode` (`category: "speed"`) from `type: "boolean"` (`true`/`false`)
+///    to `type: "select"` (`off`/`fast`/`ultrafast`).
 ///
-/// The composer persists whatever vocabulary the catalog showed it, so a
-/// selection saved under the old release — or a session carried across an
-/// Adapter update — still names `off`. Treating that as an unavailable value
-/// failed the whole configuration step before any wire request, which surfaced
-/// as `runtime_switch_configuration_unavailable` on a session whose controls
-/// were all reachable. `on`/`off` mean exactly what `true`/`false` mean, so the
-/// value is translated instead of rejected.
-///
-/// Only a Boolean option is rewritten. A `select` that happens to list `on` and
-/// `off` keeps its own spelling: that is the vocabulary its Agent asked for.
+/// The composer persists whatever vocabulary the catalog previously showed, so
+/// a selection carried across an Adapter update can still hold the previous
+/// vocabulary. Rewriting only against the option kind and rows the Agent
+/// actually advertised prevents `runtime_switch_configuration_unavailable`
+/// without guessing on unrecognized options or values.
 fn canonicalize_boolean_runtime_config_field(
     planner: &SessionConfigPlanner,
     field: &mut RuntimeConfigField,
@@ -19841,18 +20233,34 @@ fn canonicalize_boolean_runtime_config_field(
     let Some(value) = field.value.as_deref() else {
         return;
     };
-    let canonical = match value {
-        "on" => "true",
-        "off" => "false",
-        _ => return,
-    };
     let Ok(Some(option)) = planner.option_for_key(&field.key) else {
         return;
     };
-    if option.kind != ProviderSessionConfigOptionKind::Boolean {
-        return;
+    match option.kind {
+        ProviderSessionConfigOptionKind::Boolean => {
+            let canonical = match value {
+                "on" => "true",
+                "off" => "false",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::Select => {
+            let has_value =
+                |candidate: &str| option.values.iter().any(|item| item.value == candidate);
+            if has_value(value) {
+                return;
+            }
+            let canonical = match value {
+                "false" if has_value("off") => "off",
+                "true" if has_value("fast") && has_value("off") => "fast",
+                "true" if has_value("on") && has_value("off") => "on",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::String => {}
     }
-    field.value = Some(canonical.to_string());
 }
 
 fn runtime_config_value_is_advertised(
@@ -20063,15 +20471,17 @@ fn runtime_config_model_matches(process: &AcpProcess, target: &str, reported: &s
         )
         && expected_family == actual_family
     {
-        let valid_levels = vibex_config_switch::antigravity_thinking_levels(expected_family);
         return match (
             antigravity_model_reasoning_effort(target),
             antigravity_model_reasoning_effort(reported),
         ) {
             (Some(expected_effort), Some(actual_effort)) => {
-                expected_effort == actual_effort && valid_levels.contains(&expected_effort)
+                antigravity_reasoning_effort_matches(expected_effort, actual_effort)
+                    && antigravity_thinking_levels_allow_effort(expected_family, expected_effort)
             }
-            (Some(effort), None) | (None, Some(effort)) => valid_levels.contains(&effort),
+            (Some(effort), None) | (None, Some(effort)) => {
+                antigravity_thinking_levels_allow_effort(expected_family, effort)
+            }
             (None, None) => true,
         };
     }
@@ -20160,19 +20570,19 @@ fn runtime_config_response_conflict(
     plan: &SessionConfigPlan,
 ) -> Option<&'static str> {
     let target = field.value.as_deref()?;
+    let is_antigravity_model_bridged_effort = field.kind == SessionConfigFieldKind::ReasoningEffort
+        && process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && matches!(
+            plan,
+            SessionConfigPlan::Live {
+                option_id: Some(id),
+                ..
+            } if id == "model"
+        );
     let explicit = match field.kind {
         SessionConfigFieldKind::Model => extract_current_model_id(response),
         SessionConfigFieldKind::Mode => extract_current_mode_id(response),
-        SessionConfigFieldKind::ReasoningEffort
-            if process.agent_id.as_str() == "antigravity"
-                && matches!(
-                    plan,
-                    SessionConfigPlan::Live {
-                        option_id: Some(id),
-                        ..
-                    } if id == "model"
-                ) =>
-        {
+        SessionConfigFieldKind::ReasoningEffort if is_antigravity_model_bridged_effort => {
             extract_current_model_id(response)
                 .and_then(|model| antigravity_model_reasoning_effort(&model).map(str::to_string))
         }
@@ -20205,6 +20615,8 @@ fn runtime_config_response_conflict(
         .filter(|value| {
             if field.kind == SessionConfigFieldKind::Model {
                 !runtime_config_model_matches(process, target, value)
+            } else if is_antigravity_model_bridged_effort {
+                !antigravity_reasoning_effort_matches(value, target)
             } else {
                 value != target
             }
@@ -21167,6 +21579,151 @@ fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
             "GLM_API_KEY",
             "GLM_BASE_URL",
         ],
+        "qwen-code" => &[
+            "QWEN_HOME",
+            "QWEN_CODE_HOME",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "DASHSCOPE_API_KEY",
+        ],
+        "kiro" => &["AWS_REGION", "AWS_PROFILE", "AWS_ACCESS_KEY_ID"],
+        "factory-droid" => &[
+            "FACTORY_HOME_OVERRIDE",
+            "FACTORY_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "goose" => &[
+            "GOOSE_HOME",
+            "GOOSE_PATH_ROOT",
+            "GOOSE_PROVIDER",
+            "GOOSE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "junie" => &["JUNIE_API_KEY", "JUNIE_MODEL", "JUNIE_MODEL_LOCATIONS"],
+        "amp-acp" => &["AMP_API_KEY", "AMP_CLI_PATH"],
+        "auggie" => &[
+            "AUGMENT_SESSION_AUTH",
+            "AUGMENT_API_TOKEN",
+            "AUGMENT_DISABLE_AUTO_UPDATE",
+        ],
+        "kilo" => &["KILO_CONFIG_CONTENT", "KILOCODE_API_KEY", "OPENAI_API_KEY"],
+        "mistral-vibe" => &["VIBE_HOME", "MISTRAL_API_KEY", "VIBE_ACTIVE_MODEL"],
+        "qoder" => &["QODER_CONFIG_DIR", "QODER_API_KEY"],
+        "qoder-cn" => &["QODERCN_CONFIG_DIR", "QODER_API_KEY"],
+        "codewhale" => &[
+            "CODEWHALE_HOME",
+            "CODEWHALE_BASE_URL",
+            "CODEWHALE_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "glm-acp-agent" => &[
+            "Z_AI_API_KEY",
+            "ZHIPU_API_KEY",
+            "ACP_GLM_BASE_URL",
+            "ACP_GLM_MODEL",
+        ],
+        "poolside" => &[
+            "POOLSIDE_API_KEY",
+            "POOLSIDE_STANDALONE_BASE_URL",
+            "POOLSIDE_STANDALONE_MODEL",
+        ],
+        "stakpak" => &["STAKPAK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "vtcode" => &[
+            "VTCODE_CONFIG_PATH",
+            "VT_ACP_ENABLED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "crow-cli" => &["CROW_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "dirac" => &[
+            "DIRAC_DIR",
+            "DIRAC_API_KEY",
+            "DIRAC_BASE_URL",
+            "DIRAC_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "dimcode" => &["DIMCODE_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "deepagents" => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+        ],
+        "minion-code" => &["MINION_ROOT", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        "nova" => &["NOVA_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "gitlab-duo" => &["GITLAB_TOKEN", "GITLAB_URL"],
+        "muse-code" => &[
+            "MUSE_EXPERIMENTAL_ACP",
+            "META_API_KEY",
+            "META_API_BASE_URL",
+            "MUSE_MODEL",
+        ],
+        "minimax-code" => &["MINIMAX_API_KEY", "MINIMAX_BASE_URL"],
+        "bob" => &["BOB_API_KEY", "IBM_BOB_API_KEY"],
+        "cortex-code" => &[
+            "SNOWFLAKE_ACCOUNT",
+            "SNOWFLAKE_USER",
+            "SNOWFLAKE_DEFAULT_CONNECTION_NAME",
+        ],
+        "autohand" => &["AUTOHAND_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "fast-agent" => &[
+            "FAST_AGENT_MODEL",
+            "GENERIC_API_KEY",
+            "GENERIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "sigit" => &["SIGIT_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "kimchi" => &[
+            "KIMCHI_CODING_AGENT_DIR",
+            "KIMCHI_START_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "harn" => &["HARN_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "corust-agent" => &["CORUST_API_KEY"],
+        "trae" => &[
+            "TRAE_HOME",
+            "TRAECLI_HOME",
+            "TRAE_API_KEY",
+            "OPENAI_API_KEY",
+        ],
+        "omp" => &[
+            "OMP_CONFIG_DIR",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+        ],
+        "openhands" => &["OPENHANDS_HOME", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"],
+        "cagent" => &["DOCKER_AGENT_MODEL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "blackbox" => &["BLACKBOX_API_KEY"],
+        "openclaw" => &[
+            "OPENCLAW_HOME",
+            "OPENCLAW_API_KEY",
+            "OPENCLAW_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "command-code" => &[
+            "COMMAND_CODE_API_KEY",
+            "COMMAND_CODE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "autodev" => &["AUTODEV_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "crush" => &[
+            "CRUSH_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ZAI_API_KEY",
+        ],
+        "aider" => &[
+            "AIDER_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+        ],
         _ => &[],
     }
 }
@@ -21235,6 +21792,9 @@ where
         "gemini" => vec![home.join(".gemini").join("settings.json")],
         "antigravity" => vec![
             home.join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+            home.join(".gemini")
                 .join("antigravity-acp")
                 .join("settings.json"),
         ],
@@ -21273,6 +21833,61 @@ where
             home.join(".grok").join("user-settings.json"),
             home.join(".grok").join("config.json"),
         ],
+        "qwen-code" => vec![
+            env_dir("QWEN_CODE_HOME")
+                .or_else(|| env_dir("QWEN_HOME"))
+                .unwrap_or_else(|| home.join(".qwen"))
+                .join("settings.json"),
+        ],
+        "goose" => vec![
+            env_dir("GOOSE_HOME")
+                .unwrap_or_else(|| xdg_config.join("goose"))
+                .join("config.yaml"),
+        ],
+        "mistral-vibe" => vec![
+            env_dir("VIBE_HOME")
+                .unwrap_or_else(|| home.join(".vibe"))
+                .join("config.toml"),
+        ],
+        "qoder" => vec![
+            env_dir("QODER_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder"))
+                .join("settings.json"),
+        ],
+        "qoder-cn" => vec![
+            env_dir("QODERCN_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder-cn"))
+                .join("settings.json"),
+        ],
+        "trae" => vec![
+            env_dir("TRAE_HOME")
+                .unwrap_or_else(|| home.join(".trae"))
+                .join("config.toml"),
+        ],
+        "omp" => {
+            let omp_dir = env_dir("OMP_CONFIG_DIR").unwrap_or_else(|| xdg_config.join("omp"));
+            vec![omp_dir.join("settings.json"), omp_dir.join("models.json")]
+        }
+        "kimchi" => {
+            let kimchi_dir = env_dir("KIMCHI_CODING_AGENT_DIR")
+                .unwrap_or_else(|| xdg_config.join("kimchi").join("harness"));
+            vec![
+                kimchi_dir.join("settings.json"),
+                kimchi_dir.join("models.json"),
+            ]
+        }
+        "openhands" => vec![
+            env_dir("OPENHANDS_HOME")
+                .unwrap_or_else(|| home.join(".openhands"))
+                .join("config.toml"),
+        ],
+        "openclaw" => vec![
+            env_dir("OPENCLAW_HOME")
+                .unwrap_or_else(|| xdg_config.join("openclaw"))
+                .join("openclaw.json"),
+        ],
+        "crush" => vec![xdg_config.join("crush").join("crush.json")],
+        "aider" => vec![home.join(".aider.conf.yml")],
         "devin" => vec![
             home.join(".devin").join("config.json"),
             xdg_config.join("devin").join("config.json"),
@@ -23026,8 +23641,8 @@ async fn runtime_session_probe_from_response(
                     .as_ref()
                     .filter(|update| response_has_mode_evidence(update))
             })
-            .map(|response| extract_config_values(mode_candidates(response)))
-            .unwrap_or_else(|| extract_config_values(mode_candidates(session)))
+            .map(|response| extract_modes_for_agent(response, &process.agent_id))
+            .unwrap_or_else(|| extract_modes_for_agent(session, &process.agent_id))
     };
     let mut options = model_response_ref
         .filter(|response| response_has_config_options(response))
@@ -26211,7 +26826,11 @@ fn extract_modes_for_agent(
     if agent_id.as_str() == PI_AGENT_ID {
         Vec::new()
     } else {
-        extract_config_values(mode_candidates(response))
+        let mut modes = extract_config_values(mode_candidates(response));
+        if agent_id.as_str() == ANTIGRAVITY_AGENT_ID {
+            ensure_antigravity_yolo_mode(&mut modes);
+        }
+        modes
     }
 }
 
@@ -26864,14 +27483,14 @@ mod tests {
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Claude);
 
         let codex = test_acp_config("/managed/node", vec!["/managed/codex-acp.js".to_string()]);
-        persist_managed_runtime(&conn, "codex", "codex-acp", "2.12.0", &codex);
+        persist_managed_runtime(&conn, "codex", "codex-acp", "2.16.1", &codex);
         let identity = client
             .effective_adapter_identity(&AgentId::parse("codex").unwrap(), &codex)
             .unwrap();
-        assert_eq!(identity.adapter_version, "2.12.0");
+        assert_eq!(identity.adapter_version, "2.16.1");
         assert_eq!(
             identity.compatibility_identity,
-            "adapter=codex-acp@2.12.0;runtime=@openai/codex@0.171.0"
+            "adapter=codex-acp@2.16.1;runtime=@openai/codex@0.178.0"
         );
         assert!(identity.exact_descriptor);
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Codex);
@@ -26952,10 +27571,10 @@ mod tests {
         );
         let new = test_acp_config(
             "node",
-            vec!["/managed/opencode/2.4.1/opencode.js".to_string()],
+            vec!["/managed/opencode/2.6.5/opencode.js".to_string()],
         );
         let mut fingerprints = Vec::new();
-        for (config, version) in [(&old, "1.19.3"), (&new, "2.4.1")] {
+        for (config, version) in [(&old, "1.19.3"), (&new, "2.6.5")] {
             client
                 .config_service
                 .update_agent_config(vibex_core::AgentUpdateConfigRequest {
@@ -27722,7 +28341,15 @@ mod tests {
             "gemini-4-neon-extra_high"
         );
         assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon", "xhigh"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
             antigravity_runtime_model_id("gemini-4-neon-extra_high", "medium"),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon-xhigh", "medium"),
             "gemini-4-neon-medium"
         );
         assert_eq!(
@@ -27732,6 +28359,14 @@ mod tests {
         assert_eq!(
             antigravity_model_reasoning_effort("gemini-4-neon-extra_high"),
             Some("extra_high")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-4-neon-xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-helium-xhigh"),
+            Some("xhigh")
         );
         // Custom/namespaced models do not belong to Antigravity's built-in
         // thinking families and must stay untouched.
@@ -27774,6 +28409,88 @@ mod tests {
                 .map(|effort| effort.value)
                 .collect::<Vec<_>>(),
             ["low", "medium", "high"]
+        );
+    }
+
+    #[test]
+    fn antigravity_unified_cli_yolo_mode_projects_flag_and_preserves_managed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let base_config = test_acp_config(
+            "/managed/antigravity/1.5.32/antigravity",
+            vec!["acp".to_string()],
+        );
+        persist_managed_runtime(
+            &conn,
+            "antigravity",
+            "antigravity-acp",
+            "1.5.32",
+            &base_config,
+        );
+
+        let mut yolo_config = base_config.clone();
+        apply_startup_mode_to_config(&mut yolo_config, "antigravity", Some("yolo"));
+        assert_eq!(
+            yolo_config.args,
+            vec!["acp", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            startup_mode_from_config(&yolo_config, "antigravity").as_deref(),
+            Some("yolo")
+        );
+        // Non-YOLO mode does not append the skip-permissions flag.
+        let mut plan_config = base_config.clone();
+        apply_startup_mode_to_config(&mut plan_config, "antigravity", Some("plan"));
+        assert_eq!(plan_config.args, vec!["acp"]);
+        assert_eq!(startup_mode_from_config(&plan_config, "antigravity"), None);
+
+        // Legacy `agy_acp_server.par` must never receive `--dangerously-skip-permissions`.
+        let mut legacy_config =
+            test_acp_config("/managed/agy_acp_server.par", vec!["--uid=".to_string()]);
+        apply_startup_mode_to_config(&mut legacy_config, "antigravity", Some("yolo"));
+        assert_eq!(legacy_config.args, vec!["--uid="]);
+        assert_eq!(
+            startup_mode_from_config(&legacy_config, "antigravity"),
+            None
+        );
+
+        // Effective adapter identity must match with and without the YOLO flag so
+        // `RestartAndResume` passes `exact_restore_compatible`.
+        let base_identity = client
+            .effective_adapter_identity(&antigravity, &base_config)
+            .unwrap();
+        let yolo_identity = client
+            .effective_adapter_identity(&antigravity, &yolo_config)
+            .unwrap();
+        assert_eq!(base_identity.adapter_version, "1.5.32");
+        assert_eq!(
+            yolo_identity.compatibility_identity,
+            base_identity.compatibility_identity
+        );
+
+        // Unified CLI `session/new` without `yolo` synthesizes `yolo` in discovery.
+        let response = json!({
+            "modes": {
+                "currentModeId": "default",
+                "availableModes": [
+                    {"id": "default", "name": "Default"},
+                    {"id": "accept-edits", "name": "Accept edits"},
+                    {"id": "plan", "name": "Plan"}
+                ]
+            }
+        });
+        let modes = extract_modes_for_agent(&response, &antigravity);
+        assert_eq!(
+            modes
+                .iter()
+                .map(|mode| mode.value.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default", "accept-edits", "plan", "yolo"]
         );
     }
 
@@ -27896,6 +28613,95 @@ mod tests {
         assert_eq!(
             completed_mcp.input_summary.as_deref(),
             Some(r#"{"emoji":"ok"}"#)
+        );
+
+        // Antigravity 1.5.32 emits `update_steps` with top-level `name` and
+        // `title = "Run update_steps"`, and emits lazy MCP calls via
+        // `name = "call_mcp_tool"` with `kind = "execute"` and no `_meta.mcp`.
+        let mut plan_snapshot = ToolCallSnapshot::default();
+        let (plan_status, plan_raw_output) = merge_tool_call_snapshot(
+            &mut plan_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "steps-1",
+                "name": "update_steps",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [
+                        { "title": "Inspect ACP protocol", "status": "done" },
+                        { "title": "Render plan card", "status": "in_progress" }
+                    ]
+                }
+            }),
+        );
+        let plan_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "steps-1".to_string(),
+            plan_status,
+            plan_snapshot,
+            plan_raw_output,
+        );
+        let todo = plan_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::TodoUpdate(todo),
+                    ..
+                }) => Some(todo),
+                _ => None,
+            })
+            .expect("1.5.32 update_steps should normalize into TodoUpdate");
+        assert_eq!(todo.title, "Plan");
+        assert_eq!(todo.items.len(), 2);
+        assert_eq!(todo.items[0].status, vibex_core::PlanStepStatus::Completed);
+        assert_eq!(todo.items[1].status, vibex_core::PlanStepStatus::Running);
+
+        let mut lazy_mcp_snapshot = ToolCallSnapshot::default();
+        let (lazy_status, lazy_raw_output) = merge_tool_call_snapshot(
+            &mut lazy_mcp_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "mcp-lazy-1",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool vibex_react",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "Agent-delegation",
+                    "ToolName": "vibex_react",
+                    "Arguments": { "emoji": "🔍" }
+                }
+            }),
+        );
+        assert!(!antigravity_snapshot_needs_description(&lazy_mcp_snapshot));
+        let lazy_mcp_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "mcp-lazy-1".to_string(),
+            lazy_status,
+            lazy_mcp_snapshot,
+            lazy_raw_output,
+        );
+        let lazy_mcp_call = lazy_mcp_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::ToolCall(call),
+                    ..
+                }) => Some(call),
+                _ => None,
+            })
+            .expect("1.5.32 call_mcp_tool must normalize to MCP ToolCall");
+        assert_eq!(
+            lazy_mcp_call.tool_name,
+            "mcp__Agent-delegation__vibex_react"
+        );
+        assert_eq!(
+            lazy_mcp_call.input_summary.as_deref(),
+            Some(r#"{"emoji":"🔍"}"#)
         );
     }
 
@@ -28766,6 +29572,8 @@ mod tests {
             command_display: "mock".to_string(),
             args_display: String::new(),
             startup_model: None,
+            startup_mode: None,
+            antigravity_unified_cli_acp: false,
             provider_auth_method: None,
             outbound: Mutex::new(outbound),
             next_request_id: AtomicU64::new(1),
@@ -29003,6 +29811,198 @@ mod tests {
                 &live_model_plan,
             ),
             Some("acp_session_config_response_mismatch")
+        );
+    }
+
+    #[test]
+    fn reconcile_antigravity_model_and_reasoning_effort_preserves_convergence() {
+        let account_antigravity = test_process_with_agent_and_projection(
+            AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+
+        // 1. Suffixed runtime model reported by Antigravity (`gemini-4-neon-extra_high`)
+        //    reconciles both `effective_reasoning_effort` and `effective_model` back to
+        //    the preferred bare family (`gemini-4-neon` + `extra_high`), staying converged.
+        let mut state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-extra_high".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-extra_high"),
+            None,
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 2. Mode-only update (no model reported) keeps previously confirmed effort.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            None,
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 3. Bare family update preserves valid previously confirmed effort on the same family.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 4. Real drift to a different effort (`low`) is surfaced instead of masked.
+        state.effective_model = Some("gemini-4-neon-low".to_string());
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-low"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_reasoning_effort.as_deref(), Some("low"));
+        assert!(!state.is_converged());
+
+        // 5. Antigravity 1.5.x `-xhigh` suffix reconciles cleanly with both
+        //    `preferred_reasoning_effort = "xhigh"` and persisted `"extra_high"`,
+        //    and preserves `"xhigh"` across bare-family updates.
+        let mut xhigh_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-xhigh".to_string()),
+            preferred_reasoning_effort: Some("xhigh".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-xhigh"),
+            None,
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        xhigh_state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        let mut migrated_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-helium".to_string()),
+            effective_model: Some("gemini-helium-xhigh".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-helium-xhigh"),
+            None,
+            &mut migrated_state,
+            false,
+        );
+        assert_eq!(
+            migrated_state.effective_model.as_deref(),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            migrated_state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(migrated_state.is_converged());
+
+        // 6. Model matching and process-aware runtime model projection respect
+        //    `-xhigh` <-> `-extra_high` equivalence without masking drift or
+        //    unsupported families.
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon",
+        ));
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-extra_high",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-low",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-3.1-pro-xhigh",
+            "gemini-3.1-pro",
+        ));
+
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(
+                &account_antigravity,
+                "gemini-4-neon",
+                "xhigh"
+            ),
+            "gemini-4-neon-extra_high"
+        );
+        let mut unified = Arc::try_unwrap(account_antigravity)
+            .ok()
+            .expect("unique process handle");
+        unified.antigravity_unified_cli_acp = true;
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-4-neon", "extra_high"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-helium", "extra_high"),
+            "gemini-helium-xhigh"
         );
     }
 
@@ -41308,11 +42308,23 @@ for line in sys.stdin:
                         {"value": "on", "label": "On"},
                         {"value": "off", "label": "Off"}
                     ]
+                },
+                {
+                    "id": "fast-mode",
+                    "label": "Speed",
+                    "category": "speed",
+                    "type": "select",
+                    "currentValue": "off",
+                    "options": [
+                        {"value": "off", "label": "Standard"},
+                        {"value": "fast", "label": "Fast"},
+                        {"value": "ultrafast", "label": "Ultrafast"}
+                    ]
                 }
             ]
         });
         let planner = crate::session_config::SessionConfigPlanner::new(
-            "adapter=claude-agent-acp@0.117.0",
+            "adapter=claude-agent-acp@0.118.1",
             1,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -41329,6 +42341,19 @@ for line in sys.stdin:
             canonicalize_boolean_runtime_config_field(&planner, &mut field);
             assert_eq!(field.value.as_deref(), Some(expected));
         }
+        // Codex 2.16.0+ promoted `fast-mode` from Boolean (`true`/`false`) to a
+        // three-tier speed Select (`off`/`fast`/`ultrafast`). Persisted Boolean
+        // values map cleanly while native Select rows stay untouched.
+        for (requested, expected) in [
+            ("false", "off"),
+            ("true", "fast"),
+            ("ultrafast", "ultrafast"),
+            ("off", "off"),
+        ] {
+            let mut field = field("fast-mode", requested);
+            canonicalize_boolean_runtime_config_field(&planner, &mut field);
+            assert_eq!(field.value.as_deref(), Some(expected));
+        }
         // A value outside the legacy pair is left for the advertisement check
         // to refuse, and a non-Boolean option keeps its own vocabulary.
         let mut unknown = field("ultracode", "maybe");
@@ -41337,6 +42362,9 @@ for line in sys.stdin:
         let mut select = field("provider", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut select);
         assert_eq!(select.value.as_deref(), Some("off"));
+        let mut select_true = field("provider", "true");
+        canonicalize_boolean_runtime_config_field(&planner, &mut select_true);
+        assert_eq!(select_true.value.as_deref(), Some("on"));
         // An option the Agent does not advertise at all is not guessed at.
         let mut absent = field("fast", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut absent);
@@ -49530,7 +50558,7 @@ for line in sys.stdin:
             .unwrap();
         config.models = vec!["mock/model-1".to_string(), "mock/model-2".to_string()];
         let conn = open_database(&fixture.db_path).unwrap();
-        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.35", &config);
+        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.36", &config);
         vibex_db::ProviderSecretReferenceRepository::replace_for_profile(
             &conn,
             &fixture.profile_id,

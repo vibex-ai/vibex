@@ -36,7 +36,7 @@ use vibex_core::{
     TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
-use super::bot_wiring::BotSpaceTarget;
+use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
 use super::{VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms};
 
 fn current_bot_locale() -> BotSpaceLocale {
@@ -553,7 +553,7 @@ impl VibexWorkbench {
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
-            .child(sidebar_view)
+            .child(sidebar_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 
@@ -616,7 +616,7 @@ impl VibexWorkbench {
                     }
                 }
             }))
-            .child(main_view)
+            .child(main_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 
@@ -673,7 +673,16 @@ impl VibexWorkbench {
                     .iter()
                     .find(|opt| opt.availability == RuntimeOptionAvailability::Available)
                     .or_else(|| catalog.options.first())
-                    .map(|opt| opt.selection.clone())
+                    .map(|opt| {
+                        vibex_bot_ui::runtime_picker::build_selection_for_option_with_agent_default(
+                            opt,
+                            None,
+                            self.ui_state
+                                .composer
+                                .runtime_selections_by_agent
+                                .get(&opt.selection.agent_id),
+                        )
+                    })
             })
         })
     }
@@ -1128,6 +1137,7 @@ impl VibexWorkbench {
             direct_session_running,
             creating_bot: self.bot_shell.creating_bot.clone(),
             action_error: self.bot_shell.action_error.clone(),
+            action_error_revision: self.bot_shell.action_error_revision,
             copy_notice: self.bot_shell.copy_notice.clone(),
             export_notice: self.bot_shell.export_notice.clone(),
             statuses,
@@ -1164,6 +1174,11 @@ impl VibexWorkbench {
             idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
             runtime_catalog,
+            saved_runtime_selections_by_agent: self
+                .ui_state
+                .composer
+                .runtime_selections_by_agent
+                .clone(),
             default_new_bot_runtime,
             active_bot_runtime,
             active_bot_runtime_state,
@@ -1298,7 +1313,7 @@ impl VibexWorkbench {
 
     /// Opens the Create Bot studio home page inside the Bots workbench.
     pub(super) fn open_create_bot_home(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return;
         }
         self.dismiss_sidebar_for_navigation();
@@ -1472,7 +1487,7 @@ impl VibexWorkbench {
                 self.cancel_direct_context_reset_from_ui(bot_id, session_id, cx);
             }
             BotSpaceCommand::ShowActionError { message } => {
-                self.bot_shell.action_error = Some(message);
+                self.bot_shell.set_action_error(message);
                 cx.notify();
             }
             BotSpaceCommand::StartFreshChat(bot_id) => {
@@ -2107,6 +2122,12 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         cx.notify();
 
+        let submitted_text = trimmed.clone();
+        let submitted_attachments = attachments.clone();
+        let persisted_user_count_before = target_session_id
+            .as_ref()
+            .map(|sid| self.count_persisted_user_messages(sid))
+            .unwrap_or(0);
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: target_session_id.clone(),
@@ -2154,10 +2175,33 @@ impl VibexWorkbench {
                         this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell
+                            .set_action_error(format_bot_backend_error(&err));
+                        let persisted_now = task_sid
+                            .as_ref()
+                            .map(|sid| this.count_persisted_user_messages(sid))
+                            .unwrap_or(0);
+                        if persisted_now <= persisted_user_count_before {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                     }
                     Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.set_action_error(err.to_string());
+                        let persisted_now = task_sid
+                            .as_ref()
+                            .map(|sid| this.count_persisted_user_messages(sid))
+                            .unwrap_or(0);
+                        if persisted_now <= persisted_user_count_before {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                     }
                 }
                 this.maybe_drain_bot_composer_queue(cx);
@@ -2215,6 +2259,8 @@ impl VibexWorkbench {
         };
         self.bot_shell.sending_room_ids.insert(room_id.clone());
         self.bot_shell.action_error = None;
+        let submitted_text = trimmed.clone();
+        let submitted_attachments = attachments.clone();
         let preview_line = if !trimmed.is_empty() {
             trimmed
         } else {
@@ -2260,10 +2306,21 @@ impl VibexWorkbench {
                         this.refresh_bot_room_messages(rid, cx);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell
+                            .set_action_error(format_bot_backend_error(&err));
+                        this.restore_unsent_bot_draft_if_inactive(
+                            &scope_key,
+                            &submitted_text,
+                            &submitted_attachments,
+                        );
                     }
                     Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.set_action_error(err.to_string());
+                        this.restore_unsent_bot_draft_if_inactive(
+                            &scope_key,
+                            &submitted_text,
+                            &submitted_attachments,
+                        );
                     }
                 }
                 this.maybe_drain_bot_composer_queue(cx);
@@ -2271,6 +2328,65 @@ impl VibexWorkbench {
             });
         });
         self.bot_shell.room_send_tasks.insert(map_rid, task);
+    }
+
+    pub(super) fn count_persisted_user_messages(&self, session_id: &VibexSessionId) -> usize {
+        let items = if self.view_session_id.as_ref() == Some(session_id) {
+            &self.timeline.items
+        } else if let Some(view) = self.session_views.get(session_id.as_str()) {
+            &view.timeline.items
+        } else {
+            return 0;
+        };
+        items
+            .iter()
+            .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+            .count()
+    }
+
+    /// Restores an unsent Bot message into the host draft cache when the user
+    /// already navigated away from `scope_key` before a pre-dispatch send
+    /// failure settled. When `scope_key` is still mounted, the NSH composer
+    /// restores directly from `PendingOutgoingState::reconcile_*`.
+    pub(super) fn restore_unsent_bot_draft_if_inactive(
+        &mut self,
+        scope_key: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+    ) {
+        if self.active_bot_composer_scope_key().as_deref() == Some(scope_key) {
+            return;
+        }
+        let has_draft = self
+            .bot_shell
+            .composer_drafts
+            .get(scope_key)
+            .is_some_and(|draft| !draft.trim().is_empty());
+        let has_attachments = self
+            .bot_shell
+            .composer_attachments
+            .get(scope_key)
+            .is_some_and(|list| !list.is_empty());
+        if has_draft || has_attachments {
+            return;
+        }
+        if !text.trim().is_empty() {
+            self.bot_shell
+                .composer_drafts
+                .insert(scope_key.to_string(), text.to_string());
+            if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+                if let Some(last) = host.last_snapshot.as_mut() {
+                    last.composer_drafts
+                        .insert(scope_key.to_string(), text.to_string());
+                }
+                host.bridge.update_latest_composer_draft(scope_key, text);
+            }
+        }
+        if !attachments.is_empty() {
+            self.bot_shell
+                .composer_attachments
+                .insert(scope_key.to_string(), attachments.to_vec());
+        }
     }
 
     fn active_bot_composer_scope_key(&self) -> Option<String> {
@@ -3730,6 +3846,21 @@ impl VibexWorkbench {
             self.optimistic_runtime_selections
                 .insert(sid.as_str().to_string(), selection.clone());
         }
+        let mut persisted = selection.clone();
+        if let Some(existing) = self
+            .ui_state
+            .composer
+            .runtime_selections_by_agent
+            .get(&persisted.agent_id)
+        {
+            if persisted.mode_id.is_none() {
+                persisted.mode_id = existing.mode_id.clone();
+            }
+            if persisted.reasoning_effort.is_none() {
+                persisted.reasoning_effort = existing.reasoning_effort.clone();
+            }
+        }
+        self.persist_runtime_selection(&persisted);
         self.bot_shell.action_error = None;
         cx.notify();
 
@@ -4428,6 +4559,7 @@ impl VibexWorkbench {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toggle_bot_remote_instance_grant_from_nsh(
         &mut self,
         bot_id: BotId,

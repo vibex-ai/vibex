@@ -43,9 +43,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationElement, AnyElement, App, AppContext as _, Context, ElementId, Empty,
-    Entity, EntityId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Rgba,
-    SharedString, StyleRefinement, Styled, Window, div, px,
+    Animation, AnimationElement, AnyElement, App, AppContext as _, Bounds, Context, Element,
+    ElementId, Empty, Entity, EntityId, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels, Render, Rgba,
+    SharedString, Style, StyleRefinement, Styled, Window, div, fill, point, px, size,
 };
 use gpui_component::StyledExt as _;
 
@@ -454,6 +455,35 @@ impl HoverFades {
             schedule(owner);
         }
     }
+
+    /// Per-owner twin of [`Self::tick_at`]: advances and prunes only `owner`'s
+    /// hover fades so an isolated or spliced view keeps its blends running even
+    /// when the window root does not re-render.
+    pub fn tick_owner_at(
+        &mut self,
+        owner: EntityId,
+        now: Instant,
+        mut schedule: impl FnMut(EntityId),
+    ) {
+        let duration = Self::duration();
+        let mut active = false;
+        self.entries.retain(|_, entry| {
+            if entry.owner != owner {
+                return true;
+            }
+            if now.saturating_duration_since(entry.seen) > HOVER_LEASE {
+                return false;
+            }
+            let settled = entry.settled(now, duration);
+            if !settled {
+                active = true;
+            }
+            !(settled && entry.target == 0.0)
+        });
+        if active {
+            schedule(owner);
+        }
+    }
 }
 
 thread_local! {
@@ -534,15 +564,708 @@ pub fn hover_listener(
 }
 
 /// Frame-drive hook: call ONCE per frame (the window root render). Schedules a
-/// follow-up frame for every view that still has a hover fade mid-flight, so
-/// each blend advances inside its own (possibly cached) view instead of
-/// re-rendering the whole window.
+/// follow-up frame for every view that still has a hover fade or sliding hover
+/// track mid-flight, so each blend advances inside its own (possibly cached)
+/// view instead of re-rendering the whole window.
 pub fn schedule_hover_frames(window: &mut Window) {
+    let now = Instant::now();
+    let mut owners: Vec<EntityId> = Vec::new();
     HOVER_FADES.with(|fades| {
-        fades.borrow_mut().tick_at(Instant::now(), |owner| {
-            window.on_next_frame(move |_, cx| cx.notify(owner));
+        fades.borrow_mut().tick_at(now, |owner| {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
         });
     });
+    HOVER_TRACKS.with(|tracks| {
+        tracks.borrow_mut().tick_at(now, |owner| {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        });
+    });
+    for owner in owners {
+        window.on_next_frame(move |_, cx| cx.notify(owner));
+    }
+}
+
+/// Per-view hover frame drive: call from an isolated host view's `render`
+/// (`SidebarView`, `TimelineView`, `TimelineSurfaceView`, etc.) so its blends
+/// advance even when `VibexWorkbench` is retained or spliced without running
+/// `VibexWorkbench::render`.
+pub fn schedule_hover_frames_for(owner: EntityId, window: &mut Window) {
+    let now = Instant::now();
+    let mut active = false;
+    HOVER_FADES.with(|fades| {
+        fades.borrow_mut().tick_owner_at(owner, now, |_| {
+            active = true;
+        });
+    });
+    HOVER_TRACKS.with(|tracks| {
+        tracks.borrow_mut().tick_owner_at(owner, now, |_| {
+            active = true;
+        });
+    });
+    if active {
+        window.on_next_frame(move |_, cx| cx.notify(owner));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sliding hover track (shared follow-and-glide highlight for vertical lists)
+// ---------------------------------------------------------------------------
+
+/// Duration for sliding the shared hover highlight between rows.
+pub const HOVER_TRACK_SLIDE_DURATION: Duration = Duration::from_millis(180);
+
+/// Duration for fading the shared hover highlight in or out.
+pub const HOVER_TRACK_FADE_DURATION: Duration = Duration::from_millis(160);
+
+/// Short grace window while crossing narrow inter-row gaps inside a hovered
+/// container so the highlight stays steady instead of flickering.
+const HOVER_TRACK_GAP_GRACE: Duration = Duration::from_millis(48);
+
+/// Unread track lease before eviction.
+const HOVER_TRACK_LEASE: Duration = Duration::from_millis(2_000);
+
+/// Animated rectangle (window-space logical pixels) for a sliding hover pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverTrackRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+}
+
+impl HoverTrackRect {
+    fn from_bounds(bounds: Bounds<Pixels>, radius: f32) -> Self {
+        Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+            radius,
+        }
+    }
+
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            x: lerp(self.x, other.x, t),
+            y: lerp(self.y, other.y, t),
+            width: lerp(self.width, other.width, t),
+            height: lerp(self.height, other.height, t),
+            radius: lerp(self.radius, other.radius, t),
+        }
+    }
+
+    fn to_bounds(self) -> Bounds<Pixels> {
+        Bounds::new(
+            point(px(self.x), px(self.y)),
+            size(px(self.width.max(0.0)), px(self.height.max(0.0))),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HoverTrackEntry {
+    owner: EntityId,
+    active_row: Option<String>,
+    container_hovered: bool,
+    in_zone: bool,
+    owns_fill: bool,
+    snap_next_rect: bool,
+    leave_grace_since: Option<Instant>,
+    rect_row: Option<String>,
+    rect_from: Option<HoverTrackRect>,
+    rect_to: Option<HoverTrackRect>,
+    rect_started: Instant,
+    opacity_from: f32,
+    opacity_to: f32,
+    opacity_started: Instant,
+    reduced: bool,
+    frame_epoch: u64,
+    measured_epoch: u64,
+    frame_scheduled: bool,
+    seen: Instant,
+}
+
+impl HoverTrackEntry {
+    fn new(owner: EntityId, now: Instant) -> Self {
+        Self {
+            owner,
+            active_row: None,
+            container_hovered: false,
+            in_zone: false,
+            owns_fill: false,
+            snap_next_rect: true,
+            leave_grace_since: None,
+            rect_row: None,
+            rect_from: None,
+            rect_to: None,
+            rect_started: now,
+            opacity_from: 0.0,
+            opacity_to: 0.0,
+            opacity_started: now,
+            reduced: false,
+            frame_epoch: 0,
+            measured_epoch: 0,
+            frame_scheduled: false,
+            seen: now,
+        }
+    }
+
+    fn slide_duration() -> Duration {
+        HOVER_TRACK_SLIDE_DURATION.mul_f32(speed_scale())
+    }
+
+    fn fade_duration() -> Duration {
+        HOVER_TRACK_FADE_DURATION.mul_f32(speed_scale())
+    }
+
+    fn sample_opacity(&self, now: Instant) -> f32 {
+        let duration = Self::fade_duration();
+        let elapsed = now.saturating_duration_since(self.opacity_started);
+        if self.reduced || duration.is_zero() || elapsed >= duration {
+            return self.opacity_to;
+        }
+        let raw = elapsed.as_secs_f32() / duration.as_secs_f32();
+        lerp(self.opacity_from, self.opacity_to, EASE_OUT.eval(raw))
+    }
+
+    fn sample_rect(&self, now: Instant) -> Option<HoverTrackRect> {
+        let to = self.rect_to?;
+        let from = self.rect_from.unwrap_or(to);
+        let duration = Self::slide_duration();
+        let elapsed = now.saturating_duration_since(self.rect_started);
+        if self.reduced || from == to || duration.is_zero() || elapsed >= duration {
+            return Some(to);
+        }
+        let raw = elapsed.as_secs_f32() / duration.as_secs_f32();
+        Some(from.lerp(to, EASE_OUT_EXPO.eval(raw)))
+    }
+
+    fn set_opacity_target(&mut self, target: f32, reduced: bool, now: Instant) {
+        self.reduced = reduced;
+        if (self.opacity_to - target).abs() < 1e-4
+            && (!reduced || (self.opacity_from - target).abs() < 1e-4)
+        {
+            return;
+        }
+        let current = self.sample_opacity(now);
+        self.opacity_from = if reduced { target } else { current };
+        self.opacity_to = target;
+        self.opacity_started = now;
+    }
+
+    fn expire_grace(&mut self, now: Instant) {
+        if let Some(since) = self.leave_grace_since
+            && now.saturating_duration_since(since) >= HOVER_TRACK_GAP_GRACE
+        {
+            self.leave_grace_since = None;
+            self.active_row = None;
+            self.in_zone = false;
+            self.set_opacity_target(0.0, self.reduced, now);
+        }
+    }
+
+    fn rect_settled(&self, now: Instant) -> bool {
+        if self.reduced {
+            return true;
+        }
+        match (self.rect_from, self.rect_to) {
+            (Some(from), Some(to)) => {
+                from == to
+                    || now.saturating_duration_since(self.rect_started) >= Self::slide_duration()
+            }
+            _ => true,
+        }
+    }
+
+    fn opacity_settled(&self, now: Instant) -> bool {
+        self.reduced
+            || (self.opacity_from - self.opacity_to).abs() < 1e-4
+            || now.saturating_duration_since(self.opacity_started) >= Self::fade_duration()
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        self.leave_grace_since.is_some() || !self.rect_settled(now) || !self.opacity_settled(now)
+    }
+
+    fn is_idle_at_rest(&self, now: Instant) -> bool {
+        !self.in_zone
+            && !self.container_hovered
+            && self.active_row.is_none()
+            && self.leave_grace_since.is_none()
+            && self.opacity_to == 0.0
+            && self.opacity_settled(now)
+    }
+}
+
+/// One frame's sampled sliding hover pill geometry and next-frame notification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverTrackPaintSample {
+    pub painted: Option<(HoverTrackRect, f32)>,
+    pub next_owner: Option<EntityId>,
+}
+
+/// Per-container sliding hover highlight store.
+///
+/// Mirrors [`HoverFades`]: lives in a main-thread `thread_local` so element
+/// builders and read-only windowed row prepaints can participate without
+/// mutating workbench entities or breaking `gpui-fast` caches.
+#[derive(Default)]
+pub struct HoverTracks {
+    entries: HashMap<String, HoverTrackEntry>,
+}
+
+impl HoverTracks {
+    pub fn set_container_hovered_at(
+        &mut self,
+        track: &str,
+        hovered: bool,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> Option<EntityId> {
+        if hovered {
+            let entry = self
+                .entries
+                .entry(track.to_string())
+                .or_insert_with(|| HoverTrackEntry::new(owner, now));
+            entry.owner = owner;
+            entry.container_hovered = true;
+            entry.reduced = reduced;
+            entry.seen = now;
+            return None;
+        }
+        let entry = self.entries.get_mut(track)?;
+        entry.owner = owner;
+        entry.container_hovered = false;
+        entry.leave_grace_since = None;
+        entry.active_row = None;
+        entry.in_zone = false;
+        entry.frame_scheduled = false;
+        entry.seen = now;
+        entry.set_opacity_target(0.0, reduced, now);
+        Some(entry.owner)
+    }
+
+    pub fn enter_row_at(
+        &mut self,
+        track: &str,
+        row_key: &str,
+        owns_fill: bool,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> EntityId {
+        let entry = self
+            .entries
+            .entry(track.to_string())
+            .or_insert_with(|| HoverTrackEntry::new(owner, now));
+        entry.expire_grace(now);
+        let was_in_zone = entry.in_zone;
+        entry.owner = owner;
+        entry.container_hovered = true;
+        entry.leave_grace_since = None;
+        entry.active_row = Some(row_key.to_string());
+        entry.in_zone = true;
+        entry.owns_fill = owns_fill;
+        entry.reduced = reduced;
+        entry.frame_scheduled = false;
+        entry.seen = now;
+        if !was_in_zone || reduced {
+            entry.snap_next_rect = true;
+        }
+        let target_opacity = if owns_fill { 0.0 } else { 1.0 };
+        entry.set_opacity_target(target_opacity, reduced, now);
+        entry.owner
+    }
+
+    pub fn leave_row_at(
+        &mut self,
+        track: &str,
+        row_key: &str,
+        reduced: bool,
+        owner: EntityId,
+        now: Instant,
+    ) -> Option<EntityId> {
+        let entry = self.entries.get_mut(track)?;
+        if entry.active_row.as_deref() != Some(row_key) {
+            return None;
+        }
+        entry.owner = owner;
+        entry.reduced = reduced;
+        entry.frame_scheduled = false;
+        entry.seen = now;
+        if entry.container_hovered {
+            entry.leave_grace_since = Some(now);
+        } else {
+            entry.leave_grace_since = None;
+            entry.active_row = None;
+            entry.in_zone = false;
+            entry.set_opacity_target(0.0, reduced, now);
+        }
+        Some(entry.owner)
+    }
+
+    pub fn begin_frame_at(&mut self, track: &str, reduced: bool, now: Instant) {
+        if let Some(entry) = self.entries.get_mut(track) {
+            entry.frame_epoch = entry.frame_epoch.wrapping_add(1);
+            entry.frame_scheduled = false;
+            entry.reduced = reduced;
+            entry.seen = now;
+        }
+    }
+
+    pub fn record_row_bounds_at(
+        &mut self,
+        track: &str,
+        row_key: &str,
+        rect: HoverTrackRect,
+        owns_fill: bool,
+        reduced: bool,
+        now: Instant,
+    ) {
+        let Some(entry) = self.entries.get_mut(track) else {
+            return;
+        };
+        if entry.active_row.as_deref() != Some(row_key) {
+            return;
+        }
+        entry.measured_epoch = entry.frame_epoch;
+        entry.reduced = reduced;
+        entry.seen = now;
+
+        if entry.owns_fill != owns_fill {
+            entry.owns_fill = owns_fill;
+            if entry.in_zone && entry.leave_grace_since.is_none() {
+                let target = if owns_fill { 0.0 } else { 1.0 };
+                entry.set_opacity_target(target, reduced, now);
+            }
+        }
+
+        let same_row = entry.rect_row.as_deref() == Some(row_key);
+        if same_row {
+            if entry.snap_next_rect || reduced {
+                entry.rect_from = Some(rect);
+                entry.rect_to = Some(rect);
+                entry.rect_started = now;
+                entry.snap_next_rect = false;
+                return;
+            }
+            // Same row shifted by scroll or resize: follow immediately without
+            // restarting a slide transition.
+            if let Some(prev_to) = entry.rect_to
+                && prev_to != rect
+            {
+                let dx = rect.x - prev_to.x;
+                let dy = rect.y - prev_to.y;
+                if let Some(from) = entry.rect_from.as_mut() {
+                    from.x += dx;
+                    from.y += dy;
+                    from.width = rect.width;
+                    from.height = rect.height;
+                    from.radius = rect.radius;
+                }
+                entry.rect_to = Some(rect);
+            }
+            return;
+        }
+
+        if entry.snap_next_rect || reduced || entry.rect_to.is_none() {
+            entry.rect_from = Some(rect);
+            entry.rect_to = Some(rect);
+            entry.rect_started = now;
+            entry.snap_next_rect = false;
+        } else {
+            let current = entry.sample_rect(now).unwrap_or(rect);
+            entry.rect_from = Some(current);
+            entry.rect_to = Some(rect);
+            entry.rect_started = now;
+        }
+        entry.rect_row = Some(row_key.to_string());
+    }
+
+    /// Resolves `(rect, opacity, keep_animating_owner)` for painting `track`.
+    pub fn sample_paint_at(
+        &mut self,
+        track: &str,
+        suppressed: bool,
+        now: Instant,
+    ) -> Option<HoverTrackPaintSample> {
+        let entry = self.entries.get_mut(track)?;
+        entry.seen = now;
+        entry.expire_grace(now);
+
+        // If the hovered row was unmounted or scrolled out of a windowed run
+        // without reporting prepaint this frame, fade out cleanly rather than
+        // painting a ghost rectangle.
+        if entry.active_row.is_some()
+            && entry.frame_epoch != 0
+            && entry.measured_epoch != entry.frame_epoch
+        {
+            entry.active_row = None;
+            entry.leave_grace_since = None;
+            entry.in_zone = false;
+            entry.set_opacity_target(0.0, entry.reduced, now);
+        }
+
+        let next_owner = if entry.is_animating(now) && !entry.frame_scheduled {
+            entry.frame_scheduled = true;
+            Some(entry.owner)
+        } else {
+            None
+        };
+        if suppressed {
+            return Some(HoverTrackPaintSample {
+                painted: None,
+                next_owner,
+            });
+        }
+        let opacity = entry.sample_opacity(now);
+        let painted = if opacity > 0.002 {
+            entry.sample_rect(now).map(|rect| (rect, opacity))
+        } else {
+            None
+        };
+        Some(HoverTrackPaintSample {
+            painted,
+            next_owner,
+        })
+    }
+
+    pub fn tick_at(&mut self, now: Instant, mut schedule: impl FnMut(EntityId)) {
+        let mut active: Vec<EntityId> = Vec::new();
+        self.entries.retain(|_, entry| {
+            entry.expire_grace(now);
+            if now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE {
+                return false;
+            }
+            if entry.is_animating(now) && !entry.frame_scheduled {
+                entry.frame_scheduled = true;
+                if !active.contains(&entry.owner) {
+                    active.push(entry.owner);
+                }
+            }
+            !entry.is_idle_at_rest(now)
+        });
+        for owner in active {
+            schedule(owner);
+        }
+    }
+
+    pub fn tick_owner_at(
+        &mut self,
+        owner: EntityId,
+        now: Instant,
+        mut schedule: impl FnMut(EntityId),
+    ) {
+        let mut active = false;
+        self.entries.retain(|_, entry| {
+            if entry.owner != owner {
+                return true;
+            }
+            entry.expire_grace(now);
+            if now.saturating_duration_since(entry.seen) > HOVER_TRACK_LEASE {
+                return false;
+            }
+            if entry.is_animating(now) && !entry.frame_scheduled {
+                entry.frame_scheduled = true;
+                active = true;
+            }
+            !entry.is_idle_at_rest(now)
+        });
+        if active {
+            schedule(owner);
+        }
+    }
+}
+
+thread_local! {
+    static HOVER_TRACKS: RefCell<HoverTracks> = RefCell::new(HoverTracks::default());
+}
+
+/// Container `.on_hover` listener for a sliding hover track: leaving the
+/// container immediately fades the highlight out in place.
+pub fn hover_track_container_listener(
+    owner: EntityId,
+    track_id: impl Into<SharedString>,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    let track_id = track_id.into();
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    move |hovered, _window, cx| {
+        let notify = HOVER_TRACKS.with(|tracks| {
+            tracks.borrow_mut().set_container_hovered_at(
+                &track_id,
+                *hovered,
+                cx.reduce_motion(),
+                owner,
+                Instant::now(),
+            )
+        });
+        if let Some(target) = notify {
+            cx.notify(target);
+        }
+    }
+}
+
+/// Row `.on_hover` listener for a sliding hover track.
+///
+/// Pass `owns_fill = true` when the row already paints its own active/selected
+/// fill so the sliding pill steps aside invisibly while remaining anchored for
+/// the next glide.
+pub fn hover_track_row_listener(
+    owner: EntityId,
+    track_id: impl Into<SharedString>,
+    row_key: impl Into<SharedString>,
+    owns_fill: bool,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    let track_id = track_id.into();
+    let row_key = row_key.into();
+    let owner = scoped_hover_owner().unwrap_or(owner);
+    move |hovered, _window, cx| {
+        let reduced = cx.reduce_motion();
+        let now = Instant::now();
+        let notify = HOVER_TRACKS.with(|tracks| {
+            let mut tracks = tracks.borrow_mut();
+            if *hovered {
+                Some(tracks.enter_row_at(&track_id, &row_key, owns_fill, reduced, owner, now))
+            } else {
+                tracks.leave_row_at(&track_id, &row_key, reduced, owner, now)
+            }
+        });
+        if let Some(target) = notify {
+            cx.notify(target);
+        }
+    }
+}
+
+/// Row `.on_prepaint` callback that feeds the hovered row's exact window bounds
+/// into `track_id` before the track's backdrop paints on the same frame.
+pub fn hover_track_row_prepaint(
+    track_id: impl Into<SharedString>,
+    row_key: impl Into<SharedString>,
+    radius_px: f32,
+    owns_fill: bool,
+) -> impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+    let track_id = track_id.into();
+    let row_key = row_key.into();
+    move |bounds, _window, cx| {
+        HOVER_TRACKS.with(|tracks| {
+            tracks.borrow_mut().record_row_bounds_at(
+                &track_id,
+                &row_key,
+                HoverTrackRect::from_bounds(bounds, radius_px),
+                owns_fill,
+                cx.reduce_motion(),
+                Instant::now(),
+            );
+        });
+    }
+}
+
+struct HoverTrackBackdropElement {
+    track_id: SharedString,
+    color: Hsla,
+    suppressed: bool,
+}
+
+impl Element for HoverTrackBackdropElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (window.request_layout(Style::default(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        cx: &mut App,
+    ) {
+        HOVER_TRACKS.with(|tracks| {
+            tracks
+                .borrow_mut()
+                .begin_frame_at(&self.track_id, cx.reduce_motion(), Instant::now());
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let now = Instant::now();
+        let sample = HOVER_TRACKS.with(|tracks| {
+            tracks
+                .borrow_mut()
+                .sample_paint_at(&self.track_id, self.suppressed, now)
+        });
+        let Some(HoverTrackPaintSample {
+            painted,
+            next_owner,
+        }) = sample
+        else {
+            return;
+        };
+        if let Some((rect, alpha)) = painted
+            && rect.width > 0.0
+            && rect.height > 0.0
+        {
+            let mut color = self.color;
+            color.a *= alpha;
+            window.paint_quad(fill(rect.to_bounds(), color).corner_radii(px(rect.radius)));
+        }
+        if let Some(owner) = next_owner {
+            window.on_next_frame(move |_, cx| cx.notify(owner));
+        }
+    }
+}
+
+/// Paints the shared sliding hover pill behind a container's rows.
+///
+/// Mount this as the first child of a `.relative()` (or scrollable) list
+/// container; sibling rows record their bounds in `prepaint`, and this element
+/// paints behind them in `paint` within the container's clip mask.
+pub fn hover_track_backdrop(
+    track_id: impl Into<SharedString>,
+    color: Hsla,
+    suppressed: bool,
+) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(HoverTrackBackdropElement {
+            track_id: track_id.into(),
+            color,
+            suppressed,
+        })
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1680,30 @@ type AnimatedBuild = Rc<dyn Fn(f32) -> AnyElement>;
 ///
 /// The wrapper the caller drew — `style` and `debug_selector` — moves onto the
 /// host's own root, so the swap moves nothing on screen.
+/// Builds a repeating animation whose phase AND wake schedule are locked to
+/// GPUI's shared `synced_animation_epoch` at `max_fps`.
+///
+/// `gpui::Animation::with_max_fps` schedules each widget's next wake at
+/// `now + 1/max_fps` relative to that widget's own render time, so independent
+/// 30fps animations (sidebar shimmer + activity indicator + timeline shimmer +
+/// spinner + companion) beat out of phase and drive the window to 45–55fps.
+/// Setting `steps = round(duration * max_fps)` alongside `repeat_synced()` makes
+/// `gpui::AnimationElement` compute every wake deadline from the shared
+/// `synced_animation_epoch`, coalescing all repeating animations onto one shared
+/// phase grid while keeping `.max_fps` populated for budget checks.
+pub(crate) fn synced_repeating_animation(duration: Duration, max_fps: f32) -> Animation {
+    let mut animation = Animation::new(duration)
+        .repeat_synced()
+        .with_max_fps(max_fps);
+    if !duration.is_zero() && max_fps.is_finite() && max_fps > 0.0 {
+        let steps = (duration.as_secs_f64() * f64::from(max_fps)).round();
+        if steps >= 1.0 && steps <= usize::MAX as f64 {
+            animation = animation.with_steps(steps as usize);
+        }
+    }
+    animation
+}
+
 pub(crate) struct AnimatedHost {
     style: StyleRefinement,
     debug_selector: Option<SharedString>,
@@ -1034,6 +1781,26 @@ impl Render for AnimatedHost {
 /// put the work this host exists to absorb straight back on it. Kept as element
 /// state instead, the host has one listener — its own animation — and the page
 /// hears nothing.
+struct SharedAnimatedHost {
+    inner: Rc<RefCell<AnimatedHost>>,
+}
+
+impl Render for SharedAnimatedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let host = self.inner.borrow();
+        let mut slot = div().refine_style(&host.style);
+        if let Some(selector) = host.debug_selector.clone() {
+            slot = slot.debug_selector(move || selector.to_string());
+        }
+        let build = host.build.clone();
+        slot.with_animation(
+            host.id.clone(),
+            host.animation.clone(),
+            move |this, phase| this.child(build(phase)),
+        )
+    }
+}
+
 pub(crate) fn animated_host_cached(
     window: &mut Window,
     cx: &mut App,
@@ -1041,30 +1808,33 @@ pub(crate) fn animated_host_cached(
     cache_style: StyleRefinement,
     host: AnimatedHost,
 ) -> AnyElement {
-    let pending = Rc::new(RefCell::new(Some(host)));
+    type SharedHost = Rc<RefCell<AnimatedHost>>;
+    // Store the mutable payload alongside the entity handle in element state
+    // so parent rebuilds refresh the payload without calling `entity.update`,
+    // `entity.read`, or `cx.notify` during draw: otherwise `entity` enters the
+    // parent's `own_dependencies` and breaks `gpui-fast`'s `splice_cached`
+    // after the first parent rebuild.
+    let pending = RefCell::new(Some(host));
     let entity = window.with_global_id(key.into(), |global_id, window| {
-        window.with_element_state::<Entity<AnimatedHost>, _>(global_id, |state, _| {
-            let entity = match state {
-                Some(entity) => entity,
+        window.with_element_state::<(Entity<SharedAnimatedHost>, SharedHost), _>(
+            global_id,
+            |state, _| match state {
+                Some((entity, shared)) => {
+                    if let Some(host) = pending.borrow_mut().take() {
+                        *shared.borrow_mut() = host;
+                    }
+                    (entity.clone(), (entity, shared))
+                }
                 None => {
                     let host = pending.borrow_mut().take().unwrap_or_default();
-                    cx.new(|_| host)
+                    let shared = Rc::new(RefCell::new(host));
+                    let inner = shared.clone();
+                    let entity = cx.new(|_| SharedAnimatedHost { inner });
+                    (entity.clone(), (entity, shared))
                 }
-            };
-            (entity.clone(), entity)
-        })
+            },
+        )
     });
-    if let Some(host) = pending.borrow_mut().take() {
-        entity.update(cx, |view, cx| {
-            *view = host;
-            // A `.cached()` view only re-renders when notified; when the
-            // enclosing parent legitimately rebuilt with updated inputs
-            // (theme, color, label), notify the host so it paints the new
-            // payload without ever notifying the parent (which does not
-            // observe the host).
-            cx.notify();
-        });
-    }
     entity.cached(cache_style).into_any_element()
 }
 
@@ -1222,6 +1992,137 @@ mod tests {
             mark_renders.get() > mark_before,
             "the cached mark's own frame is drawn"
         );
+    }
+
+    /// Even after a `.cached()` parent legitimately rebuilds and updates the
+    /// payload passed to [`animated_host_cached`], subsequent ticks of the
+    /// animated host must still splice in place without rebuilding the parent.
+    #[gpui::test]
+    fn animated_host_cached_keeps_splicing_after_parent_rebuilds(cx: &mut TestAppContext) {
+        struct CachedParent {
+            renders: Rc<Cell<usize>>,
+            marks: Rc<Cell<usize>>,
+            version: usize,
+        }
+
+        impl Render for CachedParent {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let marks = self.marks.clone();
+                let _version = self.version;
+                div().size_full().child(animated_host_cached(
+                    window,
+                    cx,
+                    "rebuilt-parent-host",
+                    StyleRefinement::default().w(px(16.0)).h(px(16.0)),
+                    AnimatedHost::new(
+                        StyleRefinement::default().size_full(),
+                        None,
+                        ElementId::Name("rebuilt-parent-host-anim".into()),
+                        Animation::new(Duration::from_secs(1))
+                            .repeat()
+                            .with_max_fps(30.0),
+                        move |_| {
+                            marks.set(marks.get() + 1);
+                            Empty.into_any_element()
+                        },
+                    ),
+                ))
+            }
+        }
+
+        struct Shell {
+            parent: Entity<CachedParent>,
+        }
+
+        impl Render for Shell {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.parent
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let parent_renders = Rc::new(Cell::new(0));
+        let mark_renders = Rc::new(Cell::new(0));
+        let parent = cx.new({
+            let parent_renders = parent_renders.clone();
+            let mark_renders = mark_renders.clone();
+            move |_| CachedParent {
+                renders: parent_renders,
+                marks: mark_renders,
+                version: 0,
+            }
+        });
+        let (_, cx) = cx.add_window_view({
+            let parent = parent.clone();
+            move |_, _| Shell { parent }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 1);
+
+        // Legitimate parent rebuild (e.g. a streamed token arriving in the
+        // transcript): refreshes the host's payload via element state.
+        cx.update(|_, cx| {
+            parent.update(cx, |this, cx| {
+                this.version += 1;
+                cx.notify();
+            });
+        });
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(parent_renders.get(), 2);
+
+        // Subsequent animation ticks must splice without rebuilding the parent.
+        let marks_before_ticks = mark_renders.get();
+        for _ in 0..3 {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        assert_eq!(
+            parent_renders.get(),
+            2,
+            "animated_host_cached must not pollute parent own_dependencies after a rebuild"
+        );
+        assert!(
+            mark_renders.get() > marks_before_ticks,
+            "the cached animated host must keep advancing its own frames"
+        );
+    }
+
+    #[test]
+    fn synced_repeating_animation_aligns_all_30hz_and_10hz_cycles_to_one_grid() {
+        for (duration_ms, fps, expected_steps) in [
+            (800u64, 30.0f32, 24usize),
+            (1_200, 30.0, 36),
+            (2_000, 30.0, 60),
+            (2_100, 30.0, 63),
+            (60_000, 30.0, 1_800),
+            (800, 10.0, 8),
+        ] {
+            let animation = synced_repeating_animation(Duration::from_millis(duration_ms), fps);
+            assert!(
+                animation.synced,
+                "must be phase-locked to synced_animation_epoch"
+            );
+            assert!(!animation.oneshot, "must repeat");
+            assert_eq!(animation.max_fps, Some(fps));
+            assert_eq!(
+                animation.steps.map(std::num::NonZeroUsize::get),
+                Some(expected_steps),
+                "duration {duration_ms}ms @ {fps}fps should align to {expected_steps} steps"
+            );
+        }
     }
 
     /// Stand-in owner for the fade store; the tests only care that a fade
@@ -1712,6 +2613,148 @@ mod tests {
         assert!(
             half_rgba.r > 0.99 && half_rgba.g > 0.99 && half_rgba.b > 0.99,
             "white wash keeps its hue: {half_rgba:?}"
+        );
+    }
+
+    #[test]
+    fn hover_track_snaps_on_entry_glides_between_rows_and_fades_in_place() {
+        let mut tracks = HoverTracks::default();
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        let row_a = HoverTrackRect {
+            x: 12.0,
+            y: 40.0,
+            width: 220.0,
+            height: 32.0,
+            radius: 8.0,
+        };
+        let row_b = HoverTrackRect {
+            x: 12.0,
+            y: 74.0,
+            width: 220.0,
+            height: 32.0,
+            radius: 8.0,
+        };
+        let row_c = HoverTrackRect {
+            x: 12.0,
+            y: 108.0,
+            width: 220.0,
+            height: 32.0,
+            radius: 8.0,
+        };
+
+        // 1. First entry snaps geometry immediately and fades opacity in.
+        tracks.enter_row_at("nav", "a", false, false, owner(), t0);
+        tracks.begin_frame_at("nav", false, t0);
+        tracks.record_row_bounds_at("nav", "a", row_a, false, false, t0);
+        let sample = tracks.sample_paint_at("nav", false, ms(80)).unwrap();
+        let (rect, alpha) = sample.painted.expect("highlight should be fading in");
+        assert_eq!(rect, row_a, "first entry must snap straight to row_a");
+        assert!(alpha > 0.1 && alpha < 0.99, "mid fade-in alpha {alpha}");
+        assert_eq!(sample.next_owner, Some(owner()));
+
+        // Settled at row_a.
+        let sample = tracks.sample_paint_at("nav", false, ms(200)).unwrap();
+        let (rect, alpha) = sample.painted.unwrap();
+        assert_eq!(rect, row_a);
+        assert!((alpha - 1.0).abs() < 1e-4);
+        assert_eq!(sample.next_owner, None);
+
+        // 2. Crossing a short gap (<48ms) into row_b glides smoothly with no fade dip.
+        tracks.leave_row_at("nav", "a", false, owner(), ms(210));
+        tracks.enter_row_at("nav", "b", false, false, owner(), ms(225));
+        tracks.begin_frame_at("nav", false, ms(225));
+        tracks.record_row_bounds_at("nav", "b", row_b, false, false, ms(225));
+        let sample = tracks.sample_paint_at("nav", false, ms(265)).unwrap();
+        let (rect, alpha) = sample.painted.unwrap();
+        assert!(
+            rect.y > row_a.y && rect.y < row_b.y,
+            "pill should be gliding between row_a and row_b: y={}",
+            rect.y
+        );
+        assert!(
+            (alpha - 1.0).abs() < 1e-4,
+            "opacity stays steady across gap"
+        );
+        assert_eq!(sample.next_owner, Some(owner()));
+
+        // Settled at row_b.
+        let sample = tracks.sample_paint_at("nav", false, ms(450)).unwrap();
+        assert_eq!(sample.painted.unwrap().0, row_b);
+
+        // 3. Same-row scroll shifts geometry immediately without restarting a slide.
+        let row_b_scrolled = HoverTrackRect {
+            y: row_b.y - 24.0,
+            ..row_b
+        };
+        tracks.begin_frame_at("nav", false, ms(460));
+        tracks.record_row_bounds_at("nav", "b", row_b_scrolled, false, false, ms(460));
+        let sample = tracks.sample_paint_at("nav", false, ms(460)).unwrap();
+        assert_eq!(sample.painted.unwrap().0, row_b_scrolled);
+        assert_eq!(
+            sample.next_owner, None,
+            "scroll sync must not schedule slide frames"
+        );
+
+        // 4. Hovering an active row (owns_fill = true) steps opacity aside while
+        //    staying anchored, so moving onto row_c glides out from it.
+        tracks.enter_row_at("nav", "b", true, false, owner(), ms(500));
+        tracks.begin_frame_at("nav", false, ms(500));
+        tracks.record_row_bounds_at("nav", "b", row_b, true, false, ms(500));
+        let sample = tracks.sample_paint_at("nav", false, ms(700)).unwrap();
+        assert!(
+            sample.painted.is_none(),
+            "pill stays hidden over active row"
+        );
+
+        tracks.enter_row_at("nav", "c", false, false, owner(), ms(710));
+        tracks.begin_frame_at("nav", false, ms(710));
+        tracks.record_row_bounds_at("nav", "c", row_c, false, false, ms(710));
+        let sample = tracks.sample_paint_at("nav", false, ms(750)).unwrap();
+        let (rect, alpha) = sample.painted.unwrap();
+        assert!(
+            rect.y > row_b.y && rect.y < row_c.y,
+            "moving off active row should glide out from it: y={}",
+            rect.y
+        );
+        assert!(alpha > 0.0 && alpha < 1.0);
+
+        // 5. Leaving container fades out in place; re-entering later snaps.
+        let sample = tracks.sample_paint_at("nav", false, ms(950)).unwrap();
+        assert_eq!(sample.painted.unwrap().0, row_c);
+        tracks.set_container_hovered_at("nav", false, false, owner(), ms(960));
+        let sample = tracks.sample_paint_at("nav", false, ms(1_020)).unwrap();
+        let (rect, alpha) = sample.painted.unwrap();
+        assert_eq!(rect, row_c, "fade-out must stay anchored in place");
+        assert!(alpha > 0.0 && alpha < 1.0);
+        assert_eq!(sample.next_owner, Some(owner()));
+
+        // Re-entering at row_a after leaving must snap rather than gliding from row_c.
+        tracks.enter_row_at("nav", "a", false, false, owner(), ms(1_200));
+        tracks.begin_frame_at("nav", false, ms(1_200));
+        tracks.record_row_bounds_at("nav", "a", row_a, false, false, ms(1_200));
+        let sample = tracks.sample_paint_at("nav", false, ms(1_220)).unwrap();
+        assert_eq!(
+            sample.painted.unwrap().0,
+            row_a,
+            "re-entering from outside must snap directly to row_a"
+        );
+
+        // Leaving and re-entering the same row must still clear snap_next_rect
+        // so moving onward to row_b glides instead of snapping.
+        tracks.set_container_hovered_at("nav", false, false, owner(), ms(1_400));
+        tracks.enter_row_at("nav", "a", false, false, owner(), ms(1_600));
+        tracks.begin_frame_at("nav", false, ms(1_600));
+        tracks.record_row_bounds_at("nav", "a", row_a, false, false, ms(1_600));
+        tracks.enter_row_at("nav", "b", false, false, owner(), ms(1_650));
+        tracks.begin_frame_at("nav", false, ms(1_650));
+        tracks.record_row_bounds_at("nav", "b", row_b, false, false, ms(1_650));
+        let sample = tracks.sample_paint_at("nav", false, ms(1_690)).unwrap();
+        let (rect, _) = sample.painted.unwrap();
+        assert!(
+            rect.y > row_a.y && rect.y < row_b.y,
+            "re-entering the same row must still glide to the next row: y={}",
+            rect.y
         );
     }
 }

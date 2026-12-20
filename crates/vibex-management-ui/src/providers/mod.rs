@@ -25,20 +25,22 @@ use nsh_core::prelude::*;
 use vibex_core::{
     GatewayTokenWindow, ProviderModelWireApi, ProviderReasoningEffortLevel, RouteStrategy,
 };
+use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, section_card,
-    segmented_control, tonal_tile, tonal_tooltip, with_alpha,
+    NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, secondary_btn, section_card,
+    segmented_control, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, PresetCategoryKind,
         ProviderAgentBindingView, ProviderExtraBodyRow, ProviderFilterKind, ProviderFormSeed,
-        ProviderHealthTone, ProviderModelView, ProviderSortKind, ProviderWorkspaceSelection,
-        RouteGroupFormSeed, RouteGroupMemberView, RouteRequestOutcomeFilter, TrafficMetricsView,
-        TrafficRangeKind, format_compact_tokens,
+        ProviderHealthTone, ProviderModelImportModalView, ProviderModelView, ProviderSortKind,
+        ProviderWorkspaceSelection, RouteGroupFormSeed, RouteGroupMemberView,
+        RouteRequestOutcomeFilter, TrafficMetricsView, TrafficRangeKind, format_compact_tokens,
     },
     overlays::ConfirmModalState,
+    shared::{PROVIDERS_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
 };
 
 /// Local NSH UI state for the Providers & Gateway workspace.
@@ -48,7 +50,11 @@ use crate::{
 /// runtime snapshots or high-frequency Gateway events.
 #[derive(Clone, Copy)]
 pub struct ProvidersLocalState {
-    // ── Sidebar state ────────────────────────────────────────────────────
+    // ── Overview / navigation state ──────────────────────────────────────
+    pub detail_open: Signal<bool>,
+    /// `0` = All, `1` = Providers, `2` = Route groups
+    pub overview_view: Signal<usize>,
+    pub last_synced_selection: Signal<Option<ProviderWorkspaceSelection>>,
     pub search_query: Signal<String>,
     pub selecting_mode: Signal<bool>,
     pub selected_provider_ids: Signal<BTreeSet<String>>,
@@ -66,7 +72,7 @@ pub struct ProvidersLocalState {
     // ── Create Provider (Step 1 & Step 2) ────────────────────────────────
     pub create_step_two: Signal<bool>,
     pub preset_search: Signal<String>,
-    pub preset_categories: Signal<BTreeSet<PresetCategoryKind>>,
+    pub preset_category_filter: Signal<Option<PresetCategoryKind>>,
     pub create_synced_nonce: Signal<u64>,
     pub create_form: ProviderFormSignals,
     pub create_api_key: Signal<String>,
@@ -120,6 +126,9 @@ pub struct ProvidersLocalState {
     pub model_edit_error: Signal<Option<String>>,
 
     // Fetch-and-Choose Models Modal
+    pub import_modal_open: Signal<bool>,
+    pub import_modal_data: Signal<Option<ProviderModelImportModalView>>,
+    pub import_modal_busy: Signal<bool>,
     pub import_modal_synced_nonce: Signal<u64>,
     pub import_modal_search: Signal<String>,
     pub import_modal_selected: Signal<BTreeSet<String>>,
@@ -306,13 +315,10 @@ impl RouteGroupFormSignals {
 
 impl ProvidersLocalState {
     pub fn init() -> Self {
-        let mut default_categories = BTreeSet::new();
-        default_categories.insert(PresetCategoryKind::Vendor);
-        default_categories.insert(PresetCategoryKind::Relay);
-        default_categories.insert(PresetCategoryKind::Local);
-        default_categories.insert(PresetCategoryKind::UserDefined);
-
         Self {
+            detail_open: signal(false),
+            overview_view: signal(0),
+            last_synced_selection: signal(None),
             search_query: signal(String::new()),
             selecting_mode: signal(false),
             selected_provider_ids: signal(BTreeSet::new()),
@@ -329,7 +335,7 @@ impl ProvidersLocalState {
 
             create_step_two: signal(false),
             preset_search: signal(String::new()),
-            preset_categories: signal(default_categories),
+            preset_category_filter: signal(None),
             create_synced_nonce: signal(0),
             create_form: ProviderFormSignals::init(),
             create_api_key: signal(String::new()),
@@ -379,6 +385,9 @@ impl ProvidersLocalState {
             model_edit_output: signal(String::new()),
             model_edit_error: signal(None),
 
+            import_modal_open: signal(false),
+            import_modal_data: signal(None),
+            import_modal_busy: signal(false),
             import_modal_synced_nonce: signal(0),
             import_modal_search: signal(String::new()),
             import_modal_selected: signal(BTreeSet::new()),
@@ -428,6 +437,63 @@ impl ProvidersLocalState {
     pub fn sync_from_snapshot(&self, snap: &ManagementSnapshot) {
         let p = &snap.providers_section;
 
+        let prev_sel = self.last_synced_selection.get_untracked();
+        if prev_sel.as_ref() != Some(&p.selection) {
+            self.last_synced_selection.set(Some(p.selection.clone()));
+            match (&prev_sel, &p.selection) {
+                (None, _) => {
+                    if snap.active_section == ManagementSection::Gateway
+                        || matches!(
+                            p.selection,
+                            ProviderWorkspaceSelection::CreateProvider
+                                | ProviderWorkspaceSelection::CreateRouteGroup
+                        )
+                    {
+                        self.detail_open.set(true);
+                    }
+                }
+                (
+                    Some(
+                        ProviderWorkspaceSelection::CreateProvider
+                        | ProviderWorkspaceSelection::CreateRouteGroup,
+                    ),
+                    ProviderWorkspaceSelection::Gateway,
+                ) => {
+                    self.detail_open.set(false);
+                }
+                (
+                    _,
+                    ProviderWorkspaceSelection::Provider(_)
+                    | ProviderWorkspaceSelection::RouteGroup(_)
+                    | ProviderWorkspaceSelection::CreateProvider
+                    | ProviderWorkspaceSelection::CreateRouteGroup,
+                ) => {
+                    self.detail_open.set(true);
+                }
+                (_, ProviderWorkspaceSelection::Gateway)
+                    if snap.active_section == ManagementSection::Gateway =>
+                {
+                    self.detail_open.set(true);
+                }
+                _ => {}
+            }
+        } else if snap.active_section == ManagementSection::Gateway {
+            self.detail_open.set(true);
+        }
+
+        // If the currently viewed record was removed, return cleanly to overview.
+        if self.detail_open.get_untracked() {
+            match &p.selection {
+                ProviderWorkspaceSelection::Provider(_) if p.selected_provider.is_none() => {
+                    self.detail_open.set(false);
+                }
+                ProviderWorkspaceSelection::RouteGroup(_) if p.selected_route_group.is_none() => {
+                    self.detail_open.set(false);
+                }
+                _ => {}
+            }
+        }
+
         // Prune stale batch-selection IDs for providers/routes deleted externally or via batch delete.
         let cur_sel_providers = self.selected_provider_ids.get_untracked();
         if !cur_sel_providers.is_empty() {
@@ -456,6 +522,8 @@ impl ProvidersLocalState {
 
         if p.create_nonce != self.create_synced_nonce.get_untracked() {
             self.create_synced_nonce.set(p.create_nonce);
+            self.preset_search.set(String::new());
+            self.preset_category_filter.set(None);
             self.create_form.load_seed(&p.create_seed);
             self.create_api_key.set(String::new());
             self.create_api_key_revealed.set(false);
@@ -538,6 +606,16 @@ impl ProvidersLocalState {
                 .set(gs.proxy_error_cooldown_ms.clone());
         }
 
+        let import_open = p.model_import_modal.is_some();
+        if self.import_modal_open.get_untracked() != import_open {
+            self.import_modal_open.set(import_open);
+        }
+        if self.import_modal_data.get_untracked() != p.model_import_modal {
+            self.import_modal_data.set(p.model_import_modal.clone());
+        }
+        if self.import_modal_busy.get_untracked() != p.busy {
+            self.import_modal_busy.set(p.busy);
+        }
         if let Some(modal) = p.model_import_modal.as_ref()
             && modal.nonce != self.import_modal_synced_nonce.get_untracked()
         {
@@ -590,7 +668,168 @@ impl ProvidersLocalState {
     }
 }
 
-/// Entrypoint for the Providers & Gateway master sidebar column.
+/// Unified full-canvas Providers, Route Groups & Gateway workbench router.
+///
+/// Opens to the `1120px` overview grid matching Agents, MCP, Skills, and
+/// Prompts, and drills cleanly into full-canvas detail / authoring views with
+/// a sticky breadcrumb bar.
+pub fn render_providers_workbench(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    dynamic(move || {
+        let sel = &snap.providers_section.selection;
+        let in_create = matches!(
+            sel,
+            ProviderWorkspaceSelection::CreateProvider
+                | ProviderWorkspaceSelection::CreateRouteGroup
+        );
+        if in_create || local.detail_open.get() {
+            return render_providers_detail_with_bar(
+                snap.clone(),
+                local,
+                confirm_modal,
+                workbench_width,
+                theme,
+                bridge.clone(),
+            );
+        }
+        sidebar::render_sidebar_with_width(
+            snap.clone(),
+            local,
+            confirm_modal,
+            workbench_width,
+            theme,
+            bridge.clone(),
+        )
+    })
+    .into_element()
+}
+
+fn render_providers_detail_with_bar(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let p = &snap.providers_section;
+    let in_preset_gallery = matches!(p.selection, ProviderWorkspaceSelection::CreateProvider)
+        && !local.create_step_two.get();
+
+    let current_label: String = match &p.selection {
+        ProviderWorkspaceSelection::CreateProvider => locale
+            .tr("New Provider", "新建供应商", "新增供應商")
+            .to_string(),
+        ProviderWorkspaceSelection::CreateRouteGroup => locale
+            .tr("New route group", "新建路由组", "新增路由組")
+            .to_string(),
+        ProviderWorkspaceSelection::Provider(_) => p
+            .selected_provider
+            .as_ref()
+            .map(|d| d.display_name.clone())
+            .unwrap_or_else(|| p.gateway_display_name.clone()),
+        ProviderWorkspaceSelection::RouteGroup(_) => p
+            .selected_route_group
+            .as_ref()
+            .map(|d| d.display_name.clone())
+            .unwrap_or_else(|| p.gateway_display_name.clone()),
+        ProviderWorkspaceSelection::Gateway => p.gateway_display_name.clone(),
+    };
+
+    let mut bar_actions: Vec<AnyElement> = Vec::new();
+    if in_preset_gallery {
+        if p.dismissed_user_presets_count > 0 {
+            let b_res = bridge.clone();
+            bar_actions.push(ghost_btn(
+                locale.tr(
+                    "Restore removed templates",
+                    "恢复已移除模板",
+                    "還原已移除範本",
+                ),
+                Some(icons::rotate_ccw()),
+                false,
+                false,
+                28.0,
+                theme,
+                move || b_res.send(ManagementCommand::RestoreDismissedPresets),
+            ));
+        }
+        let b_imp = bridge.clone();
+        bar_actions.push(secondary_btn(
+            locale.tr("Import configuration", "导入已有配置", "匯入既有設定"),
+            Some(icons::import()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || b_imp.send(ManagementCommand::ImportSharedProviders),
+        ));
+    }
+
+    let stage_max_width = if in_preset_gallery {
+        create::PRESET_GALLERY_STAGE_MAX_WIDTH
+    } else {
+        PROVIDERS_STAGE_MAX_WIDTH
+    };
+
+    let sel_for_back = p.selection.clone();
+    let b_back = bridge.clone();
+    let bar = workbench_breadcrumb_bar(
+        "Provider",
+        current_label,
+        None,
+        bar_actions,
+        stage_max_width,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || {
+            local.detail_open.set(false);
+            match sel_for_back {
+                ProviderWorkspaceSelection::CreateProvider => {
+                    b_back.send(ManagementCommand::CancelCreateProviderPage);
+                }
+                ProviderWorkspaceSelection::CreateRouteGroup => {
+                    b_back.send(ManagementCommand::CancelCreateRouteGroupPage);
+                }
+                _ => {}
+            }
+        },
+    );
+
+    let body = render_providers_detail_with_width(
+        snap,
+        local,
+        confirm_modal,
+        workbench_width,
+        theme,
+        bridge,
+    );
+
+    view()
+        .size_full()
+        .flex_col()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .child(bar)
+        .child(
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .child(body),
+        )
+        .into_element()
+}
+
+/// Entrypoint for the Providers & Gateway overview surface.
 pub fn render_providers_sidebar(
     snap: ManagementSnapshot,
     local: ProvidersLocalState,
@@ -609,10 +848,26 @@ pub fn render_providers_detail(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    render_providers_detail_with_width(snap, local, confirm_modal, 1280.0, theme, bridge)
+}
+
+fn render_providers_detail_with_width(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
     match &snap.providers_section.selection {
-        ProviderWorkspaceSelection::CreateProvider => {
-            create::render_create_provider(snap, local, confirm_modal, theme, bridge)
-        }
+        ProviderWorkspaceSelection::CreateProvider => create::render_create_provider_with_width(
+            snap,
+            local,
+            confirm_modal,
+            workbench_width,
+            theme,
+            bridge,
+        ),
         ProviderWorkspaceSelection::CreateRouteGroup => {
             route_group::render_create_route_group(snap, local, theme, bridge)
         }
@@ -638,12 +893,12 @@ pub fn render_providers_detail(
 
 /// Root-layer overlays owned by the Providers workspace (Fetch-and-Choose Models Modal).
 pub fn render_providers_overlays(
-    snap: ManagementSnapshot,
     local: ProvidersLocalState,
+    locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    model_editor::render_model_import_modal(snap, local, theme, bridge)
+    model_editor::render_model_import_modal(local, locale, theme, bridge)
 }
 
 // ── Shared Borderless Primitives for Providers / Route Groups / Gateway ─────
@@ -726,7 +981,8 @@ pub fn token_window_label(window: GatewayTokenWindow, locale: NshLocale) -> &'st
     }
 }
 
-/// Borderless tonal KPI stat tile used across Provider, Route Group, and Gateway Overview.
+/// Flat, borderless KPI stat cell used inside [`ws_kpi_strip`] and
+/// [`ws_traffic_card`] across Provider, Route Group, and Gateway Overviews.
 pub fn ws_stat_tile(
     label: impl Into<String>,
     value: impl Into<String>,
@@ -735,21 +991,28 @@ pub fn ws_stat_tile(
     theme: NshTheme,
 ) -> AnyElement {
     let val_color = accent.unwrap_or(theme.fg);
-    tonal_tile(theme)
+    view()
         .flex_1()
-        .min_w(px(140.0))
-        .p(px(12.0))
+        .min_w(px(136.0))
+        .overflow_hidden()
+        .px(px(16.0))
+        .py(px(13.0))
+        .flex_col()
         .gap(px(4.0))
         .child(
             text(label.into())
-                .text_size(px(11.0))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_muted)
                 .truncate(),
         )
         .child(
             text(value.into())
-                .text_size(px(18.0))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(20.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .tabular_nums()
                 .text_color(val_color)
@@ -757,11 +1020,39 @@ pub fn ws_stat_tile(
         )
         .child(
             text(caption.into())
-                .text_size(px(11.0))
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
         )
         .into_element()
+}
+
+/// Hairline-divided horizontal KPI strip hosting 3–4 flat [`ws_stat_tile`] cells
+/// on one unified surface (zero nested bordered boxes).
+pub fn ws_kpi_strip(tiles: Vec<AnyElement>, theme: NshTheme) -> AnyElement {
+    let mut row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .rounded(px(12.0))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .flex_row()
+        .flex_wrap()
+        .items_stretch();
+
+    for (idx, tile) in tiles.into_iter().enumerate() {
+        let mut cell = view().flex_1().min_w(px(140.0)).flex_col();
+        if idx > 0 {
+            cell = cell.border_l_1().border_color(theme.divider_border);
+        }
+        row = row.child(cell.child(tile));
+    }
+
+    row.into_element()
 }
 
 /// Shared Traffic section card (1h / 24h / 7d segmented control + 4 KPI tiles).
@@ -818,45 +1109,56 @@ pub fn ws_traffic_card(
         .map(|(status, count)| format!("HTTP {status} × {count}"))
         .unwrap_or_else(|| locale.tr("No errors", "没有错误", "沒有錯誤").to_string());
 
-    let tiles = view()
-        .w_full()
-        .p(px(6.0))
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(ws_stat_tile(
+    let metric_cells = [
+        ws_stat_tile(
             locale.tr("Requests", "请求", "請求"),
             traffic.total.to_string(),
             success_caption,
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             locale.tr("Latency p50", "延迟 p50", "延遲 p50"),
             fmt_ms(traffic.p50_ms),
             format!("p95 {}", fmt_ms(traffic.p95_ms)),
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             "Token",
             format_compact_tokens(traffic.tokens),
             locale.tr("Counted by the gateway", "网关计数", "閘道計數"),
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
+        ),
+        ws_stat_tile(
             locale.tr("Errors", "错误", "錯誤"),
             errors.to_string(),
             error_caption,
             (errors > 0).then_some(theme.warning),
             theme,
-        ))
-        .into_element();
+        ),
+    ];
 
-    let mut rows = vec![tiles];
+    let mut tiles_row = view().w_full().flex_row().flex_wrap().items_stretch();
+    for (idx, cell) in metric_cells.into_iter().enumerate() {
+        let mut wrap = view().flex_1().min_w(px(140.0)).flex_col();
+        if idx > 0 {
+            wrap = wrap.border_l_1().border_color(theme.divider_border);
+        }
+        tiles_row = tiles_row.child(wrap.child(cell));
+    }
+
+    let mut rows = vec![tiles_row.into_element()];
     if let Some(extra) = extra_footer {
-        rows.push(extra);
+        rows.push(
+            view()
+                .w_full()
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .child(extra)
+                .into_element(),
+        );
     }
 
     section_card(
@@ -1087,6 +1389,8 @@ pub fn ws_page_header(
 ) -> AnyElement {
     let mut facts_row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .flex_wrap()
@@ -1109,6 +1413,8 @@ pub fn ws_page_header(
 
     view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -1120,6 +1426,7 @@ pub fn ws_page_header(
                 .items_center()
                 .gap(px(12.0))
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_1()
                 .child(mark)
                 .child(
@@ -1127,6 +1434,7 @@ pub fn ws_page_header(
                         .flex_col()
                         .gap(px(3.0))
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_1()
                         .child(title)
                         .child(facts_row),
@@ -1136,27 +1444,38 @@ pub fn ws_page_header(
         .into_element()
 }
 
-/// Monochrome icon plate used on identity headers (Gateway, Route Group).
+/// Frameless bare icon slot used on identity headers (Gateway, Route Group).
 pub fn ws_header_icon_plate(
     icon: nsh_core::element::ImageSrc,
     tone: Hsla,
-    theme: NshTheme,
+    _theme: NshTheme,
 ) -> AnyElement {
     view()
-        .size(px(40.0))
-        .rounded(px(10.0))
-        .bg(theme.tinted_surface(tone))
-        .border_1()
-        .border_color(with_alpha(tone, if theme.dark { 0.32 } else { 0.24 }))
+        .size(px(36.0))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
-        .child(svg(icon).size(px(20.0)).text_color(tone))
+        .child(svg(icon).size(px(28.0)).text_color(tone))
         .into_element()
 }
 
 /// Bare brand mark (no plate) used on sidebar Provider rows to keep rows calm.
 pub fn ws_bare_provider_mark(brand_identity: &str, size_px: f32, theme: NshTheme) -> AnyElement {
     icons::model_brand_logo(brand_identity, size_px, theme.fg, theme.fg_muted)
+}
+
+pub fn ws_bare_provider_mark_named(
+    brand_identity: &str,
+    display_name: &str,
+    size_px: f32,
+    theme: NshTheme,
+) -> AnyElement {
+    icons::provider_brand_logo(
+        brand_identity,
+        display_name,
+        size_px,
+        theme.fg,
+        theme.fg_secondary,
+    )
 }

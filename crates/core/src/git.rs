@@ -377,15 +377,28 @@ pub enum GitStashAction {
     Apply,
     Pop,
     Drop,
+    Clear,
+    Branch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStashEntry {
     pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oid: Option<String>,
     pub summary: String,
     pub branch: Option<String>,
     pub created_at_ms: Option<i64>,
+}
+
+impl GitStashEntry {
+    pub fn stable_id(&self) -> &str {
+        self.oid
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&self.reference)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,6 +412,12 @@ pub struct GitStashRequest {
     pub include_untracked: bool,
     #[serde(default)]
     pub stash_ref: Option<String>,
+    #[serde(default)]
+    pub expected_oid: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +428,31 @@ pub struct GitStashResult {
     pub summary: String,
     pub entries: Vec<GitStashEntry>,
     pub status_after: Option<GitStatusSummary>,
+    #[serde(default)]
+    pub conflicted: bool,
+    #[serde(default)]
+    pub conflicts: Vec<GitWorktreeConflictFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStashDetailRequest {
+    pub workspace_id: WorkspaceId,
+    pub stash_ref: String,
+    #[serde(default)]
+    pub expected_oid: Option<String>,
+    #[serde(default)]
+    pub include_patch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStashDetail {
+    pub workspace_id: WorkspaceId,
+    pub entry: GitStashEntry,
+    pub files: Vec<GitCommitFileChange>,
+    pub patch: Option<String>,
+    pub patch_truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

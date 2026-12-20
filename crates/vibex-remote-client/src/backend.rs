@@ -52,6 +52,7 @@ use vibex_core::{
     GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
     GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest,
     GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
     GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
     GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
@@ -128,12 +129,14 @@ use vibex_core::{
     RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest, RemoteGitHistoryResponse,
     RemoteGitMergeRequest, RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
     RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
-    RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
-    RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
-    RemoteGitWorktreeRenameBranchRequest, RemoteGitWorktreeSnapshotRequest,
-    RemoteGitWorktreeSnapshotResponse, RemoteOperationKind, RemotePairingOfferSummary,
-    RemoteProviderHealthSummaryListRequest, RemoteProviderHealthSummaryListResponse,
-    RemoteProviderManagementSnapshot, RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
+    RemoteGitStashDetailRequest, RemoteGitStashDetailResponse, RemoteGitStashRequest,
+    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusRequest,
+    RemoteGitStatusResponse, RemoteGitWorktreeEligibilityRequest,
+    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeRenameBranchRequest,
+    RemoteGitWorktreeSnapshotRequest, RemoteGitWorktreeSnapshotResponse, RemoteOperationKind,
+    RemotePairingOfferSummary, RemoteProviderHealthSummaryListRequest,
+    RemoteProviderHealthSummaryListResponse, RemoteProviderManagementSnapshot,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
     RemoteProviderRunHealthProbesResponse, RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest,
     RemoteTerminalCreateRequest, RemoteTerminalCreateResponse, RemoteTerminalKillRequest,
     RemoteTerminalKillResponse, RemoteTerminalListRequest, RemoteTerminalListResponse,
@@ -4573,6 +4576,80 @@ impl GitBackend for WebRemoteBackend {
                 ));
             }
             Ok(result)
+        })
+    }
+
+    fn git_stash(
+        &self,
+        request: MutationRequest<GitStashRequest>,
+    ) -> BackendFuture<'_, GitStashResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let is_read_only = request.payload.action == GitStashAction::List;
+            if !is_read_only {
+                request.validate()?;
+            }
+            let key = (!is_read_only).then(|| Self::mutation_key(&request));
+            let workspace_id = request.payload.workspace_id.clone();
+            let request_id = (!is_read_only).then_some(request.request_id);
+            let expected_revision = request.expected_revision;
+            let payload = RemoteWorkbenchRequest::GitStash(RemoteGitStashRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    request_id,
+                    key.as_deref()
+                        .map(|key| (key, expected_revision.as_deref(), None)),
+                    if is_read_only {
+                        vibex_core::RemoteTimeoutClass::Standard
+                    } else {
+                        vibex_core::RemoteTimeoutClass::LongRunning
+                    },
+                )
+                .await?;
+            let result = decode::<RemoteGitStashResponse>(value)?.result;
+            if result.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn git_stash_detail(
+        &self,
+        request: GitStashDetailRequest,
+    ) -> BackendFuture<'_, GitStashDetail> {
+        let this = self.clone();
+        Box::pin(async move {
+            let workspace_id = request.workspace_id.clone();
+            let payload = RemoteWorkbenchRequest::GitStashDetail(RemoteGitStashDetailRequest {
+                auth: this.auth(),
+                request,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let detail = decode::<RemoteGitStashDetailResponse>(value)?.detail;
+            if detail.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(detail)
         })
     }
 }
@@ -9386,6 +9463,7 @@ fn remote_capabilities_for_grant(
     let has_composer_draft = features.contains("agent_composer_draft");
     let has_workbench = features.is_empty() || features.contains("workspace_file");
     let has_git = features.is_empty() || features.contains("git");
+    let has_stash = features.contains("git_stash");
     let has_worktree_read = features.contains("git_worktree_read");
     let has_worktree_lifecycle = features.contains("git_worktree_lifecycle");
     let has_terminal = features.is_empty() || features.contains("terminal");
@@ -9636,6 +9714,14 @@ fn remote_capabilities_for_grant(
                 (
                     BackendOperation::GitRemoteAction,
                     permits(RemoteActionClass::MutateGit),
+                ),
+                (
+                    BackendOperation::GitStashRead,
+                    has_stash && permits(RemoteActionClass::ReadProject),
+                ),
+                (
+                    BackendOperation::GitStashMutate,
+                    has_stash && permits(RemoteActionClass::MutateGit),
                 ),
                 (
                     BackendOperation::GitWorktreeRenameBranch,
@@ -11956,6 +12042,7 @@ mod tests {
                 provenance: vibex_core::MessageProvenance::HumanInput,
             },
             mentions: Vec::new(),
+            side_chat_parent_session_id: None,
         }
     }
 
@@ -12188,6 +12275,22 @@ mod tests {
                 .git
                 .supports(BackendOperation::GitWorktreeLifecycleMutate)
         );
+        assert!(!snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(!snapshot.git.supports(BackendOperation::GitStashMutate));
+    }
+
+    #[test]
+    fn negotiated_remote_gates_git_stash_by_feature_and_permissions() {
+        let full = full_control_server_info(&["git", "git_stash"]);
+        let full_snapshot = remote_capabilities(Some(&full));
+        assert!(full_snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(full_snapshot.git.supports(BackendOperation::GitStashMutate));
+
+        let mut read_only = full_control_server_info(&["git", "git_stash"]);
+        read_only.device_permissions = vec![RemoteActionClass::ReadProject];
+        let ro_snapshot = remote_capabilities(Some(&read_only));
+        assert!(ro_snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(!ro_snapshot.git.supports(BackendOperation::GitStashMutate));
     }
 
     #[test]

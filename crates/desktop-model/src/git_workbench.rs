@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
     GitBlameResponse, GitBranchListResponse, GitChange, GitCommitDetail, GitHistoryAuthor,
-    GitHistoryResponse, GitStatusSummary, GitWorktreeListResponse, WorkspaceId,
+    GitHistoryResponse, GitStashDetail, GitStashEntry, GitStatusSummary, GitWorktreeListResponse,
+    WorkspaceId,
 };
 
 use crate::{
@@ -28,6 +29,8 @@ pub enum GitQueryKind {
     Blame,
     Branches,
     Worktrees,
+    Stashes,
+    StashDetail,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +49,7 @@ pub enum GitWorkbenchMode {
     #[default]
     Changes,
     History,
+    Stashes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +117,12 @@ pub enum GitMutationKind {
     WorktreeCreate,
     WorktreeMerge,
     WorktreeDiscard,
+    StashPush,
+    StashApply,
+    StashPop,
+    StashDrop,
+    StashClear,
+    StashBranch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +160,8 @@ pub struct GitWorkbenchPresentation {
     pub expanded_change_directories: BTreeSet<String>,
     pub expanded_commit_directories: BTreeSet<String>,
     pub selected_commit_hash: Option<String>,
+    pub expanded_stash_directories: BTreeSet<String>,
+    pub selected_stash_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -609,6 +621,241 @@ fn split_row_refs(
     refs
 }
 
+#[derive(Debug, Clone)]
+pub struct GitStashDocument {
+    pub detail: GitStashDetail,
+    pub patch: Option<GitDiffDocument>,
+    collapsed_files: BTreeSet<String>,
+    view_options: GitCommitViewOptions,
+    file_row_ranges: Vec<std::ops::Range<usize>>,
+    visible_rows: Vec<GitCommitPatchRowRef>,
+}
+
+impl GitStashDocument {
+    fn new(
+        detail: GitStashDetail,
+        collapsed_files: BTreeSet<String>,
+        view_options: GitCommitViewOptions,
+    ) -> Self {
+        let stable_id = detail.entry.stable_id().to_string();
+        let patch = detail.patch.as_deref().map(|patch| {
+            let content_hash = format!("sha256:{:x}", Sha256::digest(patch.as_bytes()));
+            GitDiffDocument::new(
+                format!("stash:{stable_id}"),
+                true,
+                format!("{stable_id}:{content_hash}"),
+                patch,
+                detail.patch_truncated,
+            )
+        });
+        let mut document = Self {
+            detail,
+            patch,
+            collapsed_files,
+            view_options,
+            file_row_ranges: Vec::new(),
+            visible_rows: Vec::new(),
+        };
+        document.rebuild_visible_rows();
+        document
+    }
+
+    pub fn view_options(&self) -> GitCommitViewOptions {
+        self.view_options
+    }
+
+    pub fn set_view_options(&mut self, options: GitCommitViewOptions) -> bool {
+        if self.view_options == options {
+            return false;
+        }
+        let split_changed = self.view_options.split_view != options.split_view;
+        self.view_options = options;
+        if split_changed {
+            self.rebuild_visible_rows();
+        }
+        true
+    }
+
+    pub fn all_files_collapsed(&self) -> bool {
+        self.patch
+            .as_ref()
+            .is_some_and(|patch| !patch.files.is_empty())
+            && patch_files_are_collapsed(self.patch.as_ref(), &self.collapsed_files)
+    }
+
+    pub fn set_all_files_collapsed(&mut self, collapsed: bool) -> bool {
+        let Some(patch) = self.patch.as_ref() else {
+            return false;
+        };
+        let next = if collapsed {
+            patch
+                .files
+                .iter()
+                .map(|file| file.display_path().to_string())
+                .collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        if self.collapsed_files == next {
+            return false;
+        }
+        self.collapsed_files = next;
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn has_patch(&self) -> bool {
+        self.patch.is_some()
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.visible_rows.len()
+    }
+
+    pub fn visible_window(&mut self, start: usize, length: usize) -> Vec<GitCommitPatchRow> {
+        let start = start.min(self.visible_rows.len());
+        let end = start.saturating_add(length).min(self.visible_rows.len());
+        let refs = self.visible_rows[start..end].to_vec();
+        refs.into_iter()
+            .filter_map(|row| match row {
+                GitCommitPatchRowRef::FileHeader { file_index } => {
+                    let file = self.patch.as_ref()?.files.get(file_index)?;
+                    let path = file.display_path().to_string();
+                    let stat =
+                        self.detail.files.iter().find(|candidate| {
+                            normalize_path(&candidate.path) == normalize_path(&path)
+                        });
+                    let original_path =
+                        stat.and_then(|stat| stat.original_path.clone())
+                            .or_else(|| {
+                                file.old_path
+                                    .as_ref()
+                                    .filter(|old_path| {
+                                        normalize_path(old_path) != normalize_path(&path)
+                                    })
+                                    .cloned()
+                            });
+                    Some(GitCommitPatchRow::FileHeader {
+                        file_index,
+                        path: path.clone(),
+                        original_path,
+                        additions: stat.map(|stat| stat.additions).unwrap_or_default(),
+                        deletions: stat.map(|stat| stat.deletions).unwrap_or_default(),
+                        collapsed: self.collapsed_files.contains(&path),
+                    })
+                }
+                GitCommitPatchRowRef::Diff { row_index } => self
+                    .patch
+                    .as_mut()?
+                    .rows
+                    .prepared_row(row_index)
+                    .map(GitCommitPatchRow::Diff),
+                GitCommitPatchRowRef::Split { left, right } => {
+                    let rows = &mut self.patch.as_mut()?.rows;
+                    Some(GitCommitPatchRow::SplitDiff {
+                        left: left.and_then(|row_index| rows.prepared_row(row_index)),
+                        right: right.and_then(|row_index| rows.prepared_row(row_index)),
+                    })
+                }
+                GitCommitPatchRowRef::Empty { file_index } => {
+                    let file = self.patch.as_ref()?.files.get(file_index)?;
+                    Some(GitCommitPatchRow::Empty {
+                        file_index,
+                        path: file.display_path().to_string(),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    pub fn toggle_file(&mut self, path: &str) -> bool {
+        let Some(path) = self.matching_file_path(path) else {
+            return false;
+        };
+        if !self.collapsed_files.remove(&path) {
+            self.collapsed_files.insert(path);
+        }
+        self.rebuild_visible_rows();
+        true
+    }
+
+    pub fn focus_file(&mut self, path: &str) -> Option<usize> {
+        let path = self.matching_file_path(path)?;
+        if self.collapsed_files.remove(&path) {
+            self.rebuild_visible_rows();
+        }
+        self.visible_rows.iter().position(|row| {
+            let GitCommitPatchRowRef::FileHeader { file_index } = row else {
+                return false;
+            };
+            self.patch
+                .as_ref()
+                .and_then(|patch| patch.files.get(*file_index))
+                .is_some_and(|file| file.display_path() == path)
+        })
+    }
+
+    fn matching_file_path(&self, path: &str) -> Option<String> {
+        let path = normalize_path(path);
+        self.patch.as_ref()?.files.iter().find_map(|file| {
+            let display_path = file.display_path();
+            [
+                Some(display_path),
+                file.new_path.as_deref(),
+                file.old_path.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|candidate| normalize_path(candidate) == path)
+            .then(|| display_path.to_string())
+        })
+    }
+
+    fn rebuild_visible_rows(&mut self) {
+        self.file_row_ranges.clear();
+        self.visible_rows.clear();
+        let Some(patch) = self.patch.as_ref() else {
+            return;
+        };
+        self.file_row_ranges = vec![0..0; patch.files.len()];
+        for row_index in 0..patch.rows.len() {
+            let Some(row) = patch.rows.row(row_index) else {
+                continue;
+            };
+            let Some(range) = self.file_row_ranges.get_mut(row.file_index) else {
+                continue;
+            };
+            if range.start == range.end {
+                range.start = row_index;
+            }
+            range.end = row_index.saturating_add(1);
+        }
+        for (file_index, file) in patch.files.iter().enumerate() {
+            self.visible_rows
+                .push(GitCommitPatchRowRef::FileHeader { file_index });
+            if self.collapsed_files.contains(file.display_path()) {
+                continue;
+            }
+            let Some(range) = self.file_row_ranges.get(file_index) else {
+                continue;
+            };
+            if range.is_empty() {
+                self.visible_rows
+                    .push(GitCommitPatchRowRef::Empty { file_index });
+            } else if self.view_options.split_view {
+                self.visible_rows
+                    .extend(split_row_refs(&patch.rows, range.clone()));
+            } else {
+                self.visible_rows.extend(
+                    range
+                        .clone()
+                        .map(|row_index| GitCommitPatchRowRef::Diff { row_index }),
+                );
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitWorkbenchState {
     workspace_id: Option<WorkspaceId>,
@@ -644,6 +891,18 @@ pub struct GitWorkbenchState {
     pub blame: Option<GitBlameResponse>,
     pub branches: Option<GitBranchListResponse>,
     pub worktrees: Option<GitWorktreeListResponse>,
+    pub stashes: Vec<GitStashEntry>,
+    pub stashes_loaded: bool,
+    pub selected_stash_id: Option<String>,
+    pub stash_detail: Option<GitStashDetail>,
+    pub stash_documents: BTreeMap<String, GitStashDocument>,
+    stash_document_epochs: BTreeMap<String, u64>,
+    stash_cache_epoch: u64,
+    stash_tree_changes: Vec<GitChange>,
+    stash_tree_root: GitTreeNode,
+    stash_tree_rows: Vec<GitTreeRow>,
+    stash_directory_paths: BTreeSet<String>,
+    expanded_stash_directories: BTreeSet<String>,
     pub diffs: BTreeMap<GitSelectionKey, GitDiffDocument>,
     diff_epochs: BTreeMap<GitSelectionKey, u64>,
     diff_cache_epoch: u64,
@@ -700,6 +959,18 @@ impl GitWorkbenchState {
         self.blame = None;
         self.branches = None;
         self.worktrees = None;
+        self.stashes.clear();
+        self.stashes_loaded = false;
+        self.selected_stash_id = None;
+        self.stash_detail = None;
+        self.stash_documents.clear();
+        self.stash_document_epochs.clear();
+        self.stash_cache_epoch = 0;
+        self.stash_tree_changes.clear();
+        self.stash_tree_root = GitTreeNode::default();
+        self.stash_tree_rows.clear();
+        self.stash_directory_paths.clear();
+        self.expanded_stash_directories.clear();
         self.diffs.clear();
         self.diff_epochs.clear();
         self.diff_cache_epoch = 0;
@@ -990,6 +1261,199 @@ impl GitWorkbenchState {
         true
     }
 
+    pub fn apply_stashes(&mut self, ticket: &GitQueryTicket, entries: Vec<GitStashEntry>) -> bool {
+        if ticket.kind != GitQueryKind::Stashes || !self.accept_ticket(ticket) {
+            return false;
+        }
+        self.replace_stashes(entries);
+        self.last_error_code = None;
+        true
+    }
+
+    pub fn replace_stashes(&mut self, entries: Vec<GitStashEntry>) {
+        self.stashes = entries;
+        self.stashes_loaded = true;
+        let fresh_by_id = self
+            .stashes
+            .iter()
+            .map(|entry| (entry.stable_id().to_string(), entry.clone()))
+            .collect::<BTreeMap<_, _>>();
+        self.stash_documents
+            .retain(|id, _| fresh_by_id.contains_key(id));
+        for (id, document) in &mut self.stash_documents {
+            if let Some(fresh_entry) = fresh_by_id.get(id) {
+                document.detail.entry = fresh_entry.clone();
+            }
+        }
+        self.stash_document_epochs
+            .retain(|id, _| fresh_by_id.contains_key(id));
+        if self
+            .selected_stash_id
+            .as_ref()
+            .is_some_and(|id| !fresh_by_id.contains_key(id))
+        {
+            self.selected_stash_id = None;
+            self.stash_detail = None;
+            self.clear_stash_tree();
+        } else {
+            self.sync_selected_stash_detail();
+        }
+        self.touch_presentation();
+    }
+
+    pub fn apply_stash_detail(&mut self, ticket: &GitQueryTicket, detail: GitStashDetail) -> bool {
+        let stable_id = detail.entry.stable_id().to_string();
+        if ticket.kind != GitQueryKind::StashDetail
+            || !self.accept_ticket(ticket)
+            || detail.workspace_id != ticket.workspace_id
+            || stable_id != ticket.key
+        {
+            return false;
+        }
+        let previous = self.stash_documents.get(&stable_id).cloned();
+        let document = if detail.patch.is_none()
+            && previous.as_ref().is_some_and(GitStashDocument::has_patch)
+        {
+            previous.expect("patch-bearing stash document checked above")
+        } else {
+            let collapsed_files = previous
+                .as_ref()
+                .map(|document| document.collapsed_files.clone())
+                .unwrap_or_default();
+            let view_options = previous
+                .as_ref()
+                .map(GitStashDocument::view_options)
+                .unwrap_or_default();
+            GitStashDocument::new(detail, collapsed_files, view_options)
+        };
+        self.stash_cache_epoch = self.stash_cache_epoch.saturating_add(1).max(1);
+        self.stash_document_epochs
+            .insert(stable_id.clone(), self.stash_cache_epoch);
+        self.stash_documents.insert(stable_id.clone(), document);
+        self.enforce_stash_cache_budget();
+        if self.selected_stash_id.as_deref() == Some(stable_id.as_str()) {
+            self.sync_selected_stash_detail();
+        }
+        self.last_error_code = None;
+        true
+    }
+
+    pub fn stash_by_id(&self, id: &str) -> Option<&GitStashEntry> {
+        self.stashes.iter().find(|entry| entry.stable_id() == id)
+    }
+
+    pub fn selected_stash(&self) -> Option<&GitStashEntry> {
+        let id = self.selected_stash_id.as_deref()?;
+        self.stash_by_id(id)
+    }
+
+    pub fn select_stash(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        self.selected_stash_id = Some(id.clone());
+        if self.stash_documents.contains_key(&id) {
+            self.sync_selected_stash_detail();
+        } else {
+            self.stash_detail = None;
+            self.clear_stash_tree();
+        }
+        self.touch_presentation();
+    }
+
+    pub fn clear_stash_selection(&mut self) {
+        if self.selected_stash_id.is_none() && self.stash_detail.is_none() {
+            return;
+        }
+        self.selected_stash_id = None;
+        self.stash_detail = None;
+        self.clear_stash_tree();
+        self.touch_presentation();
+    }
+
+    pub fn stash_detail_for(&self, id: &str) -> Option<&GitStashDetail> {
+        self.stash_documents
+            .get(id)
+            .map(|document| &document.detail)
+    }
+
+    pub fn stash_patch_ready(&self, id: &str) -> bool {
+        self.stash_documents
+            .get(id)
+            .is_some_and(GitStashDocument::has_patch)
+    }
+
+    pub fn stash_preview_row_count(&self, id: &str) -> usize {
+        self.stash_documents
+            .get(id)
+            .map(GitStashDocument::row_count)
+            .unwrap_or_default()
+    }
+
+    pub fn stash_preview_window(
+        &mut self,
+        id: &str,
+        start: usize,
+        length: usize,
+    ) -> Vec<GitCommitPatchRow> {
+        self.stash_documents
+            .get_mut(id)
+            .map(|document| document.visible_window(start, length))
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_stash_file(&mut self, id: &str, path: &str) -> bool {
+        self.stash_documents
+            .get_mut(id)
+            .is_some_and(|document| document.toggle_file(path))
+    }
+
+    pub fn stash_view_options(&self, id: &str) -> GitCommitViewOptions {
+        self.stash_documents
+            .get(id)
+            .map(GitStashDocument::view_options)
+            .unwrap_or_default()
+    }
+
+    pub fn set_stash_view_options(&mut self, id: &str, options: GitCommitViewOptions) -> bool {
+        self.stash_documents
+            .get_mut(id)
+            .is_some_and(|document| document.set_view_options(options))
+    }
+
+    pub fn stash_all_files_collapsed(&self, id: &str) -> bool {
+        self.stash_documents
+            .get(id)
+            .is_some_and(GitStashDocument::all_files_collapsed)
+    }
+
+    pub fn set_all_stash_files_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        self.stash_documents
+            .get_mut(id)
+            .is_some_and(|document| document.set_all_files_collapsed(collapsed))
+    }
+
+    pub fn focus_stash_file(&mut self, id: &str, path: &str) -> Option<usize> {
+        self.stash_documents
+            .get_mut(id)
+            .and_then(|document| document.focus_file(path))
+    }
+
+    pub fn stash_tree_row_count(&self) -> usize {
+        self.stash_tree_rows.len()
+    }
+
+    pub fn stash_tree_row(&self, index: usize) -> Option<(&GitTreeRow, Option<&GitChange>)> {
+        let row = self.stash_tree_rows.get(index)?;
+        let change = row
+            .change_index
+            .and_then(|change_index| self.stash_tree_changes.get(change_index));
+        Some((row, change))
+    }
+
+    pub fn toggle_stash_directories(&mut self, paths: &[String]) {
+        toggle_directories(&mut self.expanded_stash_directories, paths);
+        self.rebuild_stash_tree_rows();
+    }
+
     pub fn fail_query(&mut self, ticket: &GitQueryTicket, error_code: &str) -> bool {
         if !self.accept_ticket(ticket) {
             return false;
@@ -1031,6 +1495,8 @@ impl GitWorkbenchState {
             expanded_change_directories: self.expanded_change_directories.clone(),
             expanded_commit_directories: self.expanded_commit_directories.clone(),
             selected_commit_hash: self.selected_commit_hash.clone(),
+            expanded_stash_directories: self.expanded_stash_directories.clone(),
+            selected_stash_id: self.selected_stash_id.clone(),
         }
     }
 
@@ -1058,6 +1524,15 @@ impl GitWorkbenchState {
             .is_some_and(|hash| self.commit_documents.contains_key(hash))
         {
             self.sync_selected_commit_detail();
+        }
+        self.expanded_stash_directories = presentation.expanded_stash_directories;
+        self.selected_stash_id = presentation.selected_stash_id;
+        if self
+            .selected_stash_id
+            .as_ref()
+            .is_some_and(|id| self.stash_documents.contains_key(id))
+        {
+            self.sync_selected_stash_detail();
         }
         self.touch_presentation();
         true
@@ -1536,6 +2011,80 @@ impl GitWorkbenchState {
         }
     }
 
+    fn sync_selected_stash_detail(&mut self) {
+        let Some(id) = self.selected_stash_id.clone() else {
+            self.stash_detail = None;
+            self.clear_stash_tree();
+            return;
+        };
+        let Some(detail) = self
+            .stash_documents
+            .get(&id)
+            .map(|document| document.detail.clone())
+        else {
+            self.stash_detail = None;
+            self.clear_stash_tree();
+            return;
+        };
+        self.stash_tree_changes = detail
+            .files
+            .iter()
+            .map(|file| GitChange {
+                path: file.path.clone(),
+                original_path: file.original_path.clone(),
+                kind: file.kind,
+                staged: true,
+                unstaged: false,
+                additions: file.additions,
+                deletions: file.deletions,
+            })
+            .collect();
+        self.stash_detail = Some(detail);
+        self.rebuild_stash_tree();
+    }
+
+    fn enforce_stash_cache_budget(&mut self) {
+        while self.stash_documents.len() > GIT_COMMIT_CACHE_ITEM_LIMIT {
+            let Some(oldest) = self
+                .stash_document_epochs
+                .iter()
+                .min_by_key(|(_, epoch)| *epoch)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.stash_document_epochs.remove(&oldest);
+            self.stash_documents.remove(&oldest);
+        }
+    }
+
+    fn rebuild_stash_tree(&mut self) {
+        self.stash_tree_root = build_git_tree(&self.stash_tree_changes, None);
+        self.stash_directory_paths = collect_git_directory_paths(&self.stash_tree_root);
+        self.expanded_stash_directories = self.stash_directory_paths.clone();
+        self.rebuild_stash_tree_rows();
+    }
+
+    fn rebuild_stash_tree_rows(&mut self) {
+        self.stash_tree_rows.clear();
+        flatten_git_tree(
+            &self.stash_tree_root,
+            0,
+            &self.expanded_stash_directories,
+            &mut self.stash_tree_rows,
+        );
+        self.touch_presentation();
+    }
+
+    fn clear_stash_tree(&mut self) {
+        self.stash_tree_changes.clear();
+        self.stash_tree_root = GitTreeNode::default();
+        self.stash_tree_rows.clear();
+        self.stash_directory_paths.clear();
+        self.expanded_stash_directories.clear();
+        self.touch_presentation();
+    }
+
     fn enforce_diff_cache_budget(&mut self) {
         loop {
             let rows = self
@@ -1894,6 +2443,8 @@ pub fn mutation_scope(
             | GitMutationKind::BranchCheckout
             | GitMutationKind::WorktreeMerge
             | GitMutationKind::WorktreeDiscard
+            | GitMutationKind::StashDrop
+            | GitMutationKind::StashClear
     );
     let noun = match kind {
         GitMutationKind::Stage => "Stage",
@@ -1913,6 +2464,12 @@ pub fn mutation_scope(
         GitMutationKind::WorktreeCreate => "Create worktree",
         GitMutationKind::WorktreeMerge => "Merge worktree",
         GitMutationKind::WorktreeDiscard => "Discard worktree",
+        GitMutationKind::StashPush => "Stash changes",
+        GitMutationKind::StashApply => "Apply stash",
+        GitMutationKind::StashPop => "Pop stash",
+        GitMutationKind::StashDrop => "Drop stash",
+        GitMutationKind::StashClear => "Clear stashes",
+        GitMutationKind::StashBranch => "Create branch from stash",
     };
     let confirmation_label = if paths.is_empty() {
         target
@@ -2733,5 +3290,91 @@ mod tests {
         assert!(state.set_all_commit_files_collapsed("commit-a", false));
         assert!(!state.commit_all_files_collapsed("commit-a"));
         assert_eq!(state.commit_preview_row_count("commit-a"), 7);
+    }
+
+    #[test]
+    fn stashes_are_ticket_fenced_oid_keyed_and_preserve_presentation_scope() {
+        let workspace_id = WorkspaceId::new();
+        let mut state = GitWorkbenchState::default();
+        state.reset_workspace(workspace_id.clone());
+
+        let stale_ticket = state.begin_query(GitQueryKind::Stashes, "stashes").unwrap();
+        let fresh_ticket = state.begin_query(GitQueryKind::Stashes, "stashes").unwrap();
+        let entry_a = GitStashEntry {
+            reference: "stash@{0}".into(),
+            oid: Some("oid-aaa".into()),
+            summary: "On main: stash a".into(),
+            branch: Some("main".into()),
+            created_at_ms: Some(1_700_000_000_000),
+        };
+        let entry_b = GitStashEntry {
+            reference: "stash@{1}".into(),
+            oid: Some("oid-bbb".into()),
+            summary: "WIP on feat/x: stash b".into(),
+            branch: Some("feat/x".into()),
+            created_at_ms: Some(1_699_000_000_000),
+        };
+        assert!(!state.apply_stashes(&stale_ticket, vec![entry_a.clone()]));
+        assert!(state.apply_stashes(&fresh_ticket, vec![entry_a.clone(), entry_b.clone()]));
+        assert_eq!(state.stashes.len(), 2);
+
+        state.set_mode(GitWorkbenchMode::Stashes);
+        state.select_stash("oid-aaa");
+        let detail_ticket = state
+            .begin_query(GitQueryKind::StashDetail, "oid-aaa")
+            .unwrap();
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        assert!(state.apply_stash_detail(
+            &detail_ticket,
+            GitStashDetail {
+                workspace_id: workspace_id.clone(),
+                entry: entry_a,
+                files: vec![GitCommitFileChange {
+                    path: "src/lib.rs".into(),
+                    original_path: None,
+                    kind: GitChangeKind::Modified,
+                    additions: 1,
+                    deletions: 1,
+                }],
+                patch: Some(patch.into()),
+                patch_truncated: false,
+            },
+        ));
+        assert!(state.stash_patch_ready("oid-aaa"));
+        assert_eq!(state.stash_tree_row_count(), 2); // src dir + lib.rs
+
+        let parked = state.presentation_snapshot();
+        assert_eq!(parked.mode, GitWorkbenchMode::Stashes);
+        assert_eq!(parked.selected_stash_id.as_deref(), Some("oid-aaa"));
+
+        // Pushing a newer stash shifts oid-aaa to stash@{1}; cached detail must follow.
+        let entry_c = GitStashEntry {
+            reference: "stash@{0}".into(),
+            oid: Some("oid-ccc".into()),
+            summary: "On main: stash c".into(),
+            branch: Some("main".into()),
+            created_at_ms: Some(1_701_000_000_000),
+        };
+        let mut shifted_a = state.stash_by_id("oid-aaa").unwrap().clone();
+        shifted_a.reference = "stash@{1}".into();
+        state.replace_stashes(vec![entry_c, shifted_a, entry_b.clone()]);
+        assert_eq!(
+            state
+                .stash_detail_for("oid-aaa")
+                .map(|detail| detail.entry.reference.as_str()),
+            Some("stash@{1}")
+        );
+
+        // Dropping oid-aaa removes its cached detail and clears selection.
+        state.replace_stashes(vec![entry_b]);
+        assert!(state.selected_stash_id.is_none());
+        assert!(state.stash_detail_for("oid-aaa").is_none());
     }
 }

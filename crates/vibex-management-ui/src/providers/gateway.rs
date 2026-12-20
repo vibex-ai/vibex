@@ -24,8 +24,8 @@ use crate::{
     overlays::ConfirmModalState,
     providers::{
         ProvidersLocalState, health_tone_color, routes_table::render_gateway_routing_tab,
-        token_window_label, ws_bare_provider_mark, ws_header_icon_plate, ws_page_header,
-        ws_stat_tile, ws_traffic_card,
+        token_window_label, ws_bare_provider_mark, ws_header_icon_plate, ws_kpi_strip,
+        ws_page_header, ws_stat_tile, ws_traffic_card,
     },
     shared::PROVIDERS_STAGE_MAX_WIDTH,
 };
@@ -324,97 +324,104 @@ fn render_gateway_overview(
         )
     };
 
-    // 4 KPI Tiles
-    let kpis = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(ws_stat_tile(
-            locale.tr("Status", "状态", "狀態"),
-            gw.state_label.clone(),
-            status_caption,
-            Some(state_color),
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Keys ready", "可用 Key", "可用 Key"),
-            format!("{}/{}", gw.ready_keys, gw.total_keys),
-            keys_caption,
-            (gw.ready_keys < gw.total_keys).then_some(theme.warning),
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Route groups", "路由组", "路由組"),
-            gw.route_group_count.to_string(),
+    // 4-Column Hairline-Divided KPI Strip (zero nested boxes)
+    let kpis = ws_kpi_strip(
+        vec![
+            ws_stat_tile(
+                locale.tr("Status", "状态", "狀態"),
+                gw.state_label.clone(),
+                status_caption,
+                Some(state_color),
+                theme,
+            ),
+            ws_stat_tile(
+                locale.tr("Keys ready", "可用 Key", "可用 Key"),
+                format!("{}/{}", gw.ready_keys, gw.total_keys),
+                keys_caption,
+                (gw.ready_keys < gw.total_keys).then_some(theme.warning),
+                theme,
+            ),
+            ws_stat_tile(
+                locale.tr("Route groups", "路由组", "路由組"),
+                gw.route_group_count.to_string(),
+                locale.tr_fmt(
+                    "{count} models served",
+                    "{count} 个模型对外提供",
+                    "{count} 個模型對外提供",
+                    &[("count", gw.served_model_count.to_string())],
+                ),
+                None,
+                theme,
+            ),
+            ws_stat_tile(
+                locale.tr("Requests", "请求", "請求"),
+                gw.traffic.total.to_string(),
+                success_caption,
+                None,
+                theme,
+            ),
+        ],
+        theme,
+    );
+
+    // Traffic extra footer: flat hairline-divided row + Top Providers & Top Models
+    let sub_metrics = [
+        ws_stat_tile(
+            locale.tr("Failovers", "故障转移", "容錯移轉"),
+            gw.traffic.failovers.to_string(),
             locale.tr_fmt(
-                "{count} models served",
-                "{count} 个模型对外提供",
-                "{count} 個模型對外提供",
-                &[("count", gw.served_model_count.to_string())],
+                "{n} in flight",
+                "{n} 个进行中",
+                "{n} 個進行中",
+                &[("n", inflight.to_string())],
             ),
             None,
             theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Requests", "请求", "請求"),
-            gw.traffic.total.to_string(),
-            success_caption,
+        ),
+        ws_stat_tile(
+            locale.tr("Tokens in", "输入 Token", "輸入 Token"),
+            format_compact_tokens(gw.traffic.input_tokens),
+            locale.tr_fmt(
+                "{n} from cache",
+                "{n} 来自缓存",
+                "{n} 來自快取",
+                &[("n", format_compact_tokens(gw.traffic.cached_tokens))],
+            ),
             None,
             theme,
-        ));
+        ),
+        ws_stat_tile(
+            locale.tr("Tokens out", "输出 Token", "輸出 Token"),
+            format_compact_tokens(gw.traffic.output_tokens),
+            locale.tr("Observed locally", "本地观测", "本機觀測"),
+            None,
+            theme,
+        ),
+    ];
+    let mut sub_row = view().w_full().flex_row().flex_wrap().items_stretch();
+    for (idx, cell) in sub_metrics.into_iter().enumerate() {
+        let mut wrap = view().flex_1().min_w(px(140.0)).flex_col();
+        if idx > 0 {
+            wrap = wrap.border_l_1().border_color(theme.divider_border);
+        }
+        sub_row = sub_row.child(wrap.child(cell));
+    }
 
-    // Traffic extra footer: Failovers + Tokens in/cached/out + Top 5 Providers & Top 5 Models
     let traffic_extra = view()
         .w_full()
-        .p(px(6.0))
         .flex_col()
-        .gap(px(12.0))
+        .child(sub_row)
         .child(
             view()
                 .w_full()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(10.0))
-                .child(ws_stat_tile(
-                    locale.tr("Failovers", "故障转移", "容錯移轉"),
-                    gw.traffic.failovers.to_string(),
-                    locale.tr_fmt(
-                        "{n} in flight",
-                        "{n} 个进行中",
-                        "{n} 個進行中",
-                        &[("n", inflight.to_string())],
-                    ),
-                    None,
-                    theme,
-                ))
-                .child(ws_stat_tile(
-                    locale.tr("Tokens in", "输入 Token", "輸入 Token"),
-                    format_compact_tokens(gw.traffic.input_tokens),
-                    locale.tr_fmt(
-                        "{n} from cache",
-                        "{n} 来自缓存",
-                        "{n} 來自快取",
-                        &[("n", format_compact_tokens(gw.traffic.cached_tokens))],
-                    ),
-                    None,
-                    theme,
-                ))
-                .child(ws_stat_tile(
-                    locale.tr("Tokens out", "输出 Token", "輸出 Token"),
-                    format_compact_tokens(gw.traffic.output_tokens),
-                    locale.tr("Observed locally", "本地观测", "本機觀測"),
-                    None,
-                    theme,
-                )),
-        )
-        .child(
-            view()
-                .w_full()
+                .border_t_1()
+                .border_color(theme.divider_border)
+                .px(px(16.0))
+                .py(px(14.0))
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .gap(px(16.0))
+                .gap(px(24.0))
                 .child(render_ranking_column(
                     locale.tr("Top Providers", "请求最多的供应商", "請求最多的供應商"),
                     &gw.top_providers,
@@ -452,22 +459,22 @@ fn render_gateway_overview(
         )),
         None,
         vec![
-            tonal_tile(theme)
+            view()
                 .w_full()
-                .px(px(12.0))
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .px(px(14.0))
                 .py(px(10.0))
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
                 .child(
-                    text(
-                        gw.base_url
-                            .clone()
-                            .unwrap_or_else(|| {
-                                locale.tr("Not listening", "未监听", "未監聽").to_string()
-                            }),
-                    )
+                    text(gw.base_url.clone().unwrap_or_else(|| {
+                        locale.tr("Not listening", "未监听", "未監聽").to_string()
+                    }))
+                    .flex_1()
+                    .min_w(px(0.0))
                     .text_size(px(12.5))
                     .font_family("monospace")
                     .text_color(theme.fg)
@@ -539,18 +546,22 @@ fn render_gateway_overview(
         };
 
         served_rows.push(
-            tonal_tile(theme)
+            view()
                 .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
+                .px(px(14.0))
+                .py(px(11.0))
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(svg(icons::route()).size(px(15.0)).text_color(theme.primary))
+                        .child(
+                            svg(icons::route())
+                                .size(px(14.0))
+                                .text_color(theme.fg_muted),
+                        )
                         .child(name_node),
                 )
                 .child(chips)
@@ -560,7 +571,7 @@ fn render_gateway_overview(
     if served_rows.is_empty() {
         served_rows.push(
             view()
-                .p(px(10.0))
+                .p(px(14.0))
                 .child(
                     text(locale.tr(
                         "Nothing yet. Create a route group and its models are served here.",
@@ -574,19 +585,24 @@ fn render_gateway_overview(
         );
     }
 
+    let mut served_list = view().w_full().flex_col();
+    for (idx, row) in served_rows.into_iter().enumerate() {
+        if idx > 0 {
+            served_list = served_list.child(
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .child(view().w_full().h(px(1.0)).bg(theme.divider_border)),
+            );
+        }
+        served_list = served_list.child(row);
+    }
+
     let served_card = section_card(
         Some(locale.tr("Models served", "对外提供的模型", "對外提供的模型")),
         None,
         None,
-        vec![
-            view()
-                .w_full()
-                .p(px(6.0))
-                .flex_col()
-                .gap(px(6.0))
-                .children(served_rows)
-                .into_element(),
-        ],
+        vec![served_list.into_element()],
         theme,
     );
 
@@ -696,35 +712,38 @@ fn render_static_topology_card(
         );
     if gw.topology.agents.is_empty() {
         agents_col = agents_col.child(
-            tonal_tile(theme).p(px(9.0)).child(
+            view().px(px(4.0)).py(px(8.0)).child(
                 text(locale.tr("No bound Agents", "暂无绑定 Agent", "暫無綁定 Agent"))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
             ),
         );
     } else {
-        for (_, label, brand) in gw.topology.agents.iter().take(6) {
-            agents_col = agents_col.child(
-                tonal_tile(theme)
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(icons::agent_brand_logo(
-                        brand,
-                        false,
-                        14.0,
-                        theme.fg,
-                        theme.fg_muted,
-                    ))
-                    .child(
-                        text(label.clone())
-                            .text_size(px(12.0))
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
-            );
+        for (idx, (_, label, brand)) in gw.topology.agents.iter().take(6).enumerate() {
+            let mut row = view()
+                .w_full()
+                .px(px(6.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(icons::agent_brand_logo(
+                    brand,
+                    false,
+                    14.0,
+                    theme.fg,
+                    theme.fg_muted,
+                ))
+                .child(
+                    text(label.clone())
+                        .text_size(px(12.0))
+                        .text_color(theme.fg)
+                        .truncate(),
+                );
+            if idx > 0 {
+                row = row.border_t_1().border_color(theme.divider_border);
+            }
+            agents_col = agents_col.child(row);
         }
     }
 
@@ -788,36 +807,39 @@ fn render_static_topology_card(
         );
     if gw.topology.targets.is_empty() {
         targets_col = targets_col.child(
-            tonal_tile(theme).p(px(9.0)).child(
+            view().px(px(4.0)).py(px(8.0)).child(
                 text(locale.tr("No active targets", "暂无目标", "暫無目標"))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
             ),
         );
     } else {
-        for (_, label, enabled) in gw.topology.targets.iter().take(6) {
-            targets_col = targets_col.child(
-                tonal_tile(theme)
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        text(label.clone())
-                            .text_size(px(12.0))
-                            .text_color(if *enabled { theme.fg } else { theme.fg_muted })
-                            .truncate(),
-                    )
-                    .when(!*enabled, |el| {
-                        el.child(muted_pill(
-                            locale.tr("Off", "已停用", "已停用"),
-                            false,
-                            theme,
-                        ))
-                    }),
-            );
+        for (idx, (_, label, enabled)) in gw.topology.targets.iter().take(6).enumerate() {
+            let mut row = view()
+                .w_full()
+                .px(px(6.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(label.clone())
+                        .text_size(px(12.0))
+                        .text_color(if *enabled { theme.fg } else { theme.fg_muted })
+                        .truncate(),
+                )
+                .when(!*enabled, |el| {
+                    el.child(muted_pill(
+                        locale.tr("Off", "已停用", "已停用"),
+                        false,
+                        theme,
+                    ))
+                });
+            if idx > 0 {
+                row = row.border_t_1().border_color(theme.divider_border);
+            }
+            targets_col = targets_col.child(row);
         }
     }
 
@@ -1137,19 +1159,28 @@ fn render_gateway_keys_tab(
                                     .gap(px(2.0))
                                     .min_w(px(0.0))
                                     .flex_1()
+                                    .overflow_hidden()
                                     .child(
                                         view()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
                                             .children(key.display_name.clone().map(|n| {
                                                 text(n)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.fg)
+                                                    .truncate()
                                             }))
                                             .child(
                                                 text(displayed_secret)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
                                                     .text_size(px(12.0))
                                                     .font_family("monospace")
                                                     .text_color(theme.fg_secondary)

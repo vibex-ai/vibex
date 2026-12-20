@@ -6442,13 +6442,13 @@ mod tests {
     }
 
     #[test]
-    fn welcome_agent_marquee_rows_include_all_sixteen_visible_agents_with_brand_icons() {
-        assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 16);
+    fn welcome_agent_marquee_rows_include_all_visible_agents_with_brand_icons() {
+        assert_eq!(USER_VISIBLE_AGENT_IDS.len(), 59);
         let expected: BTreeSet<&str> = USER_VISIBLE_AGENT_IDS.iter().copied().collect();
 
         for &(offset, stride, reversed) in &[(0, 1, false), (6, 1, true), (11, 5, true)] {
             let row = marquee_agent_row_order(offset, stride, reversed);
-            assert_eq!(row.len(), 16);
+            assert_eq!(row.len(), 59);
             let unique: BTreeSet<&str> = row.iter().copied().collect();
             assert_eq!(unique, expected);
         }

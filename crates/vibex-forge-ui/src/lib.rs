@@ -66,6 +66,46 @@ fn use_bridge_snapshot() -> (Arc<ForgeHubBridge>, Signal<ForgeHubSnapshot>) {
 #[component]
 pub fn ForgeHubRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
+    let header_motion = motion();
+    let body_motion = motion();
+    let last_enter_seq = stored(0_u64);
+    effect(move || {
+        use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
+        let enter_seq = snapshot.with(|snap| snap.enter_seq);
+        let bumped = enter_seq > 0
+            && last_enter_seq.with(|slot| {
+                if *slot == enter_seq {
+                    false
+                } else {
+                    *slot = enter_seq;
+                    true
+                }
+            });
+        if bumped {
+            if reduce_motion() {
+                header_motion.reset();
+                body_motion.reset();
+            } else {
+                let decel = Easing::Bezier(0.22, 1.0, 0.36, 1.0);
+                let header_spec = MotionSpec::new(KeyframeTiming::new(240.0).easing(decel))
+                    .values(MotionChannel::Opacity, [0.0, 1.0])
+                    .values(MotionChannel::TranslateY, [8.0, 0.0]);
+                for (ch, start) in header_spec.start_values() {
+                    header_motion.value(ch).set(start);
+                }
+                let _ = header_motion.play(header_spec);
+
+                let body_spec =
+                    MotionSpec::new(KeyframeTiming::new(240.0).delay(24.0).easing(decel))
+                        .values(MotionChannel::Opacity, [0.0, 1.0])
+                        .values(MotionChannel::TranslateY, [10.0, 0.0]);
+                for (ch, start) in body_spec.start_values() {
+                    body_motion.value(ch).set(start);
+                }
+                let _ = body_motion.play(body_spec);
+            }
+        }
+    });
 
     // Tune Markdown typography rhythm for PR/Issue bodies and comments.
     provide_context(
@@ -422,8 +462,16 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             .size_full()
             .flex_col()
             .bg(theme.canvas_bg)
-            .child(header_el)
-            .child(body_el)
+            .child(view().w_full().bind_motion(&header_motion).child(header_el))
+            .child(
+                view()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .flex_col()
+                    .bind_motion(&body_motion)
+                    .child(body_el),
+            )
             .into_element()
     });
 

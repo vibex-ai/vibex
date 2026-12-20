@@ -141,6 +141,55 @@ fn rule(
     }
 }
 
+fn generic_interactive_cli_profile(agent_id: &'static str) -> ScreenProfile {
+    ScreenProfile {
+        agent: AgentId::parse(agent_id).expect("literal agent id"),
+        rules: vec![
+            rule(
+                ScreenReading::Exited,
+                &[],
+                &[
+                    "press ctrl+c again to exit",
+                    "press ctrl-c again to exit",
+                    "resume this session with:",
+                ],
+                &[],
+            ),
+            rule(
+                ScreenReading::Waiting,
+                &[],
+                &[
+                    "waiting for approval",
+                    "waiting for permission",
+                    "approval required",
+                    "permission required",
+                    "allow command",
+                    "allow once",
+                    "enter to confirm",
+                ],
+                &[],
+            ),
+            rule(
+                ScreenReading::Idle,
+                &[],
+                &["? for shortcuts", "/help", "type your message", "shift+tab"],
+                &["esc to interrupt", "esc to cancel", "ctrl+c to cancel"],
+            ),
+            rule(
+                ScreenReading::Working,
+                &[],
+                &[
+                    "esc to interrupt",
+                    "esc to cancel",
+                    "esc to stop",
+                    "ctrl+c to cancel",
+                ],
+                &[],
+            ),
+        ],
+    }
+}
+
 impl ScreenProfile {
     /// The bundled profiles, one per Agent terminal mode supports.
     pub fn bundled() -> Vec<Self> {
@@ -708,7 +757,151 @@ impl ScreenProfile {
                     ),
                 ],
             },
+            // Generic interactive TUI profiles for the remaining supported
+            // Agent CLIs, plus dialect-specific chrome where known (Qwen Code
+            // shares Gemini chrome; Kilo shares OpenCode chrome; OMP shares Pi
+            // chrome).
+            ScreenProfile {
+                agent: AgentId::parse("qwen-code").expect("literal agent id"),
+                rules: vec![
+                    rule(
+                        ScreenReading::Exited,
+                        &[],
+                        &["press ctrl+c again to exit", "press ctrl-c again to exit"],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Waiting,
+                        &[],
+                        &[
+                            "waiting for permission",
+                            "allow once",
+                            "allow execution",
+                            "enter to confirm",
+                        ],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Idle,
+                        &[],
+                        &["? for shortcuts", "type your message", "shift+tab"],
+                        &["esc to cancel", "esc to interrupt"],
+                    ),
+                    rule(
+                        ScreenReading::Working,
+                        &[],
+                        &["esc to cancel", "esc to interrupt"],
+                        &[],
+                    ),
+                ],
+            },
+            ScreenProfile {
+                agent: AgentId::parse("kilo").expect("literal agent id"),
+                rules: vec![
+                    rule(
+                        ScreenReading::Exited,
+                        &[],
+                        &["press ctrl+c again to exit", "press ctrl-c again to exit"],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Waiting,
+                        &[],
+                        &[
+                            "allow once",
+                            "allow always",
+                            "permission required",
+                            "enter to confirm",
+                        ],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Idle,
+                        &[],
+                        &["ctrl+p commands", "tab agents", "? for shortcuts"],
+                        &["esc     interrupt", "esc to interrupt"],
+                    ),
+                    rule(
+                        ScreenReading::Working,
+                        &[],
+                        &["esc     interrupt", "esc to interrupt", "esc to cancel"],
+                        &[],
+                    ),
+                ],
+            },
+            ScreenProfile {
+                agent: AgentId::parse("omp").expect("literal agent id"),
+                rules: vec![
+                    rule(
+                        ScreenReading::Exited,
+                        &[],
+                        &["press ctrl+c again to exit", "press ctrl-c again to exit"],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Waiting,
+                        &[],
+                        &["allow once", "permission required", "enter to confirm"],
+                        &[],
+                    ),
+                    rule(
+                        ScreenReading::Idle,
+                        &[],
+                        &["ctrl+c clear", "escape interrupt", "? for shortcuts"],
+                        &["escape to interrupt", "esc to interrupt"],
+                    ),
+                    rule(
+                        ScreenReading::Working,
+                        &[],
+                        &["escape to interrupt", "esc to interrupt", "esc to cancel"],
+                        &[],
+                    ),
+                ],
+            },
         ]
+        .into_iter()
+        .chain(
+            [
+                "kiro",
+                "factory-droid",
+                "goose",
+                "junie",
+                "amp-acp",
+                "auggie",
+                "mistral-vibe",
+                "qoder",
+                "qoder-cn",
+                "codewhale",
+                "poolside",
+                "stakpak",
+                "vtcode",
+                "crow-cli",
+                "dirac",
+                "dimcode",
+                "nova",
+                "gitlab-duo",
+                "muse-code",
+                "minimax-code",
+                "bob",
+                "cortex-code",
+                "autohand",
+                "fast-agent",
+                "kimchi",
+                "harn",
+                "trae",
+                "openhands",
+                "cagent",
+                "blackbox",
+                "openclaw",
+                "command-code",
+                "autodev",
+                "crush",
+                "aider",
+            ]
+            .into_iter()
+            .map(generic_interactive_cli_profile),
+        )
+        .collect()
     }
 
     pub fn agent(&self) -> &AgentId {

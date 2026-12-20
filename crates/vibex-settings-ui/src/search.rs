@@ -1,9 +1,38 @@
 //! Localized Settings Search catalog, bidirectional matcher, and keyboard
 //! selection wrapping for the NSH Settings surface.
 
+use vibex_desktop_model::DeveloperUiState;
+
 use crate::bridge::{SettingsLocale, SettingsSection};
 
 pub const SETTINGS_SEARCH_MAX_RESULTS: usize = 32;
+
+/// Feature-flag visibility controlling which optional settings entries appear
+/// in Settings Search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SettingsSearchVisibility {
+    pub im_channels: bool,
+    pub vibex_bot: bool,
+    pub repo_hub: bool,
+}
+
+impl SettingsSearchVisibility {
+    pub const fn all() -> Self {
+        Self {
+            im_channels: true,
+            vibex_bot: true,
+            repo_hub: true,
+        }
+    }
+
+    pub const fn from_developer(dev: &DeveloperUiState) -> Self {
+        Self {
+            im_channels: dev.im_channels_beta,
+            vibex_bot: dev.vibex_bot_beta,
+            repo_hub: dev.repo_hub_beta,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettingsSearchCandidate {
@@ -13,12 +42,26 @@ pub struct SettingsSearchCandidate {
     pub keywords: &'static [&'static str],
 }
 
-/// Builds the full localized search catalog across all 17 settings sections,
-/// automatically omitting `SettingsSection::Channels` when the IM channels beta
-/// switch is off.
+/// Builds the full localized search catalog across all settings sections,
+/// omitting beta-gated entries when their flags are off.
 pub fn settings_search_candidates(
     locale: SettingsLocale,
     im_channels_visible: bool,
+) -> Vec<SettingsSearchCandidate> {
+    settings_search_candidates_with_visibility(
+        locale,
+        SettingsSearchVisibility {
+            im_channels: im_channels_visible,
+            vibex_bot: im_channels_visible,
+            repo_hub: im_channels_visible,
+        },
+    )
+}
+
+/// Builds the localized search catalog filtered by per-feature beta visibility.
+pub fn settings_search_candidates_with_visibility(
+    locale: SettingsLocale,
+    visibility: SettingsSearchVisibility,
 ) -> Vec<SettingsSearchCandidate> {
     let t =
         |en: &'static str, zh_cn: &'static str, zh_tw: &'static str| locale.tr(en, zh_cn, zh_tw);
@@ -315,6 +358,24 @@ pub fn settings_search_candidates(
                 "detailed",
                 "侧栏",
                 "层级",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Workbench,
+            title: t("Top navigation order", "顶部功能区排序", "頂部功能區排序"),
+            description: t(
+                "Reset left sidebar top navigation order",
+                "恢复左侧栏顶部功能区的默认排列顺序",
+                "還原左側邊欄頂部功能區的預設排列順序",
+            ),
+            keywords: &[
+                "sidebar",
+                "navigation",
+                "order",
+                "reorder",
+                "drag",
+                "顶部",
+                "排序",
             ],
         },
         SettingsSearchCandidate {
@@ -781,6 +842,41 @@ pub fn settings_search_candidates(
         },
         SettingsSearchCandidate {
             section: SettingsSection::About,
+            title: t("Agent updates", "Agent 更新", "Agent 更新"),
+            description: t(
+                "Check, notify, and automatically update Vibex-managed Agents",
+                "检查、通知并自动更新 Vibex 托管安装的 Agent",
+                "檢查、通知並自動更新 Vibex 託管安裝的 Agent",
+            ),
+            keywords: &[
+                "agent",
+                "update",
+                "managed",
+                "acp",
+                "auto update",
+                "更新",
+                "托管",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Agent automatic updates", "自动更新策略", "自動更新策略"),
+            description: t(
+                "Choose notify-only, verified releases, or latest releases for idle managed Agents",
+                "设置空闲托管 Agent 的自动更新策略：仅通知、已验证版本或最新版",
+                "設定閒置託管 Agent 的自動更新策略：僅通知、已驗證版本或最新版",
+            ),
+            keywords: &[
+                "agent",
+                "auto update",
+                "verified",
+                "latest",
+                "自动更新",
+                "策略",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
             title: t("Issues & feedback", "问题与反馈", "問題與意見回饋"),
             description: t(
                 "Report bugs or request features on GitHub",
@@ -813,7 +909,164 @@ pub fn settings_search_candidates(
         },
     ];
 
-    if im_channels_visible {
+    if visibility.vibex_bot {
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Bot,
+            title: t("Enable Bot", "启用 Bot", "啟用 Bot"),
+            description: t(
+                "Enable or disable Bot workspace mode and sidebar switcher",
+                "开启或关闭 Bot 工作区模式与侧栏切换入口",
+                "開啟或關閉 Bot 工作區模式與側邊欄切換入口",
+            ),
+            keywords: &[
+                "bot",
+                "enable",
+                "disable",
+                "toggle",
+                "启用",
+                "关闭",
+                "工作区",
+            ],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Bot,
+            title: t(
+                "Show Bot-created worktrees",
+                "显示 Bot 创建的 Worktree",
+                "顯示 Bot 建立的 Worktree",
+            ),
+            description: t(
+                "Show Git worktrees created by Bots in the Projects sidebar",
+                "在项目侧栏中显示 Bot 创建的 Git Worktree",
+                "在專案側邊欄中顯示 Bot 建立的 Git Worktree",
+            ),
+            keywords: &["bot", "worktree", "sidebar", "workspace", "工作区"],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Bot,
+            title: t(
+                "Show Bot unread badge",
+                "显示 Bot 未读角标",
+                "顯示 Bot 未讀角標",
+            ),
+            description: t(
+                "Show unread message counts on the Bots sidebar tab",
+                "在侧栏 Bots 切换标签上显示未读消息角标",
+                "在側邊欄 Bots 切換分頁上顯示未讀訊息角標",
+            ),
+            keywords: &["bot", "unread", "badge", "sidebar", "未读", "角标"],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Bot,
+            title: t(
+                "Bot inspector width",
+                "Bot 详情面板宽度",
+                "Bot 詳情面板寬度",
+            ),
+            description: t(
+                "Default width of the Bot inspector drawer",
+                "设置 Bot 右侧详情面板的默认宽度",
+                "設定 Bot 右側詳情面板的預設寬度",
+            ),
+            keywords: &["bot", "inspector", "drawer", "width", "详情", "宽度"],
+        });
+    }
+
+    if visibility.repo_hub {
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::RepoHub,
+            title: t(
+                "Show Repo Hub in sidebar",
+                "在侧栏显示仓库中心",
+                "在側邊欄顯示倉庫中心",
+            ),
+            description: t(
+                "Show or hide Repo Hub in the left sidebar top navigation",
+                "控制左侧栏顶部功能区是否显示仓库中心",
+                "控制左側邊欄頂部功能區是否顯示倉庫中心",
+            ),
+            keywords: &[
+                "repo",
+                "hub",
+                "forge",
+                "sidebar",
+                "github",
+                "仓库中心",
+                "禁用",
+            ],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::RepoHub,
+            title: t(
+                "Default Repo Hub tab",
+                "仓库中心默认标签页",
+                "倉庫中心預設分頁",
+            ),
+            description: t(
+                "Choose the default tab when opening Repo Hub",
+                "设置打开仓库中心时默认显示的标签页",
+                "設定開啟倉庫中心時預設顯示的分頁",
+            ),
+            keywords: &[
+                "repo",
+                "hub",
+                "forge",
+                "tab",
+                "pr",
+                "issues",
+                "ci",
+                "仓库中心",
+            ],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::RepoHub,
+            title: t(
+                "Composer Forge references",
+                "输入框 PR / Issue 引用提示",
+                "輸入框 PR / Issue 引用提示",
+            ),
+            description: t(
+                "Show @pr, @issue, and @ci suggestions in the chat composer",
+                "在对话输入框中显示 @pr、@issue 与 @ci 引用提示",
+                "在對話輸入框中顯示 @pr、@issue 與 @ci 引用提示",
+            ),
+            keywords: &[
+                "repo",
+                "hub",
+                "forge",
+                "pr",
+                "issue",
+                "composer",
+                "仓库中心",
+                "引用",
+            ],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::RepoHub,
+            title: t(
+                "Git branch PR status card",
+                "Git 面板分支 PR 状态卡片",
+                "Git 面板分支 PR 狀態卡片",
+            ),
+            description: t(
+                "Show active branch pull-request status in the Git panel",
+                "在 Git 面板中显示当前分支的 PR 状态卡片",
+                "在 Git 面板中顯示目前分支的 PR 狀態卡片",
+            ),
+            keywords: &[
+                "repo",
+                "hub",
+                "forge",
+                "git",
+                "branch",
+                "pr",
+                "仓库中心",
+                "分支",
+            ],
+        });
+    }
+
+    if visibility.im_channels {
         out.push(SettingsSearchCandidate {
             section: SettingsSection::Channels,
             title: t("IM channels", "IM 渠道", "IM 頻道"),
@@ -836,6 +1089,23 @@ pub fn search_candidates_for_query(
     locale: SettingsLocale,
     im_channels_visible: bool,
 ) -> Vec<SettingsSearchCandidate> {
+    search_candidates_for_query_with_visibility(
+        query,
+        locale,
+        SettingsSearchVisibility {
+            im_channels: im_channels_visible,
+            vibex_bot: im_channels_visible,
+            repo_hub: im_channels_visible,
+        },
+    )
+}
+
+/// Filters the catalog using explicit per-feature beta visibility flags.
+pub fn search_candidates_for_query_with_visibility(
+    query: &str,
+    locale: SettingsLocale,
+    visibility: SettingsSearchVisibility,
+) -> Vec<SettingsSearchCandidate> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -844,12 +1114,12 @@ pub fn search_candidates_for_query(
     let en_candidates = if locale == SettingsLocale::En {
         None
     } else {
-        Some(settings_search_candidates(
+        Some(settings_search_candidates_with_visibility(
             SettingsLocale::En,
-            im_channels_visible,
+            visibility,
         ))
     };
-    settings_search_candidates(locale, im_channels_visible)
+    settings_search_candidates_with_visibility(locale, visibility)
         .into_iter()
         .enumerate()
         .filter(|(idx, c)| {
@@ -888,6 +1158,17 @@ pub fn section_for_query(
     im_channels_visible: bool,
 ) -> Option<SettingsSection> {
     search_candidates_for_query(query, locale, im_channels_visible)
+        .first()
+        .map(|c| c.section)
+}
+
+/// Returns the highest-ranked section for a search query with explicit beta visibility.
+pub fn section_for_query_with_visibility(
+    query: &str,
+    locale: SettingsLocale,
+    visibility: SettingsSearchVisibility,
+) -> Option<SettingsSection> {
+    search_candidates_for_query_with_visibility(query, locale, visibility)
         .first()
         .map(|c| c.section)
 }

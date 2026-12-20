@@ -980,13 +980,23 @@ const FILE_INTEGRATION_ASSETS: &[(&str, &[u8])] = &[
 ];
 
 const AGENT_BRAND_ASSETS: &[(&str, &[u8])] = &[
+    bundled_icon_asset!("agents/aider.svg"),
     bundled_icon_asset!("agents/amp-acp.svg"),
     bundled_icon_asset!("agents/antigravity.svg"),
     bundled_icon_asset!("agents/auggie.svg"),
+    bundled_icon_asset!("agents/autodev.svg"),
+    bundled_icon_asset!("agents/autohand.svg"),
+    bundled_icon_asset!("agents/blackbox.svg"),
+    bundled_icon_asset!("agents/bob.svg"),
+    bundled_icon_asset!("agents/cagent.svg"),
     bundled_icon_asset!("agents/cline.svg"),
     bundled_icon_asset!("agents/codebuddy-code.svg"),
     bundled_icon_asset!("agents/codewhale.svg"),
+    bundled_icon_asset!("agents/command-code.svg"),
+    bundled_icon_asset!("agents/cortex-code.svg"),
+    bundled_icon_asset!("agents/corust-agent.svg"),
     bundled_icon_asset!("agents/crow-cli.svg"),
+    bundled_icon_asset!("agents/crush.svg"),
     bundled_icon_asset!("agents/cursor.svg"),
     bundled_icon_asset!("agents/deepagents.svg"),
     bundled_icon_asset!("agents/deepseek-harness.svg"),
@@ -994,21 +1004,32 @@ const AGENT_BRAND_ASSETS: &[(&str, &[u8])] = &[
     bundled_icon_asset!("agents/dimcode.svg"),
     bundled_icon_asset!("agents/dirac.svg"),
     bundled_icon_asset!("agents/factory-droid.svg"),
+    bundled_icon_asset!("agents/fast-agent.svg"),
+    bundled_icon_asset!("agents/gitlab-duo.svg"),
     bundled_icon_asset!("agents/glm-acp-agent.svg"),
     bundled_icon_asset!("agents/goose.svg"),
     bundled_icon_asset!("agents/grok.svg"),
+    bundled_icon_asset!("agents/harn.svg"),
     bundled_icon_asset!("agents/hermes.svg"),
     bundled_icon_asset!("agents/junie.svg"),
     bundled_icon_asset!("agents/kilo.svg"),
+    bundled_icon_asset!("agents/kimchi.svg"),
     bundled_icon_asset!("agents/kimi.svg"),
     bundled_icon_asset!("agents/kiro.svg"),
+    bundled_icon_asset!("agents/minimax-code.svg"),
     bundled_icon_asset!("agents/minion-code.svg"),
     bundled_icon_asset!("agents/mistral-vibe.svg"),
+    bundled_icon_asset!("agents/muse-code.svg"),
     bundled_icon_asset!("agents/nova.svg"),
+    bundled_icon_asset!("agents/omp.svg"),
+    bundled_icon_asset!("agents/openclaw.svg"),
+    bundled_icon_asset!("agents/openhands.svg"),
     bundled_icon_asset!("agents/pi.svg"),
     bundled_icon_asset!("agents/poolside.svg"),
     bundled_icon_asset!("agents/qoder.svg"),
+    bundled_icon_asset!("agents/sigit.svg"),
     bundled_icon_asset!("agents/stakpak.svg"),
+    bundled_icon_asset!("agents/trae.svg"),
     bundled_icon_asset!("agents/vtcode.svg"),
 ];
 
@@ -2242,6 +2263,7 @@ const fn themed_model_asset(path: &'static str) -> BrandAsset {
 }
 
 const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
+    ("aider", themed_agent_asset("icons/vibex/agents/aider.svg")),
     (
         "antigravity",
         colored_agent_asset("icons/vibex/agents/antigravity.svg"),
@@ -2254,6 +2276,23 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         "auggie",
         themed_agent_asset("icons/vibex/agents/auggie.svg"),
     ),
+    (
+        "autodev",
+        themed_agent_asset("icons/vibex/agents/autodev.svg"),
+    ),
+    (
+        "autohand",
+        themed_agent_asset("icons/vibex/agents/autohand.svg"),
+    ),
+    (
+        "blackbox",
+        themed_agent_asset("icons/vibex/agents/blackbox.svg"),
+    ),
+    ("bob", themed_agent_asset("icons/vibex/agents/bob.svg")),
+    (
+        "cagent",
+        themed_agent_asset("icons/vibex/agents/cagent.svg"),
+    ),
     ("cline", themed_agent_asset("icons/vibex/agents/cline.svg")),
     (
         "codebuddy-code",
@@ -2264,9 +2303,22 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         colored_agent_asset("icons/vibex/agents/codewhale.svg"),
     ),
     (
+        "command-code",
+        themed_agent_asset("icons/vibex/agents/command-code.svg"),
+    ),
+    (
+        "cortex-code",
+        themed_agent_asset("icons/vibex/agents/cortex-code.svg"),
+    ),
+    (
+        "corust-agent",
+        themed_agent_asset("icons/vibex/agents/corust-agent.svg"),
+    ),
+    (
         "crow-cli",
         colored_agent_asset("icons/vibex/agents/crow-cli.svg"),
     ),
+    ("crush", themed_agent_asset("icons/vibex/agents/crush.svg")),
     (
         "cursor",
         themed_agent_asset("icons/vibex/agents/cursor.svg"),
@@ -2290,6 +2342,14 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         themed_agent_asset("icons/vibex/agents/factory-droid.svg"),
     ),
     (
+        "fast-agent",
+        themed_agent_asset("icons/vibex/agents/fast-agent.svg"),
+    ),
+    (
+        "gitlab-duo",
+        themed_agent_asset("icons/vibex/agents/gitlab-duo.svg"),
+    ),
+    (
         "glm-acp-agent",
         themed_agent_asset("icons/vibex/agents/glm-acp-agent.svg"),
     ),
@@ -2299,14 +2359,23 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
     ("goose", themed_agent_asset("icons/vibex/agents/goose.svg")),
     ("grok", themed_agent_asset("icons/vibex/agents/grok.svg")),
+    ("harn", themed_agent_asset("icons/vibex/agents/harn.svg")),
     (
         "hermes",
         themed_agent_asset("icons/vibex/agents/hermes.svg"),
     ),
     ("junie", colored_agent_asset("icons/vibex/agents/junie.svg")),
     ("kilo", themed_agent_asset("icons/vibex/agents/kilo.svg")),
+    (
+        "kimchi",
+        themed_agent_asset("icons/vibex/agents/kimchi.svg"),
+    ),
     ("kiro", colored_agent_asset("icons/vibex/agents/kiro.svg")),
     ("kimi", colored_agent_asset("icons/vibex/agents/kimi.svg")),
+    (
+        "minimax-code",
+        themed_agent_asset("icons/vibex/agents/minimax-code.svg"),
+    ),
     (
         "minion-code",
         themed_agent_asset("icons/vibex/agents/minion-code.svg"),
@@ -2315,22 +2384,57 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
         "mistral-vibe",
         colored_agent_asset("icons/vibex/agents/mistral-vibe.svg"),
     ),
+    (
+        "muse-code",
+        themed_agent_asset("icons/vibex/agents/muse-code.svg"),
+    ),
     ("nova", themed_agent_asset("icons/vibex/agents/nova.svg")),
+    ("omp", themed_agent_asset("icons/vibex/agents/omp.svg")),
+    (
+        "openclaw",
+        themed_agent_asset("icons/vibex/agents/openclaw.svg"),
+    ),
+    (
+        "openhands",
+        themed_agent_asset("icons/vibex/agents/openhands.svg"),
+    ),
     ("pi", themed_agent_asset("icons/vibex/agents/pi.svg")),
     (
         "poolside",
         themed_agent_asset("icons/vibex/agents/poolside.svg"),
     ),
+    (
+        "qoder-cn",
+        colored_agent_asset("icons/vibex/agents/qoder.svg"),
+    ),
     ("qoder", colored_agent_asset("icons/vibex/agents/qoder.svg")),
+    ("sigit", themed_agent_asset("icons/vibex/agents/sigit.svg")),
     (
         "stakpak",
         themed_agent_asset("icons/vibex/agents/stakpak.svg"),
     ),
+    ("trae", themed_agent_asset("icons/vibex/agents/trae.svg")),
     (
         "vtcode",
         themed_agent_asset("icons/vibex/agents/vtcode.svg"),
     ),
 ];
+
+fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
+    let bytes = identity.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = identity[start..].find(needle) {
+        let index = start + offset;
+        let end = index + needle.len();
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + 1;
+    }
+    false
+}
 
 pub(crate) fn agent_brand_asset(identity: &str) -> Option<BrandAsset> {
     let identity = identity.to_ascii_lowercase();
@@ -2371,9 +2475,9 @@ pub(crate) fn agent_brand_asset(identity: &str) -> Option<BrandAsset> {
             uses_current_color: true,
         }
     } else {
-        return CATALOG_AGENT_BRANDS
-            .iter()
-            .find_map(|(needle, asset)| identity.contains(needle).then_some(*asset));
+        return CATALOG_AGENT_BRANDS.iter().find_map(|(needle, asset)| {
+            agent_keyword_matches(&identity, needle).then_some(*asset)
+        });
     };
     Some(asset)
 }

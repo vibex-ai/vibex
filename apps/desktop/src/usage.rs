@@ -9,9 +9,9 @@
 //! renderers have been removed.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::unbounded;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
@@ -49,6 +49,26 @@ pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_dou
 /// switches.
 const USAGE_INVALIDATION_DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// Maximum time a multi-instance refresh waits for all non-degraded backends
+/// before publishing the results collected so far.
+///
+/// Healthy local and remote runtimes normally finish well within this window,
+/// so switching ranges, filters, dimensions, or sorts commits ONE merged
+/// snapshot without flashing partial local-only data first. If a remote peer
+/// is stalled or slow, the dashboard still updates promptly instead of hanging
+/// for 10+ seconds.
+const MULTI_INSTANCE_COALESCE_WINDOW: Duration = Duration::from_millis(1_500);
+
+/// Maximum time to keep waiting in the background for a slow backend after the
+/// initial coalesced commit so a slow-but-alive remote can still merge in
+/// without holding tasks open for the 120-second `LongRunning` RPC window.
+const MULTI_INSTANCE_LATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a backend that missed [`MULTI_INSTANCE_COALESCE_WINDOW`] or failed
+/// stays excluded from the blocking coalesce barrier on subsequent switches.
+/// Returning within the coalesce window immediately promotes it back to healthy.
+const SLOW_BACKEND_COOLDOWN: Duration = Duration::from_secs(60);
+
 struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<UsageBridge>,
@@ -56,8 +76,28 @@ struct UsageNshHostState {
     _command_task: Task<()>,
 }
 
+/// Identifies one runtime backend bound to [`UsageView`] so repeated opens
+/// with the same live runtime(s) reuse cached statistics without flashing the
+/// loading skeleton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageBackendKey {
+    pub runtime_id: String,
+    pub instance_token: usize,
+}
+
+impl UsageBackendKey {
+    pub fn new(runtime_id: impl Into<String>, instance_token: usize) -> Self {
+        Self {
+            runtime_id: runtime_id.into(),
+            instance_token,
+        }
+    }
+}
+
 pub struct UsageView {
     backends: Vec<BackendFacade>,
+    backend_keys: Vec<UsageBackendKey>,
+    slow_backends: HashMap<usize, Instant>,
     request: AgentUsageStatisticsRequest,
     statistics: Option<Arc<AgentUsageStatistics>>,
     loading: bool,
@@ -72,6 +112,7 @@ pub struct UsageView {
     quota_generation: u64,
     quota_task: Option<Task<()>>,
     generation: u64,
+    enter_seq: u64,
     refresh_task: Option<Task<()>>,
     pending_invalidation_refresh: bool,
     invalidation_debounce_task: Option<Task<()>>,
@@ -88,6 +129,8 @@ impl UsageView {
     pub fn new() -> Self {
         Self {
             backends: Vec::new(),
+            backend_keys: Vec::new(),
+            slow_backends: HashMap::new(),
             request: AgentUsageStatisticsRequest::default(),
             statistics: None,
             loading: false,
@@ -102,6 +145,7 @@ impl UsageView {
             quota_generation: 0,
             quota_task: None,
             generation: 0,
+            enter_seq: 0,
             refresh_task: None,
             pending_invalidation_refresh: false,
             invalidation_debounce_task: None,
@@ -114,21 +158,71 @@ impl UsageView {
     }
 
     pub fn set_backends(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
+        self.backend_keys.clear();
+        self.set_backends_inner(backends, cx);
+    }
+
+    /// Synchronizes the bound runtime backends while preserving already-loaded
+    /// statistics and quotas whenever the runtime set and live instances are
+    /// unchanged. Avoids clearing cached data and flashing the loading skeleton
+    /// every time the user reopens Usage Statistics.
+    pub fn sync_backends(
+        &mut self,
+        bindings: Vec<(UsageBackendKey, BackendFacade)>,
+        cx: &mut Context<Self>,
+    ) {
+        if bindings.is_empty() {
+            if !self.backends.is_empty() || !self.backend_keys.is_empty() {
+                self.clear_backend(cx);
+            }
+            return;
+        }
+        let mut next_keys = Vec::with_capacity(bindings.len());
+        let mut next_backends = Vec::with_capacity(bindings.len());
+        for (key, backend) in bindings {
+            next_keys.push(key);
+            next_backends.push(backend);
+        }
+        if !self.backends.is_empty() && self.backend_keys == next_keys {
+            self.backends = next_backends;
+            return;
+        }
+        self.backend_keys = next_keys;
+        self.set_backends_inner(next_backends, cx);
+    }
+
+    fn set_backends_inner(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
         if backends.is_empty() {
             self.clear_backend(cx);
             return;
         }
+        if self.backends.len() != backends.len() {
+            self.slow_backends.clear();
+        }
         self.backends = backends;
+        self.statistics = None;
+        self.loading = true;
+        self.stale = false;
+        self.error = None;
         self.subscription_quotas = Arc::from([]);
+        self.quotas_loading = true;
         self.quotas_loaded = false;
         self.quotas_error = None;
+        self.generation = self.generation.saturating_add(1);
+        self.refresh_task = None;
+        self.quota_generation = self.quota_generation.saturating_add(1);
+        self.quota_task = None;
         self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
         self.refresh(cx);
         self.refresh_quotas(false, cx);
     }
 
     pub fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backends.clear();
+        self.backend_keys.clear();
+        self.slow_backends.clear();
         self.statistics = None;
         self.loading = false;
         self.stale = false;
@@ -148,6 +242,22 @@ impl UsageView {
         cx.notify();
     }
 
+    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.enter_seq = self.enter_seq.saturating_add(1);
+        self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
+    }
+
+    pub fn set_session_filter(&mut self, session_filter: Option<VibexSessionId>) {
+        let next_sessions = session_filter.into_iter().collect::<Vec<_>>();
+        if self.request.session_ids != next_sessions {
+            self.request.session_ids = next_sessions;
+            self.stale = true;
+            self.mark_dirty();
+        }
+    }
+
     pub fn activate(&mut self, session_filter: Option<VibexSessionId>, cx: &mut Context<Self>) {
         let next_sessions = session_filter.into_iter().collect::<Vec<_>>();
         let filter_changed = self.request.session_ids != next_sessions;
@@ -155,7 +265,7 @@ impl UsageView {
             self.request.session_ids = next_sessions;
         }
         self.mark_dirty();
-        if filter_changed || self.statistics.is_none() || self.stale {
+        if filter_changed || (!self.loading && (self.statistics.is_none() || self.stale)) {
             self.refresh(cx);
         } else {
             self.push_snapshot_if_mounted(cx);
@@ -295,7 +405,11 @@ impl UsageView {
         if backends.len() == 1 {
             let backend = backends.into_iter().next().expect("single backend");
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                backend.agent().usage_statistics(request).await
+                backend
+                    .agent()
+                    .usage_statistics(request)
+                    .await
+                    .map_err(|error| (error.code, error.message))
             });
             self.refresh_task = Some(cx.spawn(async move |_, cx| {
                 let outcome = runner.await;
@@ -311,7 +425,7 @@ impl UsageView {
                             this.error = None;
                         }
                         Ok(Err(error)) => {
-                            this.error = Some((error.code, error.message));
+                            this.error = Some(error);
                             this.stale = this.statistics.is_some();
                         }
                         Err(error) => {
@@ -331,105 +445,130 @@ impl UsageView {
                 });
             }));
         } else {
-            // Stream multi-instance results progressively so fast backends
-            // (typically the local runtime) update the dashboard immediately
-            // instead of blocking behind slow or stalled remote runtimes.
+            let now = Instant::now();
+            self.slow_backends.retain(|_, expires_at| *expires_at > now);
+            let initial_slow: HashSet<usize> = self.slow_backends.keys().copied().collect();
             let (tx, mut rx) = unbounded();
             let runner = gpui_tokio::Tokio::spawn(cx, async move {
-                let mut pending = FuturesUnordered::new();
-                for backend in backends {
-                    let req = request.clone();
-                    pending.push(async move { backend.agent().usage_statistics(req).await });
-                }
-                while let Some(result) = pending.next().await {
-                    if tx.unbounded_send(result).is_err() {
-                        break;
-                    }
-                }
+                let backend_count = backends.len();
+                run_multi_backend_usage_fanout(
+                    backend_count,
+                    initial_slow,
+                    sort_metric,
+                    sort_direction,
+                    MULTI_INSTANCE_COALESCE_WINDOW,
+                    MULTI_INSTANCE_LATE_TIMEOUT,
+                    move |idx| {
+                        let backend = backends[idx].clone();
+                        let req = request.clone();
+                        async move {
+                            backend
+                                .agent()
+                                .usage_statistics(req)
+                                .await
+                                .map_err(|error| (error.code, error.message))
+                        }
+                    },
+                    tx,
+                )
+                .await;
             });
             self.refresh_task = Some(cx.spawn(async move |_, cx| {
-                let mut merged_inputs = Vec::new();
-                let mut first_error: Option<vibex_backend::BackendError> = None;
-
-                while let Some(result) = rx.next().await {
-                    match result {
-                        Ok(stats) => {
-                            merged_inputs.push(stats);
-                            let Some(merged) = merge_usage_statistics_sorted(
-                                merged_inputs.clone(),
-                                sort_metric,
-                                sort_direction,
-                            ) else {
-                                continue;
-                            };
-                            let updated = entity.update(cx, |this, cx| {
-                                if this.generation != generation {
-                                    return false;
-                                }
-                                this.statistics = Some(Arc::new(merged));
+                let mut published_any = false;
+                while let Some(update) = rx.next().await {
+                    let keep_going = entity.update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return false;
+                        }
+                        match update {
+                            UsageFanoutUpdate::Snapshot {
+                                statistics,
+                                newly_slow,
+                                fast_ok,
+                            } => {
+                                published_any = true;
+                                this.update_slow_backends(&fast_ok, &newly_slow);
+                                this.statistics = Some(statistics);
+                                this.loading = false;
                                 this.stale = false;
                                 this.error = None;
+                                if this.pending_invalidation_refresh {
+                                    this.schedule_invalidation_refresh(cx);
+                                }
                                 this.mark_dirty();
                                 this.push_snapshot_if_mounted(cx);
                                 cx.notify();
-                                true
-                            });
-                            if !matches!(updated, Ok(true)) {
-                                return;
+                            }
+                            UsageFanoutUpdate::Failed { error, newly_slow } => {
+                                this.update_slow_backends(&[], &newly_slow);
+                                this.loading = false;
+                                this.error = Some(error);
+                                this.stale = this.statistics.is_some();
+                                if this.pending_invalidation_refresh {
+                                    this.schedule_invalidation_refresh(cx);
+                                }
+                                this.mark_dirty();
+                                this.push_snapshot_if_mounted(cx);
+                                cx.notify();
+                            }
+                            UsageFanoutUpdate::TailSettled { newly_slow } => {
+                                this.update_slow_backends(&[], &newly_slow);
+                                if this.loading {
+                                    this.loading = false;
+                                    this.mark_dirty();
+                                    this.push_snapshot_if_mounted(cx);
+                                    cx.notify();
+                                }
+                                if this.pending_invalidation_refresh {
+                                    this.schedule_invalidation_refresh(cx);
+                                }
                             }
                         }
-                        Err(err) => {
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
-                        }
+                        true
+                    });
+                    if !matches!(keep_going, Ok(true)) {
+                        return;
                     }
                 }
 
                 let runner_outcome = runner.await;
-                let _ = entity.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    this.loading = false;
-                    if merged_inputs.is_empty() {
-                        match (first_error, runner_outcome) {
-                            (Some(error), _) => {
-                                this.error = Some((error.code, error.message));
-                                this.stale = this.statistics.is_some();
-                            }
-                            (None, Err(error)) => {
-                                this.error = Some((
-                                    "agent_usage_refresh_task_failed".to_string(),
-                                    error.to_string(),
-                                ));
-                                this.stale = this.statistics.is_some();
-                            }
-                            (None, Ok(())) => {
-                                this.error = Some((
-                                    "usage_no_online_backend".to_string(),
-                                    locale::text(
-                                        "No online backend available for usage statistics",
-                                        "暂无可用于统计用量的在线后端",
-                                        "暫無可用於統計用量的線上後端",
-                                    )
-                                    .to_string(),
-                                ));
-                                this.stale = this.statistics.is_some();
-                            }
+                if let Err(error) = runner_outcome
+                    && !published_any
+                {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.generation != generation {
+                            return;
                         }
-                    }
-                    if this.pending_invalidation_refresh {
-                        this.schedule_invalidation_refresh(cx);
-                    }
-                    this.mark_dirty();
-                    this.push_snapshot_if_mounted(cx);
-                    cx.notify();
-                });
+                        this.loading = false;
+                        this.error = Some((
+                            "agent_usage_refresh_task_failed".to_string(),
+                            error.to_string(),
+                        ));
+                        this.stale = this.statistics.is_some();
+                        if this.pending_invalidation_refresh {
+                            this.schedule_invalidation_refresh(cx);
+                        }
+                        this.mark_dirty();
+                        this.push_snapshot_if_mounted(cx);
+                        cx.notify();
+                    });
+                }
             }));
         }
         self.push_snapshot_if_mounted(cx);
         cx.notify();
+    }
+
+    fn update_slow_backends(&mut self, fast_ok: &[usize], newly_slow: &[usize]) {
+        let now = Instant::now();
+        self.slow_backends.retain(|_, expires_at| *expires_at > now);
+        for &idx in fast_ok {
+            self.slow_backends.remove(&idx);
+        }
+        let expires_at = now + SLOW_BACKEND_COOLDOWN;
+        for &idx in newly_slow {
+            self.slow_backends.insert(idx, expires_at);
+        }
     }
 
     fn mark_dirty(&mut self) {
@@ -601,6 +740,7 @@ impl UsageView {
                 self.apply_table_sort(metric, direction, cx);
             }
             UsageCommand::RefreshAll => {
+                self.slow_backends.clear();
                 self.refresh(cx);
                 self.refresh_quotas(true, cx);
             }
@@ -631,6 +771,7 @@ impl UsageView {
         let is_dark = cx.theme().is_dark();
         UsageSnapshot {
             revision,
+            enter_seq: self.enter_seq,
             locale,
             dark_mode: is_dark,
             theme_palette: Some(build_usage_theme_palette(cx)),
@@ -737,7 +878,7 @@ impl Render for UsageView {
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(nsh_view)
+            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full()))
     }
 }
 
@@ -799,6 +940,227 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
         chart_grid: hsla_to_theme_rgba(t.chart_grid),
         chart_series,
         chart_categories,
+    }
+}
+
+#[derive(Debug)]
+enum UsageFanoutUpdate {
+    Snapshot {
+        statistics: Arc<AgentUsageStatistics>,
+        newly_slow: Vec<usize>,
+        fast_ok: Vec<usize>,
+    },
+    Failed {
+        error: (String, String),
+        newly_slow: Vec<usize>,
+    },
+    TailSettled {
+        newly_slow: Vec<usize>,
+    },
+}
+
+/// Fans out a multi-instance usage query across `0..backend_count`, coalescing
+/// all healthy backends into a single atomic snapshot before publishing while
+/// bounding how long stalled/slow remote peers can delay interactive switches.
+///
+/// - Backends not in `initial_slow` form the initial blocking barrier: the
+///   dashboard waits until either all of them resolve OR `coalesce_window`
+///   elapses with at least one successful result, preventing partial
+///   local-only flashes on healthy multi-instance switches.
+/// - Any backend that exceeds `coalesce_window` or fails is reported in
+///   `newly_slow` so subsequent switches commit immediately once all healthy
+///   backends finish instead of repeatedly blocking on a stalled peer.
+/// - Slow-but-alive backends remain in flight up to `late_timeout` so they can
+///   still merge in once ready or promote back to healthy via `fast_ok`.
+#[allow(clippy::too_many_arguments)]
+async fn run_multi_backend_usage_fanout<F, Fut>(
+    backend_count: usize,
+    initial_slow: HashSet<usize>,
+    sort_metric: AgentUsageSortMetric,
+    sort_direction: AgentUsageSortDirection,
+    coalesce_window: Duration,
+    late_timeout: Duration,
+    mut query_backend: F,
+    tx: futures_channel::mpsc::UnboundedSender<UsageFanoutUpdate>,
+) where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<AgentUsageStatistics, (String, String)>> + Send,
+{
+    let started_at = tokio::time::Instant::now();
+    let mut remaining_blocking: HashSet<usize> = (0..backend_count)
+        .filter(|idx| !initial_slow.contains(idx))
+        .collect();
+    if remaining_blocking.is_empty() {
+        remaining_blocking.extend(0..backend_count);
+    }
+
+    let mut pending = FuturesUnordered::new();
+    for idx in 0..backend_count {
+        let fut = query_backend(idx);
+        pending.push(async move {
+            let outcome = match tokio::time::timeout(late_timeout, fut).await {
+                Ok(result) => result,
+                Err(_) => Err((
+                    "usage_backend_query_timeout".to_string(),
+                    locale::text(
+                        "Timed out while loading usage statistics from a remote instance",
+                        "加载远程实例用量统计超时",
+                        "載入遠端執行個體用量統計逾時",
+                    )
+                    .to_string(),
+                )),
+            };
+            (idx, outcome)
+        });
+    }
+
+    let mut merged_inputs: Vec<AgentUsageStatistics> = Vec::with_capacity(backend_count);
+    let mut first_error: Option<(String, String)> = None;
+    let mut newly_slow: Vec<usize> = Vec::new();
+    let mut fast_ok: Vec<usize> = Vec::new();
+    let mut published = false;
+
+    let deadline = tokio::time::sleep(coalesce_window);
+    tokio::pin!(deadline);
+    let mut deadline_armed = true;
+
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            maybe_item = pending.next() => {
+                let Some((idx, outcome)) = maybe_item else {
+                    break;
+                };
+                let elapsed = started_at.elapsed();
+                remaining_blocking.remove(&idx);
+                let was_ok = match outcome {
+                    Ok(stats) => {
+                        merged_inputs.push(stats);
+                        if elapsed <= coalesce_window {
+                            fast_ok.push(idx);
+                        } else {
+                            newly_slow.push(idx);
+                        }
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            backend_index = idx,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            error_code = %err.0,
+                            error_message = %err.1,
+                            "multi-instance usage backend query failed"
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
+                        newly_slow.push(idx);
+                        false
+                    }
+                };
+
+                if !published {
+                    let barrier_satisfied = remaining_blocking.is_empty();
+                    let past_deadline = !deadline_armed;
+                    if (barrier_satisfied || past_deadline)
+                        && !merged_inputs.is_empty()
+                        && let Some(merged) = merge_usage_statistics_sorted(
+                            merged_inputs.clone(),
+                            sort_metric,
+                            sort_direction,
+                        )
+                    {
+                        published = true;
+                        deadline_armed = false;
+                        if tx
+                            .unbounded_send(UsageFanoutUpdate::Snapshot {
+                                statistics: Arc::new(merged),
+                                newly_slow: std::mem::take(&mut newly_slow),
+                                fast_ok: std::mem::take(&mut fast_ok),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                } else if was_ok
+                    && let Some(merged) = merge_usage_statistics_sorted(
+                        merged_inputs.clone(),
+                        sort_metric,
+                        sort_direction,
+                    )
+                    && tx
+                        .unbounded_send(UsageFanoutUpdate::Snapshot {
+                            statistics: Arc::new(merged),
+                            newly_slow: std::mem::take(&mut newly_slow),
+                            fast_ok: std::mem::take(&mut fast_ok),
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+            }
+            () = &mut deadline, if deadline_armed && !published => {
+                deadline_armed = false;
+                for &slow_idx in &remaining_blocking {
+                    tracing::warn!(
+                        target: "vibex_desktop",
+                        backend_index = slow_idx,
+                        coalesce_window_ms = coalesce_window.as_millis() as u64,
+                        "multi-instance usage backend exceeded coalesce window; marking degraded"
+                    );
+                    newly_slow.push(slow_idx);
+                }
+                remaining_blocking.clear();
+                if !merged_inputs.is_empty()
+                    && let Some(merged) = merge_usage_statistics_sorted(
+                        merged_inputs.clone(),
+                        sort_metric,
+                        sort_direction,
+                    )
+                {
+                    published = true;
+                    if tx
+                        .unbounded_send(UsageFanoutUpdate::Snapshot {
+                            statistics: Arc::new(merged),
+                            newly_slow: std::mem::take(&mut newly_slow),
+                            fast_ok: std::mem::take(&mut fast_ok),
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    if !published {
+        if let Some(merged) =
+            merge_usage_statistics_sorted(merged_inputs, sort_metric, sort_direction)
+        {
+            let _ = tx.unbounded_send(UsageFanoutUpdate::Snapshot {
+                statistics: Arc::new(merged),
+                newly_slow,
+                fast_ok,
+            });
+        } else {
+            let error = first_error.unwrap_or_else(|| {
+                (
+                    "usage_no_online_backend".to_string(),
+                    locale::text(
+                        "No online backend available for usage statistics",
+                        "暂无可用于统计用量的在线后端",
+                        "暫無可用於統計用量的線上後端",
+                    )
+                    .to_string(),
+                )
+            });
+            let _ = tx.unbounded_send(UsageFanoutUpdate::Failed { error, newly_slow });
+        }
+    } else if !newly_slow.is_empty() {
+        let _ = tx.unbounded_send(UsageFanoutUpdate::TailSettled { newly_slow });
     }
 }
 
@@ -1397,6 +1759,17 @@ mod tests {
             assert!(this.stale);
             assert!(!this.pending_invalidation_refresh);
             assert!(this.invalidation_debounce_task.is_none());
+
+            // Pre-setting the session filter followed by activate while a refresh
+            // is already in flight must not cancel or duplicate the refresh.
+            let target_session = VibexSessionId::parse("session_test_usage_atomic").unwrap();
+            this.set_session_filter(Some(target_session.clone()));
+            assert_eq!(this.request.session_ids, vec![target_session.clone()]);
+            this.loading = true;
+            this.stale = true;
+            this.generation = 9;
+            this.activate(Some(target_session), cx);
+            assert_eq!(this.generation, 9);
             this.loading = false;
         });
     }
@@ -1607,5 +1980,267 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["claude", "codex"]
         );
+    }
+
+    #[test]
+    fn multi_backend_fanout_coalesces_healthy_backends_into_single_snapshot() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            let (tx, mut rx) = unbounded();
+            run_multi_backend_usage_fanout(
+                2,
+                HashSet::new(),
+                AgentUsageSortMetric::TotalTokens,
+                AgentUsageSortDirection::Descending,
+                Duration::from_millis(250),
+                Duration::from_secs(2),
+                |idx| async move {
+                    if idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    let mut stats = empty_statistics();
+                    stats.totals.requests = if idx == 0 { 2 } else { 5 };
+                    Ok(stats)
+                },
+                tx,
+            )
+            .await;
+
+            let mut snapshots = Vec::new();
+            while let Some(update) = rx.next().await {
+                if let UsageFanoutUpdate::Snapshot {
+                    statistics,
+                    newly_slow,
+                    fast_ok,
+                } = update
+                {
+                    snapshots.push((statistics.totals.requests, newly_slow, fast_ok));
+                }
+            }
+            assert_eq!(
+                snapshots.len(),
+                1,
+                "healthy backends within coalesce window must emit one atomic merged snapshot"
+            );
+            assert_eq!(snapshots[0].0, 7);
+            assert!(snapshots[0].1.is_empty());
+            assert_eq!(snapshots[0].2.len(), 2);
+        });
+    }
+
+    #[test]
+    fn multi_backend_fanout_marks_stalled_peer_and_skips_blocking_on_next_switch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            // First switch: backend 2 stalls past the coalesce window; backend 0 & 1
+            // must commit together at the coalesce window (not wait for late_timeout)
+            // and mark backend 2 slow.
+            let (tx, mut rx) = unbounded();
+            let started = tokio::time::Instant::now();
+            let task = tokio::spawn(run_multi_backend_usage_fanout(
+                3,
+                HashSet::new(),
+                AgentUsageSortMetric::TotalTokens,
+                AgentUsageSortDirection::Descending,
+                Duration::from_millis(60),
+                Duration::from_secs(5),
+                |idx| async move {
+                    match idx {
+                        0 => {}
+                        1 => tokio::time::sleep(Duration::from_millis(15)).await,
+                        _ => tokio::time::sleep(Duration::from_secs(10)).await,
+                    }
+                    let mut stats = empty_statistics();
+                    stats.totals.requests = if idx == 0 { 2 } else { 5 };
+                    Ok(stats)
+                },
+                tx,
+            ));
+
+            let first = rx.next().await.expect("initial coalesced snapshot");
+            let first_elapsed = started.elapsed();
+            task.abort();
+            assert!(
+                first_elapsed < Duration::from_millis(400),
+                "coalesced commit should not block on stalled peer's late_timeout (took {first_elapsed:?})"
+            );
+            let UsageFanoutUpdate::Snapshot {
+                statistics,
+                newly_slow,
+                ..
+            } = first
+            else {
+                panic!("expected coalesced snapshot");
+            };
+            assert_eq!(statistics.totals.requests, 7);
+            assert_eq!(newly_slow, vec![2]);
+
+            // Subsequent switch with backend 2 already marked slow: must commit as
+            // soon as healthy backends 0 & 1 finish, without waiting for the long
+            // coalesce window or flashing backend 0 alone.
+            let (tx2, mut rx2) = unbounded();
+            let started2 = tokio::time::Instant::now();
+            let task2 = tokio::spawn(run_multi_backend_usage_fanout(
+                3,
+                HashSet::from([2]),
+                AgentUsageSortMetric::TotalTokens,
+                AgentUsageSortDirection::Descending,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                |idx| async move {
+                    match idx {
+                        0 => {}
+                        1 => tokio::time::sleep(Duration::from_millis(20)).await,
+                        _ => tokio::time::sleep(Duration::from_secs(10)).await,
+                    }
+                    let mut stats = empty_statistics();
+                    stats.totals.requests = if idx == 0 { 3 } else { 6 };
+                    Ok(stats)
+                },
+                tx2,
+            ));
+
+            let second = rx2.next().await.expect("fast healthy-only snapshot");
+            let second_elapsed = started2.elapsed();
+            task2.abort();
+            assert!(
+                second_elapsed < Duration::from_millis(300),
+                "degraded peer must not delay subsequent switches (took {second_elapsed:?})"
+            );
+            let UsageFanoutUpdate::Snapshot { statistics, .. } = second else {
+                panic!("expected healthy-only coalesced snapshot");
+            };
+            assert_eq!(statistics.totals.requests, 9);
+        });
+    }
+
+    #[test]
+    fn multi_backend_fanout_merges_late_slow_peer_and_propagates_all_failures() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(async {
+            // Slow-but-alive peer arriving after coalesce window merges in cleanly.
+            let (tx, mut rx) = unbounded();
+            run_multi_backend_usage_fanout(
+                2,
+                HashSet::new(),
+                AgentUsageSortMetric::TotalTokens,
+                AgentUsageSortDirection::Descending,
+                Duration::from_millis(40),
+                Duration::from_secs(2),
+                |idx| async move {
+                    if idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(90)).await;
+                    }
+                    let mut stats = empty_statistics();
+                    stats.totals.requests = if idx == 0 { 2 } else { 5 };
+                    Ok(stats)
+                },
+                tx,
+            )
+            .await;
+
+            let mut request_totals = Vec::new();
+            while let Some(update) = rx.next().await {
+                if let UsageFanoutUpdate::Snapshot { statistics, .. } = update {
+                    request_totals.push(statistics.totals.requests);
+                }
+            }
+            assert_eq!(request_totals, vec![2, 7]);
+
+            // All-failed fan-out reports the first error.
+            let (tx_err, mut rx_err) = unbounded();
+            run_multi_backend_usage_fanout(
+                2,
+                HashSet::new(),
+                AgentUsageSortMetric::TotalTokens,
+                AgentUsageSortDirection::Descending,
+                Duration::from_millis(40),
+                Duration::from_secs(2),
+                |idx| async move {
+                    if idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err((format!("err_{idx}"), "failed".to_string()))
+                },
+                tx_err,
+            )
+            .await;
+
+            match rx_err.next().await {
+                Some(UsageFanoutUpdate::Failed { error, .. }) => assert_eq!(error.0, "err_0"),
+                other => panic!("expected Failed update, got {other:?}"),
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn sync_backends_preserves_cached_statistics_when_keys_are_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        cx.update(gpui_component::init);
+        let view = cx.new(|_| UsageView::new());
+        let key_local = UsageBackendKey::new("local", 42);
+        let key_remote = UsageBackendKey::new("remote-a", 99);
+
+        view.update(cx, |usage, cx| {
+            let mut stats = empty_statistics();
+            stats.totals.requests = 17;
+            usage.backends = vec![vibex_backend::DisconnectedBackend::facade()];
+            usage.backend_keys = vec![key_local.clone()];
+            usage.statistics = Some(Arc::new(stats));
+            usage.loading = false;
+            usage.stale = false;
+            usage.quotas_loaded = true;
+            usage.quotas_loading = false;
+
+            // Re-syncing the exact same live runtime must keep cached statistics
+            // intact and never flip back to loading (no loading flash on reopen).
+            usage.sync_backends(
+                vec![(
+                    key_local.clone(),
+                    vibex_backend::DisconnectedBackend::facade(),
+                )],
+                cx,
+            );
+            assert!(usage.statistics.is_some());
+            assert_eq!(
+                usage.statistics.as_ref().map(|s| s.totals.requests),
+                Some(17)
+            );
+            assert!(!usage.loading);
+            assert!(usage.quotas_loaded);
+            assert!(!usage.quotas_loading);
+
+            // Re-activating with unchanged filter & non-stale cached data keeps
+            // the loaded dashboard ready with zero reload flash.
+            usage.activate(None, cx);
+            assert!(usage.statistics.is_some());
+            assert!(!usage.loading);
+
+            // Switching to a different runtime key clears old stats and reloads.
+            usage.sync_backends(
+                vec![(
+                    key_remote.clone(),
+                    vibex_backend::DisconnectedBackend::facade(),
+                )],
+                cx,
+            );
+            assert!(usage.statistics.is_none());
+            assert!(usage.loading);
+            assert_eq!(usage.backend_keys, vec![key_remote]);
+        });
     }
 }

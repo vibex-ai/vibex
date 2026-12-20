@@ -2,7 +2,7 @@
 //! Native Shell (`nsh`) Bot Space root component.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -533,6 +533,10 @@ pub struct BotSpaceSnapshot {
     pub direct_session_running: Option<bool>,
     pub creating_bot: Option<BotCreatingSnapshot>,
     pub action_error: Option<String>,
+    /// Monotonic counter incremented each time the host records a new
+    /// `action_error`, so consecutive failures with identical error messages
+    /// are still distinguished from the baseline error visible before send.
+    pub action_error_revision: u64,
     pub copy_notice: Option<String>,
     pub export_notice: Option<String>,
 
@@ -576,6 +580,7 @@ pub struct BotSpaceSnapshot {
     pub doc_editor: Option<BotDocEditorSnapshot>,
 
     pub runtime_catalog: Option<SessionRuntimeOptionCatalog>,
+    pub saved_runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
     pub default_new_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime_state: Option<AgentSessionRuntimeSelectionState>,
@@ -874,6 +879,7 @@ impl BotSpaceSnapshot {
             workspaces: self.workspaces.clone(),
             doc_editor: self.doc_editor.clone(),
             runtime_catalog: self.runtime_catalog.clone(),
+            saved_runtime_selections_by_agent: self.saved_runtime_selections_by_agent.clone(),
             active_bot_runtime: self.active_bot_runtime.clone(),
             active_bot_runtime_state: self.active_bot_runtime_state.clone(),
             runtime_agent_icons: self.runtime_agent_icons.clone(),

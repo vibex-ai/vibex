@@ -76,6 +76,9 @@ pub enum TerminalMcpChannel {
     /// The `mcp` table of `OPENCODE_CONFIG_CONTENT`, which OpenCode merges
     /// after its global and project configuration.
     OpenCodeConfigContent,
+    /// The `mcp` table of `KILO_CONFIG_CONTENT`, which Kilo CLI (OpenCode fork)
+    /// merges after its global and project configuration.
+    KiloConfigContent,
     /// `HERMES_MANAGED_DIR`, a config layer Hermes deep-merges over
     /// `config.yaml` at the leaf.
     HermesManagedScope,
@@ -109,6 +112,7 @@ pub fn terminal_mcp_channel(agent_id: &str) -> TerminalMcpChannel {
         "copilot" => TerminalMcpChannel::CopilotAdditionalConfig,
         "codex" => TerminalMcpChannel::CodexConfigOverrides,
         "opencode" => TerminalMcpChannel::OpenCodeConfigContent,
+        "kilo" => TerminalMcpChannel::KiloConfigContent,
         "hermes" => TerminalMcpChannel::HermesManagedScope,
         "cline" => TerminalMcpChannel::ClineSettingsPath,
         // pi has no MCP client; its computer-use path is a shell command that
@@ -167,7 +171,12 @@ pub fn prepare_terminal_mcp_launch(
         TerminalMcpChannel::McpConfigFlag => mcp_config_flag(request),
         TerminalMcpChannel::CopilotAdditionalConfig => copilot_additional_config(request),
         TerminalMcpChannel::CodexConfigOverrides => codex_config_overrides(request),
-        TerminalMcpChannel::OpenCodeConfigContent => opencode_config_content(request),
+        TerminalMcpChannel::OpenCodeConfigContent => {
+            inline_json_mcp_config_content(request, OPENCODE_CONFIG_CONTENT, "OpenCode")
+        }
+        TerminalMcpChannel::KiloConfigContent => {
+            inline_json_mcp_config_content(request, KILO_CONFIG_CONTENT, "Kilo")
+        }
         TerminalMcpChannel::HermesManagedScope => hermes_managed_scope(request),
         TerminalMcpChannel::ClineSettingsPath => cline_settings_path(request),
         TerminalMcpChannel::EnvironmentOnly | TerminalMcpChannel::Unavailable => {
@@ -271,15 +280,18 @@ fn copilot_additional_config(request: &TerminalMcpRequest<'_>) -> VibexResult<Te
     Ok(launch)
 }
 
-fn opencode_config_content(request: &TerminalMcpRequest<'_>) -> VibexResult<TerminalMcpLaunch> {
+fn inline_json_mcp_config_content(
+    request: &TerminalMcpRequest<'_>,
+    env_key: &str,
+    label: &str,
+) -> VibexResult<TerminalMcpLaunch> {
     let mut launch = TerminalMcpLaunch::default();
     if request.servers.is_empty() {
         return Ok(launch);
     }
     // The projection's document, or the reader's own when no Profile set one:
     // replacing it would drop the provider the session was created with.
-    let existing = env_value(request.launch_env, OPENCODE_CONFIG_CONTENT)
-        .or_else(|| (request.host_env)(OPENCODE_CONFIG_CONTENT));
+    let existing = env_value(request.launch_env, env_key).or_else(|| (request.host_env)(env_key));
     let mut document = match existing.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(document)) => document,
@@ -287,7 +299,7 @@ fn opencode_config_content(request: &TerminalMcpRequest<'_>) -> VibexResult<Term
                 launch.skipped.extend(request.servers.iter().map(|server| {
                     (
                         server.name.clone(),
-                        "OPENCODE_CONFIG_CONTENT is not a JSON object Vibex can extend".to_string(),
+                        format!("{env_key} is not a JSON object Vibex can extend"),
                     )
                 }));
                 return Ok(launch);
@@ -309,13 +321,11 @@ fn opencode_config_content(request: &TerminalMcpRequest<'_>) -> VibexResult<Term
     let encoded = serde_json::to_string(&Value::Object(document)).map_err(|error| {
         VibexError::storage(
             "terminal_mcp_encode_failed",
-            "the OpenCode configuration could not be encoded",
+            format!("the {label} configuration could not be encoded"),
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    launch
-        .env
-        .push((OPENCODE_CONFIG_CONTENT.to_string(), encoded));
+    launch.env.push((env_key.to_string(), encoded));
     Ok(launch)
 }
 
@@ -856,6 +866,7 @@ fn opencode_entry(transport: &TerminalMcpTransport) -> Value {
 // ---------------------------------------------------------------------------
 
 const OPENCODE_CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+const KILO_CONFIG_CONTENT: &str = "KILO_CONFIG_CONTENT";
 const CLINE_MCP_SETTINGS_ENV: &str = "CLINE_MCP_SETTINGS_PATH";
 
 /// Where an Agent keeps its MCP servers below a home a Profile can relocate.
@@ -1412,6 +1423,26 @@ mod tests {
             assert!(launch.args.is_empty() && launch.env.is_empty(), "{agent}");
             assert_eq!(launch.skipped.len(), 1, "{agent}");
         }
+    }
+
+    #[test]
+    fn kilo_extends_kilo_config_content_without_dropping_provider() {
+        let mut fixture = Fixture::new();
+        fixture.launch_env.push((
+            KILO_CONFIG_CONTENT.to_string(),
+            r#"{"model":"kilo/claude-sonnet"}"#.to_string(),
+        ));
+        let launch = fixture.prepare("kilo", &[browser(), delegation()]);
+        assert!(launch.args.is_empty());
+        assert_eq!(
+            launch.delivered,
+            vec!["Embedded-browser", "Agent-delegation"]
+        );
+        let raw = env_of(&launch, KILO_CONFIG_CONTENT).expect("KILO_CONFIG_CONTENT set");
+        let document: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(document["model"], "kilo/claude-sonnet");
+        assert_eq!(document["mcp"]["Embedded-browser"]["type"], "remote");
+        assert_eq!(document["mcp"]["Agent-delegation"]["type"], "local");
     }
 
     #[test]

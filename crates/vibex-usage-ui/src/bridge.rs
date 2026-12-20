@@ -109,6 +109,9 @@ pub enum UsageRankedTab {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageSnapshot {
     pub revision: u64,
+    /// Monotonic sequence incremented each time the user navigates into Usage
+    /// Statistics so the dashboard replays its staggered entrance reveal.
+    pub enter_seq: u64,
     pub locale: UsageLocale,
     pub dark_mode: bool,
     pub theme_palette: Option<UsageThemePalette>,
@@ -132,6 +135,7 @@ impl Default for UsageSnapshot {
     fn default() -> Self {
         Self {
             revision: 0,
+            enter_seq: 0,
             locale: UsageLocale::En,
             dark_mode: true,
             theme_palette: None,

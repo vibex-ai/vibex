@@ -236,6 +236,96 @@ const SURFACE_ROWS: &[SurfaceRow] = &[
         }),
         mcp_absent_reason: NO_MCP_FILE,
     },
+    SurfaceRow {
+        agent_id: "qoder",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "settings.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentSettingsJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "qoder-cn",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "settings.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentSettingsJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "kiro",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "settings/mcp.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentMcpJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "auggie",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "settings.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentSettingsJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "kilo",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "kilo.json",
+            format: NativeFileFormat::Json,
+            container: "mcp",
+            file_kind: ProviderNativeConfigFileKind::AgentSettingsJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "crush",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "crush.json",
+            format: NativeFileFormat::Json,
+            container: "mcp",
+            file_kind: ProviderNativeConfigFileKind::AgentSettingsJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "trae",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "mcp.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentMcpJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "bob",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "mcp.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentMcpJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
+    SurfaceRow {
+        agent_id: "gitlab-duo",
+        mcp: Some(NativeMcpSurface {
+            relative_path: "mcp.json",
+            format: NativeFileFormat::Json,
+            container: "mcpServers",
+            file_kind: ProviderNativeConfigFileKind::AgentMcpJson,
+        }),
+        mcp_absent_reason: NO_MCP_FILE,
+    },
 ];
 
 /// The native MCP file for `agent_id`, when Vibex knows one.

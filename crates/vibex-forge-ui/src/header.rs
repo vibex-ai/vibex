@@ -3,7 +3,7 @@
 //! Structure:
 //! - Left: Scope & Repo switcher button (opens Scope + Account popover)
 //! - Center: Segmented tab strip (`visible_repo_hub_tabs(&capabilities)`)
-//! - Right: Single quiet `+ New` menu button + icon-only Refresh button
+//! - Right: Steward capsule + single quiet `+ New` menu button
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use vibex_ui::visible_repo_hub_tabs;
 
 use crate::{
     bridge::{CreateComposerMode, ForgeHubBridge, ForgeHubCommand, ForgeHubSnapshot},
-    controls::{forge_tone_color, menu_row, secondary_btn, spinning_icon_btn, tab_icon, tab_label},
+    controls::{forge_tone_color, menu_row, secondary_btn, tab_icon, tab_label},
     icons,
     theme::{ForgeTheme, with_alpha},
 };
@@ -148,16 +148,6 @@ pub fn render_header(
 
     let can_create = !snap.all_projects_scope && snap.repo.is_some();
     let scope_open = header_popover.get() == HeaderPopover::Scope;
-    let b_refresh = bridge.clone();
-    let list_busy = snap.loading || snap.refreshing;
-    let any_syncing = list_busy
-        || snap.detail_loading
-        || snap.detail_refreshing
-        || snap.diff_loading
-        || snap.jobs_loading
-        || snap.release_detail_loading
-        || snap.log_loading
-        || snap.steward_loading;
 
     let steward_capsule: AnyElement = if can_create {
         render_steward_header_capsule(snap, theme, bridge.clone(), header_popover)
@@ -237,7 +227,7 @@ pub fn render_header(
         )
         // Center: Segmented Tab Bar (pinned at horizontal center)
         .child(tab_strip)
-        // Right: Steward capsule + "+ New" menu + fixed-slot Refresh button
+        // Right: Steward capsule + "+ New" menu
         .child(
             view()
                 .flex_1()
@@ -265,24 +255,7 @@ pub fn render_header(
                     .into_element()
                 } else {
                     view().into_element()
-                })
-                .child(spinning_icon_btn(
-                    icons::refresh(),
-                    30.0,
-                    14.0,
-                    if any_syncing {
-                        theme.fg_muted
-                    } else {
-                        theme.fg_secondary
-                    },
-                    any_syncing,
-                    list_busy,
-                    theme,
-                    move || {
-                        header_popover.set(HeaderPopover::None);
-                        b_refresh.send(ForgeHubCommand::Refresh);
-                    },
-                )),
+                }),
         )
 }
 

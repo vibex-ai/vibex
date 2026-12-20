@@ -1115,25 +1115,19 @@ fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
             app,
             "render_process_detail_value",
             "    fn render_process_detail_value(",
-            ".overflow_y_scrollbar()\n            .id(id)",
+            ".overflow_y_lazy_scrollbar(id)",
         ),
         (
             app,
             "render_terminal_detail_card",
             "    fn render_terminal_detail_card(",
-            ".overflow_y_scrollbar()\n                            .id(output_scroll_id)",
+            ".overflow_y_lazy_scrollbar(output_scroll_id)",
         ),
         (
             app,
             "render_runtime_choice_popover",
             "    fn render_runtime_choice_popover(",
             ".overflow_y_scrollbar()\n            .id(format!(\"{menu_id}-scroll\"))",
-        ),
-        (
-            management,
-            "render_native_export_card",
-            "    fn render_native_export_card(",
-            ".overflow_y_scrollbar()\n                                .id(preview_scroll_id)",
         ),
     ] {
         let body = source
@@ -1146,4 +1140,8 @@ fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
             "{name} must chain `.id(...)` immediately after `.overflow_y_scrollbar()` so repeated instances do not share a ScrollHandle"
         );
     }
+    assert!(
+        !management.contains("    fn render_native_export_card("),
+        "legacy GPUI render_native_export_card was retired by the NSH Config Center migration"
+    );
 }

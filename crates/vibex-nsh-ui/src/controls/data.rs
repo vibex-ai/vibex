@@ -122,6 +122,181 @@ pub fn filter_chip_bar(
     row.into_element()
 }
 
+/// Refined tonal-accent horizontal filter chip bar.
+///
+/// Inactive chips rest quietly on the canvas (`fg_muted`, soft hover lift);
+/// the active chip uses a calm tinted accent surface with a crisp 1px border
+/// and `7px` concentric radius so toolbars stay cohesive across dark and light
+/// themes without high-glare inverted capsules.
+pub fn pill_filter_bar(
+    items: Vec<FilterChipItem>,
+    active_id: &str,
+    theme: NshTheme,
+    on_select: impl Fn(String) + 'static,
+) -> AnyElement {
+    let on_select = Arc::new(on_select);
+    let mut row = view().flex_row().items_center().flex_wrap().gap(px(4.0));
+
+    for item in items {
+        let selected = item.id == active_id;
+        let cb = on_select.clone();
+        let id = item.id;
+        let bg: Hsla = if selected {
+            theme.chip_active_bg()
+        } else {
+            rgba(0x00000000).into()
+        };
+        let border: Hsla = if selected {
+            theme.chip_active_border()
+        } else {
+            rgba(0x00000000).into()
+        };
+        let hover = if selected {
+            theme.chip_active_bg()
+        } else {
+            theme.surface_hover
+        };
+        let fg = if selected {
+            theme.chip_active_fg()
+        } else {
+            theme.fg_muted
+        };
+        let count_fg = if selected {
+            with_alpha(theme.chip_active_fg(), 0.78)
+        } else {
+            with_alpha(theme.fg_muted, 0.78)
+        };
+
+        let mut chip = button()
+            .on_press(move || cb(id.clone()))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .transition_colors()
+            .duration(110.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover))
+            .child(
+                text(item.label)
+                    .text_size(px(12.0))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .truncate(),
+            );
+
+        if let Some(count) = item.count {
+            chip = chip.child(
+                text(count.to_string())
+                    .text_size(px(11.0))
+                    .tabular_nums()
+                    .text_color(count_fg),
+            );
+        }
+
+        row = row.child(chip);
+    }
+
+    row.into_element()
+}
+
+/// One column in a hairline-divided [`facts_strip`].
+pub struct FactItem {
+    pub label: String,
+    pub value: AnyElement,
+}
+
+impl FactItem {
+    pub fn text(
+        label: impl Into<String>,
+        value: impl Into<String>,
+        monospace: bool,
+        theme: NshTheme,
+    ) -> Self {
+        let mut t = text(value.into())
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(13.0))
+            .font_weight(FontWeight::MEDIUM)
+            .tabular_nums()
+            .text_color(theme.fg)
+            .truncate();
+        if monospace {
+            t = t.font_family(SharedString::from("monospace"));
+        }
+        Self {
+            label: label.into(),
+            value: t.into_element(),
+        }
+    }
+
+    pub fn custom(label: impl Into<String>, value: impl IntoElement) -> Self {
+        Self {
+            label: label.into(),
+            value: value.into_element(),
+        }
+    }
+}
+
+/// Horizontal hairline-bounded metadata facts strip for detail pages.
+///
+/// Displays 3–5 concise key facts separated by subtle vertical hairlines
+/// directly on the canvas ground, avoiding outer card box clutter.
+pub fn facts_strip(items: Vec<FactItem>, theme: NshTheme) -> AnyElement {
+    let mut row = view()
+        .w_full()
+        .py(px(13.0))
+        .border_t_1()
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap(px(0.0));
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let mut cell = view()
+            .flex_1()
+            .min_w(px(132.0))
+            .overflow_hidden()
+            .flex_col()
+            .gap(px(4.0))
+            .pr(px(16.0));
+        if idx > 0 {
+            cell = cell
+                .pl(px(16.0))
+                .border_l_1()
+                .border_color(theme.divider_border);
+        }
+        cell = cell
+            .child(
+                text(item.label)
+                    .text_size(px(11.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(item.value),
+            );
+        row = row.child(cell);
+    }
+
+    row.into_element()
+}
+
 /// Compact borderless pagination bar (`Prev`, `Page X / Y`, `Next`, plus
 /// optional total-items summary).
 #[allow(clippy::too_many_arguments)]
@@ -296,7 +471,11 @@ pub fn sortable_table_header(
             theme.fg_muted
         };
 
-        let mut cell = view().flex_row().items_center().min_w(px(0.0));
+        let mut cell = view()
+            .flex_row()
+            .items_center()
+            .min_w(px(0.0))
+            .overflow_hidden();
         if let Some(w) = col.width_px {
             cell = cell.w(px(w)).flex_shrink_0();
         } else {
@@ -321,6 +500,8 @@ pub fn sortable_table_header(
                 .on_press(move || cb(key.clone(), next_dir))
                 .flex_row()
                 .items_center()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .gap(px(4.0))
                 .px(px(4.0))
                 .py(px(2.0))
@@ -331,6 +512,8 @@ pub fn sortable_table_header(
                 .hover(move |s| s.bg(hover))
                 .child(
                     text(col.label)
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
@@ -347,6 +530,8 @@ pub fn sortable_table_header(
         } else {
             cell = cell.child(
                 text(col.label)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fg)

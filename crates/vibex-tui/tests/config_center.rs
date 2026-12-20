@@ -659,14 +659,11 @@ fn the_heading_row_names_every_column_the_table_draws() {
 #[test]
 fn the_agent_list_hides_the_integrations_the_desktop_hides() {
     let mut app = loaded(140, 40);
-    // A builtin the product policy keeps out of the user-facing catalog. The
-    // policy list is the same one the desktop reads, so this is exactly the
-    // row the two clients have to agree on.
-    let hidden = vibex_core::builtin_agent_definitions()
-        .into_iter()
-        .find(|definition| !vibex_core::is_user_visible_agent(&definition.id))
-        .map(|definition| definition.id)
-        .expect("the catalog keeps at least one integration out of the product");
+    // A catalog Agent id outside the user-facing policy list. The policy list
+    // is the same one the desktop reads, so this is the row the two clients
+    // must agree to hide.
+    let hidden = vibex_core::AgentId::parse("unlisted-catalog-agent").expect("valid hidden id");
+    assert!(!vibex_core::is_user_visible_agent(&hidden));
     let mut hidden_entry = agent();
     hidden_entry.id = hidden.clone();
     hidden_entry.label = format!("Hidden {}", hidden.as_str());

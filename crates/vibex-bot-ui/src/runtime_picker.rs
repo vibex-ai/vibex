@@ -295,44 +295,79 @@ pub fn build_selection_for_option(
     option: &SessionRuntimeOption,
     previous: Option<&SessionRuntimeSelection>,
 ) -> SessionRuntimeSelection {
+    build_selection_for_option_with_agent_default(option, previous, None)
+}
+
+/// Builds a new [`SessionRuntimeSelection`] for `option`, carrying over valid
+/// `reasoning_effort`, `mode_id`, and `config_values` from `previous` and the
+/// user's saved per-agent default selection (`saved_agent_default`).
+///
+/// Priority:
+/// - Same agent (`previous.agent_id == option.selection.agent_id`):
+///   `previous` -> `saved_agent_default` -> `option.selection` -> `None`.
+/// - Switching agent (or no `previous`):
+///   `saved_agent_default` -> `previous` -> `option.selection` -> `None`.
+pub fn build_selection_for_option_with_agent_default(
+    option: &SessionRuntimeOption,
+    previous: Option<&SessionRuntimeSelection>,
+    saved_agent_default: Option<&SessionRuntimeSelection>,
+) -> SessionRuntimeSelection {
     let mut next = option.selection.clone();
+    let saved = saved_agent_default.filter(|s| s.agent_id == option.selection.agent_id);
+    let same_agent = previous.is_some_and(|p| p.agent_id == option.selection.agent_id);
 
-    let prev_effort = previous.and_then(|p| p.reasoning_effort.as_deref());
-    if let Some(effort) = prev_effort
-        && option.reasoning_efforts.iter().any(|v| v.value == effort)
-    {
-        next.reasoning_effort = Some(effort.to_string());
-    } else if let Some(default_effort) = option.selection.reasoning_effort.as_deref()
-        && option
-            .reasoning_efforts
-            .iter()
-            .any(|v| v.value == default_effort)
-    {
-        next.reasoning_effort = Some(default_effort.to_string());
+    let ordered_sources: [Option<&SessionRuntimeSelection>; 2] = if same_agent {
+        [previous, saved]
     } else {
-        next.reasoning_effort = None;
-    }
+        [saved, previous]
+    };
 
-    let prev_mode = previous.and_then(|p| p.mode_id.as_deref());
-    if let Some(mode) = prev_mode
-        && option.modes.iter().any(|v| v.value == mode)
-    {
-        next.mode_id = Some(mode.to_string());
-    } else if let Some(default_mode) = option.selection.mode_id.as_deref()
-        && option.modes.iter().any(|v| v.value == default_mode)
-    {
-        next.mode_id = Some(default_mode.to_string());
-    } else {
-        next.mode_id = None;
-    }
+    next.reasoning_effort = ordered_sources
+        .into_iter()
+        .flatten()
+        .find_map(|source| {
+            source
+                .reasoning_effort
+                .as_deref()
+                .filter(|effort| option.reasoning_efforts.iter().any(|v| v.value == *effort))
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            option
+                .selection
+                .reasoning_effort
+                .as_deref()
+                .filter(|effort| option.reasoning_efforts.iter().any(|v| v.value == *effort))
+                .map(ToString::to_string)
+        });
+
+    next.mode_id = ordered_sources
+        .into_iter()
+        .flatten()
+        .find_map(|source| {
+            source
+                .mode_id
+                .as_deref()
+                .filter(|mode| option.modes.iter().any(|v| v.value == *mode))
+                .map(ToString::to_string)
+        })
+        .or_else(|| {
+            option
+                .selection
+                .mode_id
+                .as_deref()
+                .filter(|mode| option.modes.iter().any(|v| v.value == *mode))
+                .map(ToString::to_string)
+        });
 
     let mut next_config = BTreeMap::new();
-    if let Some(prev) = previous {
-        for feature in &option.features {
-            if let Some(val) = prev.config_values.get(&feature.id)
+    for feature in &option.features {
+        for source in ordered_sources.into_iter().flatten() {
+            if let Some(val) = source.config_values.get(&feature.id)
                 && feature.accepts_value(val)
             {
                 next_config.insert(feature.id.clone(), val.clone());
+                break;
             }
         }
     }
@@ -736,6 +771,7 @@ fn render_feature_control(
 pub fn render_runtime_popover_card(
     catalog: Option<&SessionRuntimeOptionCatalog>,
     active_selection: Option<&SessionRuntimeSelection>,
+    saved_runtime_selections_by_agent: &BTreeMap<AgentId, SessionRuntimeSelection>,
     agent_icons: &HashMap<AgentId, BotBrandIcon>,
     model_icons: &HashMap<String, BotBrandIcon>,
     source_icons: &HashMap<String, BotBrandIcon>,
@@ -759,6 +795,7 @@ pub fn render_runtime_popover_card(
         .child(render_composer_runtime_popover(
             catalog,
             active_selection,
+            saved_runtime_selections_by_agent,
             agent_icons,
             model_icons,
             source_icons,
@@ -809,6 +846,7 @@ fn model_count_label(count: usize, locale: BotSpaceLocale) -> String {
 pub fn render_composer_runtime_popover(
     catalog: Option<&SessionRuntimeOptionCatalog>,
     active_selection: Option<&SessionRuntimeSelection>,
+    saved_runtime_selections_by_agent: &BTreeMap<AgentId, SessionRuntimeSelection>,
     agent_icons: &HashMap<AgentId, BotBrandIcon>,
     model_icons: &HashMap<String, BotBrandIcon>,
     source_icons: &HashMap<String, BotBrandIcon>,
@@ -1218,7 +1256,11 @@ pub fn render_composer_runtime_popover(
                         &opt.selection.auth_source,
                         &model_key,
                     );
-                    let next_sel = build_selection_for_option(opt, effective.as_ref());
+                    let next_sel = build_selection_for_option_with_agent_default(
+                        opt,
+                        effective.as_ref(),
+                        saved_runtime_selections_by_agent.get(&opt.selection.agent_id),
+                    );
                     let next_agent = opt.selection.agent_id.clone();
                     let next_src = opt.selection.auth_source.clone();
                     let on_sel = on_select.clone();
@@ -1893,5 +1935,102 @@ mod tests {
             models_for_agent_and_source(&catalog, &claude, &src, "nonexistent").len(),
             0
         );
+    }
+
+    #[test]
+    fn build_selection_inherits_saved_agent_default_mode_and_reasoning_when_switching_agents() {
+        let catalog = sample_catalog();
+        let claude_opt = &catalog.options[0];
+        let codex_opt = &catalog.options[1];
+
+        let mut ag_opt = claude_opt.clone();
+        ag_opt.selection.agent_id = AgentId::parse("antigravity").unwrap();
+        ag_opt.modes = vec![
+            SessionConfigValue {
+                value: "ask".to_string(),
+                label: Some("Ask".to_string()),
+            },
+            SessionConfigValue {
+                value: "yolo".to_string(),
+                label: Some("YOLO".to_string()),
+            },
+        ];
+        ag_opt.selection.mode_id = None;
+        ag_opt.selection.reasoning_effort = None;
+
+        let mut saved_ag = ag_opt.selection.clone();
+        saved_ag.mode_id = Some("yolo".to_string());
+        saved_ag.reasoning_effort = Some("high".to_string());
+
+        // 1. Switching from an agent with no mode (codex, mode_id = None) to antigravity
+        //    inherits antigravity's saved default mode ("yolo") and effort ("high").
+        let mut from_codex = codex_opt.selection.clone();
+        from_codex.mode_id = None;
+        from_codex.reasoning_effort = Some("low".to_string());
+        let switched = build_selection_for_option_with_agent_default(
+            &ag_opt,
+            Some(&from_codex),
+            Some(&saved_ag),
+        );
+        assert_eq!(switched.agent_id.as_str(), "antigravity");
+        assert_eq!(switched.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(switched.reasoning_effort.as_deref(), Some("high"));
+
+        // 2. Switching from another agent with a different mode (claude "plan") prefers
+        //    target agent's saved default ("yolo") rather than carrying over or dropping to None.
+        let mut from_claude = claude_opt.selection.clone();
+        from_claude.mode_id = Some("plan".to_string());
+        from_claude.reasoning_effort = Some("low".to_string());
+        let switched_from_claude = build_selection_for_option_with_agent_default(
+            &ag_opt,
+            Some(&from_claude),
+            Some(&saved_ag),
+        );
+        assert_eq!(switched_from_claude.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            switched_from_claude.reasoning_effort.as_deref(),
+            Some("high")
+        );
+
+        // 3. Switching within the SAME agent preserves explicit active mode ("ask")
+        //    over saved default ("yolo").
+        let mut active_ag = ag_opt.selection.clone();
+        active_ag.mode_id = Some("ask".to_string());
+        active_ag.reasoning_effort = Some("low".to_string());
+        let same_agent_explicit = build_selection_for_option_with_agent_default(
+            &ag_opt,
+            Some(&active_ag),
+            Some(&saved_ag),
+        );
+        assert_eq!(same_agent_explicit.mode_id.as_deref(), Some("ask"));
+        assert_eq!(same_agent_explicit.reasoning_effort.as_deref(), Some("low"));
+
+        // 4. Within the SAME agent, if active mode_id is None, fall back to saved default ("yolo").
+        let mut active_ag_no_mode = ag_opt.selection.clone();
+        active_ag_no_mode.mode_id = None;
+        active_ag_no_mode.reasoning_effort = None;
+        let same_agent_fallback = build_selection_for_option_with_agent_default(
+            &ag_opt,
+            Some(&active_ag_no_mode),
+            Some(&saved_ag),
+        );
+        assert_eq!(same_agent_fallback.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            same_agent_fallback.reasoning_effort.as_deref(),
+            Some("high")
+        );
+
+        // 5. Invalid saved mode not listed in option.modes is pruned to None.
+        let mut invalid_saved = ag_opt.selection.clone();
+        invalid_saved.mode_id = Some("nonexistent".to_string());
+        invalid_saved.reasoning_effort = Some("ultra".to_string());
+        let pruned = build_selection_for_option_with_agent_default(
+            &ag_opt,
+            Some(&from_codex),
+            Some(&invalid_saved),
+        );
+        assert_eq!(pruned.mode_id, None);
+        // Falls back to valid previous reasoning_effort ("low") when saved is invalid.
+        assert_eq!(pruned.reasoning_effort.as_deref(), Some("low"));
     }
 }

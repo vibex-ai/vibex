@@ -2,10 +2,12 @@
 //! responsive 1-3 column grid, row, callout, empty-state, and skeleton
 //! primitives.
 
+use nsh_base::button;
 use nsh_core::{element::ImageSrc, prelude::*};
 
 use crate::{
-    controls::{attach_one_shot_reveal, take_pending_reveal},
+    controls::{attach_one_shot_reveal, take_pending_reveal, tonal_tooltip},
+    icons,
     theme::{NshTheme, mix_hsla},
 };
 
@@ -14,6 +16,8 @@ pub fn tonal_card(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(12.0))
         .bg(theme.card_surface)
         .border_1()
@@ -26,6 +30,8 @@ pub fn tonal_tile(theme: NshTheme) -> View {
     view()
         .flex_col()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .rounded(px(10.0))
         .bg(theme.tile_surface)
         .border_1()
@@ -43,26 +49,157 @@ pub fn workbench_card(theme: NshTheme) -> View {
         .flex_col()
         .w_full()
         .h_full()
-        .rounded(px(12.0))
+        .rounded(px(14.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
         .transition_colors()
-        .duration(130.0)
+        .duration(140.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
 }
 
-/// Square Tier 2 icon tile with a subtle 1px inner hairline so both dark and
-/// light glyphs stay crisp against any theme surface.
-pub fn icon_tile(box_px: f32, theme: NshTheme) -> View {
-    let radius = (box_px * 0.27).clamp(6.0, 10.0);
+/// Calm single-column grouped list container with inset hairline row dividers.
+///
+/// Ideal for installed resource management rows and settings-style option
+/// lists where every row shares one coherent surface rather than floating in
+/// separate bordered boxes.
+pub fn grouped_list_card(rows: Vec<AnyElement>, inset_divider_px: f32, theme: NshTheme) -> View {
+    let mut card = view()
+        .flex_col()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(theme.card_surface)
+        .border_1()
+        .border_color(theme.card_border)
+        .overflow_hidden();
+
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            card = card.child(
+                view()
+                    .w_full()
+                    .pl(px(inset_divider_px))
+                    .child(view().w_full().h(px(1.0)).bg(theme.divider_border)),
+            );
+        }
+        card = card.child(row);
+    }
+
+    card
+}
+
+/// Clean section heading with inline muted tabular count, optional 1-line
+/// subtitle, and optional trailing action (such as `See all >`).
+pub fn section_heading(
+    title: impl Into<String>,
+    count: Option<String>,
+    subtitle: Option<String>,
+    trailing: Option<AnyElement>,
+    theme: NshTheme,
+) -> View {
+    let mut title_line = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_baseline()
+        .gap(px(7.0))
+        .child(
+            text(title.into())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if let Some(count_str) = count {
+        title_line = title_line.child(
+            text(count_str)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::NORMAL)
+                .tabular_nums()
+                .text_color(theme.fg_muted)
+                .flex_shrink_0(),
+        );
+    }
+
+    let mut left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .gap(px(3.0))
+        .child(title_line);
+
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        left = left.child(
+            text(sub)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    let mut row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(left);
+
+    if let Some(act) = trailing {
+        row = row.child(view().flex_shrink_0().child(act));
+    }
+
+    row
+}
+
+/// Quiet trailing `See all >` ghost button for section headers.
+pub fn see_all_btn(
+    label: impl Into<String>,
+    theme: NshTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover = theme.surface_hover;
+    button()
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .h(px(26.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            text(label.into())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted)
+                .truncate(),
+        )
+        .child(
+            svg(icons::chevron_right())
+                .size(px(13.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .into_element()
+}
+
+/// Frameless centered icon alignment slot without an outer border or plate.
+pub fn icon_tile(box_px: f32, _theme: NshTheme) -> View {
     view()
         .size(px(box_px))
-        .rounded(px(radius))
-        .bg(theme.tile_surface)
-        .border_1()
-        .border_color(theme.tile_border)
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -90,6 +227,108 @@ pub fn centered_stage(
     )
 }
 
+/// Sticky breadcrumb detail header bar (`‹ Parent / Current` + right action
+/// cluster) aligned to the centered workbench stage width.
+#[allow(clippy::too_many_arguments)]
+pub fn workbench_breadcrumb_bar(
+    parent_label: impl Into<String>,
+    current_label: impl Into<String>,
+    current_badge: Option<AnyElement>,
+    trailing_actions: Vec<AnyElement>,
+    stage_max_width_px: f32,
+    horizontal_padding_px: f32,
+    theme: NshTheme,
+    on_back: impl Fn() + 'static,
+) -> View {
+    let hover = theme.surface_hover;
+    let back_btn = button()
+        .on_press(on_back)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(28.0))
+        .pl(px(4.0))
+        .pr(px(8.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover))
+        .child(
+            svg(icons::chevron_left())
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            text(parent_label.into())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+
+    let mut crumb = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(back_btn)
+        .child(
+            text("/")
+                .text_size(px(12.5))
+                .text_color(theme.divider_border)
+                .flex_shrink_0(),
+        )
+        .child(
+            text(current_label.into())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if let Some(badge) = current_badge {
+        crumb = crumb.child(view().flex_shrink_0().child(badge));
+    }
+
+    let mut actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .flex_shrink_0();
+    for act in trailing_actions {
+        actions = actions.child(act);
+    }
+
+    view()
+        .w_full()
+        .min_h(px(48.0))
+        .flex_shrink_0()
+        .bg(theme.canvas_bg)
+        .border_b_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            stage_max_width_px,
+            horizontal_padding_px,
+            view()
+                .w_full()
+                .min_h(px(48.0))
+                .py(px(8.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(crumb)
+                .child(actions),
+        ))
+}
+
 /// Resolve the strict 1–3 column count for a workbench card grid given the
 /// inner stage width in logical pixels.
 ///
@@ -111,8 +350,10 @@ pub fn card_grid_columns(available_width_px: f32) -> usize {
 /// identical width and crisp column alignment.
 pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
     let cols = columns.clamp(1, 3);
+    let card_reveal = use_context::<crate::motion::CardGridReveal>().map(|r| r.0);
     let mut grid = view().w_full().flex_col().gap(px(gap_px));
     let mut iter = items.into_iter();
+    let mut card_index = 0_usize;
 
     loop {
         let mut row_items: Vec<AnyElement> = Vec::with_capacity(cols);
@@ -129,7 +370,12 @@ pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
         let missing = cols.saturating_sub(row_items.len());
         let mut row = view().w_full().flex_row().items_stretch().gap(px(gap_px));
         for item in row_items {
-            row = row.child(view().flex_1().min_w(px(0.0)).child(item));
+            let mut cell = view().flex_1().min_w(px(0.0)).child(item);
+            if let Some(slot_motion) = card_reveal.and_then(|r| r.slot(card_index + 1)) {
+                cell = cell.bind_motion(&slot_motion);
+            }
+            card_index += 1;
+            row = row.child(cell);
         }
         for _ in 0..missing {
             row = row.child(view().flex_1().min_w(px(0.0)));
@@ -280,12 +526,18 @@ pub fn setting_row(
         rgba(0x00000000).into()
     };
 
-    let mut label_col = view().flex_col().gap(px(2.5)).min_w(px(0.0));
+    let mut label_col = view()
+        .flex_col()
+        .gap(px(2.5))
+        .min_w(px(0.0))
+        .overflow_hidden();
     if !stacked {
         label_col = label_col.flex_1();
     }
     label_col = label_col.child(
         text(title_str)
+            .w_full()
+            .min_w(px(0.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.fg),
@@ -293,6 +545,8 @@ pub fn setting_row(
     if let Some(desc) = description.filter(|d| !d.is_empty()) {
         label_col = label_col.child(
             text(desc)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .line_height(px(16.5))
                 .text_color(theme.fg_muted),
@@ -301,6 +555,8 @@ pub fn setting_row(
 
     let mut row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(9.0))
@@ -357,6 +613,8 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: NshTheme) -> AnyE
     };
     let mut block = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(9.0))
@@ -371,14 +629,20 @@ pub fn card_block(child: AnyElement, highlighted: bool, theme: NshTheme) -> AnyE
 }
 
 /// Compact key-value metadata row (`label` on left, monospace or regular `value`
-/// on right).
+/// on right). Enforces strict shrink + clip so long paths/URLs truncate cleanly
+/// inside the right column without overlapping the left label.
 pub fn kv_row(
     label: impl Into<String>,
     value: impl Into<String>,
     monospace_value: bool,
     theme: NshTheme,
 ) -> AnyElement {
-    let mut val_text = text(value.into())
+    let val_str = value.into();
+    let show_tip = val_str.chars().count() >= 24;
+    let tip_text = val_str.clone();
+    let mut val_text = text(val_str)
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
         .text_size(px(12.0))
         .font_weight(FontWeight::MEDIUM)
         .tabular_nums()
@@ -388,12 +652,25 @@ pub fn kv_row(
         val_text = val_text.font_family(SharedString::from("monospace"));
     }
 
+    let mut val_wrap = view()
+        .min_w(px(0.0))
+        .flex_1()
+        .overflow_hidden()
+        .flex_row()
+        .justify_end()
+        .child(val_text);
+    if show_tip {
+        val_wrap = val_wrap.tooltip(tonal_tooltip(tip_text, theme));
+    }
+
     view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .px(px(10.0))
         .py(px(6.0))
         .rounded(px(7.0))
@@ -403,14 +680,7 @@ pub fn kv_row(
                 .text_color(theme.fg_muted)
                 .flex_shrink_0(),
         )
-        .child(
-            view()
-                .min_w(px(0.0))
-                .flex_1()
-                .flex_row()
-                .justify_end()
-                .child(val_text),
-        )
+        .child(val_wrap)
         .into_element()
 }
 
@@ -424,6 +694,8 @@ pub fn callout_banner(
 ) -> AnyElement {
     let mut row = view()
         .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .justify_between()
@@ -439,9 +711,12 @@ pub fn callout_banner(
                 .gap(px(9.0))
                 .min_w(px(0.0))
                 .flex_1()
+                .overflow_hidden()
                 .child(svg(icon).size(px(14.0)).flex_shrink_0().text_color(accent))
                 .child(
                     text(message.into())
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_size(px(12.0))
                         .line_height(px(17.0))
                         .text_color(theme.fg),
@@ -476,7 +751,7 @@ pub fn empty_state(
         .items_center()
         .justify_center()
         .gap(px(10.0))
-        .child(icon_tile(40.0, theme).child(svg(icon).size(px(18.0)).text_color(theme.fg_muted)))
+        .child(icon_tile(36.0, theme).child(svg(icon).size(px(26.0)).text_color(theme.fg_muted)))
         .child(
             text(title.into())
                 .text_size(px(13.5))
@@ -501,17 +776,20 @@ pub fn empty_state(
     col.into_element()
 }
 
-/// Restrained tonal skeleton placeholder bar for loading states.
+/// Restrained tonal skeleton placeholder bar with subtle breathing pulse for loading states.
 pub fn skeleton_bar(width_px: Option<f32>, height_px: f32, theme: NshTheme) -> View {
     let base = mix_hsla(
         theme.card_surface,
         theme.fg,
-        if theme.dark { 0.09 } else { 0.07 },
+        if theme.dark { 0.11 } else { 0.08 },
     );
     let mut bar = view()
         .h(px(height_px))
         .rounded(px((height_px * 0.5).min(8.0)))
         .bg(base);
+    if !reduce_motion() {
+        bar = bar.animation(KeyframeAnimation::new(Keyframes::Pulse).duration(1500.0));
+    }
     if let Some(w) = width_px {
         bar = bar.w(px(w)).flex_shrink_0();
     } else {

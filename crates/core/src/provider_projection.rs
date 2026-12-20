@@ -50,24 +50,24 @@ const CLAUDE_ADAPTER_ID: &str = "claude-agent-acp";
 /// Public so the rollout manifest reads the same pin instead of repeating the
 /// literal: a version that lives in two places drifts silently, and the
 /// manifest is what a caller reads to decide whether a projection applies.
-pub const CLAUDE_ADAPTER_VERSION: &str = "0.117.0";
+pub const CLAUDE_ADAPTER_VERSION: &str = "0.118.1";
 pub const CLAUDE_COMPATIBLE_ADAPTER_VERSION_REQUIREMENT: &str = ">=0.71.0";
 const CODEX_AGENT_ID: &str = "codex";
 const CODEX_ADAPTER_ID: &str = "codex-acp";
-const CODEX_ADAPTER_VERSION: &str = "2.12.0";
-/// The pin moved to 2.12.0 and its runtime to 0.171.0, but the typed
+const CODEX_ADAPTER_VERSION: &str = "2.16.1";
+/// The pin moved to 2.16.1 and its runtime to 0.178.0, but the typed
 /// projection is still the same contract 1.8.0 introduced: an installed older
 /// adapter keeps the provider editor and only misses the exact-identity alias
 /// table, which the registry gates separately.
 pub const CODEX_COMPATIBLE_ADAPTER_VERSION_REQUIREMENT: &str = ">=1.8.0";
 #[cfg(test)]
 const CODEX_RUNTIME_PACKAGE: &str = "@openai/codex";
-const CODEX_RUNTIME_VERSION: &str = "0.171.0";
+const CODEX_RUNTIME_VERSION: &str = "0.178.0";
 const OPENCODE_AGENT_ID: &str = "opencode";
 const OPENCODE_ADAPTER_ID: &str = "opencode-acp";
 const ZCODE_AGENT_ID: &str = "zcode";
 const ZCODE_ADAPTER_ID: &str = "zcode-acp-server";
-pub const ZCODE_ADAPTER_VERSION: &str = "0.94.0";
+pub const ZCODE_ADAPTER_VERSION: &str = "0.118.3";
 /// Automatic provider projection remains available after an Agent upgrade
 /// once the runtime is at least the first verified version for its descriptor.
 ///
@@ -78,7 +78,7 @@ pub const OPENCODE_COMPATIBLE_VERSION_REQUIREMENT: &str = ">=1.17.9";
 /// `opencode acp` keeps the same entry point, session modes
 /// (`build`/`plan`), config option ids (`model`/`effort`/`mode`) and
 /// inline-provider schema (`OPENCODE_CONFIG_CONTENT`) from `1.18.33` through
-/// `2.4.1`, which is the release the ACP Registry distributes. The 2.x line
+/// `2.6.5`, which is the release the ACP Registry distributes. The 2.x line
 /// only adds session capabilities (`additionalDirectories`, `close`, `delete`,
 /// `fork`, `list`, `resume`), the `_meta["opencode/child-session-updates"]`
 /// marker, which a client that does not opt in never sees, and
@@ -87,7 +87,7 @@ pub const OPENCODE_COMPATIBLE_VERSION_REQUIREMENT: &str = ">=1.17.9";
 /// `2.3.1` fixed ACP clients missing turns a background shell woke after the
 /// original turn ended. The npm package `opencode-ai` still publishes `1.19.6`
 /// and stays inside the floor.
-pub const OPENCODE_LAST_VERIFIED_VERSION: &str = "2.4.1";
+pub const OPENCODE_LAST_VERIFIED_VERSION: &str = "2.6.5";
 
 const MAX_DISPLAY_NAME_LEN: usize = 160;
 const MAX_MODEL_COUNT: usize = 512;
@@ -1283,11 +1283,14 @@ pub enum ConfigOverlayStrategy {
     GrokToml,
     HermesYaml,
     KiloInlineJson,
+    KimchiModelsJson,
     KimiToml,
     MistralVibeToml,
+    OmpModelsJson,
     PiModelsJson,
     QwenCodeJson,
     StakpakToml,
+    TraeToml,
     VtcodeToml,
     ZcodeJson,
 }
@@ -1312,7 +1315,9 @@ impl ConfigOverlayStrategy {
                 | Self::DiracToml
                 | Self::FactoryDroidJson
                 | Self::KiloInlineJson
+                | Self::KimchiModelsJson
                 | Self::MistralVibeToml
+                | Self::OmpModelsJson
                 | Self::PiModelsJson
         )
     }
@@ -1331,6 +1336,8 @@ impl ConfigOverlayStrategy {
                 | Self::OpenCodeInlineProvider
                 | Self::GrokToml
                 | Self::KiloInlineJson
+                | Self::KimchiModelsJson
+                | Self::OmpModelsJson
                 | Self::PiModelsJson
         )
     }
@@ -2499,7 +2506,7 @@ fn zcode_projection_descriptor() -> VibexResult<AgentProviderProjectionDescripto
         evidence: ProjectionEvidenceReference {
             state: ProjectionEvidenceState::Documented,
             source_reference: Some(
-                "zcode-acp-server@0.94.0/provider-registry-and-runtime-model".to_string(),
+                "zcode-acp-server@0.118.3/provider-registry-and-runtime-model".to_string(),
             ),
             runtime_reference: None,
             diagnostic_code: Some("agent_projection_runtime_verification_required".to_string()),
@@ -2639,7 +2646,9 @@ mod tests {
             ConfigOverlayStrategy::DiracToml,
             ConfigOverlayStrategy::FactoryDroidJson,
             ConfigOverlayStrategy::KiloInlineJson,
+            ConfigOverlayStrategy::KimchiModelsJson,
             ConfigOverlayStrategy::MistralVibeToml,
+            ConfigOverlayStrategy::OmpModelsJson,
             ConfigOverlayStrategy::PiModelsJson,
         ] {
             assert!(strategy.supports_request_headers(), "{strategy:?}");
@@ -2650,6 +2659,7 @@ mod tests {
             ConfigOverlayStrategy::GooseJson,
             ConfigOverlayStrategy::CrowCliYaml,
             ConfigOverlayStrategy::HermesYaml,
+            ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_request_headers(), "{strategy:?}");
         }
@@ -2660,6 +2670,7 @@ mod tests {
             ConfigOverlayStrategy::DiracToml,
             ConfigOverlayStrategy::FactoryDroidJson,
             ConfigOverlayStrategy::MistralVibeToml,
+            ConfigOverlayStrategy::TraeToml,
         ] {
             assert!(!strategy.supports_dynamic_session_header(), "{strategy:?}");
         }
@@ -2669,6 +2680,8 @@ mod tests {
             ConfigOverlayStrategy::OpenCodeInlineProvider,
             ConfigOverlayStrategy::GrokToml,
             ConfigOverlayStrategy::KiloInlineJson,
+            ConfigOverlayStrategy::KimchiModelsJson,
+            ConfigOverlayStrategy::OmpModelsJson,
             ConfigOverlayStrategy::PiModelsJson,
         ] {
             assert!(strategy.supports_dynamic_session_header(), "{strategy:?}");

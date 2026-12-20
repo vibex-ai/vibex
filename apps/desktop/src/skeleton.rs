@@ -49,24 +49,27 @@ mod tests {
 
         let management_agents =
             include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
-        assert!(management_agents.contains("if agents.loading && agents.items.is_empty() {"));
-        assert!(management_agents.contains("resource_sidebar_skeleton("));
+        assert!(
+            management_agents
+                .contains("if agents_for_grid.loading && agents_for_grid.items.is_empty() {")
+        );
+        assert!(management_agents.contains("render_agents_grid_skeleton("));
         assert!(management_agents.contains("if agents.loading && !agents.details_ready {"));
         assert!(management_agents.contains("render_agent_detail_skeleton("));
 
         let management_mcp = include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs");
         assert!(management_mcp.contains("if mcp.loading && mcp.servers.is_empty() {"));
-        assert!(management_mcp.contains("resource_sidebar_skeleton("));
+        assert!(management_mcp.contains("card_grid(skeletons, columns, 16.0)"));
 
         let management_skills =
             include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs");
         assert!(management_skills.contains("if skills.loading && skills.skills.is_empty() {"));
-        assert!(management_skills.contains("resource_sidebar_skeleton("));
+        assert!(management_skills.contains("card_grid(skeletons, columns, 16.0)"));
 
         let management_prompts =
             include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
         assert!(management_prompts.contains("if prompts.loading && prompts.prompts.is_empty() {"));
-        assert!(management_prompts.contains("resource_sidebar_skeleton("));
+        assert!(management_prompts.contains("card_grid(skeletons, columns, 16.0)"));
 
         let code_workbench = include_str!("code_workbench.rs");
         assert!(code_workbench.contains("item_count == 0 && loading"));

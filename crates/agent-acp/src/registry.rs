@@ -23,9 +23,9 @@ use crate::protocol::{
 pub const CLAUDE_AGENT_ID: &str = "claude";
 pub const CLAUDE_ADAPTER_ID: &str = "claude-agent-acp";
 pub const CLAUDE_ADAPTER_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
-pub const CLAUDE_ADAPTER_VERSION: &str = "0.117.0";
-pub const CLAUDE_ADAPTER_INTEGRITY: &str = "sha512-t6ksyGp49JeYF+OMWAbljaNMeCjEd8WQFCT5iddwdauGBCgJ9PAmP2eFtfsleGks4/q8eD2C7EkAEhlwxLfaDg==";
-/// The alias contract did not move with the pin: 0.117.0 resolves the same
+pub const CLAUDE_ADAPTER_VERSION: &str = "0.118.1";
+pub const CLAUDE_ADAPTER_INTEGRITY: &str = "sha512-n7NQAQufMt8U+TGohmFpx+0/fc4SOXblDUxc+PoDphCwYKKgjw+pdiHk5tpHmldLFnaUwhAOT5uXBFS3NnCDRA==";
+/// The alias contract did not move with the pin: 0.118.1 resolves the same
 /// `model` values to the same `ANTHROPIC_DEFAULT_*_MODEL`-derived picker rows
 /// that 0.71.0 did, and it still spells the config-option ids
 /// `model`/`mode`/`effort` (`fast` and `ultracode` are additive Boolean
@@ -44,33 +44,36 @@ pub const CLAUDE_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = ">=0.71.0";
 pub const CODEX_AGENT_ID: &str = "codex";
 pub const CODEX_ADAPTER_ID: &str = "codex-acp";
 pub const CODEX_ADAPTER_PACKAGE: &str = "@agentclientprotocol/codex-acp";
-pub const CODEX_ADAPTER_VERSION: &str = "2.12.0";
-pub const CODEX_ADAPTER_INTEGRITY: &str = "sha512-UYZwEZoDUdzre4VG/ECGlAVVWlB4tSuy40WiGGiNcA/t3qx0i2Iz9i1BRgzrFHhq2QgEsxH8c7FFEdRwgLUBvg==";
+pub const CODEX_ADAPTER_VERSION: &str = "2.16.1";
+pub const CODEX_ADAPTER_INTEGRITY: &str = "sha512-N37j29uZeTTd56RZEIkAAMUy8ptRGstpopBOQAg6dVdlJcdp2DLsNSfa+SUw4EFcalQhJg75ZOOxd8xjvpn7uw==";
 /// The alias table is registered against the exact adapter identity, so this
 /// requirement moves with `CODEX_ADAPTER_VERSION` rather than describing a
-/// range: 2.12.0 is the only release whose config-option spellings were read
-/// back from the published bundle. The ids themselves did not move from
-/// 2.0.1 (`model`, `reasoning_effort`, `mode`); 2.6.0+ additionally advertise
-/// `fast-mode` (`category: "speed"`) and 2.11.0 exposes `session/options`.
-pub const CODEX_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = "=2.12.0";
+/// range: 2.16.1 is the release whose config-option spellings were read back
+/// from the published bundle. The ids themselves did not move from 2.0.1
+/// (`model`, `reasoning_effort`, `mode`); 2.6.0+ additionally advertise
+/// `fast-mode` (`category: "speed"`), 2.11.0 exposes `session/options`, and
+/// 2.16.0+ promotes `fast-mode` from a Boolean toggle to a Select (`off` /
+/// `fast` / `ultrafast`), which `runtime.rs` bridges for persisted Boolean
+/// selections.
+pub const CODEX_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = "=2.16.1";
 pub const CODEX_RUNTIME_PACKAGE: &str = "@openai/codex";
-/// What 2.12.0 declares it needs. It moved from `^0.165.0`, so the runtime pin
+/// What 2.16.1 declares it needs. It moved from `^0.171.0`, so the runtime pin
 /// below has to satisfy the new range rather than the old one.
 ///
-/// `^0.171.0` is a 0.x caret range, so it resolves below `0.172.0`: the newest
-/// `@openai/codex` release (`0.172.0`) is *outside* what the Adapter declares,
-/// and npm would install a `0.171.x` build anyway. `0.171.0` is that line's
+/// `^0.178.0` is a 0.x caret range, so it resolves below `0.179.0`: the newest
+/// `@openai/codex` release (`0.179.0`) is *outside* what the Adapter declares,
+/// and npm would install a `0.178.x` build anyway. `0.178.0` is that line's
 /// newest release and is what the pin follows.
-pub const CODEX_RUNTIME_DECLARED_REQUIREMENT: &str = "^0.171.0";
-pub const CODEX_RUNTIME_PIN: &str = "0.171.0";
-pub const CODEX_RUNTIME_INTEGRITY: &str = "sha512-1IOFzL2Xg86tLdw6kDo3GoKbkQENgQi7TI6rlEvN132R7ngSw7SNOIQoTcnKzSZZ8kf9N9GynCweSoaFbqk2Eg==";
+pub const CODEX_RUNTIME_DECLARED_REQUIREMENT: &str = "^0.178.0";
+pub const CODEX_RUNTIME_PIN: &str = "0.178.0";
+pub const CODEX_RUNTIME_INTEGRITY: &str = "sha512-DuGFizIjJCu0g9bAfstSBgZDlmAj1IxelDnzWQD0yzRp9AZP/ZSYnf8TcoAUA3znmi+kusmAvqZF+gugeB04AQ==";
 
 pub const ZCODE_AGENT_ID: &str = "zcode";
 pub const ZCODE_ADAPTER_ID: &str = "zcode-acp-server";
 pub const ZCODE_ADAPTER_PACKAGE: &str = "zcode-acp-server";
-pub const ZCODE_ADAPTER_VERSION: &str = "0.94.0";
-pub const ZCODE_ADAPTER_INTEGRITY: &str = "sha512-+RuqiDK8jmbA+tt5HwytjKfNf7zowqmSKyU/R8gib4yx3tiH1btQhqfvKMq+KBoC6jFBrKqQXoOFVZOLrXzsuA==";
-pub const ZCODE_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = "=0.94.0";
+pub const ZCODE_ADAPTER_VERSION: &str = "0.118.3";
+pub const ZCODE_ADAPTER_INTEGRITY: &str = "sha512-PRLS/nd/+CLJeDzooziMPSASGyr1Rs2leN87IQEv5bRyji8vgV2DQsOJHDzFOYVOSv6ni1JEhe2U4+DOm2Ew0Q==";
+pub const ZCODE_CONFIG_ALIAS_VERSION_REQUIREMENT: &str = "=0.118.3";
 pub const NPM_REGISTRY_ORIGIN: &str = "https://registry.npmjs.org";
 
 /// Three-state support value used before runtime negotiation is complete.
@@ -238,6 +241,10 @@ pub enum AgentEventEnricherKind {
     /// structured exec/image payloads, diff content blocks, and `_meta.mcp`
     /// envelopes.
     Antigravity,
+    /// Conservative structured normalization for standard ACP coding agents
+    /// (file ops, shell commands, web search, todos, subagents) with fail-closed
+    /// fallback to generic `ToolCall` on ambiguous payloads.
+    StandardCoding,
     Passthrough,
 }
 
@@ -971,7 +978,7 @@ fn claude_descriptor() -> VibexResult<AcpAgentCompatibility> {
         }],
         required_launch_env: Vec::new(),
         mcp_forwarding: CompatibilitySupport::supported(
-            "real bridge contract schema v2: claude-agent-acp@0.117.0",
+            "real bridge contract schema v2: claude-agent-acp@0.118.1",
         ),
         safe_multi_session: CompatibilitySupport::unsupported(
             "no exact-version multi-session contract evidence",
@@ -1078,7 +1085,7 @@ fn codex_descriptor() -> VibexResult<AcpAgentCompatibility> {
             "true".to_string(),
         )],
         mcp_forwarding: CompatibilitySupport::supported(
-            "real bridge contract schema v2: codex-acp@2.12.0 + @openai/codex@0.171.0",
+            "real bridge contract schema v2: codex-acp@2.16.1 + @openai/codex@0.178.0",
         ),
         safe_multi_session: CompatibilitySupport::unsupported(
             "no exact-version multi-session contract evidence",
@@ -1193,7 +1200,7 @@ fn zcode_descriptor() -> VibexResult<AcpAgentCompatibility> {
             ("ZCODE_ACP_RUNTIME".to_string(), "node".to_string()),
         ],
         mcp_forwarding: CompatibilitySupport::supported(
-            "real bridge contract schema v2: zcode-acp-server@0.94.0 forwards stdio MCP descriptors",
+            "real bridge contract schema v2: zcode-acp-server@0.118.3 forwards stdio MCP descriptors",
         ),
         safe_multi_session: CompatibilitySupport::unsupported(
             "Vibex launches one managed bridge per logical session",
@@ -1250,7 +1257,7 @@ fn zcode_descriptor() -> VibexResult<AcpAgentCompatibility> {
 /// when a live probe is unavailable. Conditional values the adapter may
 /// refuse (root-gated `bypassPermissions`, model-gated `xhigh`) are only
 /// listed in the `known_*` acceptance sets, never in the fallbacks. `auto` is
-/// advertised by 0.117.0 unless the CLI settings disable it
+/// advertised by 0.118.1 unless the CLI settings disable it
 /// (`autoModeDisabled`), and the bridge still clamps it to `acceptEdits` when
 /// the selected model lacks support.
 /// `dontAsk` was removed from the 0.71.0 mode catalog and is no longer

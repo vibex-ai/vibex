@@ -24,9 +24,78 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
-use vibex_core::{AgentId, AgentUsageTokenValues};
+use vibex_core::{AcpProviderConfig, AgentId, AgentUsageTokenValues, ProviderSessionConfigValue};
 
 pub(crate) const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
+
+/// Synthetic ACP mode identifier exposed for Antigravity's unified CLI ACP
+/// server (`antigravity acp` / `agy acp`, 1.5.x+), backed by the process-level
+/// `--dangerously-skip-permissions` flag.
+pub(crate) const ANTIGRAVITY_YOLO_MODE_ID: &str = "yolo";
+pub(crate) const ANTIGRAVITY_YOLO_MODE_LABEL: &str = "YOLO";
+pub(crate) const ANTIGRAVITY_SKIP_PERMISSIONS_ARG: &str = "--dangerously-skip-permissions";
+
+/// Whether `config` launches Antigravity's unified CLI ACP server
+/// (`antigravity acp` / `agy acp`) rather than the legacy standalone
+/// `agy_acp_server` (`<= 1.5.2`) binary.
+///
+/// The unified CLI (`1.5.0+`, shipped as `antigravity` in ACP Registry
+/// `1.5.32+`) splits execution mode (`default` / `accept-edits` / `auto` /
+/// `plan`) from tool permission policy and rejects `session/set_mode("yolo")`.
+/// Instead, it exposes `--dangerously-skip-permissions` at process startup.
+pub(crate) fn is_antigravity_unified_cli_acp(config: &AcpProviderConfig) -> bool {
+    let command_name = Path::new(config.command.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(config.command.trim())
+        .to_ascii_lowercase();
+    if command_name.contains("agy_acp_server")
+        || command_name.contains("antigravity_acp")
+        || command_name.contains("antigravity-acp")
+    {
+        return false;
+    }
+    let normalized_stem = command_name
+        .strip_suffix(".exe")
+        .or_else(|| command_name.strip_suffix(".cmd"))
+        .or_else(|| command_name.strip_suffix(".bat"))
+        .unwrap_or(&command_name);
+    matches!(normalized_stem, "agy" | "antigravity")
+        || config.args.iter().any(|arg| arg.trim() == "acp")
+}
+
+/// Whether `config` identifies an Antigravity executable by command name alone
+/// (safe to call without knowing the Agent id).
+pub(crate) fn command_stem_is_antigravity_cli(command: &str) -> bool {
+    let command_name = Path::new(command.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command.trim())
+        .to_ascii_lowercase();
+    let normalized_stem = command_name
+        .strip_suffix(".exe")
+        .or_else(|| command_name.strip_suffix(".cmd"))
+        .or_else(|| command_name.strip_suffix(".bat"))
+        .unwrap_or(&command_name);
+    matches!(normalized_stem, "agy" | "antigravity")
+}
+
+/// Appends the synthetic `yolo` mode to Antigravity's advertised mode list when
+/// the server advertised modes (e.g. `default` / `accept-edits` / `plan`)
+/// without a native `yolo` entry.
+pub(crate) fn ensure_antigravity_yolo_mode(modes: &mut Vec<ProviderSessionConfigValue>) {
+    if modes.is_empty()
+        || modes
+            .iter()
+            .any(|mode| mode.value == ANTIGRAVITY_YOLO_MODE_ID)
+    {
+        return;
+    }
+    modes.push(ProviderSessionConfigValue {
+        value: ANTIGRAVITY_YOLO_MODE_ID.to_string(),
+        label: Some(ANTIGRAVITY_YOLO_MODE_LABEL.to_string()),
+    });
+}
 
 /// Antigravity `_meta` namespace read by `agy_acp_server`'s `request_meta`.
 const ANTIGRAVITY_SESSION_META_NAMESPACE: &str = "antigravity";
@@ -59,7 +128,12 @@ pub(crate) fn session_request_meta(agent_id: &AgentId) -> Option<Value> {
 
 const GEMINI_HOME_ENV_VAR: &str = "GEMINI_HOME";
 const DEFAULT_GEMINI_HOME_DIR_NAME: &str = ".gemini";
+/// Data directory used by the unified Antigravity CLI (`antigravity acp` /
+/// `agy acp`, `1.5.x+`) under `<GEMINI_HOME>`.
+const ANTIGRAVITY_CLI_SUBDIR: &str = "antigravity-cli";
+/// Legacy data directory used by standalone `agy_acp_server` (`<= 1.5.2`).
 const ANTIGRAVITY_ACP_SUBDIR: &str = "antigravity-acp";
+const ANTIGRAVITY_DATA_SUBDIRS: [&str; 2] = [ANTIGRAVITY_CLI_SUBDIR, ANTIGRAVITY_ACP_SUBDIR];
 const CONVERSATIONS_SUBDIR: &str = "conversations";
 const BRAIN_SUBDIR: &str = "brain";
 const TRANSCRIPT_RELATIVE_PATH: &[&str] = &[".system_generated", "logs", "transcript.jsonl"];
@@ -1615,44 +1689,58 @@ fn read_proto_bytes<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]>
     Some(slice)
 }
 
+fn resolve_antigravity_data_file<F>(gemini_home: &Path, build_path: F) -> PathBuf
+where
+    F: Fn(&str) -> PathBuf,
+{
+    for subdir in ANTIGRAVITY_DATA_SUBDIRS {
+        let candidate = gemini_home.join(build_path(subdir));
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    gemini_home.join(build_path(ANTIGRAVITY_CLI_SUBDIR))
+}
+
 fn trajectory_db_path(gemini_home: &Path, native_session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(native_session_id) {
         return None;
     }
-    Some(
-        gemini_home
-            .join(ANTIGRAVITY_ACP_SUBDIR)
+    Some(resolve_antigravity_data_file(gemini_home, |subdir| {
+        PathBuf::from(subdir)
             .join(CONVERSATIONS_SUBDIR)
-            .join(format!("{native_session_id}.db")),
-    )
+            .join(format!("{native_session_id}.db"))
+    }))
 }
 
 fn transcript_jsonl_path(gemini_home: &Path, native_session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(native_session_id) {
         return None;
     }
-    let mut path = gemini_home
-        .join(ANTIGRAVITY_ACP_SUBDIR)
-        .join(BRAIN_SUBDIR)
-        .join(native_session_id);
-    for segment in TRANSCRIPT_RELATIVE_PATH {
-        path.push(segment);
-    }
-    Some(path)
+    Some(resolve_antigravity_data_file(gemini_home, |subdir| {
+        let mut path = PathBuf::from(subdir)
+            .join(BRAIN_SUBDIR)
+            .join(native_session_id);
+        for segment in TRANSCRIPT_RELATIVE_PATH {
+            path.push(segment);
+        }
+        path
+    }))
 }
 
 fn transcript_full_jsonl_path(gemini_home: &Path, native_session_id: &str) -> Option<PathBuf> {
     if !is_safe_session_id(native_session_id) {
         return None;
     }
-    let mut path = gemini_home
-        .join(ANTIGRAVITY_ACP_SUBDIR)
-        .join(BRAIN_SUBDIR)
-        .join(native_session_id);
-    for segment in TRANSCRIPT_FULL_RELATIVE_PATH {
-        path.push(segment);
-    }
-    Some(path)
+    Some(resolve_antigravity_data_file(gemini_home, |subdir| {
+        let mut path = PathBuf::from(subdir)
+            .join(BRAIN_SUBDIR)
+            .join(native_session_id);
+        for segment in TRANSCRIPT_FULL_RELATIVE_PATH {
+            path.push(segment);
+        }
+        path
+    }))
 }
 
 fn open_trajectory_readonly(db_path: &Path) -> rusqlite::Result<Connection> {
@@ -3321,5 +3409,62 @@ mod tests {
             .pragma_query_value(None, "query_only", |row| row.get(0))
             .unwrap();
         assert_eq!(query_only, 1);
+    }
+
+    #[test]
+    fn antigravity_unified_cli_detection_and_dual_data_dir_resolution() {
+        let mut config = AcpProviderConfig {
+            command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.32-hash/antigravity"
+                .to_string(),
+            args: vec!["acp".to_string()],
+            env: Vec::new(),
+            cwd_template: None,
+            process_strategy: vibex_core::AcpProcessStrategy::default(),
+            terminal_tools: true,
+            terminal_auth: false,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            disabled_tools: Vec::new(),
+        };
+        assert!(is_antigravity_unified_cli_acp(&config));
+        assert!(command_stem_is_antigravity_cli(&config.command));
+
+        config.command = "/usr/bin/agy".to_string();
+        assert!(is_antigravity_unified_cli_acp(&config));
+        assert!(command_stem_is_antigravity_cli(&config.command));
+
+        config.command =
+            "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.2-hash/agy_acp_server.par"
+                .to_string();
+        config.args = vec!["--uid=".to_string()];
+        assert!(!is_antigravity_unified_cli_acp(&config));
+        assert!(!command_stem_is_antigravity_cli(&config.command));
+
+        config.command = "antigravity-acp".to_string();
+        config.args.clear();
+        assert!(!is_antigravity_unified_cli_acp(&config));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cli_db = dir
+            .path()
+            .join(ANTIGRAVITY_CLI_SUBDIR)
+            .join(CONVERSATIONS_SUBDIR)
+            .join("cli-session.db");
+        let acp_db = dir
+            .path()
+            .join(ANTIGRAVITY_ACP_SUBDIR)
+            .join(CONVERSATIONS_SUBDIR)
+            .join("legacy-session.db");
+        std::fs::create_dir_all(cli_db.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(acp_db.parent().unwrap()).unwrap();
+        std::fs::write(&cli_db, b"").unwrap();
+        std::fs::write(&acp_db, b"").unwrap();
+
+        assert_eq!(trajectory_db_path(dir.path(), "cli-session"), Some(cli_db));
+        assert_eq!(
+            trajectory_db_path(dir.path(), "legacy-session"),
+            Some(acp_db)
+        );
     }
 }

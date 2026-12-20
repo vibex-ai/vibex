@@ -8,8 +8,8 @@ use std::f32::consts::{PI, TAU};
 use std::time::Duration;
 
 use gpui::{
-    Animation, App, Bounds, ElementId, Hsla, IntoElement, ParentElement as _, Pixels, RenderOnce,
-    Styled as _, Window, canvas, div, fill, point, size,
+    App, Bounds, ElementId, Hsla, IntoElement, ParentElement as _, Pixels, RenderOnce, Styled as _,
+    Window, canvas, div, fill, point, size,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_tui::glyphs::{self, GlyphTier};
@@ -164,7 +164,7 @@ impl RenderOnce for ActivityIndicator {
                 gpui::StyleRefinement::default().size_full(),
                 None,
                 id,
-                Animation::new(cycle).repeat_synced().with_max_fps(max_fps),
+                motion::synced_repeating_animation(cycle, max_fps),
                 move |phase| render_mark(Some(phase)),
             ),
         )

@@ -2,7 +2,8 @@ use vibex_core::{
     GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
     GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
     GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStatusSummary,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashDetail,
+    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary,
     GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
     GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
@@ -193,6 +194,32 @@ pub trait GitBackend: BackendBound {
             Err(crate::BackendError::unsupported(
                 "git_rebase_unavailable",
                 "Git rebase is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn git_stash(
+        &self,
+        request: MutationRequest<GitStashRequest>,
+    ) -> BackendFuture<'_, GitStashResult> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_stash_unavailable",
+                "Git stash is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn git_stash_detail(
+        &self,
+        request: GitStashDetailRequest,
+    ) -> BackendFuture<'_, GitStashDetail> {
+        let _ = request;
+        Box::pin(async {
+            Err(crate::BackendError::unsupported(
+                "git_stash_unavailable",
+                "Git stash detail is unavailable on this backend",
             ))
         })
     }
