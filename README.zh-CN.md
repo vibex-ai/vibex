@@ -190,7 +190,7 @@ Vibex 中的编辑器中可以同时打开文件，终端，浏览器进行阅�
 
 ## 支持的 Agent
 
-Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）作为在线 Agent 传输协议。Agent 的身份和能力与连接它所使用的协议彼此分离。兼容 **任何 ACP Agent**——只要说 ACP，就能在 Vibex 中运行。另外部分拥有 TUI 的 Agent，也支持在 Vibex 中直接使用它的原生终端模式。
+Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）作为在线 Agent 传输协议。Agent 的身份和能力与连接它所使用的协议彼此分离。Vibex 开箱即用内置与收录了 **59 个 Agent**，同时兼容 **任何 ACP Agent**——只要说 ACP，就能在 Vibex 中运行。其中 **52 个 Agent** 支持在 Vibex 中直接使用原生终端 CLI 模式，**23 个**支持离线本地历史会话导入，**27 个**支持原生账号或订阅额度状态探测。
 
 <div align="center">
   <table>
@@ -296,19 +296,111 @@ Vibex 使用 [Agent Client Protocol](https://agentclientprotocol.com/)（ACP）�
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/QwenLM/qwen-code">
+          <img src="docs/assets/agents/qwen-code.svg" alt="Qwen Code logo" width="28" /><br />
+          <sub><b>Qwen Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.trae.ai">
+          <img src="docs/assets/agents/trae.svg" alt="TRAE CLI logo" width="28" /><br />
+          <sub><b>TRAE CLI</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/can1357/oh-my-pi">
+          <img src="docs/assets/agents/omp.svg" alt="OMP logo" width="28" /><br />
+          <sub><b>OMP</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/docker/cagent">
+          <img src="docs/assets/agents/cagent.svg" alt="Docker Agent logo" width="28" /><br />
+          <sub><b>Docker Agent</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://kilo.ai">
+          <img src="docs/assets/agents/kilo.svg" alt="Kilo logo" width="28" /><br />
+          <sub><b>Kilo</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://kiro.dev">
+          <img src="docs/assets/agents/kiro.svg" alt="Kiro logo" width="28" /><br />
+          <sub><b>Kiro</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://block.github.io/goose/">
+          <img src="docs/assets/agents/goose.svg" alt="goose logo" width="28" /><br />
+          <sub><b>goose</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://qoder.com">
+          <img src="docs/assets/agents/qoder.svg" alt="Qoder logo" width="28" /><br />
+          <sub><b>Qoder</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://factory.ai">
+          <img src="docs/assets/agents/factory-droid.svg" alt="Factory Droid logo" width="28" /><br />
+          <sub><b>Factory Droid</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://about.gitlab.com/gitlab-duo/">
+          <img src="docs/assets/agents/gitlab-duo.svg" alt="GitLab Duo logo" width="28" /><br />
+          <sub><b>GitLab Duo</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.jetbrains.com/junie/">
+          <img src="docs/assets/agents/junie.svg" alt="Junie logo" width="28" /><br />
+          <sub><b>Junie</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/mistralai/mistral-vibe">
+          <img src="docs/assets/agents/mistral-vibe.svg" alt="Mistral Vibe logo" width="28" /><br />
+          <sub><b>Mistral Vibe</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.all-hands.dev">
+          <img src="docs/assets/agents/openhands.svg" alt="OpenHands logo" width="28" /><br />
+          <sub><b>OpenHands</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
         <a href="https://agentclientprotocol.com">
           <img src="https://mintcdn.com/zed-685ed6d6/ZwvtxaoaZwBJrK5s/logo/dark.svg" alt="Agent Client Protocol logo" width="28" /><br />
           <sub><b>任意 ACP Agent</b></sub>
         </a>
       </td>
-      <td align="center" valign="middle" width="135" height="84">
-        <sub><b>更多 Agent 待添加</b></sub>
-      </td>
     </tr>
   </table>
 </div>
 
-内置预设包括 **Claude Code**、**Codex**、**ZCode** 和 **OpenCode**。ACP 目录还包含 **Antigravity**、**Cline**、**Codebuddy**、**Cursor**、**Gemini CLI**、**GitHub Copilot**、**Devin**、**Grok Build**、**Hermes**、**Kimi Code**、**Pi**、**DeepSeek Harness** 等集成。Vibex 会根据本机已安装的运行时、供应商配置和实时能力探测结果判断可用性。
+内置预设包括 **Claude Code**、**Codex**、**ZCode** 和 **OpenCode**；ACP 目录额外收录了 **55 个 Agent**，覆盖主流大厂 CLI、开源多供应商 Agent 与社区桥接适配器——全面支持本地优先探测、托管安装/更新/卸载、模型供应商与网关路由组投影、原生终端 CLI 模式，并对高频 Agent 补齐了离线本地历史导入、账号/额度状态探测、事件归一化与 Steering 等 L3 深度适配。Vibex 会根据本机已安装的运行时、供应商配置和实时能力探测结果判断可用性。
+
+<details>
+<summary><b>展开查看全部 59 个内置与目录 Agent</b></summary>
+
+| 分类 | Agent 清单 |
+| --- | --- |
+| **内置预设（4）** | Claude Code (`claude`)、Codex (`codex`)、ZCode (`zcode`)、OpenCode (`opencode`) |
+| **主流大厂与旗舰 CLI（20）** | Antigravity (`antigravity`)、Gemini CLI (`gemini`)、GitHub Copilot (`copilot`)、Cursor (`cursor`)、Grok Build (`grok`)、Devin (`devin`)、Cline (`cline`)、Codebuddy (`codebuddy-code`)、Kimi Code (`kimi`)、DeepSeek Harness (`deepseek-harness`)、Qwen Code (`qwen-code`)、TRAE CLI (`trae`)、Qoder (`qoder`)、Qoder CN (`qoder-cn`)、Kiro (`kiro`)、Factory Droid (`factory-droid`)、Junie (`junie`)、Mistral Vibe (`mistral-vibe`)、MiniMax Code (`minimax-code`)、Muse Code (`muse-code`) |
+| **开源与多供应商 Agent（18）** | Hermes (`hermes`)、Pi (`pi`)、OMP / Oh My Pi (`omp`)、Kimchi (`kimchi`)、Kilo (`kilo`)、goose (`goose`)、Docker Agent (`cagent`)、OpenHands (`openhands`)、OpenClaw (`openclaw`)、Amp (`amp-acp`)、Auggie (`auggie`)、AutoDev (`autodev`)、AutoHand (`autohand`)、Command Code (`command-code`)、VT Code (`vtcode`)、fast-agent (`fast-agent`)、Deep Agents (`deepagents`)、Blackbox AI (`blackbox`) |
+| **企业与垂直平台 Agent（9）** | GitLab Duo (`gitlab-duo`)、IBM Bob (`bob`)、Snowflake Cortex Code (`cortex-code`)、Poolside (`poolside`)、Stakpak (`stakpak`)、GLM ACP Agent (`glm-acp-agent`)、CodeWhale (`codewhale`)、Nova (`nova`)、Sigit (`sigit`) |
+| **社区与桥接适配器（8）** | Aider (`aider`)、Crush (`crush`)、Corust Agent (`corust-agent`)、Crow CLI (`crow-cli`)、Dimcode (`dimcode`)、Dirac (`dirac`)、Harn (`harn`)、Minion Code (`minion-code`) |
+
+</details>
 
 你也可以注册任意兼容 ACP 的可执行程序，配置其命令、参数、环境变量和显示元数据。新增 Agent 无需修改 UI，也无需再实现一套厂商专用的会话协议。
 

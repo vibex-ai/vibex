@@ -238,6 +238,10 @@ pub enum AgentEventEnricherKind {
     /// structured exec/image payloads, diff content blocks, and `_meta.mcp`
     /// envelopes.
     Antigravity,
+    /// Conservative structured normalization for standard ACP coding agents
+    /// (file ops, shell commands, web search, todos, subagents) with fail-closed
+    /// fallback to generic `ToolCall` on ambiguous payloads.
+    StandardCoding,
     Passthrough,
 }
 

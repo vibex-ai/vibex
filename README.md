@@ -190,7 +190,7 @@ Install MCP servers and Skills from in-app markets, write reusable Prompts, and 
 
 ## Supported Agents
 
-Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) as the online Agent transport. An Agent's identity and capabilities stay separate from the protocol used to connect it. Works with **any ACP-compatible agent** — if it speaks ACP, it runs in Vibex. Agents that ship their own TUI can also run in their native terminal mode directly inside Vibex.
+Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) as the online Agent transport. An Agent's identity and capabilities stay separate from the protocol used to connect it. Vibex ships with **59 built-in and catalog Agents** out of the box and works with **any ACP-compatible agent** — if it speaks ACP, it runs in Vibex. **52 Agents** also support launching their native terminal CLI directly inside Vibex, **23** support offline local session history import, and **27** expose native account or subscription telemetry.
 
 <div align="center">
   <table>
@@ -296,19 +296,111 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/QwenLM/qwen-code">
+          <img src="docs/assets/agents/qwen-code.svg" alt="Qwen Code logo" width="28" /><br />
+          <sub><b>Qwen Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.trae.ai">
+          <img src="docs/assets/agents/trae.svg" alt="TRAE CLI logo" width="28" /><br />
+          <sub><b>TRAE CLI</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/can1357/oh-my-pi">
+          <img src="docs/assets/agents/omp.svg" alt="OMP logo" width="28" /><br />
+          <sub><b>OMP</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/docker/cagent">
+          <img src="docs/assets/agents/cagent.svg" alt="Docker Agent logo" width="28" /><br />
+          <sub><b>Docker Agent</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://kilo.ai">
+          <img src="docs/assets/agents/kilo.svg" alt="Kilo logo" width="28" /><br />
+          <sub><b>Kilo</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://kiro.dev">
+          <img src="docs/assets/agents/kiro.svg" alt="Kiro logo" width="28" /><br />
+          <sub><b>Kiro</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://block.github.io/goose/">
+          <img src="docs/assets/agents/goose.svg" alt="goose logo" width="28" /><br />
+          <sub><b>goose</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://qoder.com">
+          <img src="docs/assets/agents/qoder.svg" alt="Qoder logo" width="28" /><br />
+          <sub><b>Qoder</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://factory.ai">
+          <img src="docs/assets/agents/factory-droid.svg" alt="Factory Droid logo" width="28" /><br />
+          <sub><b>Factory Droid</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://about.gitlab.com/gitlab-duo/">
+          <img src="docs/assets/agents/gitlab-duo.svg" alt="GitLab Duo logo" width="28" /><br />
+          <sub><b>GitLab Duo</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.jetbrains.com/junie/">
+          <img src="docs/assets/agents/junie.svg" alt="Junie logo" width="28" /><br />
+          <sub><b>Junie</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/mistralai/mistral-vibe">
+          <img src="docs/assets/agents/mistral-vibe.svg" alt="Mistral Vibe logo" width="28" /><br />
+          <sub><b>Mistral Vibe</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.all-hands.dev">
+          <img src="docs/assets/agents/openhands.svg" alt="OpenHands logo" width="28" /><br />
+          <sub><b>OpenHands</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
         <a href="https://agentclientprotocol.com">
           <img src="https://mintcdn.com/zed-685ed6d6/ZwvtxaoaZwBJrK5s/logo/dark.svg" alt="Agent Client Protocol logo" width="28" /><br />
           <sub><b>Any ACP Agent</b></sub>
         </a>
       </td>
-      <td align="center" valign="middle" width="135" height="84">
-        <sub><b>More agents coming soon</b></sub>
-      </td>
     </tr>
   </table>
 </div>
 
-Built-in presets include **Claude Code**, **Codex**, **ZCode**, and **OpenCode**. The ACP catalog also includes **Antigravity**, **Cline**, **Codebuddy**, **Cursor**, **Gemini CLI**, **GitHub Copilot**, **Devin**, **Grok Build**, **Hermes**, **Kimi Code**, **Pi**, **DeepSeek Harness**, and more. Availability is checked against the installed runtime, provider configuration, and live capability probes.
+Built-in presets include **Claude Code**, **Codex**, **ZCode**, and **OpenCode**. The catalog adds **55 ACP Agents** across major vendors, open-source coding agents, and community adapters — with local-first runtime detection, managed install/update/uninstall, Provider Profile & Model Gateway projection, native terminal CLI mode, and deep L3 adaptation (offline local history import, account/quota telemetry, dialect/event normalization, and steering) on high-frequency Agents. Availability is checked against the installed runtime, provider configuration, and live capability probes.
+
+<details>
+<summary><b>View all 59 built-in &amp; catalog Agents</b></summary>
+
+| Category | Agents |
+| --- | --- |
+| **Built-in Presets (4)** | Claude Code (`claude`), Codex (`codex`), ZCode (`zcode`), OpenCode (`opencode`) |
+| **Flagship & Vendor CLIs (20)** | Antigravity (`antigravity`), Gemini CLI (`gemini`), GitHub Copilot (`copilot`), Cursor (`cursor`), Grok Build (`grok`), Devin (`devin`), Cline (`cline`), Codebuddy (`codebuddy-code`), Kimi Code (`kimi`), DeepSeek Harness (`deepseek-harness`), Qwen Code (`qwen-code`), TRAE CLI (`trae`), Qoder (`qoder`), Qoder CN (`qoder-cn`), Kiro (`kiro`), Factory Droid (`factory-droid`), Junie (`junie`), Mistral Vibe (`mistral-vibe`), MiniMax Code (`minimax-code`), Muse Code (`muse-code`) |
+| **Open-Source & Multi-Provider Agents (18)** | Hermes (`hermes`), Pi (`pi`), OMP / Oh My Pi (`omp`), Kimchi (`kimchi`), Kilo (`kilo`), goose (`goose`), Docker Agent (`cagent`), OpenHands (`openhands`), OpenClaw (`openclaw`), Amp (`amp-acp`), Auggie (`auggie`), AutoDev (`autodev`), AutoHand (`autohand`), Command Code (`command-code`), VT Code (`vtcode`), fast-agent (`fast-agent`), Deep Agents (`deepagents`), Blackbox AI (`blackbox`) |
+| **Enterprise & Specialized Agents (9)** | GitLab Duo (`gitlab-duo`), IBM Bob (`bob`), Snowflake Cortex Code (`cortex-code`), Poolside (`poolside`), Stakpak (`stakpak`), GLM ACP Agent (`glm-acp-agent`), CodeWhale (`codewhale`), Nova (`nova`), Sigit (`sigit`) |
+| **Community & Bridge Adapters (8)** | Aider (`aider`), Crush (`crush`), Corust Agent (`corust-agent`), Crow CLI (`crow-cli`), Dimcode (`dimcode`), Dirac (`dirac`), Harn (`harn`), Minion Code (`minion-code`) |
+
+</details>
 
 You can also register any ACP-compatible executable with its command, arguments, environment, and display metadata. Adding an Agent does not require a new UI or a second vendor-specific session protocol.
 

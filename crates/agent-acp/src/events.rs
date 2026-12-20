@@ -181,6 +181,55 @@ impl AgentEventEnricher for PassthroughEventEnricher {
     }
 }
 
+/// Conservative canonical enricher for standard ACP coding agents.
+///
+/// Promotes only unambiguous structured file, shell, web-search, todo, and
+/// subagent tool calls into rich Vibex timeline cards; leaves MCP tools and
+/// unrecognized payloads untouched on [`PassthroughEventEnricher`].
+#[derive(Debug, Default)]
+pub struct StandardCodingEventEnricher;
+
+impl AgentEventEnricher for StandardCodingEventEnricher {
+    fn enrich(&self, input: &AgentEventInput) -> Vec<CanonicalAgentEvent> {
+        let kind = normalized_kind(&input.tool_name);
+        if kind.starts_with("mcp__") {
+            return PassthroughEventEnricher.enrich(input);
+        }
+        if let Some(files) = file_events(input) {
+            return files;
+        }
+        if (is_command_kind(&kind)
+            || matches!(
+                kind.as_str(),
+                "bash" | "run_shell_command" | "run_command" | "developer__shell"
+            ))
+            && command_text(input.raw_input.as_ref()).is_some()
+        {
+            return vec![command_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "web_search" | "search_web" | "internet_search"
+        ) {
+            return vec![web_search_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "todo" | "todo_list" | "todo_update" | "write_todos" | "todowrite"
+        ) && todo_items(input.raw_input.as_ref()).is_some()
+        {
+            return vec![todo_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "collaboration" | "collab" | "spawn_agent" | "subagent" | "send_agent_message"
+        ) {
+            return vec![collaboration_event(input)];
+        }
+        PassthroughEventEnricher.enrich(input)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ClaudeEventEnricher;
 
@@ -1076,6 +1125,7 @@ pub fn normalize_agent_event(
         AgentEventEnricherKind::Grok => GrokEventEnricher.enrich(input),
         AgentEventEnricherKind::CodeBuddy => CodeBuddyEventEnricher.enrich(input),
         AgentEventEnricherKind::Antigravity => AntigravityEventEnricher.enrich(input),
+        AgentEventEnricherKind::StandardCoding => StandardCodingEventEnricher.enrich(input),
         AgentEventEnricherKind::Passthrough => PassthroughEventEnricher.enrich(input),
     };
     events
@@ -2839,5 +2889,51 @@ mod tests {
             }
             other => panic!("expected FileOperation for 1.5.32 edit_file, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn standard_coding_enricher_normalizes_structured_tools_and_fails_closed() {
+        let cmd = input("bash", json!({"command": "cargo check"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &cmd)[0].event,
+            CanonicalAgentEvent::CommandExecution(payload) if payload.command == "cargo check"
+        ));
+
+        let edit = input(
+            "edit_file",
+            json!({"path": "src/main.rs", "old_text": "old", "new_text": "new"}),
+        );
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &edit)[0].event,
+            CanonicalAgentEvent::FileOperation(file)
+                if file.operation == FileOperationKind::Edit && file.path == "src/main.rs"
+        ));
+
+        let search = input("web_search", json!({"query": "acp steering protocol"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &search)[0].event,
+            CanonicalAgentEvent::WebSearch(_)
+        ));
+
+        let todo = input(
+            "write_todos",
+            json!({"todos": [{"content": "Ship L3", "status": "in_progress"}]}),
+        );
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &todo)[0].event,
+            CanonicalAgentEvent::TodoUpdate(_)
+        ));
+
+        let mcp = input("mcp__browser__open", json!({"command": "ignored"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &mcp)[0].event,
+            CanonicalAgentEvent::ToolCall(_)
+        ));
+
+        let ambiguous = input("execute", json!({"unrelated": 42}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &ambiguous)[0].event,
+            CanonicalAgentEvent::ToolCall(_)
+        ));
     }
 }
