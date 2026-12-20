@@ -19,6 +19,19 @@ pub const HOVER_HIGHLIGHT_MOVE_MS: f32 = 180.0;
 /// Duration (ms) for fading a shared hover highlight pill in or out.
 pub const HOVER_HIGHLIGHT_FADE_MS: f32 = 160.0;
 
+/// Critically damped spring response (ms) for sliding a shared hover highlight
+/// pill on the native UI-thread animation graph.
+///
+/// Critically damped (`damping_ratio = 1.0`, zero overshoot) keeps settling
+/// crisp while preserving continuous velocity and last-frame timestamps across
+/// rapid pointer retargeting between rows.
+pub const HOVER_HIGHLIGHT_SPRING_RESPONSE_MS: f32 = 145.0;
+
+/// Critically damped spring driving a shared hover highlight pill across rows.
+pub fn hover_highlight_spring() -> Spring {
+    Spring::new(HOVER_HIGHLIGHT_SPRING_RESPONSE_MS)
+}
+
 /// Exponential-out layout transition for a shared hover highlight pill
 /// moving between adjacent rows.
 pub fn hover_highlight_transition() -> LayoutTransition {

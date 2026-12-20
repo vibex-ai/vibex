@@ -977,8 +977,12 @@ fn render_wide_sidebar(
                 .into_element();
         }
 
-        let hovered_section: Signal<Option<SettingsSection>> = signal(None);
-        let hover_highlight = HoverHighlightState::new();
+        let hover_highlight =
+            HoverHighlightState::with_initial_height(SETTINGS_NAVIGATION_ROW_HEIGHT);
+        effect(move || {
+            let active_key = active_section_sig.get() as u32;
+            hover_highlight.set_suppressed(hover_highlight.hovered_row() == Some(active_key));
+        });
 
         let mut nav_groups = view()
             .relative()
@@ -988,21 +992,11 @@ fn render_wide_sidebar(
             .px(px(12.0))
             .pb(px(14.0))
             .on_mouse_leave(move |_: &MouseEvent| {
-                hovered_section.set(None);
                 hover_highlight.leave();
             })
-            .child(hover_highlight.indicator_with_suppression(
-                12.0,
-                7.0,
-                theme.surface_hover,
-                move || {
-                    hovered_section
-                        .get()
-                        .is_some_and(|section| section == active_section_sig.get())
-                },
-            ));
+            .child(hover_highlight.indicator(12.0, 7.0, theme.surface_hover));
 
-        for group in NAV_GROUPS {
+        for (group_idx, group) in NAV_GROUPS.iter().enumerate() {
             let visible_sections: Vec<SettingsSection> = group
                 .sections
                 .iter()
@@ -1013,10 +1007,14 @@ fn render_wide_sidebar(
                 continue;
             }
 
+            let group_key = group_idx as u32;
             let mut group_col = view()
                 .w_full()
                 .flex_col()
-                .gap(px(SETTINGS_NAVIGATION_SECTION_GAP));
+                .gap(px(SETTINGS_NAVIGATION_SECTION_GAP))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    hover_highlight.record_group_layout(group_key, bounds);
+                });
             if let Some((en, zh_cn, zh_tw)) = group.label {
                 group_col = group_col.child(
                     view().px(px(10.0)).pb(px(4.0)).child(
@@ -1031,24 +1029,25 @@ fn render_wide_sidebar(
             for section in visible_sections {
                 let b = b_body.clone();
                 let icon_muted = with_alpha(theme.fg_muted, 0.85);
-                let row_ref = element_ref();
+                let row_key = section as u32;
 
                 group_col = group_col.child(
                     button()
-                        .element_ref(&row_ref)
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            hover_highlight.record_row_layout(row_key, Some(group_key), bounds);
+                        })
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
                             if active_section_sig.get_untracked() != section {
                                 active_section_sig.set(section);
                             }
-                            hover_highlight.suppress_at(row_ref);
+                            hover_highlight.suppress_at(row_key);
                             b.send(SettingsCommand::SelectSection(section));
                         })
                         .on_mouse_enter(move |_: &MouseEvent| {
-                            hovered_section.set(Some(section));
                             hover_highlight
-                                .enter(row_ref, active_section_sig.get_untracked() == section);
+                                .enter(row_key, active_section_sig.get_untracked() == section);
                         })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
@@ -1573,10 +1572,22 @@ fn render_inline_search_results(
             );
         }
 
+        let row_key = idx as u32;
         let row_ref = element_ref();
-        let mut row_btn = button()
+        let revealed = Cell::new(false);
+        let row_btn = button()
             .element_ref(&row_ref)
-            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_ref, is_sel))
+            .on_layout(move |bounds: &Bounds<Points>| {
+                hover_highlight.record_row_layout(row_key, None, bounds);
+                if is_sel && !revealed.replace(true) {
+                    row_ref.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Nearest)
+                            .animated(!reduce_motion()),
+                    );
+                }
+            })
+            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_key, is_sel))
             .on_press(move || {
                 signals.search_selected_index.set(idx);
                 signals.highlighted_title.set(Some(target_title.clone()));
@@ -1602,20 +1613,6 @@ fn render_inline_search_results(
                     .text_color(icon_color),
             )
             .child(text_col);
-
-        if is_sel {
-            let sel_cb = row_ref;
-            let revealed = Cell::new(false);
-            row_btn = row_btn.on_layout(move |_: &Bounds<Points>| {
-                if !revealed.replace(true) {
-                    sel_cb.reveal(
-                        RevealOptions::default()
-                            .vertical(ScrollAlignment::Nearest)
-                            .animated(!reduce_motion()),
-                    );
-                }
-            });
-        }
 
         list = list.child(row_btn);
     }
@@ -1824,6 +1821,7 @@ mod tests {
         // Active sidebar row paints a direct instant fill with no press-scale
         // ghosting, while a shared sliding hover highlight follows the pointer
         // across rows and steps aside over the active section.
+        assert!(prod_src.contains("HoverHighlightState::with_initial_height("));
         assert!(prod_src.contains("HoverHighlightState::new()"));
         assert!(!prod_src.contains("active_pill"));
         assert!(!prod_src.contains(".active(|s| s.scale("));

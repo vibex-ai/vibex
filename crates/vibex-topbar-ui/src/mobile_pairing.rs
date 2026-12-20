@@ -523,6 +523,7 @@ pub fn MobilePairingRoot() -> impl IntoElement {
         b_esc.send(MobilePairingCommand::Close);
     });
 
+    let setup_hover = HoverHighlightState::new();
     let b_render = bridge.clone();
     let body_content = dynamic(move || {
         let snap = snapshot.get();
@@ -802,26 +803,36 @@ pub fn MobilePairingRoot() -> impl IntoElement {
 
         // Page body
         let page_view = match snap.page {
-            MobilePairingPage::Setup => render_setup_page(
-                &snap,
-                vw,
-                theme,
-                direct_origin_draft,
-                relay_origin_draft,
-                confirm_modal,
-                b_render.clone(),
-            ),
+            MobilePairingPage::Setup => {
+                setup_hover.clear_layouts();
+                setup_hover
+                    .set_suppressed(setup_hover.hovered_row() == Some(snap.selected_entry as u32));
+                render_setup_page(
+                    &snap,
+                    vw,
+                    theme,
+                    setup_hover,
+                    direct_origin_draft,
+                    relay_origin_draft,
+                    confirm_modal,
+                    b_render.clone(),
+                )
+            }
             MobilePairingPage::Pairing => {
+                setup_hover.reset();
                 render_pairing_page(&snap, vw, theme, copied_link, b_render.clone())
             }
-            MobilePairingPage::Devices => render_devices_page(
-                &snap,
-                vw,
-                theme,
-                confirm_modal,
-                rename_draft,
-                b_render.clone(),
-            ),
+            MobilePairingPage::Devices => {
+                setup_hover.reset();
+                render_devices_page(
+                    &snap,
+                    vw,
+                    theme,
+                    confirm_modal,
+                    rename_draft,
+                    b_render.clone(),
+                )
+            }
         };
 
         let page_container = view()
@@ -995,6 +1006,7 @@ fn render_setup_page(
     snap: &MobilePairingSnapshot,
     viewport_width: f32,
     theme: TopbarTheme,
+    hover_highlight: HoverHighlightState,
     direct_origin_draft: Signal<String>,
     relay_origin_draft: Signal<String>,
     confirm_modal: Signal<PairingConfirmModal>,
@@ -1004,7 +1016,6 @@ fn render_setup_page(
     let two_col = viewport_width >= 580.0;
 
     // Unified flat left rail showing all connection methods together (no collapse).
-    let hover_highlight = HoverHighlightState::new();
     let mut left_rail = view()
         .relative()
         .flex_col()
@@ -1164,20 +1175,22 @@ fn render_connection_entry_row(
         }
     };
 
-    let row_ref = element_ref();
+    let row_key = kind as u32;
     button()
-        .element_ref(&row_ref)
         .disabled(disabled)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            hover_highlight.record_row_layout(row_key, None, bounds);
+        })
         .on_mouse_enter(move |_: &MouseEvent| {
             if disabled {
                 hover_highlight.leave();
             } else {
-                hover_highlight.enter(row_ref, selected);
+                hover_highlight.enter(row_key, selected);
             }
         })
         .on_press(move || {
             if !disabled {
-                hover_highlight.suppress_at(row_ref);
+                hover_highlight.suppress_at(row_key);
                 bridge.send(MobilePairingCommand::SelectEntry(kind));
             }
         })
@@ -1190,9 +1203,6 @@ fn render_connection_entry_row(
         .rounded(px(9.0))
         .bg(base_bg)
         .opacity(if disabled { 0.50 } else { 1.0 })
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
         .child(
             svg(connection_entry_icon(kind))
                 .size(px(16.0))

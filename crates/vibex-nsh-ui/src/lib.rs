@@ -41,10 +41,10 @@ pub use format::{
 };
 pub use locale::NshLocale;
 pub use motion::{
-    HOVER_HIGHLIGHT_FADE_MS, HOVER_HIGHLIGHT_MOVE_MS, bottom_sheet_enter_motion_spec,
-    hover_highlight_transition, modal_card_motion_spec, modal_scrim_motion_spec,
-    page_enter_motion_spec, popover_enter_motion_spec, segmented_thumb_motion_spec,
-    side_drawer_enter_motion_spec,
+    HOVER_HIGHLIGHT_FADE_MS, HOVER_HIGHLIGHT_MOVE_MS, HOVER_HIGHLIGHT_SPRING_RESPONSE_MS,
+    bottom_sheet_enter_motion_spec, hover_highlight_spring, hover_highlight_transition,
+    modal_card_motion_spec, modal_scrim_motion_spec, page_enter_motion_spec,
+    popover_enter_motion_spec, segmented_thumb_motion_spec, side_drawer_enter_motion_spec,
 };
 pub use theme::{
     NshTheme, NshThemePalette, NshUiAppearance, ThemeRgba, apply_ui_font, contrast_fg, mix_hsla,
