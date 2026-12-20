@@ -3409,6 +3409,146 @@ const ROWS: &[TranslationRow] = &[
         "Desfazer · Voltar à anterior",
         "Отменить · Вернуться к прошлому"
     ),
+    row!(
+        "Follow-ups",
+        "フォローアップ",
+        "후속 항목",
+        "Nachverfolgungen",
+        "Suivis",
+        "Seguimientos",
+        "Acompanhamentos",
+        "На контроле"
+    ),
+    row!(
+        "Pending watches",
+        "待機中の監視",
+        "대기 중인 감시",
+        "Ausstehende Überwachungen",
+        "Veilles en attente",
+        "Vigilancias pendientes",
+        "Monitoramentos pendentes",
+        "Ожидающие проверки"
+    ),
+    row!(
+        "Snooze",
+        "スヌーズ",
+        "미루기",
+        "Schlummern",
+        "Reporter",
+        "Posponer",
+        "Adiar",
+        "Отложить"
+    ),
+    row!(
+        "Today 18:00",
+        "今日 18:00",
+        "오늘 18:00",
+        "Heute 18:00",
+        "Aujourd'hui 18:00",
+        "Hoy 18:00",
+        "Hoje 18:00",
+        "Сегодня 18:00"
+    ),
+    row!(
+        "In 3 hours",
+        "3時間後",
+        "3시간 후",
+        "In 3 Stunden",
+        "Dans 3 heures",
+        "En 3 horas",
+        "Em 3 horas",
+        "Через 3 часа"
+    ),
+    row!(
+        "Tomorrow 09:00",
+        "明日 09:00",
+        "내일 09:00",
+        "Morgen 09:00",
+        "Demain 09:00",
+        "Mañana 09:00",
+        "Amanhã 09:00",
+        "Завтра 09:00"
+    ),
+    row!(
+        "Next Monday 09:00",
+        "来週月曜 09:00",
+        "다음 월요일 09:00",
+        "Nächsten Montag 09:00",
+        "Lundi prochain 09:00",
+        "Próximo lunes 09:00",
+        "Próxima segunda 09:00",
+        "В следующий понедельник 09:00"
+    ),
+    row!(
+        "Due now",
+        "まもなく実行",
+        "곧 실행",
+        "Jetzt fällig",
+        "Imminent",
+        "Vence ahora",
+        "Vence agora",
+        "Скоро сработает"
+    ),
+    row!(
+        "In <1m",
+        "1分以内",
+        "1분 이내",
+        "In <1 Min.",
+        "Dans <1 min",
+        "En <1 min",
+        "Em <1 min",
+        "Менее чем через 1 мин"
+    ),
+    row!(
+        "In {minutes}m · {time}",
+        "{minutes}分後 · {time}",
+        "{minutes}분 후 · {time}",
+        "In {minutes} Min. · {time}",
+        "Dans {minutes} min · {time}",
+        "En {minutes} min · {time}",
+        "Em {minutes} min · {time}",
+        "Через {minutes} мин · {time}"
+    ),
+    row!(
+        "In {hours}h · {time}",
+        "{hours}時間後 · {time}",
+        "{hours}시간 후 · {time}",
+        "In {hours} Std. · {time}",
+        "Dans {hours} h · {time}",
+        "En {hours} h · {time}",
+        "Em {hours} h · {time}",
+        "Через {hours} ч · {time}"
+    ),
+    row!(
+        "In {hours}h {minutes}m · {time}",
+        "{hours}時間{minutes}分後 · {time}",
+        "{hours}시간 {minutes}분 후 · {time}",
+        "In {hours} Std. {minutes} Min. · {time}",
+        "Dans {hours} h {minutes} min · {time}",
+        "En {hours} h {minutes} min · {time}",
+        "Em {hours} h {minutes} min · {time}",
+        "Через {hours} ч {minutes} мин · {time}"
+    ),
+    row!(
+        "Tomorrow {time}",
+        "明日 {time}",
+        "내일 {time}",
+        "Morgen {time}",
+        "Demain {time}",
+        "Mañana {time}",
+        "Amanhã {time}",
+        "Завтра {time}"
+    ),
+    row!(
+        "Topic",
+        "トピック",
+        "토픽",
+        "Thema",
+        "Sujet",
+        "Tema",
+        "Tópico",
+        "Тема"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {
