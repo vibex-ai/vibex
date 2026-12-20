@@ -4820,12 +4820,13 @@ where
             .await?
         {
             Some(WireMessage::Text(text)) => {
-                let message: RemoteJsonMessageV2 = serde_json::from_str(&text).map_err(|_| {
-                    BackendError::failed(
-                        "remote_frame_invalid",
-                        "remote handshake frame is invalid",
-                    )
-                })?;
+                let message: RemoteJsonMessageV2 =
+                    serde_json::from_str(&text).map_err(|error| {
+                        BackendError::failed(
+                            "remote_frame_invalid",
+                            format!("remote handshake frame is invalid: {error}"),
+                        )
+                    })?;
                 match message {
                     RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) => {
                         return Ok(info);
@@ -5135,15 +5136,18 @@ where
                         }
                         let peer: RelayPeerMessage = match serde_json::from_str(&text) {
                             Ok(peer) => peer,
-                            Err(_) => {
-                                if let Ok(RelayControlMessage::Error(error)) =
+                            Err(error) => {
+                                if let Ok(RelayControlMessage::Error(relay_error)) =
                                     serde_json::from_str::<RelayControlMessage>(&text)
                                 {
-                                    return Err(map_relay_error_for_url(&self.relay_url, error));
+                                    return Err(map_relay_error_for_url(
+                                        &self.relay_url,
+                                        relay_error,
+                                    ));
                                 }
                                 return Err(BackendError::failed(
                                     "relay_peer_frame_invalid",
-                                    "relay peer frame was invalid",
+                                    format!("relay peer frame was invalid: {error}"),
                                 ));
                             }
                         };
@@ -10317,5 +10321,74 @@ mod tests {
         connect_handle.abort();
         blackhole_server.abort();
         let _ = relay_server.await;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn next_server_info_skips_unknown_permissions_and_surfaces_parse_error() {
+        struct StaticReader {
+            messages: VecDeque<WireMessage>,
+        }
+
+        impl WireReader for StaticReader {
+            fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
+                let next = self.messages.pop_front();
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let valid_with_unknown_perm = serde_json::json!({
+            "kind": "control",
+            "body": {
+                "type": "server_info",
+                "data": {
+                    "serverId": "srv_1",
+                    "serverIdentityPublicKey": "pub_1",
+                    "desktopVersion": "0.1.17",
+                    "protocolRange": { "min": { "major": 2, "minor": 0 }, "max": { "major": 2, "minor": 0 } },
+                    "selectedProtocol": { "major": 2, "minor": 0 },
+                    "serverEphemeralPublicKey": "eph_1",
+                    "sessionKeyConfirmation": "mac_1",
+                    "devicePermissions": ["read_project", "future_permission_v99"],
+                    "sessionEpoch": 1,
+                    "connectionId": RequestId::new(),
+                    "serverTimeMs": 1234
+                }
+            }
+        })
+        .to_string();
+        let mut reader = StaticReader {
+            messages: VecDeque::from([WireMessage::Text(valid_with_unknown_perm)]),
+        };
+        let info = next_server_info(&mut reader).await.unwrap();
+        assert_eq!(
+            info.device_permissions,
+            vec![vibex_core::RemoteActionClass::ReadProject]
+        );
+
+        let invalid_frame = serde_json::json!({
+            "kind": "control",
+            "body": {
+                "type": "server_info",
+                "data": { "serverId": "srv_1" }
+            }
+        })
+        .to_string();
+        let mut bad_reader = StaticReader {
+            messages: VecDeque::from([WireMessage::Text(invalid_frame)]),
+        };
+        let err = next_server_info(&mut bad_reader).await.unwrap_err();
+        assert_eq!(err.code, "remote_frame_invalid");
+        assert!(
+            err.message
+                .starts_with("remote handshake frame is invalid:"),
+            "unexpected message: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("missing field"),
+            "expected underlying serde parse detail in error message, got: {}",
+            err.message
+        );
     }
 }

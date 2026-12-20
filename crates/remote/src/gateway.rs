@@ -61,9 +61,9 @@ use vibex_core::{
     RemoteServerInfoV2, RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
     RemoteWsTicketRequest, RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId,
     TerminalId, TimelineLiveEvent, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    remote_device_capabilities_for_role, remote_device_rpc_capability_requirement,
-    remote_device_rpc_target_role, remote_permissions_for_device, remote_permissions_for_level,
-    split_rpc_response_chunks, unix_timestamp_ms,
+    remote_device_action_allowed, remote_device_capabilities_for_role,
+    remote_device_rpc_capability_requirement, remote_device_rpc_target_role,
+    remote_permissions_for_handshake, split_rpc_response_chunks, unix_timestamp_ms,
 };
 use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
@@ -1851,9 +1851,10 @@ impl RemoteGateway {
             session_key_confirmation: session_crypto.session_key_confirmation,
             capabilities: relay_gateway_capabilities(),
             enabled_features: gateway_features(&state),
-            device_permissions: remote_permissions_for_device(
+            device_permissions: remote_permissions_for_handshake(
                 auth.permission_level,
                 auth.device_role,
+                &hello.capabilities,
             ),
             server_kind: state.config.server_kind,
             server_display_name: gateway_server_display_name(&state, &connection),
@@ -4930,9 +4931,10 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         session_key_confirmation: session_crypto.session_key_confirmation,
         capabilities: direct_gateway_capabilities(),
         enabled_features: gateway_features(&state),
-        device_permissions: remote_permissions_for_device(
+        device_permissions: remote_permissions_for_handshake(
             ticket.auth.permission_level,
             ticket.auth.device_role,
+            &hello.capabilities,
         ),
         server_kind: state.config.server_kind,
         server_display_name,
@@ -6561,7 +6563,7 @@ fn permission_allows(
     permission_level: RemoteDevicePermissionLevel,
     action: RemoteActionClass,
 ) -> bool {
-    remote_permissions_for_level(permission_level).contains(&action)
+    remote_device_action_allowed(RemoteDeviceRole::Client, permission_level, action)
 }
 
 fn subscription_topic_permitted(

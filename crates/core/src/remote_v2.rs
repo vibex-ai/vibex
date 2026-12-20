@@ -29,6 +29,31 @@ macro_rules! impl_unknown_safe_enum {
     };
 }
 
+/// Deserializes a list of [`RemoteActionClass`] values while skipping unknown
+/// future action-class names, so adding a permission variant on a newer host
+/// does not fail handshake (`RemoteServerInfoV2`) or pairing
+/// (`RemotePairingOfferSummary`) on an older client.
+fn deserialize_known_action_classes<'de, D>(
+    deserializer: D,
+) -> Result<Vec<RemoteActionClass>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::IntoDeserializer;
+
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut known = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Ok(action) = RemoteActionClass::deserialize(IntoDeserializer::<
+            serde::de::value::Error,
+        >::into_deserializer(item))
+        {
+            known.push(action);
+        }
+    }
+    Ok(known)
+}
+
 pub const REMOTE_PROTOCOL_V2_MAJOR: u16 = 2;
 pub const REMOTE_PROTOCOL_V2_MINOR: u16 = 0;
 /// How long a pairing offer, and the LAN window that carries one, stays live
@@ -433,7 +458,7 @@ pub struct RemoteServerInfoV2 {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub enabled_features: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_known_action_classes")]
     pub device_permissions: Vec<RemoteActionClass>,
     /// Absent from a runtime that predates the field; clients then render the
     /// runtime without a kind rather than guessing one.
@@ -1804,7 +1829,11 @@ pub struct RemotePairingOfferSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_candidate: Option<RemotePairingCandidate>,
     pub permission_level: RemoteDevicePermissionLevel,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_known_action_classes"
+    )]
     pub granted_permissions: Vec<RemoteActionClass>,
     pub canceled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2979,6 +3008,13 @@ pub fn remote_permissions_for_level(
         permissions.push(RemoteActionClass::ResolveElicitation);
     }
     if permission_level == RemoteDevicePermissionLevel::FullControl {
+        // Keep the baseline `Client` permission list limited to the original
+        // Remote v2 action classes so older clients that strictly deserialize
+        // `RemotePairingOfferSummary.granted_permissions` and
+        // `RemoteServerInfoV2.device_permissions` stay wire-compatible.
+        // Runtime authorization uses `remote_device_action_allowed`, and
+        // capability-aware handshakes advertise peer-federation actions via
+        // `remote_permissions_for_handshake`.
         permissions.extend([
             RemoteActionClass::MutateAgentSession,
             RemoteActionClass::MutateAgentAuthentication,
@@ -2988,8 +3024,6 @@ pub fn remote_permissions_for_level(
             RemoteActionClass::MutateProviderSettings,
             RemoteActionClass::ReadDeviceManagement,
             RemoteActionClass::MutateDeviceManagement,
-            RemoteActionClass::PeerBotCollaborate,
-            RemoteActionClass::PeerDelegation,
         ]);
     }
     permissions
@@ -3088,6 +3122,32 @@ pub fn remote_permissions_for_device(
         }
         RemoteDeviceRole::ComputeWorker | RemoteDeviceRole::Unknown => Vec::new(),
     }
+}
+
+/// The action classes advertised in [`RemoteServerInfoV2::device_permissions`]
+/// for a connecting peer.
+///
+/// Older `Client` builds strictly deserialize [`RemoteActionClass`] without
+/// skipping unknown variants, so `PeerBotCollaborate` and `PeerDelegation` are
+/// only appended for `FullControl` clients whose `Hello` advertised
+/// [`REMOTE_CAPABILITY_PEER_FEDERATION_V1`]. Runtime enforcement continues to
+/// rely on [`remote_device_action_allowed`].
+pub fn remote_permissions_for_handshake(
+    permission_level: RemoteDevicePermissionLevel,
+    role: RemoteDeviceRole,
+    client_capabilities: &[String],
+) -> Vec<RemoteActionClass> {
+    let mut permissions = remote_permissions_for_device(permission_level, role);
+    if role == RemoteDeviceRole::Client
+        && permission_level == RemoteDevicePermissionLevel::FullControl
+        && client_capabilities
+            .iter()
+            .any(|capability| capability == REMOTE_CAPABILITY_PEER_FEDERATION_V1)
+    {
+        permissions.push(RemoteActionClass::PeerBotCollaborate);
+        permissions.push(RemoteActionClass::PeerDelegation);
+    }
+    permissions
 }
 
 #[cfg(test)]
@@ -4488,5 +4548,123 @@ mod tests {
             ),
         );
         assert!(!delete.compressible_without_auth());
+    }
+
+    #[test]
+    fn handshake_permissions_gate_peer_actions_on_peer_federation_capability() {
+        let legacy_client = remote_permissions_for_handshake(
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteDeviceRole::Client,
+            &["rpc".to_string(), "server_events".to_string()],
+        );
+        assert!(legacy_client.contains(&RemoteActionClass::MutateDeviceManagement));
+        assert!(!legacy_client.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(!legacy_client.contains(&RemoteActionClass::PeerDelegation));
+        assert_eq!(
+            legacy_client,
+            remote_permissions_for_level(RemoteDevicePermissionLevel::FullControl)
+        );
+
+        let modern_client = remote_permissions_for_handshake(
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteDeviceRole::Client,
+            &[REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string()],
+        );
+        assert!(modern_client.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(modern_client.contains(&RemoteActionClass::PeerDelegation));
+
+        let read_only_modern_client = remote_permissions_for_handshake(
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteDeviceRole::Client,
+            &[REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string()],
+        );
+        assert!(!read_only_modern_client.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(!read_only_modern_client.contains(&RemoteActionClass::PeerDelegation));
+
+        let peer_instance = remote_permissions_for_handshake(
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteDeviceRole::PeerInstance,
+            &[],
+        );
+        assert!(peer_instance.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(peer_instance.contains(&RemoteActionClass::PeerDelegation));
+
+        assert!(remote_device_action_allowed(
+            RemoteDeviceRole::Client,
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteActionClass::PeerBotCollaborate,
+        ));
+        assert!(remote_device_action_allowed(
+            RemoteDeviceRole::Client,
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteActionClass::PeerDelegation,
+        ));
+    }
+
+    #[test]
+    fn server_info_and_pairing_offer_ignore_unknown_action_classes() {
+        let connection_id = RequestId::new();
+        let offer_id = RequestId::new();
+        let info: RemoteServerInfoV2 = serde_json::from_value(serde_json::json!({
+            "serverId": "srv_1",
+            "serverIdentityPublicKey": "pub_1",
+            "desktopVersion": "0.1.17",
+            "protocolRange": { "min": { "major": 2, "minor": 0 }, "max": { "major": 2, "minor": 0 } },
+            "selectedProtocol": { "major": 2, "minor": 0 },
+            "serverEphemeralPublicKey": "eph_1",
+            "sessionKeyConfirmation": "mac_1",
+            "devicePermissions": [
+                "read_project",
+                "future_permission_v99",
+                "mutate_git",
+                "another_new_action"
+            ],
+            "sessionEpoch": 1,
+            "connectionId": connection_id,
+            "serverTimeMs": 1234
+        }))
+        .unwrap();
+        assert_eq!(
+            info.device_permissions,
+            vec![RemoteActionClass::ReadProject, RemoteActionClass::MutateGit]
+        );
+
+        let offer: RemotePairingOfferSummary = serde_json::from_value(serde_json::json!({
+            "formatVersion": 1,
+            "protocolRange": { "min": { "major": 2, "minor": 0 }, "max": { "major": 2, "minor": 0 } },
+            "serverId": "srv_1",
+            "serverIdentityPublicKey": "pub_1",
+            "offerId": offer_id,
+            "expiresAtMs": 9999,
+            "permissionLevel": "full_control",
+            "grantedPermissions": [
+                "read_agent_session",
+                "future_pairing_action"
+            ],
+            "canceled": false
+        }))
+        .unwrap();
+        assert_eq!(
+            offer.granted_permissions,
+            vec![RemoteActionClass::ReadAgentSession]
+        );
+
+        assert!(
+            serde_json::from_value::<RemoteServerInfoV2>(serde_json::json!({
+                "serverId": "srv_1",
+                "serverIdentityPublicKey": "pub_1",
+                "desktopVersion": "0.1.17",
+                "protocolRange": { "min": { "major": 2, "minor": 0 }, "max": { "major": 2, "minor": 0 } },
+                "selectedProtocol": { "major": 2, "minor": 0 },
+                "serverEphemeralPublicKey": "eph_1",
+                "sessionKeyConfirmation": "mac_1",
+                "devicePermissions": [123],
+                "sessionEpoch": 1,
+                "connectionId": RequestId::new(),
+                "serverTimeMs": 1234
+            }))
+            .is_err(),
+            "non-string elements must still be rejected as malformed"
+        );
     }
 }
