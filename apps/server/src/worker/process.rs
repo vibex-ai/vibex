@@ -5,8 +5,8 @@
 //! the whole group: `SIGTERM`, then `SIGKILL` after a grace period, and once
 //! more `SIGKILL` after the leader is gone so a background child that kept
 //! the group alive dies with it; teardown then waits, bounded, until the
-//! group has no members left, so the wipe never races a dying child. A process that deliberately leaves the group
-//! (`setsid`) is outside this boundary; cgroup/container containment is the
+//! group has no members left, so the wipe never races a dying child. A process
+//! that deliberately leaves the group (`setsid`) is outside this boundary; cgroup/container containment is the
 //! Phase 3 isolation mode, and a wipe that a straggler defeats fails its
 //! verification and stops the worker taking jobs.
 //!

@@ -25,14 +25,16 @@ fn a_brand_of_its_own_is_tested_before_the_catalogue() {
     assert_eq!(agent_mark("tongyi-qwen"), Some(mark!("qwen.svg", false)));
 }
 
-/// A catalogue needle matches anywhere in the joined identity, which is what
-/// lets an id and a label name the same Agent without the caller choosing one.
+/// A catalogue needle matches on non-alphanumeric token boundaries so short
+/// agent ids such as `harn` or `pi` do not match inside unrelated words.
 #[test]
 fn a_catalogue_needle_matches_the_joined_identity() {
     assert_eq!(
         agent_mark(&identity(&["deepseek-harness", "DeepSeek Harness"])),
         Some(mark!("agents/deepseek-harness.svg", false))
     );
+    assert_eq!(agent_mark("DeepSeek Harness"), None);
+    assert_eq!(agent_mark("harn"), Some(mark!("agents/harn.svg", true)));
     assert_eq!(
         agent_mark("zcode"),
         Some(mark!("agents/glm-acp-agent.svg", true))

@@ -72,6 +72,29 @@ pub fn identity(parts: &[&str]) -> String {
 /// The mark for an identity string, or `None` when nothing matches.
 ///
 /// The order is load-bearing and matches the desktop exactly: a brand that has
+fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = identity.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = identity[start..].find(needle) {
+        let index = start + offset;
+        let end = index + needle.len();
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = identity[index..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = index + step;
+    }
+    false
+}
+
 /// a mark of its own (OpenCode, Gemini, Qwen, Copilot, Claude, OpenAI) is
 /// tested before the catalogue, because "opencode gemini" must be OpenCode
 /// while a bare "gemini" must be Gemini.
@@ -103,7 +126,7 @@ pub fn agent_mark(identity: &str) -> Option<Mark> {
     }
     CATALOG_AGENT_BRANDS
         .iter()
-        .find_map(|(needle, mark)| identity.contains(needle).then_some(*mark))
+        .find_map(|(needle, mark)| agent_keyword_matches(&identity, needle).then_some(*mark))
 }
 
 /// The bytes of a mark, by its [`Mark::path`].

@@ -2421,6 +2421,9 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
 ];
 
 fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let bytes = identity.as_bytes();
     let mut start = 0;
     while let Some(offset) = identity[start..].find(needle) {
@@ -2431,7 +2434,11 @@ fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = index + 1;
+        let step = identity[index..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
+        start = index + step;
     }
     false
 }

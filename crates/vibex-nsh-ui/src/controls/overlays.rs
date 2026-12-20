@@ -511,8 +511,32 @@ pub fn modal_dialog_custom(
     on_close: impl Fn() + 'static,
 ) -> AnyElement {
     let on_close = Arc::new(on_close);
+    let on_escape = on_close.clone();
+    modal_dialog_custom_with_escape(
+        title_el,
+        width_px,
+        body,
+        footer_el,
+        theme,
+        move || on_close(),
+        move || on_escape(),
+    )
+}
+
+/// Variant of [`modal_dialog_custom`] allowing Escape (`on_escape`) to step
+/// back through multi-step flows while explicit close controls (`on_close`:
+/// backdrop scrim and close icon) dismiss the modal directly.
+pub fn modal_dialog_custom_with_escape(
+    title_el: AnyElement,
+    width_px: f32,
+    body: AnyElement,
+    footer_el: Option<AnyElement>,
+    theme: NshTheme,
+    on_close: impl Fn() + 'static,
+    on_escape: impl Fn() + 'static,
+) -> AnyElement {
+    let on_close = Arc::new(on_close);
     let close_scrim = on_close.clone();
-    let close_esc = on_close.clone();
     let close_x = on_close;
 
     let mut card = view()
@@ -564,7 +588,7 @@ pub fn modal_dialog_custom(
 
     overlay()
         .inset_0()
-        .on_cancel(move || close_esc())
+        .on_cancel(move || on_escape())
         .bg(theme.modal_scrim())
         .flex_col()
         .items_center()

@@ -16166,7 +16166,7 @@ fn save(cx: &mut Context<Self>) {
             agents_ui.contains("item.managed_status == AgentManagedInstallStatus::UpdateAvailable")
         );
         assert!(agents_ui.contains("let update_available = has_agent_update(item);"));
-        assert!(agents_ui.contains("update_available.then(||"));
+        assert!(agents_ui.contains("else if update_available {"));
         assert!(agents_ui.contains("theme.success"));
         assert!(!agents_ui.contains("runtime_status"));
     }
@@ -17915,6 +17915,16 @@ mod gateway_surface_tests {
             include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
         assert!(modal.contains("self.from_picker.set(true);"));
         assert!(modal.contains("self.step.set(AgentModalStep::ProviderForm);"));
+
+        let shell = modal
+            .split_once("modal_dialog_custom_with_escape(")
+            .and_then(|(_, tail)| tail.split_once("\n// ── Step A: Picker"))
+            .map(|(body, _)| body)
+            .expect("the NSH Provider modal Escape handler should remain inspectable");
+        assert!(shell.contains("if saving {"));
+        assert!(shell.contains("local.from_picker.get_untracked()"));
+        assert!(shell.contains("local.from_picker.set(false);"));
+        assert!(shell.contains("local.step.set(AgentModalStep::Picker);"));
 
         let footer = modal
             .split_once("fn render_form_footer(")

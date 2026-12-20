@@ -16,7 +16,7 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, anchored_menu_overlay, callout_banner, ghost_btn, icon_btn,
-    icons, modal_dialog_custom, muted_pill, primary_btn, reorder_controls, search_bar,
+    icons, muted_pill, primary_btn, reorder_controls, search_bar,
     secondary_btn, secret_field, segmented_control, text_field, text_field_interactive,
     toggle_switch, tonal_tile, with_alpha,
 };
@@ -545,10 +545,45 @@ pub fn render_agent_provider_modal(
     })
     .into_element();
 
-    modal_dialog_custom(title_el, 900.0, body, Some(footer_el), theme, move || {
-        local.rg_template_menu_open.set(false);
-        bridge.send(ManagementCommand::CloseAgentProviderModal)
-    })
+    let b_close = bridge.clone();
+    let b_escape = bridge;
+    vibex_nsh_ui::controls::overlays::modal_dialog_custom_with_escape(
+        title_el,
+        900.0,
+        body,
+        Some(footer_el),
+        theme,
+        move || {
+            local.rg_template_menu_open.set(false);
+            b_close.send(ManagementCommand::CloseAgentProviderModal)
+        },
+        move || {
+            if local.rg_template_menu_open.get_untracked() {
+                local.rg_template_menu_open.set(false);
+                return;
+            }
+            let (saving, updating) = local.modal.with_untracked(|m| {
+                m.as_ref()
+                    .map(|v| (v.saving, v.editing_profile_id.is_some()))
+                    .unwrap_or((false, false))
+            });
+            if saving {
+                return;
+            }
+            let can_step_back = local.from_picker.get_untracked()
+                && match local.step.get_untracked() {
+                    AgentModalStep::ProviderForm => !updating,
+                    AgentModalStep::CreateRouteGroup => true,
+                    AgentModalStep::Picker => false,
+                };
+            if can_step_back {
+                local.from_picker.set(false);
+                local.step.set(AgentModalStep::Picker);
+                return;
+            }
+            b_escape.send(ManagementCommand::CloseAgentProviderModal);
+        },
+    )
 }
 
 // ── Step A: Picker (`添加配置`) ──────────────────────────────────────────────
