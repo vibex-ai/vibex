@@ -851,3 +851,254 @@ pub fn computer_use_contract_probe() -> ComputerUseContractProbe {
         launch_is_approved_and_offered,
     }
 }
+
+/// Offline contract probe for Vibex Bot Live Co-Pilot (Runtime Spec §9.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotLiveCoPilotContractProbe {
+    pub schema_version: &'static str,
+    /// Number of provider-neutral Live Cortex tools exposed by `LiveToolBridge`.
+    pub tool_count: usize,
+    /// True when synthetic/expired/replayed confirmation attempts fail closed.
+    pub fail_closed_confirmation_verified: bool,
+    /// True when secure-field pointer excerpts and credential-app demo steps are redacted.
+    pub secure_field_pointer_redacted: bool,
+    /// True when Guide refuses desktop input, CoOp yields on physical foreground moves,
+    /// synthetic moves do not yield, and physical Escape is never masked.
+    pub floor_yield_and_anti_loop_verified: bool,
+    /// True when dual-tier backends (Native Realtime + Composed) round-trip without vendor lock-in.
+    pub vendor_agnostic_backends_verified: bool,
+    /// True when Target-Anchored Confirm Pill clamping handles bottom flip & negative displays.
+    pub confirm_pill_multimonitor_clamped: bool,
+    /// True when Remote v2 Live Co-Pilot actions enforce read/mutation classification and block peers.
+    pub remote_v2_sync_boundary_verified: bool,
+}
+
+pub fn bot_live_copilot_contract_probe() -> BotLiveCoPilotContractProbe {
+    use vibex_core::{
+        BotAutonomyPreset, BotLiveBackendSelection, BotLiveBrainSource, BotLiveCaptureScope,
+        BotLiveCoPilotConfig, BotLiveCoPilotMode, BotLiveConfirmSource, BotLivePointerGesture,
+        BotLiveSttConfig, BotLiveTtsConfig, ComputerRect, ComputerRiskClass, DeicticPointerContext,
+        RemoteBotAction,
+    };
+    use vibex_realtime::{
+        ConfirmGate, DemoRecorder, FloorController, FloorReaction, HostInputSignal,
+        SyntheticActionTracker, live_copilot_tool_defs,
+    };
+
+    let tools = live_copilot_tool_defs();
+
+    // 1. Fail-closed single-use anti-spoof confirmation contract.
+    let fail_closed_confirmation_verified = {
+        let mut gate = ConfirmGate::new();
+        let req = gate.open(
+            "Delete release tag",
+            "Terminal",
+            None,
+            ComputerRiskClass::DestructiveClick,
+            1,
+            1_000,
+        );
+        let synthetic_rejected = gate
+            .resolve(
+                &req.request_id,
+                true,
+                BotLiveConfirmSource::PhysicalClick,
+                true,
+                1_100,
+            )
+            .is_err();
+        let unknown_rejected = gate
+            .resolve(
+                "confirm_unknown",
+                true,
+                BotLiveConfirmSource::PhysicalClick,
+                false,
+                1_100,
+            )
+            .is_err();
+        let physical_ok = gate
+            .resolve(
+                &req.request_id,
+                true,
+                BotLiveConfirmSource::PhysicalClick,
+                false,
+                1_200,
+            )
+            .is_ok();
+        let replay_rejected = gate
+            .resolve(
+                &req.request_id,
+                true,
+                BotLiveConfirmSource::PhysicalClick,
+                false,
+                1_250,
+            )
+            .is_err();
+        synthetic_rejected && unknown_rejected && physical_ok && replay_rejected
+    };
+
+    // 2. Secure-field pointer & credential-app Demonstrate redaction.
+    let secure_field_pointer_redacted = {
+        let mut ptr = DeicticPointerContext {
+            gesture: BotLivePointerGesture::Click,
+            captured_at_ms: 100,
+            point: (120.0, 200.0),
+            bounds: None,
+            app_id: Some("1Password".to_string()),
+            window_id: Some("w1".to_string()),
+            ax_role: Some("SecureTextField".to_string()),
+            ax_name: Some("Master Password".to_string()),
+            element_ref: Some("e1:9".to_string()),
+            selected_text_excerpt: Some("super-secret-value".to_string()),
+            redacted: true,
+        };
+        ptr.sanitize();
+        let mut demo = DemoRecorder::new("Probe demo", 100);
+        let _ = demo.record_pointer_context(&ptr);
+        let snap = demo.snapshot();
+        ptr.ax_name.is_none()
+            && ptr.selected_text_excerpt.is_none()
+            && snap.steps.len() == 1
+            && snap.steps[0].redacted
+            && demo.to_replay_steps().is_empty()
+            && !demo.to_memory_markdown().contains("Master Password")
+    };
+
+    // 3. Floor control, foreground yield, synthetic anti-loop, and Esc x 2 hard stop.
+    let floor_yield_and_anti_loop_verified = {
+        let mut guide_floor = FloorController::new(BotLiveCoPilotMode::Guide);
+        let guide_blocks_input = guide_floor.begin_action(false, None).is_err();
+
+        let mut coop_floor = FloorController::new(BotLiveCoPilotMode::CoOp);
+        let started_fg = coop_floor.begin_action(true, Some((100.0, 100.0))).is_ok();
+        let tracker = SyntheticActionTracker::new();
+        tracker.record_pointer_action(Some((100.0, 100.0)), 2_000);
+        tracker.record_keyboard_action(2_000);
+        let synthetic_move = tracker.classify_signal(HostInputSignal::PointerMove {
+            point: (102.0, 101.0),
+            timestamp_ms: 2_040,
+            is_synthetic: false,
+        });
+        let synthetic_ignored = coop_floor.on_host_input(synthetic_move) == FloorReaction::None;
+        let human_move = tracker.classify_signal(HostInputSignal::PointerMove {
+            point: (300.0, 300.0),
+            timestamp_ms: 2_060,
+            is_synthetic: false,
+        });
+        let human_yields = matches!(
+            coop_floor.on_host_input(human_move),
+            FloorReaction::YieldedToHuman { .. }
+        );
+        let esc1 = tracker.classify_signal(HostInputSignal::KeyPress {
+            is_escape: true,
+            timestamp_ms: 2_080,
+            is_synthetic: false,
+        });
+        let esc2 = tracker.classify_signal(HostInputSignal::KeyPress {
+            is_escape: true,
+            timestamp_ms: 2_280,
+            is_synthetic: false,
+        });
+        let _ = coop_floor.on_host_input(esc1);
+        let double_esc_stops = matches!(
+            coop_floor.on_host_input(esc2),
+            FloorReaction::HardStopped { .. }
+        );
+        let cannot_self_resume = !coop_floor.on_owner_continue();
+
+        guide_blocks_input
+            && started_fg
+            && synthetic_ignored
+            && human_yields
+            && double_esc_stops
+            && cannot_self_resume
+    };
+
+    // 4. Dual-tier vendor-agnostic backend config & autonomy defaults.
+    let vendor_agnostic_backends_verified = {
+        let cautious = BotLiveCoPilotConfig::default_for_autonomy(BotAutonomyPreset::Cautious);
+        let native = BotLiveBackendSelection::NativeRealtime {
+            protocol: "openai_realtime_compat".to_string(),
+            provider_profile_id: None,
+            endpoint_url: Some("ws://127.0.0.1:8099/v1/realtime".to_string()),
+            model: "local-omni".to_string(),
+        };
+        let composed = BotLiveBackendSelection::Composed {
+            brain_source: BotLiveBrainSource::Gateway {
+                model: "claude-sonnet-4-5".to_string(),
+            },
+            stt: BotLiveSttConfig::LocalLoopback {
+                base_url: "http://127.0.0.1:8178".to_string(),
+                language: None,
+            },
+            tts: BotLiveTtsConfig::Off,
+        };
+        cautious.default_mode == BotLiveCoPilotMode::Guide
+            && serde_json::from_str::<BotLiveBackendSelection>(
+                &serde_json::to_string(&native).unwrap_or_default(),
+            )
+            .ok()
+                == Some(native)
+            && serde_json::from_str::<BotLiveBackendSelection>(
+                &serde_json::to_string(&composed).unwrap_or_default(),
+            )
+            .ok()
+                == Some(composed)
+    };
+
+    // 5. Confirm Pill multi-monitor negative-coordinate clamping & bottom-edge flip.
+    let confirm_pill_multimonitor_clamped = {
+        let left_display = ComputerRect {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let bottom_edge_target = ComputerRect {
+            x: -1915.0,
+            y: 1010.0,
+            width: 60.0,
+            height: 40.0,
+        };
+        let placed = vibex_bot_ui::live_pill::compute_confirm_pill_bounds(
+            Some(bottom_edge_target),
+            None,
+            left_display,
+            (
+                vibex_bot_ui::live_pill::CONFIRM_PILL_WIDTH_PX,
+                vibex_bot_ui::live_pill::CONFIRM_PILL_HEIGHT_PX,
+            ),
+        );
+        placed.x >= left_display.x + vibex_bot_ui::live_pill::CONFIRM_PILL_MARGIN_PX
+            && placed.y < bottom_edge_target.y
+    };
+
+    // 6. Remote v2 action classification & peer-federation isolation boundary.
+    let remote_v2_sync_boundary_verified = {
+        let probe = RemoteBotAction::LiveCoPilotProbeCapabilities;
+        let snap = RemoteBotAction::LiveCoPilotGetSnapshot;
+        let stop = RemoteBotAction::LiveCoPilotHardStop { reason: None };
+        let scope = RemoteBotAction::LiveCoPilotSetCaptureScope {
+            capture_scope: BotLiveCaptureScope::VirtualDesktop,
+        };
+        !probe.is_mutation()
+            && !snap.is_mutation()
+            && stop.is_mutation()
+            && scope.is_mutation()
+            && !probe.is_peer_federation_action()
+            && !stop.is_peer_federation_action()
+            && !scope.is_peer_federation_action()
+    };
+
+    BotLiveCoPilotContractProbe {
+        schema_version: "bot-live-copilot-contract.v1",
+        tool_count: tools.len(),
+        fail_closed_confirmation_verified,
+        secure_field_pointer_redacted,
+        floor_yield_and_anti_loop_verified,
+        vendor_agnostic_backends_verified,
+        confirm_pill_multimonitor_clamped,
+        remote_v2_sync_boundary_verified,
+    }
+}

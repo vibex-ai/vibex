@@ -2094,6 +2094,14 @@ impl VibexWorkbench {
                         this.notify_sidebar_surface(cx);
                         this.schedule_bot_event_refresh(true, cx);
                     }
+                    BotEvent::LiveCoPilotEvent { event } => {
+                        if matches!(
+                            event.kind,
+                            vibex_core::BotLiveCoPilotEventKind::SessionEnded { .. }
+                        ) {
+                            this.schedule_bot_event_refresh(true, cx);
+                        }
+                    }
                     _ => {
                         this.schedule_bot_event_refresh(true, cx);
                     }

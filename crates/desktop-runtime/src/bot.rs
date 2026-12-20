@@ -1695,6 +1695,26 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.get_peer_collaboration_status(&trace_id, &idempotency_key),
             )),
+            RemoteBotAction::LiveCoPilotProbeCapabilities
+            | RemoteBotAction::LiveCoPilotGetSnapshot
+            | RemoteBotAction::LiveCoPilotStart(_)
+            | RemoteBotAction::LiveCoPilotStop { .. }
+            | RemoteBotAction::LiveCoPilotSendText { .. }
+            | RemoteBotAction::LiveCoPilotSetMode { .. }
+            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
+            | RemoteBotAction::LiveCoPilotSetMuted { .. }
+            | RemoteBotAction::LiveCoPilotPause
+            | RemoteBotAction::LiveCoPilotResume
+            | RemoteBotAction::LiveCoPilotHardStop { .. }
+            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
+            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
+            | RemoteBotAction::LiveCoPilotReplayDemo
+            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
+            | RemoteBotAction::LiveCoPilotClearDemo => Err(VibexError::capability(
+                vibex_core::bot_live_codes::NOT_ACTIVE,
+                "Bot Live Co-Pilot actions must be routed through DesktopRuntime",
+            )),
         }
     }
 }

@@ -979,6 +979,21 @@ impl BotLiveCoPilotRuntime {
             .map_err(VibexError::from)
     }
 
+    /// Convenience entry point for preview surfaces (VirtualDesktop / Remote v2)
+    /// forwarding a physical human click coordinate without depending on `vibex-realtime`.
+    pub async fn ingest_pointer_click(
+        &self,
+        point: (f64, f64),
+        timestamp_ms: i64,
+    ) -> VibexResult<FloorReaction> {
+        self.ingest_host_input(HostInputSignal::PointerClick {
+            point,
+            timestamp_ms,
+            is_synthetic: false,
+        })
+        .await
+    }
+
     /// Feeds a physical or synthetic OS input signal into [`FloorController`] and
     /// [`DeicticPointerTracker`], running bounded `ax_hit_test` on dwell/click.
     pub async fn ingest_host_input(&self, signal: HostInputSignal) -> VibexResult<FloorReaction> {
@@ -1739,6 +1754,92 @@ impl BotLiveCoPilotRuntime {
     /// Called by [`crate::DesktopRuntime::shutdown_inner`] before stopping gateway/computer.
     pub async fn shutdown(&self) {
         let _ = self.stop_session("runtime_shutdown").await;
+    }
+
+    /// Executes a Remote v2 `RemoteBotAction::LiveCoPilot*` RPC against this host authority.
+    pub async fn execute_remote_action(
+        self: &Arc<Self>,
+        action: vibex_core::RemoteBotAction,
+    ) -> VibexResult<Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |res: Result<Value, serde_json::Error>| {
+            res.map_err(|err| {
+                VibexError::storage(
+                    "bot_live_rpc_encode_failed",
+                    format!("failed to encode Bot Live Co-Pilot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
+            RemoteBotAction::LiveCoPilotProbeCapabilities => {
+                encode(serde_json::to_value(self.probe_capabilities().await))
+            }
+            RemoteBotAction::LiveCoPilotGetSnapshot => {
+                encode(serde_json::to_value(self.snapshot().await))
+            }
+            RemoteBotAction::LiveCoPilotStart(req) => {
+                encode(serde_json::to_value(self.start_session(*req).await?))
+            }
+            RemoteBotAction::LiveCoPilotStop { reason } => {
+                let reason = reason.as_deref().unwrap_or("remote_closed");
+                encode(serde_json::to_value(self.stop_session(reason).await?))
+            }
+            RemoteBotAction::LiveCoPilotSendText { text } => {
+                self.send_user_text(text).await?;
+                Ok(Value::Null)
+            }
+            RemoteBotAction::LiveCoPilotSetMode { mode } => {
+                encode(serde_json::to_value(self.set_mode(mode).await?))
+            }
+            RemoteBotAction::LiveCoPilotSetCaptureScope { capture_scope } => encode(
+                serde_json::to_value(self.set_capture_scope(capture_scope).await?),
+            ),
+            RemoteBotAction::LiveCoPilotSetMuted { muted } => {
+                encode(serde_json::to_value(self.set_muted(muted).await?))
+            }
+            RemoteBotAction::LiveCoPilotPause => encode(serde_json::to_value(self.pause().await?)),
+            RemoteBotAction::LiveCoPilotResume => {
+                encode(serde_json::to_value(self.resume().await?))
+            }
+            RemoteBotAction::LiveCoPilotHardStop { reason } => {
+                let reason = reason.as_deref().unwrap_or("remote_hard_stop");
+                encode(serde_json::to_value(self.hard_stop(reason).await?))
+            }
+            RemoteBotAction::LiveCoPilotResolveConfirm {
+                request_id,
+                approved,
+                source,
+            } => encode(serde_json::to_value(
+                self.resolve_confirm(&request_id, approved, source, false)
+                    .await?,
+            )),
+            RemoteBotAction::LiveCoPilotIngestPointerClick { x, y } => {
+                let _ = self
+                    .ingest_host_input(HostInputSignal::PointerClick {
+                        point: (x, y),
+                        timestamp_ms: unix_timestamp_ms(),
+                        is_synthetic: false,
+                    })
+                    .await?;
+                Ok(Value::Null)
+            }
+            RemoteBotAction::LiveCoPilotIngestCircleRegion { rect } => encode(
+                serde_json::to_value(self.ingest_circle_region(rect, unix_timestamp_ms()).await?),
+            ),
+            RemoteBotAction::LiveCoPilotReplayDemo => {
+                encode(serde_json::to_value(self.replay_demo_recording().await?))
+            }
+            RemoteBotAction::LiveCoPilotSaveDemo { topic } => encode(serde_json::to_value(
+                self.save_demo_recording_to_memory(topic).await?,
+            )),
+            RemoteBotAction::LiveCoPilotClearDemo => {
+                encode(serde_json::to_value(self.clear_demo_recording().await?))
+            }
+            other => Err(VibexError::validation(
+                "bot_live_invalid_rpc_action",
+                format!("unexpected non-live Bot RPC routed to BotLiveCoPilotRuntime: {other:?}"),
+            )),
+        }
     }
 
     async fn finalize_lease(&self, mut lease: ActiveLiveLease, reason: &str) -> BotLiveSummary {

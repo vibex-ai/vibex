@@ -473,6 +473,15 @@ pub trait BotBackend: BackendBound {
         })
     }
 
+    fn ingest_bot_live_pointer_click(&self, _x: f64, _y: f64) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
     fn ingest_bot_live_circle_region(
         &self,
         _rect: ComputerRect,

@@ -19307,6 +19307,7 @@ impl VibexWorkbench {
         };
         let appearance = self.ui_state.appearance.clone();
         let backdrop = self.backdrop();
+        let backend = self.backend.clone();
         let workbench = cx.weak_entity();
         let open_window = cx.open_window(options, move |window, cx| {
             // A second window has to carry the same appearance the workbench
@@ -19320,6 +19321,7 @@ impl VibexWorkbench {
                     // A panel the reader opened watches its own session; one
                     // raised for an Agent attaches to that Agent's session.
                     agent_session_id.clone(),
+                    backend.clone(),
                     cx,
                 )
             });

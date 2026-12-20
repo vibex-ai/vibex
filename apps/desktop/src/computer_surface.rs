@@ -14,24 +14,30 @@
 //!   ledger drawer stays collapsed by default so the screen owns the window.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures_util::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, Render, RenderImage, ScrollEvent,
-    SharedString, Subscription, Task, Window, WindowControlArea, canvas, div, img, px,
+    AnyElement, BorderStyle, Bounds, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathBuilder, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Subscription, Task,
+    Window, WindowControlArea, canvas, div, fill, img, outline, point, px, size,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use image::Frame;
+use vibex_backend::BackendFacade;
 use vibex_core::{
+    BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase, BotLiveOverlayShape,
     ComputerActionKind, ComputerActionRecord, ComputerAvailability, ComputerExecutionSource,
-    ComputerFrame, ComputerOperationStatus, ComputerPlatform, ComputerSession, ComputerSessionId,
-    ComputerSessionState, ComputerUnavailableReason, VibexSessionId, unix_timestamp_ms,
+    ComputerFrame, ComputerOperationStatus, ComputerPlatform, ComputerRect, ComputerSession,
+    ComputerSessionId, ComputerSessionState, ComputerUnavailableReason, VibexSessionId,
+    unix_timestamp_ms,
 };
 use vibex_desktop_model::ComputerPanelMode;
 use vibex_desktop_runtime::ComputerRuntime;
+use vibex_realtime::{CIRCLE_MIN_EDGE_PX, normalized_circle_rect};
 
 use crate::locale;
 
@@ -124,6 +130,18 @@ pub struct ComputerSurface {
     ledger_open: bool,
     /// Bounds of the interactive desktop stage recorded by a `canvas` prepaint.
     stage_bounds: Option<Bounds<Pixels>>,
+    /// Optional BackendFacade for forwarding VirtualDesktop clicks, Alt+drag
+    /// circle regions, double-Esc hard stops, and rendering `live_draw` overlays
+    /// during Bot Live Co-Pilot sessions (restoring full parity on Linux Wayland).
+    backend: Option<BackendFacade>,
+    live_copilot_active: bool,
+    live_copilot_bot_name: Option<String>,
+    live_overlay_shapes: Vec<BotLiveOverlayShape>,
+    live_circle_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    live_circle_feedback: Option<(ComputerRect, Instant)>,
+    last_escape_at: Option<Instant>,
+    _live_event_task: Option<Task<()>>,
+    live_circle_fade_task: Option<Task<()>>,
     frame_task: Option<Task<()>>,
     heartbeat_task: Option<Task<()>>,
     refresh_task: Option<Task<()>>,
@@ -150,7 +168,7 @@ impl ComputerSurface {
         tokio: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_in(runtime, tokio, ComputerPanelMode::Window, None, cx)
+        Self::new_in(runtime, tokio, ComputerPanelMode::Window, None, None, cx)
     }
 
     /// Builds the panel in the requested shell and starts its subscriptions.
@@ -159,6 +177,7 @@ impl ComputerSurface {
         tokio: tokio::runtime::Handle,
         mode: ComputerPanelMode,
         agent_session_id: Option<VibexSessionId>,
+        backend: Option<BackendFacade>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut surface = Self {
@@ -181,6 +200,15 @@ impl ComputerSurface {
             should_move: false,
             ledger_open: false,
             stage_bounds: None,
+            backend,
+            live_copilot_active: false,
+            live_copilot_bot_name: None,
+            live_overlay_shapes: Vec::new(),
+            live_circle_drag: None,
+            live_circle_feedback: None,
+            last_escape_at: None,
+            _live_event_task: None,
+            live_circle_fade_task: None,
             frame_task: None,
             heartbeat_task: None,
             refresh_task: None,
@@ -231,6 +259,95 @@ impl ComputerSurface {
                     return;
                 }
             }
+        }));
+        self.start_live_copilot_subscription(cx);
+    }
+
+    fn start_live_copilot_subscription(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tokio = self.tokio.clone();
+        self._live_event_task = Some(cx.spawn(async move |this, cx| {
+            let init_backend = backend.clone();
+            let initial = tokio
+                .spawn(async move { init_backend.bot().get_bot_live_snapshot().await })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+            if let Some(live) = initial {
+                let _ = this.update(cx, |surface, cx| {
+                    surface.live_copilot_active = live.phase != BotLiveCoPilotPhase::Stopped;
+                    surface.live_copilot_bot_name = Some(live.bot_name);
+                    surface.live_overlay_shapes = live.overlay_shapes;
+                    cx.notify();
+                });
+            }
+
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotLiveCoPilotEvent>();
+            let pump = tokio.spawn(async move {
+                let Ok(mut sub) = backend.bot().subscribe_bot_live_events() else {
+                    return;
+                };
+                while let Ok(Some(ev)) = sub.next().await {
+                    if tx.unbounded_send(ev).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            while let Some(ev) = rx.next().await {
+                let updated = this.update(cx, |surface, cx| {
+                    surface.apply_live_copilot_event(ev, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+            pump.abort();
+        }));
+    }
+
+    fn apply_live_copilot_event(&mut self, event: BotLiveCoPilotEvent, cx: &mut Context<Self>) {
+        match event.kind {
+            BotLiveCoPilotEventKind::PhaseChanged { phase, .. } => {
+                self.live_copilot_active = phase != BotLiveCoPilotPhase::Stopped;
+                if !self.live_copilot_active {
+                    self.live_overlay_shapes.clear();
+                    self.live_circle_drag = None;
+                }
+            }
+            BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } => {
+                self.live_copilot_active = true;
+                self.live_overlay_shapes = shapes;
+            }
+            BotLiveCoPilotEventKind::SessionEnded { .. } => {
+                self.live_copilot_active = false;
+                self.live_copilot_bot_name = None;
+                self.live_overlay_shapes.clear();
+                self.live_circle_drag = None;
+                self.live_circle_feedback = None;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn schedule_circle_feedback_fade(&mut self, cx: &mut Context<Self>) {
+        self.live_circle_fade_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1_500))
+                .await;
+            let _ = this.update(cx, |surface, cx| {
+                if surface
+                    .live_circle_feedback
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1_500))
+                {
+                    surface.live_circle_feedback = None;
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -528,6 +645,18 @@ impl ComputerSurface {
         if !self.can_interact() {
             return;
         }
+        // Alt+drag inside the virtual desktop stage circles a region for Live
+        // Co-Pilot without clicking the underlying application.
+        if button == "left"
+            && event.modifiers.alt
+            && self.live_copilot_active
+            && self.backend.is_some()
+            && self.pointer_to_desktop(event.position).is_some()
+        {
+            self.live_circle_drag = Some((event.position, event.position));
+            cx.notify();
+            return;
+        }
         let Some((x, y)) = self.pointer_to_desktop(event.position) else {
             return;
         };
@@ -535,16 +664,74 @@ impl ComputerSurface {
         let runtime = self.runtime.clone();
         let tokio = self.tokio.clone();
         let session_id = self.session_id.clone();
+        let live_backend = if button == "left" && self.live_copilot_active {
+            self.backend.clone()
+        } else {
+            None
+        };
         cx.spawn(async move |_, _| {
             let _ = tokio
                 .spawn(async move {
                     let _ = runtime
                         .user_click(session_id.as_ref(), x, y, button, click_count)
                         .await;
+                    if let Some(backend) = live_backend {
+                        let _ = backend.bot().ingest_bot_live_pointer_click(x, y).await;
+                    }
                 })
                 .await;
         })
         .detach();
+    }
+
+    fn on_stage_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((start, _)) = self.live_circle_drag {
+            self.live_circle_drag = Some((start, event.position));
+            cx.notify();
+        }
+    }
+
+    fn on_stage_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_pos, _)) = self.live_circle_drag.take() else {
+            return;
+        };
+        let (Some(start_pt), Some(end_pt)) = (
+            self.pointer_to_desktop(start_pos),
+            self.pointer_to_desktop(event.position),
+        ) else {
+            cx.notify();
+            return;
+        };
+        let rect = normalized_circle_rect(start_pt, end_pt);
+        if rect.width < CIRCLE_MIN_EDGE_PX || rect.height < CIRCLE_MIN_EDGE_PX {
+            cx.notify();
+            return;
+        }
+        self.live_circle_feedback = Some((rect, Instant::now()));
+        self.schedule_circle_feedback_fade(cx);
+        cx.notify();
+
+        if let Some(backend) = self.backend.clone() {
+            let tokio = self.tokio.clone();
+            cx.spawn(async move |_, _| {
+                let _ = tokio
+                    .spawn(async move {
+                        let _ = backend.bot().ingest_bot_live_circle_region(rect).await;
+                    })
+                    .await;
+            })
+            .detach();
+        }
     }
 
     fn on_stage_scroll(
@@ -588,6 +775,36 @@ impl ComputerSurface {
     ) {
         if !self.focus_handle.is_focused(window) || !self.can_interact() {
             return;
+        }
+        if event.keystroke.key.eq_ignore_ascii_case("escape") && self.live_copilot_active {
+            let now = Instant::now();
+            if self
+                .last_escape_at
+                .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(1_000))
+            {
+                self.last_escape_at = None;
+                self.live_circle_drag = None;
+                if let Some(backend) = self.backend.clone() {
+                    let tokio = self.tokio.clone();
+                    cx.stop_propagation();
+                    cx.spawn(async move |_, _| {
+                        let _ = tokio
+                            .spawn(async move {
+                                let _ = backend
+                                    .bot()
+                                    .hard_stop_bot_live_copilot(Some(
+                                        "virtual_desktop_double_esc".to_string(),
+                                    ))
+                                    .await;
+                            })
+                            .await;
+                    })
+                    .detach();
+                    return;
+                }
+            } else {
+                self.last_escape_at = Some(now);
+            }
         }
         let runtime = self.runtime.clone();
         let tokio = self.tokio.clone();
@@ -915,6 +1132,23 @@ impl ComputerSurface {
                                         .truncate()
                                         .child(SharedString::from(format!("· {target}"))),
                                 )
+                            })
+                            .when(self.live_copilot_active, |this| {
+                                let badge_label = locale::text(
+                                    "Co-pilot · Alt+drag circle",
+                                    "实时协同 · Alt 圈选",
+                                    "即時協同 · Alt 圈選",
+                                );
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(cx.theme().primary.opacity(0.14))
+                                        .text_xs()
+                                        .text_color(cx.theme().primary)
+                                        .child(SharedString::from(badge_label)),
+                                )
                             }),
                     )
                     .child(
@@ -1028,6 +1262,8 @@ impl ComputerSurface {
                                     surface.on_stage_mouse_down("middle", event, window, cx);
                                 }),
                             )
+                            .on_mouse_move(cx.listener(Self::on_stage_mouse_move))
+                            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_stage_mouse_up))
                             .on_scroll(cx.listener(Self::on_stage_scroll))
                             .on_key_down(cx.listener(Self::on_stage_key_down))
                             .child(
@@ -1045,6 +1281,12 @@ impl ComputerSurface {
                             .when_some(image, |this, image| {
                                 this.child(img(image).size_full().object_fit(ObjectFit::Contain))
                             })
+                            .when(
+                                self.live_copilot_active
+                                    || self.live_circle_drag.is_some()
+                                    || self.live_circle_feedback.is_some(),
+                                |this| this.child(self.render_live_stage_overlay(cx)),
+                            )
                             .when(phase != SurfacePhase::Live, |this| {
                                 this.child(
                                     div()
@@ -1239,6 +1481,275 @@ fn stage_point_to_desktop(
     let frame_x = (lx / rw) * fw;
     let frame_y = (ly / rh) * fh;
     Some(metrics.to_desktop(frame_x, frame_y))
+}
+
+fn desktop_point_to_stage_local(
+    stage: Bounds<Pixels>,
+    metrics: FrameMetrics,
+    desktop_point: (f64, f64),
+) -> Option<(f32, f32)> {
+    let fw = metrics.width as f64;
+    let fh = metrics.height as f64;
+    let sw = f64::from(stage.size.width);
+    let sh = f64::from(stage.size.height);
+    if fw <= 0.0 || fh <= 0.0 || sw <= 0.0 || sh <= 0.0 || metrics.scale <= 0.0 {
+        return None;
+    }
+    let fit = (sw / fw).min(sh / fh);
+    let rw = fw * fit;
+    let rh = fh * fit;
+    let pad_x = (sw - rw) * 0.5;
+    let pad_y = (sh - rh) * 0.5;
+    let frame_x = (desktop_point.0 - metrics.origin_x) / metrics.scale;
+    let frame_y = (desktop_point.1 - metrics.origin_y) / metrics.scale;
+    let lx = pad_x + (frame_x / fw) * rw;
+    let ly = pad_y + (frame_y / fh) * rh;
+    Some((lx as f32, ly as f32))
+}
+
+fn paint_stage_dashed_rect(x0: f32, y0: f32, x1: f32, y1: f32, color: Hsla, window: &mut Window) {
+    let mut path = PathBuilder::stroke(px(2.0)).dash_array(&[px(6.0), px(4.0)]);
+    path.move_to(point(px(x0), px(y0)));
+    path.line_to(point(px(x1), px(y0)));
+    path.line_to(point(px(x1), px(y1)));
+    path.line_to(point(px(x0), px(y1)));
+    path.close();
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
+}
+
+fn paint_stage_arrow(from: (f32, f32), to: (f32, f32), color: Hsla, window: &mut Window) {
+    let mut shaft = PathBuilder::stroke(px(2.5));
+    shaft.move_to(point(px(from.0), px(from.1)));
+    shaft.line_to(point(px(to.0), px(to.1)));
+    if let Ok(path) = shaft.build() {
+        window.paint_path(path, color);
+    }
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 6.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head_len = 9.0_f32;
+    let head_w = 5.0_f32;
+    let bx = to.0 - ux * head_len;
+    let by = to.1 - uy * head_len;
+    let mut head = PathBuilder::fill();
+    head.move_to(point(px(to.0), px(to.1)));
+    head.line_to(point(px(bx - uy * head_w), px(by + ux * head_w)));
+    head.line_to(point(px(bx + uy * head_w), px(by - ux * head_w)));
+    head.close();
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
+    }
+}
+
+impl ComputerSurface {
+    fn render_live_stage_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(stage) = self.stage_bounds else {
+            return div().into_any_element();
+        };
+        let Some(metrics) = self.frame_metrics else {
+            return div().into_any_element();
+        };
+        let accent = cx.theme().primary;
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let border = cx.theme().border;
+        let shapes = self.live_overlay_shapes.clone();
+        let drag_box = self.live_circle_drag.map(|(a, b)| {
+            let x0 = f32::from(a.x - stage.origin.x).min(f32::from(b.x - stage.origin.x));
+            let y0 = f32::from(a.y - stage.origin.y).min(f32::from(b.y - stage.origin.y));
+            let x1 = f32::from(a.x - stage.origin.x).max(f32::from(b.x - stage.origin.x));
+            let y1 = f32::from(a.y - stage.origin.y).max(f32::from(b.y - stage.origin.y));
+            (x0, y0, x1, y1)
+        });
+        let feedback_local = self.live_circle_feedback.and_then(|(rect, _)| {
+            let (x0, y0) = desktop_point_to_stage_local(stage, metrics, (rect.x, rect.y))?;
+            let (x1, y1) = desktop_point_to_stage_local(
+                stage,
+                metrics,
+                (rect.x + rect.width, rect.y + rect.height),
+            )?;
+            Some((x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)))
+        });
+
+        let paint_shapes = shapes.clone();
+        let vector = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, (), window, _cx| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                for shape in &paint_shapes {
+                    match shape {
+                        BotLiveOverlayShape::Box { rect, .. } => {
+                            if let (Some((x0, y0)), Some((x1, y1))) = (
+                                desktop_point_to_stage_local(stage, metrics, (rect.x, rect.y)),
+                                desktop_point_to_stage_local(
+                                    stage,
+                                    metrics,
+                                    (rect.x + rect.width, rect.y + rect.height),
+                                ),
+                            ) {
+                                let box_bounds = Bounds::new(
+                                    point(px(ox + x0.min(x1)), px(oy + y0.min(y1))),
+                                    size(
+                                        px((x1 - x0).abs().max(2.0)),
+                                        px((y1 - y0).abs().max(2.0)),
+                                    ),
+                                );
+                                window.paint_quad(
+                                    fill(box_bounds, Hsla { a: 0.08, ..accent })
+                                        .corner_radii(px(6.0)),
+                                );
+                                window.paint_quad(
+                                    outline(box_bounds, accent, BorderStyle::Solid)
+                                        .corner_radii(px(6.0)),
+                                );
+                            }
+                        }
+                        BotLiveOverlayShape::Arrow { from, to, .. } => {
+                            if let (Some((x0, y0)), Some((x1, y1))) = (
+                                desktop_point_to_stage_local(stage, metrics, *from),
+                                desktop_point_to_stage_local(stage, metrics, *to),
+                            ) {
+                                paint_stage_arrow(
+                                    (ox + x0, oy + y0),
+                                    (ox + x1, oy + y1),
+                                    accent,
+                                    window,
+                                );
+                            }
+                        }
+                        BotLiveOverlayShape::Step { .. } | BotLiveOverlayShape::Label { .. } => {}
+                    }
+                }
+                if let Some((x0, y0, x1, y1)) = drag_box {
+                    paint_stage_dashed_rect(ox + x0, oy + y0, ox + x1, oy + y1, accent, window);
+                }
+                if let Some((x0, y0, x1, y1)) = feedback_local {
+                    paint_stage_dashed_rect(ox + x0, oy + y0, ox + x1, oy + y1, accent, window);
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+
+        let mut layer = div().absolute().inset_0().child(vector);
+
+        for shape in &shapes {
+            match shape {
+                BotLiveOverlayShape::Box {
+                    rect,
+                    label: Some(lbl),
+                } if !lbl.trim().is_empty() => {
+                    if let Some((lx, ly)) =
+                        desktop_point_to_stage_local(stage, metrics, (rect.x, rect.y))
+                    {
+                        layer = layer.child(
+                            div()
+                                .absolute()
+                                .left(px(lx.max(4.0)))
+                                .top(px((ly - 22.0).max(4.0)))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(accent)
+                                .text_color(bg)
+                                .text_xs()
+                                .child(SharedString::from(lbl.clone())),
+                        );
+                    }
+                }
+                BotLiveOverlayShape::Step {
+                    index,
+                    point: pt,
+                    label,
+                } => {
+                    if let Some((lx, ly)) = desktop_point_to_stage_local(stage, metrics, *pt) {
+                        let mut row = div()
+                            .absolute()
+                            .left(px((lx - 10.0).max(4.0)))
+                            .top(px((ly - 10.0).max(4.0)))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .text_color(bg)
+                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(SharedString::from(index.to_string())),
+                            );
+                        if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                            row = row.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(6.0))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .text_color(fg)
+                                    .text_xs()
+                                    .child(SharedString::from(lbl.to_string())),
+                            );
+                        }
+                        layer = layer.child(row);
+                    }
+                }
+                BotLiveOverlayShape::Label { point: pt, text } if !text.trim().is_empty() => {
+                    if let Some((lx, ly)) = desktop_point_to_stage_local(stage, metrics, *pt) {
+                        layer = layer.child(
+                            div()
+                                .absolute()
+                                .left(px(lx.max(4.0)))
+                                .top(px(ly.max(4.0)))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(accent)
+                                .text_color(fg)
+                                .text_xs()
+                                .child(SharedString::from(text.clone())),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((x0, y0, _, _)) = feedback_local {
+            let sent_label = locale::text("Sent to Bot", "已发给 Bot", "已傳給 Bot");
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(x0.max(4.0)))
+                    .top(px((y0 - 22.0).max(4.0)))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(accent)
+                    .text_color(bg)
+                    .text_xs()
+                    .child(SharedString::from(sent_label)),
+            );
+        }
+
+        layer.into_any_element()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1493,6 +2004,12 @@ mod tests {
             .expect("center maps");
         assert!((center.0 - 640.0).abs() < 0.01);
         assert!((center.1 - 400.0).abs() < 0.01);
+
+        // Inverse mapping maps desktop center back onto stage-local (500, 250).
+        let stage_local =
+            desktop_point_to_stage_local(stage, metrics, (640.0, 400.0)).expect("inverse maps");
+        assert!((stage_local.0 - 500.0).abs() < 0.01);
+        assert!((stage_local.1 - 250.0).abs() < 0.01);
     }
 
     #[test]

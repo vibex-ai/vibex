@@ -7609,6 +7609,18 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn ingest_bot_live_pointer_click(&self, x: f64, y: f64) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let _ = runtime
+                .bot_live()
+                .ingest_pointer_click((x, y), vibex_core::unix_timestamp_ms())
+                .await?;
+            Ok(())
+        })
+    }
+
     fn ingest_bot_live_circle_region(
         &self,
         rect: vibex_core::ComputerRect,

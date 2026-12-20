@@ -1566,6 +1566,11 @@ pub enum BotEvent {
         session_id: VibexSessionId,
         reason: String,
     },
+    /// Bounded JSON event emitted by the host's Bot Live Co-Pilot session
+    /// (never carries raw audio) for Remote v2 mobile/TUI status & approval sync.
+    LiveCoPilotEvent {
+        event: Box<crate::BotLiveCoPilotEvent>,
+    },
 }
 
 /// Request payload for sending a user message to a Bot conversation.
@@ -2498,6 +2503,66 @@ pub enum RemoteBotAction {
         trace_id: String,
         idempotency_key: String,
     },
+    /// Probes the host's conservative Live Co-Pilot capabilities.
+    LiveCoPilotProbeCapabilities,
+    /// Reads the currently active host-wide Live Co-Pilot session snapshot (if any).
+    LiveCoPilotGetSnapshot,
+    /// Starts a Live Co-Pilot session on the host authority.
+    LiveCoPilotStart(Box<crate::StartBotLiveCoPilotRequest>),
+    /// Stops the active Live Co-Pilot session and archives its bounded summary.
+    LiveCoPilotStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Sends an owner text utterance to the active Live Co-Pilot session.
+    LiveCoPilotSendText {
+        text: String,
+    },
+    /// Changes the collaborative execution mode (`Guide` / `CoOp` / `Demonstrate`).
+    LiveCoPilotSetMode {
+        mode: crate::BotLiveCoPilotMode,
+    },
+    /// Updates the outbound screen capture scope (`ActiveWindow` / `Display` / `VirtualDesktop`).
+    LiveCoPilotSetCaptureScope {
+        capture_scope: crate::BotLiveCaptureScope,
+    },
+    /// Mutes or unmutes the host microphone stream.
+    LiveCoPilotSetMuted {
+        muted: bool,
+    },
+    /// Pauses the active Live Co-Pilot session.
+    LiveCoPilotPause,
+    /// Resumes a paused or hard-stopped Live Co-Pilot session (owner-only).
+    LiveCoPilotResume,
+    /// Triggers an immediate emergency hard stop on the host authority.
+    LiveCoPilotHardStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Resolves a pending single-use Target-Anchored confirmation request.
+    LiveCoPilotResolveConfirm {
+        request_id: String,
+        approved: bool,
+        source: crate::BotLiveConfirmSource,
+    },
+    /// Forwards a human tap/click coordinate from a preview surface to Live Co-Pilot.
+    LiveCoPilotIngestPointerClick {
+        x: f64,
+        y: f64,
+    },
+    /// Forwards a human circled desktop region from a preview surface to Live Co-Pilot.
+    LiveCoPilotIngestCircleRegion {
+        rect: crate::ComputerRect,
+    },
+    /// Replays non-redacted steps from the active `Demonstrate` recording.
+    LiveCoPilotReplayDemo,
+    /// Persists the active `Demonstrate` recording into Bot memory with an Undo journal.
+    LiveCoPilotSaveDemo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+    },
+    /// Clears recorded steps in the active `Demonstrate` session.
+    LiveCoPilotClearDemo,
 }
 
 impl RemoteBotAction {
@@ -2529,6 +2594,8 @@ impl RemoteBotAction {
                 | Self::ReadRemoteDelegationTimeline { .. }
                 | Self::ListDiscoverablePeerBots
                 | Self::GetPeerCollaborationStatus { .. }
+                | Self::LiveCoPilotProbeCapabilities
+                | Self::LiveCoPilotGetSnapshot
                 | Self::RunDreamDistillation {
                     apply_immediately: false,
                     ..
