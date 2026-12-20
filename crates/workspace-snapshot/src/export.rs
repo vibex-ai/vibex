@@ -174,11 +174,22 @@ pub(crate) fn create_private_dir_all(path: &Path) -> VibexResult<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `path` through a sibling temporary file and a rename.
+/// Writes `bytes` to `path` through a unique sibling temporary file and a rename.
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> VibexResult<()> {
-    let temp = path.with_extension("tmp");
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("atomic");
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     fs::write(&temp, bytes).map_err(|error| io_error("snapshot_write_failed", &temp, &error))?;
-    fs::rename(&temp, path).map_err(|error| io_error("snapshot_write_failed", path, &error))
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(io_error("snapshot_write_failed", path, &error));
+    }
+    Ok(())
 }
 
 /// Source-side transfers of one runtime.
@@ -300,15 +311,39 @@ impl SnapshotExports {
                 };
                 Ok((packed.manifest, manifest_part))
             });
-        let mut entries = self.lock();
-        let Some(entry) = entries.get_mut(transfer_id) else {
-            // Released while packing: nothing may stay behind.
-            drop(entries);
-            let _ = remove_tree(&dir);
-            return;
-        };
         match result {
             Ok((manifest, manifest_part)) => {
+                let record = {
+                    let entries = self.lock();
+                    let Some(entry) = entries.get(transfer_id) else {
+                        // Released while packing: nothing may stay behind.
+                        drop(entries);
+                        let _ = remove_tree(&dir);
+                        return;
+                    };
+                    TransferRecord {
+                        transfer_id: transfer_id.to_string(),
+                        owner: entry.owner.clone(),
+                        created_at_ms: entry.created_at_ms,
+                        last_activity_ms: entry.last_activity_ms,
+                        snapshot_id: manifest.snapshot_id.clone(),
+                        manifest_part: manifest_part.clone(),
+                    }
+                };
+                // Persist `transfer.json` before exposing `Ready` so a caller
+                // or restart observing `Ready` never races ahead of disk
+                // persistence. Without its record the transfer still serves
+                // this process; only a restart would lose it.
+                let _ = write_record(&dir, &record);
+
+                let mut entries = self.lock();
+                let Some(entry) = entries.get_mut(transfer_id) else {
+                    // Released while packing or persisting the record: nothing
+                    // may stay behind.
+                    drop(entries);
+                    let _ = remove_tree(&dir);
+                    return;
+                };
                 let parts = manifest
                     .parts
                     .iter()
@@ -323,25 +358,21 @@ impl SnapshotExports {
                         )
                     })
                     .collect();
+                entry.persisted_activity_ms = record.last_activity_ms;
                 entry.state = ExportState::Ready {
-                    snapshot_id: manifest.snapshot_id.clone(),
-                    manifest_part: manifest_part.clone(),
-                    parts,
-                };
-                let record = TransferRecord {
-                    transfer_id: transfer_id.to_string(),
-                    owner: entry.owner.clone(),
-                    created_at_ms: entry.created_at_ms,
-                    last_activity_ms: entry.last_activity_ms,
                     snapshot_id: manifest.snapshot_id,
                     manifest_part,
+                    parts,
                 };
-                drop(entries);
-                // Without its record the transfer still serves this process;
-                // only a restart would lose it.
-                let _ = write_record(&dir, &record);
             }
             Err(error) => {
+                let mut entries = self.lock();
+                let Some(entry) = entries.get_mut(transfer_id) else {
+                    // Released while packing: nothing may stay behind.
+                    drop(entries);
+                    let _ = remove_tree(&dir);
+                    return;
+                };
                 entry.state = ExportState::Failed(ProjectPortTransferError {
                     code: error.code.clone(),
                     message: error.message.clone(),
