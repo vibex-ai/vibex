@@ -268,7 +268,7 @@ pub fn detect_installations() -> Vec<BrowserInstallation> {
 /// The version is display metadata, so an unresponsive browser must not hold
 /// the runtime's startup: overrunning the deadline reports "unknown version".
 #[cfg(not(windows))]
-const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Reads the browser's reported version, tolerating every failure mode.
 ///
@@ -278,6 +278,22 @@ const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 #[cfg(not(windows))]
 fn probe_version(executable: &Path) -> Option<String> {
     probe_version_within(executable, VERSION_PROBE_TIMEOUT)
+}
+
+#[cfg(not(windows))]
+fn parse_cli_version_output(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if let Some(numeric) = tokens.iter().rev().find(|token| {
+        let mut parts = token.split('.');
+        parts
+            .next()
+            .is_some_and(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
+            && parts.next().is_some()
+    }) {
+        return Some((*numeric).to_string());
+    }
+    let fallback = tokens.last()?.trim();
+    (!fallback.is_empty()).then(|| fallback.to_string())
 }
 
 /// The probe itself, with the deadline injectable so a test can prove that a
@@ -319,12 +335,7 @@ fn probe_version_within(executable: &Path, timeout: std::time::Duration) -> Opti
     }
     let mut text = String::new();
     child.stdout.take()?.read_to_string(&mut text).ok()?;
-    let version = text.split_whitespace().last()?.trim().to_string();
-    if version.is_empty() {
-        None
-    } else {
-        Some(version)
-    }
+    parse_cli_version_output(&text)
 }
 
 /// Windows browsers are never asked for their version.
