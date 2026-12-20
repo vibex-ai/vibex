@@ -48,6 +48,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 - [Vibex Use](runtime/vibex-use.md) — phone virtual-screen control and cross-device action contracts
 - [Embedded Browser](runtime/embedded-browser.md) — CDP browser tool panel, tabs, refs, screencast frames, policy
 - [Computer Use](runtime/computer-use.md) — desktop automation engine, accessibility observations, approvals, emergency stop
+- [Bot Live Co-Pilot](runtime/bot-live-copilot.md) — proposal: vendor-agnostic full-duplex voice/vision Bot desktop co-pilot (`LiveCortexBackend`: OpenAI-compatible Realtime/local Omni + Gemini/Qwen + Model Gateway composed pipeline), `cua-driver 0.79.x` persistent transport upgrade, deictic pointer grounding, polite yielding, dual-cortex Worker delegation
 
 ### Remote, Relay & SSH Runtime
 - [Remote Protocol](runtime/remote-protocol.md) — Remote v2 framing, capabilities, idempotency, resync semantics
@@ -89,6 +90,7 @@ Client presentation, state reconciliation, and surface-specific contracts:
 - [Timeline Scrolling](surfaces/timeline-scrolling.md) — viewport anchoring, tail-follow, prepending older pages
 - [GPUI Retention](surfaces/gpui-retention.md) — memory bounds, subscription cleanup, entity retention rules
 - [Pixel Arena](surfaces/pixel-arena.md) — Pixel Arena surface state and rendering rules
+- [Bot Live Co-Pilot Surface](surfaces/bot-live-copilot.md) — proposal: Floating Bot Companion Pill (3D avatar gaze), Click-Through Overlay, Target-Anchored Confirm Pill, main Bot workbench & Mobile/TUI projections
 - [Usage View](surfaces/usage-view.md) — live token snapshots and aggregated usage presentation
 
 ### Terminal & Mobile Clients
