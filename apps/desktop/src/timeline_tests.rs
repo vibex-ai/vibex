@@ -1808,9 +1808,17 @@ fn composer_plan_growth_leaves_the_turn_preview_rail_its_lane(cx: &mut TestAppCo
         expanded_rail, collapsed_rail,
         "the rail's lane must not follow the composer's height"
     );
+    // Shortening the viewport may legitimately change whether turn 0 is inside
+    // `visible_slots` (varying the tick bar's emphasis width/thickness between
+    // 23.2x2.88 and 14.4x2.24), so compare the tick's slot position (`origin.x`
+    // and vertical center) rather than its emphasis bar size.
     assert_eq!(
-        expanded_tick, collapsed_tick,
-        "opening the plan panel must not move a tick the reader is aiming at"
+        expanded_tick.origin.x, collapsed_tick.origin.x,
+        "opening the plan panel must not shift a tick horizontally: expanded={expanded_tick:?} collapsed={collapsed_tick:?}"
+    );
+    assert!(
+        (expanded_tick.center().y - collapsed_tick.center().y).abs() <= px(0.5),
+        "opening the plan panel must not move a tick the reader is aiming at: expanded={expanded_tick:?} collapsed={collapsed_tick:?}"
     );
 }
 
@@ -7163,7 +7171,9 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
         }
         cx.notify();
     });
-    for _ in 0..6 {
+    // Allow the disclosure spring, settle frames, and settled-turn re-cache
+    // confirmation to complete before measuring idle 30Hz splicing.
+    for _ in 0..24 {
         cx.background_executor
             .advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
@@ -7171,6 +7181,11 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             let _ = window.draw(cx);
         });
     }
+    assert!(
+        workbench.read_with(cx, |w, _| !w.timeline_disclosure_animating
+            && w.timeline_disclosure_settle_frames == 0),
+        "expanded command card disclosure spring must settle before idle S2 measurement"
+    );
     let s2_has_lazy_scroll = cx.debug_bounds("lazy-scroll-area").is_some();
     let s2_timeline_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
     let s2_surface_before = surface_view.read_with(cx, |v, _| v.render_count.get());

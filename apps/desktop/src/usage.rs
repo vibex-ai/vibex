@@ -2210,6 +2210,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::AppContext as _;
+        cx.update(gpui_tokio::init);
         cx.update(gpui_component::init);
         let view = cx.new(|_| UsageView::new());
         let key_local = UsageBackendKey::new("local", 42);

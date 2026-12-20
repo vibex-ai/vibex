@@ -18701,7 +18701,7 @@ mod auto_include_tests {
         let modal_ui =
             include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
         for marker in [
-            "modal_dialog_custom(",
+            "modal_dialog_custom_with_escape(",
             "Add Configuration",
             "Edit Model Provider",
             "Add Model Provider",
