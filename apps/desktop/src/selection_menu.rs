@@ -8,16 +8,18 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Point, Size, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
-    px,
+    AnyElement, App, Bounds, BoxShadow, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, Point, Size, StatefulInteractiveElement as _, Styled as _, Window,
+    canvas, div, hsla, point, px,
 };
 use gpui_base::TextSelection;
 use gpui_base::text::{CaretAffinity, TextViewState};
 use gpui_component::ActiveTheme as _;
 use gpui_component::StyledExt as _;
 use gpui_component::tooltip::Tooltip;
+use gpui_component::{Icon, IconName};
 
 use crate::locale;
 use crate::motion::{self, CubicBezier};
@@ -31,20 +33,20 @@ const MENU_ENTER_MS: u64 = 150;
 /// Exit transition duration in milliseconds.
 const MENU_EXIT_MS: u64 = 110;
 
-/// Gap between the floating pill and the selected text line.
-const MENU_SIDE_OFFSET: f32 = 6.0;
+/// Gap between the floating toolbar and the selected text line.
+const MENU_SIDE_OFFSET: f32 = 8.0;
 /// Padding from window edges when clamping horizontal placement.
 const MENU_COLLISION_PADDING: f32 = 8.0;
 /// Top clearance reserved for the window title bar.
 const MENU_TOP_CLEARANCE: f32 = 46.0;
 /// Vertical travel distance during enter and exit transitions.
 const MENU_SLIDE_DISTANCE: f32 = 6.0;
-/// Estimated pill height used for top/bottom flip placement before paint.
-const MENU_ESTIMATED_HEIGHT: f32 = 30.0;
-/// Estimated pill width per visible action item.
-const MENU_ESTIMATED_ITEM_WIDTH: f32 = 54.0;
-/// Horizontal padding/border allowance for the outer pill shell.
-const MENU_ESTIMATED_CHROME_WIDTH: f32 = 16.0;
+/// Estimated toolbar height (26px buttons + 4px padding * 2 + 1px border * 2).
+const MENU_ESTIMATED_HEIGHT: f32 = 36.0;
+/// Default per-item width estimate used when exact labels are not provided.
+const MENU_ESTIMATED_ITEM_WIDTH: f32 = 68.0;
+/// Outer shell padding, border, item gaps, and group divider width allowance.
+const MENU_ESTIMATED_CHROME_WIDTH: f32 = 22.0;
 
 /// Which action button the user triggered from the floating selection menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,7 +80,7 @@ pub struct SelectionMenuSnapshot {
     pub helper_ai_enabled: bool,
 }
 
-/// Resolved placement of the floating pill inside the window.
+/// Resolved placement of the floating toolbar inside the window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SelectionMenuPlacement {
     pub origin: Point<Pixels>,
@@ -365,7 +367,7 @@ pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-/// Resolves the floating menu's position clamped within `viewport`.
+/// Resolves the floating toolbar's position clamped within `viewport`.
 pub fn resolve_selection_menu_placement(
     anchor_rect: Bounds<Pixels>,
     viewport: Size<Pixels>,
@@ -373,6 +375,14 @@ pub fn resolve_selection_menu_placement(
 ) -> SelectionMenuPlacement {
     let estimated_width =
         MENU_ESTIMATED_CHROME_WIDTH + (item_count.max(1) as f32) * MENU_ESTIMATED_ITEM_WIDTH;
+    resolve_selection_menu_placement_for_width(anchor_rect, viewport, estimated_width)
+}
+
+fn resolve_selection_menu_placement_for_width(
+    anchor_rect: Bounds<Pixels>,
+    viewport: Size<Pixels>,
+    estimated_width: f32,
+) -> SelectionMenuPlacement {
     let viewport_w = f32::from(viewport.width).max(estimated_width + MENU_COLLISION_PADDING * 2.0);
     let viewport_h = f32::from(viewport.height).max(MENU_ESTIMATED_HEIGHT + MENU_COLLISION_PADDING);
 
@@ -401,9 +411,51 @@ pub fn resolve_selection_menu_placement(
     }
 }
 
-/// Renders the floating selection pill menu with enter/exit animation.
+/// Estimates rendered toolbar width from the active localized button labels so
+/// centering over the first selected line stays accurate in both CJK and Latin
+/// locales.
+fn estimate_selection_menu_width(labels: &[&str]) -> f32 {
+    const ICON_AND_PADDING_PX: f32 = 34.0;
+    let items_width: f32 = labels
+        .iter()
+        .map(|label| {
+            let text_width: f32 = label
+                .chars()
+                .map(|ch| if ch.is_ascii() { 6.6 } else { 12.2 })
+                .sum();
+            ICON_AND_PADDING_PX + text_width
+        })
+        .sum();
+    let gaps = labels.len().saturating_sub(1) as f32 * 2.0;
+    MENU_ESTIMATED_CHROME_WIDTH + items_width + gaps
+}
+
+/// Calibrated floating elevation shadow using GPUI's standard-deviation blur
+/// scale (halved relative to CSS blur radii so elevation stays crisp rather
+/// than hazy).
+fn selection_menu_shadow(is_dark: bool, strength: f32) -> Vec<BoxShadow> {
+    let alpha = strength.clamp(0.0, 1.0);
+    let drop_ink = hsla(0.0, 0.0, 0.0, (if is_dark { 0.42 } else { 0.11 }) * alpha);
+    let contact_ink = hsla(0.0, 0.0, 0.0, (if is_dark { 0.28 } else { 0.06 }) * alpha);
+    vec![
+        BoxShadow::new(px(0.0), px(8.0), drop_ink)
+            .blur_radius(px(7.0))
+            .spread_radius(px(-2.0)),
+        BoxShadow::new(px(0.0), px(2.0), contact_ink)
+            .blur_radius(px(2.5))
+            .spread_radius(px(-1.0)),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionMenuButtonTone {
+    Ghost,
+    Elevated,
+}
+
+/// Renders the floating selection action toolbar with enter/exit animation.
 ///
-/// The pill registers its painted bounds with `TextSelection::register_touch_ui`
+/// The toolbar registers its painted bounds with `TextSelection::register_touch_ui`
 /// so clicking any action button preserves the active text selection through
 /// the click dispatch.
 pub fn render_selection_floating_menu(
@@ -414,56 +466,98 @@ pub fn render_selection_floating_menu(
     cx: &App,
 ) -> AnyElement {
     let show_side_chat = !snapshot.in_side_chat;
-    let item_count = if show_side_chat { 4 } else { 3 };
-    let placement = resolve_selection_menu_placement(snapshot.anchor_rect, viewport, item_count);
+    let copy_label = locale::text("Copy", "复制", "複製");
+    let quote_label = locale::text("Quote", "引用", "引用");
+    let translate_label = locale::text("Translate", "翻译", "翻譯");
+    let side_chat_label = locale::text("Side Chat", "侧聊", "側聊");
 
-    // Subtle slide toward/away from the selected line + pop-scale padding feel.
+    let mut visible_labels = vec![copy_label, quote_label, translate_label];
+    if show_side_chat {
+        visible_labels.push(side_chat_label);
+    }
+    let estimated_width = estimate_selection_menu_width(&visible_labels);
+    let placement =
+        resolve_selection_menu_placement_for_width(snapshot.anchor_rect, viewport, estimated_width);
+
+    // Subtle vertical lift toward/away from the selected line + gentle
+    // horizontal settle while preserving smooth wall-clock enter/exit motion.
     let travel = MENU_SLIDE_DISTANCE * (1.0 - progress);
     let slide_y = if placement.above { travel } else { -travel };
-    let scale_pad_x = 8.0 + 2.0 * progress;
+    let item_pad_x = 6.5 + 1.5 * progress;
 
-    let pill_bg = cx.theme().popover;
-    let pill_fg = cx.theme().popover_foreground;
-    let pill_border = cx.theme().border;
-    let divider_color = pill_fg.opacity(0.22);
-    let hover_bg = pill_fg.opacity(0.14);
-    let active_bg = pill_fg.opacity(0.20);
+    let theme = cx.theme();
+    let is_dark = theme.is_dark();
+    let show_shadow = theme.shadow;
+    let surface_bg = theme.popover;
+    let surface_fg = theme.popover_foreground;
+    let surface_border = theme.border;
+    let item_radius = theme.radius;
+    let outer_radius = item_radius + px(4.0);
+    let muted_fg = theme.muted_foreground;
+    let hover_bg = theme.accent;
+    let active_bg = theme.button_active;
+    let elevated_bg = theme.secondary;
+    let elevated_fg = theme.secondary_foreground;
+    let elevated_hover_bg = theme.secondary_hover;
 
     let on_action = std::rc::Rc::new(on_action);
     let interactive = progress >= 0.35;
 
-    let build_pill_button = {
+    let build_toolbar_button = {
         let on_action = on_action.clone();
         move |id: &'static str,
+              icon: Icon,
               label: &'static str,
               action: SelectionMenuAction,
+              tone: SelectionMenuButtonTone,
               enabled: bool,
               disabled_tooltip: Option<&'static str>| {
             let on_action = on_action.clone();
+            let (fg, rest_icon_opacity) = if !enabled {
+                (muted_fg.opacity(0.45), 0.72)
+            } else {
+                match tone {
+                    SelectionMenuButtonTone::Ghost => (surface_fg, 0.72),
+                    SelectionMenuButtonTone::Elevated => (elevated_fg, 0.88),
+                }
+            };
+
             let mut btn = div()
                 .id(id)
-                .h(px(24.0))
-                .px(px(scale_pad_x))
-                .rounded_full()
+                .group(id)
+                .h(px(26.0))
+                .px(px(item_pad_x))
+                .rounded(item_radius)
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_center()
+                .gap(px(5.0))
                 .text_xs()
                 .font_medium()
                 .whitespace_nowrap()
                 .cursor_default()
-                .text_color(if enabled {
-                    pill_fg
-                } else {
-                    pill_fg.opacity(0.42)
-                })
+                .text_color(fg)
+                .when(
+                    enabled && matches!(tone, SelectionMenuButtonTone::Elevated),
+                    |this| {
+                        this.ml(px(2.0))
+                            .bg(elevated_bg)
+                            .border_1()
+                            .border_color(surface_border)
+                    },
+                )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 });
 
             if enabled && interactive {
+                let btn_hover_bg = match tone {
+                    SelectionMenuButtonTone::Ghost => hover_bg,
+                    SelectionMenuButtonTone::Elevated => elevated_hover_bg,
+                };
                 btn = btn
-                    .hover(move |style| style.bg(hover_bg))
+                    .hover(move |style| style.bg(btn_hover_bg))
                     .active(move |style| style.bg(active_bg))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -472,17 +566,29 @@ pub fn render_selection_floating_menu(
             } else if let Some(tip) = disabled_tooltip {
                 btn = btn.tooltip(move |window, cx| Tooltip::new(tip).build(window, cx));
             }
-            btn.child(label)
+
+            let icon_holder = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(rest_icon_opacity)
+                .when(enabled && interactive, |this| {
+                    this.group_hover(id, |style| style.opacity(1.0))
+                })
+                .child(icon.size(px(13.0)).text_color(fg));
+
+            btn.child(icon_holder).child(label)
         }
     };
 
-    let separator = || {
+    let group_divider = || {
         div()
             .w(px(1.0))
-            .h(px(12.0))
-            .mx(px(1.0))
+            .h(px(14.0))
+            .mx(px(2.0))
             .flex_none()
-            .bg(divider_color)
+            .bg(surface_border)
     };
 
     let helper_disabled_tip = locale::text(
@@ -491,25 +597,28 @@ pub fn render_selection_floating_menu(
         "請先在設定中開啟輔助 AI 後使用翻譯",
     );
 
-    let mut pill = div()
+    let mut toolbar = div()
         .id("conversation-selection-floating-menu")
         .relative()
         .flex()
         .flex_row()
         .items_center()
-        .p(px(2.0))
-        .rounded_full()
-        .bg(pill_bg)
+        .p(px(4.0))
+        .gap(px(2.0))
+        .rounded(outer_radius)
+        .bg(surface_bg)
         .border_1()
-        .border_color(pill_border)
-        .shadow_lg()
+        .border_color(surface_border)
+        .when(show_shadow, |this| {
+            this.shadow(selection_menu_shadow(is_dark, progress * progress))
+        })
         .opacity(progress)
         .top(px(slide_y))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
-        // Register painted pill bounds with TextSelection so pointer presses
-        // inside the floating toolbar never clear the selection prematurely.
+        // Register painted toolbar bounds with TextSelection so pointer presses
+        // inside the floating bar never clear the selection prematurely.
         .child(
             canvas(
                 move |bounds, _, _| bounds,
@@ -520,35 +629,42 @@ pub fn render_selection_floating_menu(
             .absolute()
             .inset_0(),
         )
-        .child(build_pill_button(
+        .child(build_toolbar_button(
             "selection-menu-copy",
-            locale::text("Copy", "复制", "複製"),
+            Icon::new(IconName::Copy),
+            copy_label,
             SelectionMenuAction::Copy,
+            SelectionMenuButtonTone::Ghost,
             true,
             None,
         ))
-        .child(separator())
-        .child(build_pill_button(
+        .child(build_toolbar_button(
             "selection-menu-quote",
-            locale::text("Quote", "引用", "引用"),
+            Icon::default().path("icons/vibex/corner-down-right.svg"),
+            quote_label,
             SelectionMenuAction::Quote,
+            SelectionMenuButtonTone::Ghost,
             true,
             None,
         ))
-        .child(separator())
-        .child(build_pill_button(
+        .child(group_divider())
+        .child(build_toolbar_button(
             "selection-menu-translate",
-            locale::text("Translate", "翻译", "翻譯"),
+            Icon::default().path("icons/vibex/globe.svg"),
+            translate_label,
             SelectionMenuAction::Translate,
+            SelectionMenuButtonTone::Ghost,
             snapshot.helper_ai_enabled,
             (!snapshot.helper_ai_enabled).then_some(helper_disabled_tip),
         ));
 
     if show_side_chat {
-        pill = pill.child(separator()).child(build_pill_button(
+        toolbar = toolbar.child(build_toolbar_button(
             "selection-menu-side-chat",
-            locale::text("Side Chat", "侧聊", "側聊"),
+            Icon::default().path("icons/vibex/message-square.svg"),
+            side_chat_label,
             SelectionMenuAction::SideChat,
+            SelectionMenuButtonTone::Elevated,
             true,
             None,
         ));
@@ -558,7 +674,7 @@ pub fn render_selection_floating_menu(
         .absolute()
         .left(placement.origin.x)
         .top(placement.origin.y)
-        .child(pill)
+        .child(toolbar)
         .into_any_element()
 }
 
@@ -651,6 +767,17 @@ mod tests {
 
         controller.close(true);
         assert!(controller.sample_and_advance().is_none());
+    }
+
+    #[test]
+    fn estimated_width_adapts_to_localized_labels() {
+        let zh = estimate_selection_menu_width(&["复制", "引用", "翻译", "侧聊"]);
+        let en = estimate_selection_menu_width(&["Copy", "Quote", "Translate", "Side Chat"]);
+        assert!(zh > 200.0 && zh < 300.0, "unexpected zh width: {zh}");
+        assert!(
+            en > zh,
+            "English toolbar estimate should exceed concise CJK"
+        );
     }
 
     #[test]
