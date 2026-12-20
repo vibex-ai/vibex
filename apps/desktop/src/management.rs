@@ -13272,7 +13272,7 @@ mod tests {
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
         let slot = shared
             .split_once("pub fn resource_mark_slot(")
-            .and_then(|(_, tail)| tail.split_once("\n/// Compact row of enabled Agent"))
+            .and_then(|(_, tail)| tail.split_once("\n/// Maximum number of Agent brand logos"))
             .map(|(body, _)| body)
             .expect("the shared NSH mark slot should remain inspectable");
         assert!(
@@ -15953,19 +15953,20 @@ fn save(cx: &mut Context<Self>) {
     }
 
     /// MCP and Skill cards name the Agents that enabled them the same way the
-    /// Provider cards do: a trailing row of logos, capped at five with a
+    /// Provider cards do: a trailing row of logos, capped at eight with a
     /// remainder count, instead of a sentence that grows with the audience.
     #[test]
     fn resource_cards_show_enabled_agents_as_logos() {
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        assert!(shared.contains("pub const CARD_AGENT_CLUSTER_MAX_VISIBLE: usize = 8;"));
         let cluster = shared
             .split_once("pub fn agent_logo_cluster(")
             .and_then(|(_, tail)| tail.split_once("\n/// Precision hairline sidebar card row"))
             .map(|(body, _)| body)
             .expect("the NSH agent logo cluster should remain inspectable");
-        assert!(cluster.contains("let max_visible = 5usize;"));
+        assert!(cluster.contains("ordered.len().min(CARD_AGENT_CLUSTER_MAX_VISIBLE)"));
         assert!(cluster.contains("icons::agent_brand_logo("));
-        assert!(cluster.contains("format!(\"+{extra}\")"));
+        assert!(cluster.contains("format!(\"{extra}+\")"));
 
         let resource = shared
             .split_once("pub fn resource_sidebar_row(")
@@ -17825,7 +17826,7 @@ mod gateway_surface_tests {
         let modal =
             include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
         assert!(modal.contains("self.from_picker.set(true);"));
-        assert!(modal.contains("self.step_in_form.set(true);"));
+        assert!(modal.contains("self.step.set(AgentModalStep::ProviderForm);"));
 
         let footer = modal
             .split_once("fn render_form_footer(")
@@ -17834,7 +17835,7 @@ mod gateway_surface_tests {
             .expect("the NSH Provider modal footer should remain inspectable");
         assert!(footer.contains("if local.from_picker.get() && !updating"));
         assert!(footer.contains("local.from_picker.set(false);"));
-        assert!(footer.contains("local.step_in_form.set(false);"));
+        assert!(footer.contains("local.step.set(AgentModalStep::Picker);"));
         assert!(modal.contains("ManagementCommand::CloseAgentProviderModal"));
     }
 

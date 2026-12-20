@@ -7197,8 +7197,8 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
     workbench.update(cx, |workbench, cx| {
         workbench.timeline_command_expansion.clear();
         let mut items = workbench.timeline.items.clone();
-        let mut seq = items.last().map(|i| i.sequence).unwrap_or(10) + 1;
-        for step in 0..20usize {
+        let base_seq = items.last().map(|i| i.sequence).unwrap_or(10) + 1;
+        for (seq, step) in (base_seq..).zip(0..20usize) {
             items.push(resume_test_timeline_item(
                 &session_id,
                 seq,
@@ -7211,7 +7211,6 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
                     raw_extension: None,
                 }),
             ));
-            seq += 1;
         }
         workbench
             .timeline

@@ -93843,27 +93843,17 @@ impl VibexWorkbench {
                         .aria_label(aria_label)
                         .focus_visible(move |style| style.bg(ring.opacity(0.08)))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            this.with_session_view_for_render(
-                                hover_session_id.as_ref(),
-                                |this| {
-                                    this.set_turn_preview_active_index(
-                                        preview_index,
-                                        *hovered,
-                                        cx,
-                                    );
-                                    if *hovered && !loaded {
-                                        this.request_rail_turn_preview_text(sequence, cx);
-                                    }
-                                },
-                            );
+                            this.with_session_view_for_render(hover_session_id.as_ref(), |this| {
+                                this.set_turn_preview_active_index(preview_index, *hovered, cx);
+                                if *hovered && !loaded {
+                                    this.request_rail_turn_preview_text(sequence, cx);
+                                }
+                            });
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.with_session_view_for_render(
-                                click_session_id.as_ref(),
-                                |this| {
-                                    this.activate_rail_turn(sequence, cx);
-                                },
-                            );
+                            this.with_session_view_for_render(click_session_id.as_ref(), |this| {
+                                this.activate_rail_turn(sequence, cx);
+                            });
                         }))
                         .child(
                             div()
@@ -114052,6 +114042,20 @@ impl VibexWorkbench {
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
         if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return None;
+        }
+        // Keep turns with viewport-windowed long bodies uncached so their
+        // `timeline_group_body` chunks always track clip masks directly while
+        // the transcript scrolls.
+        if turn.conclusion_row.as_ref().is_some_and(|row| {
+            self.timeline_body_windowed(&row.body)
+                || self.timeline_body_windows.contains_key(&row.id)
+        }) || turn.process_rows.iter().any(|row| {
+            self.timeline_body_windows.contains_key(&row.id)
+                || (process_expanded
+                    && self.timeline_body_windowed(&row.body)
+                    && (row.kind != TimelineRowKind::Reasoning || self.reasoning_row_open(&row.id)))
+        }) {
             return None;
         }
         // Inline user-message editing mounts live text inputs inside the turn.
