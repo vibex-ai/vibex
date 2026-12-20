@@ -7263,6 +7263,422 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
 }
 
 #[gpui::test]
+fn finishing_a_running_turn_grows_row_height_without_clipping_in_cached_turn_view(
+    cx: &mut TestAppContext,
+) {
+    struct Probe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let timeline = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+            div().size_full().child(timeline)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_turn_finish_grow_no_clip").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.appearance.reduced_motion = true;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.enhanced_command_execution_display = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.agent_turn_pending = true;
+            workbench
+                .pending_agent_turn_session_ids
+                .insert(initial_session_id.to_string());
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+
+            let items = vec![
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    1,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Add a quick refresh button to the title-bar update panel."
+                            .to_string(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    2,
+                    TimelinePayload::Command(vibex_core::CommandPayload {
+                        command: "git status -sb".to_string(),
+                        cwd: Some("/work".to_string()),
+                        status: vibex_core::CommandStatus::Completed,
+                        exit_code: Some(0),
+                        output_summary: None,
+                        raw_extension: None,
+                    }),
+                ),
+            ];
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        Probe { workbench }
+    });
+    let workbench = slot.borrow().clone().expect("probe mounted workbench");
+
+    for _ in 0..6 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let (turn_id, running_height) = workbench.read_with(cx, |w, _| {
+        let turn_id = w.conversation_turns_cache[0].id.clone();
+        let row_height = f32::from(w.timeline_row_sizes[0].height);
+        let measured = w
+            .timeline_measured_turn_heights
+            .get(&turn_id)
+            .copied()
+            .expect("running turn should be measured before completion");
+        assert!(
+            (row_height - measured).abs() < 1.0,
+            "running turn row height should match measured height"
+        );
+        (turn_id, row_height)
+    });
+
+    // Finish the turn with a tall multi-paragraph final answer via the live
+    // batch path (which calls `refresh_last_timeline_size` -> `remeasure_timeline_turn`
+    // while keeping `running_height` as the seed in `timeline_measured_turn_heights`).
+    let tall_answer = (1..=12)
+        .map(|i| {
+            format!(
+                "- Change {i}: updated title-bar update popover header with a quick Check updates refresh control and verified state transitions across idle, checking, and ready states."
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let final_item = resume_test_timeline_item(
+        &session_id,
+        3,
+        TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: tall_answer,
+            is_final: true,
+        }),
+    );
+    workbench.update(cx, |w, cx| {
+        w.agent_turn_pending = false;
+        w.pending_agent_turn_session_ids.remove(session_id.as_str());
+        let repaint = w.apply_live_timeline_batch(
+            vec![TimelineLiveEvent {
+                session_id: session_id.clone(),
+                sequence: 3,
+                item: final_item,
+            }],
+            cx,
+        );
+        w.apply_runtime_ui_repaint(repaint, cx);
+    });
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    workbench.read_with(cx, |w, _| {
+        let finished_row_height = f32::from(w.timeline_row_sizes[0].height);
+        let finished_measured = w
+            .timeline_measured_turn_heights
+            .get(&turn_id)
+            .copied()
+            .expect("finished turn height should remain recorded");
+        assert!(
+            finished_row_height > running_height + 200.0,
+            "finished turn with multi-paragraph conclusion must grow past seeded running height (running={running_height}, finished={finished_row_height})"
+        );
+        assert!(
+            (finished_row_height - finished_measured).abs() < 1.0,
+            "row height ({finished_row_height}) must converge to measured height ({finished_measured})"
+        );
+        assert!(
+            w.timeline_turn_views.contains_key(&turn_id),
+            "after remeasuring inline at the grown height, the settled turn should mount TimelineTurnView"
+        );
+    });
+}
+
+#[gpui::test]
+fn finishing_a_running_turn_with_expanded_process_shrinks_row_height_without_bottom_blank_space(
+    cx: &mut TestAppContext,
+) {
+    struct Probe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let timeline = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+            div().size_full().child(timeline)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_turn_finish_shrink_no_blank").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.enhanced_command_execution_display = false;
+            ui_state.session.auto_collapse_tool_calls = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.agent_turn_pending = true;
+            workbench
+                .pending_agent_turn_session_ids
+                .insert(initial_session_id.to_string());
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+
+            let mut items = vec![resume_test_timeline_item(
+                &initial_session_id,
+                1,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Run workspace diagnostics".to_string(),
+                    ..Default::default()
+                }),
+            )];
+            for seq in 2..=14 {
+                items.push(resume_test_timeline_item(
+                    &initial_session_id,
+                    seq,
+                    TimelinePayload::Command(vibex_core::CommandPayload {
+                        command: format!("cargo test --package crate_{seq} --lib"),
+                        cwd: Some("/work".to_string()),
+                        status: vibex_core::CommandStatus::Completed,
+                        exit_code: Some(0),
+                        output_summary: Some(format!("ok {seq}")),
+                        raw_extension: None,
+                    }),
+                ));
+            }
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        Probe { workbench }
+    });
+    let workbench = slot.borrow().clone().expect("probe mounted workbench");
+
+    for _ in 0..6 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let (turn_id, running_height) = workbench.read_with(cx, |w, _| {
+        let turn_id = w.conversation_turns_cache[0].id.clone();
+        let row_height = f32::from(w.timeline_row_sizes[0].height);
+        (turn_id, row_height)
+    });
+
+    // Finish the turn with a short one-line conclusion so the 13 expanded
+    // process rows auto-collapse and the turn's true height drops sharply.
+    let final_item = resume_test_timeline_item(
+        &session_id,
+        15,
+        TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+            text: "All checks passed.".to_string(),
+            is_final: true,
+        }),
+    );
+    workbench.update(cx, |w, cx| {
+        w.agent_turn_pending = false;
+        w.pending_agent_turn_session_ids.remove(session_id.as_str());
+        let repaint = w.apply_live_timeline_batch(
+            vec![TimelineLiveEvent {
+                session_id: session_id.clone(),
+                sequence: 15,
+                item: final_item,
+            }],
+            cx,
+        );
+        w.apply_runtime_ui_repaint(repaint, cx);
+    });
+
+    // Step the frame clock through the process auto-collapse spring and settle
+    // frames so the finished turn collapses to its final intrinsic height.
+    for _ in 0..45 {
+        draw_disclosure_frame(cx);
+    }
+
+    workbench.read_with(cx, |w, _| {
+        let finished_row_height = f32::from(w.timeline_row_sizes[0].height);
+        let animating = w.timeline_disclosure_animating;
+        let settle_frames = w.timeline_disclosure_settle_frames;
+        let measured = w.timeline_measured_turn_heights.get(&turn_id).copied();
+        let settled_fp = w
+            .timeline_settled_turn_measured_fingerprints
+            .get(&turn_id)
+            .copied();
+        assert!(
+            finished_row_height + 150.0 < running_height,
+            "auto-collapsed finished turn must shrink below running expanded height instead of leaving bottom blank space (running={running_height}, finished={finished_row_height})"
+        );
+        assert!(
+            w.timeline_turn_views.contains_key(&turn_id),
+            "after shrinking inline, the settled turn should re-mount TimelineTurnView (running={running_height}, finished={finished_row_height}, measured={measured:?}, settled_fp={settled_fp:?}, animating={animating}, settle_frames={settle_frames})"
+        );
+    });
+}
+
+#[gpui::test]
+fn narrowing_timeline_pane_remeasures_cached_settled_turns_instead_of_clipping(
+    cx: &mut TestAppContext,
+) {
+    struct ResizableProbe {
+        workbench: Entity<VibexWorkbench>,
+        pane_width: Pixels,
+    }
+
+    impl Render for ResizableProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let timeline = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+            div().w(self.pane_width).h_full().child(timeline)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_narrow_reflow_no_clip").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+
+    let (probe, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.content_width = SessionContentWidthMode::Full;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+
+            let wrapping_body = "Long settled answer sentence that wraps onto many additional lines when the timeline pane narrows. ".repeat(14);
+            let items = vec![
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    1,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Summarize the refactor".to_string(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    2,
+                    TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: wrapping_body,
+                        is_final: true,
+                    }),
+                ),
+            ];
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        ResizableProbe {
+            workbench,
+            pane_width: px(960.0),
+        }
+    });
+    let workbench = slot.borrow().clone().expect("probe mounted workbench");
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let (turn_id, wide_height) = workbench.read_with(cx, |w, _| {
+        let turn_id = w.conversation_turns_cache[0].id.clone();
+        assert!(
+            w.timeline_turn_views.contains_key(&turn_id),
+            "settled turn should mount TimelineTurnView at initial wide width"
+        );
+        (turn_id, f32::from(w.timeline_row_sizes[0].height))
+    });
+
+    // Narrow the pane significantly; `sync_timeline_layout_width` calls
+    // `retarget_timeline_layout_width`, which keeps `wide_height` as the seed
+    // in `timeline_measured_turn_heights`. The settled turn must still drop
+    // out of `.cached(h(wide_height))` to measure its taller wrapped layout.
+    probe.update(cx, |probe, cx| {
+        probe.pane_width = px(360.0);
+        cx.notify();
+    });
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    workbench.read_with(cx, |w, _| {
+        let narrow_height = f32::from(w.timeline_row_sizes[0].height);
+        assert!(
+            narrow_height > wide_height + 100.0,
+            "narrowing the pane must grow the settled turn height instead of clipping at the cached wide height (wide={wide_height}, narrow={narrow_height})"
+        );
+        assert!(
+            w.timeline_turn_views.contains_key(&turn_id),
+            "after remeasuring at the narrower width, the settled turn should re-mount TimelineTurnView"
+        );
+    });
+}
+
+#[gpui::test]
 fn settled_turns_elapsed_clock_and_scrolled_up_passthrough_stay_isolated(cx: &mut TestAppContext) {
     struct Probe {
         workbench: Entity<VibexWorkbench>,

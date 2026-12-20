@@ -4860,6 +4860,19 @@ struct MarkdownTextState {
     /// The rendered text the highlights were last searched against, so a parse
     /// notification that changed nothing does not search again.
     searched: Option<RenderedText>,
+    /// The timeline turn id that most recently painted this surface, so an
+    /// asynchronous background parse completion can invalidate only that
+    /// turn's retained fixed-height view.
+    owner_turn_id: Option<String>,
+    /// The last document snapshot committed by `TextViewState`, used to detect
+    /// asynchronous background parse completions (both large `set_text` and
+    /// `push_str` appends) that can change a settled turn's intrinsic height.
+    last_committed: RenderedText,
+    /// True while a background parse (`set_text` above the synchronous
+    /// threshold or an append `push_str`) has not yet landed.
+    parse_pending: bool,
+    /// Incremented whenever a new parsed document commits to `state`.
+    parse_generation: u64,
     /// When this surface was last painted, on [`VibexWorkbench::markdown_surface_clock`].
     ///
     /// The table evicts its least recently painted surface. Key order is not a
@@ -8808,6 +8821,12 @@ pub struct SessionView {
     timeline_row_sizes_revision: u64,
     timeline_measured_turn_heights: BTreeMap<String, f32>,
     timeline_measured_turn_layout_signatures: BTreeMap<String, u64>,
+    /// Geometry fingerprints of settled turns whose natural height has been
+    /// measured inline (outside a fixed-height `.cached()` `TimelineTurnView`).
+    /// Seeded heights preserved across turn completion, width reflows, or
+    /// session restores are absent from this map so the turn measures inline
+    /// before locking into `.cached(w_full().h(row_height))`.
+    timeline_settled_turn_measured_fingerprints: BTreeMap<String, u64>,
     timeline_streaming_shrink_candidates: BTreeMap<String, StreamingShrinkCandidate>,
     timeline_pending_turn_heights: BTreeMap<usize, (String, f32)>,
     timeline_estimated_turn_heights: BTreeMap<String, (u64, f32)>,
@@ -9097,6 +9116,7 @@ impl SessionView {
             timeline_row_sizes_revision: 0,
             timeline_measured_turn_heights: BTreeMap::new(),
             timeline_measured_turn_layout_signatures: BTreeMap::new(),
+            timeline_settled_turn_measured_fingerprints: BTreeMap::new(),
             timeline_streaming_shrink_candidates: BTreeMap::new(),
             timeline_pending_turn_heights: BTreeMap::new(),
             timeline_estimated_turn_heights: BTreeMap::new(),
@@ -9278,6 +9298,8 @@ impl SessionView {
         if let Some(turn_id) = turn_id {
             self.timeline_measured_turn_layout_signatures
                 .remove(turn_id);
+            self.timeline_settled_turn_measured_fingerprints
+                .remove(turn_id);
             self.timeline_turn_layout_signature_cache.remove(turn_id);
             self.timeline_turn_views.remove(turn_id);
             self.timeline_streaming_shrink_candidates.remove(turn_id);
@@ -9293,6 +9315,7 @@ impl SessionView {
         self.timeline_row_sizes = Rc::new(Vec::new());
         self.timeline_measured_turn_heights.clear();
         self.timeline_measured_turn_layout_signatures.clear();
+        self.timeline_settled_turn_measured_fingerprints.clear();
         self.timeline_estimated_turn_heights.clear();
         self.timeline_turn_layout_signature_cache.clear();
         self.timeline_process_unit_heights.clear();
@@ -9342,6 +9365,12 @@ impl SessionView {
             )
             .saturating_add(
                 self.timeline_measured_turn_layout_signatures
+                    .keys()
+                    .map(String::len)
+                    .sum::<usize>(),
+            )
+            .saturating_add(
+                self.timeline_settled_turn_measured_fingerprints
                     .keys()
                     .map(String::len)
                     .sum::<usize>(),
@@ -14376,12 +14405,25 @@ impl Render for TurnPreviewRailView {
     }
 }
 
+/// One turn height observed during prepaint, parked under its session id until
+/// that session's own view is borrowed for rendering.
+struct PendingTimelineTurnMeasurement {
+    turn_id: String,
+    measured_height: f32,
+    settled_geometry_fingerprint: Option<u64>,
+}
+
+/// Turn heights prepaint observed for a session, keyed by turn index.
+type PendingTimelineTurnMeasurements = BTreeMap<usize, PendingTimelineTurnMeasurement>;
+
 #[derive(Clone)]
 struct TimelineTurnRenderParams {
     turn: Rc<TimelineConversationTurn>,
     turn_index: usize,
     is_first: bool,
     is_last: bool,
+    expected_row_height: f32,
+    geometry_fingerprint: u64,
 }
 
 /// Retained `.cached()` view boundary for a single settled conversation turn.
@@ -14425,7 +14467,50 @@ impl Render for TimelineTurnView {
             })
         });
         motion::schedule_hover_frames_for(owner, window);
-        element
+        let expected_row_height = params.expected_row_height;
+        let geometry_fingerprint = params.geometry_fingerprint;
+        let turn_index = params.turn_index;
+        let turn_id = params.turn.id.clone();
+        let measure_workbench = self.workbench.clone();
+        let measure_session_id: Option<SharedString> = session_id
+            .as_ref()
+            .map(|id| SharedString::from(id.as_str()));
+        // Safety net: `.cached(w_full().h(row_height))` hides the turn's true
+        // intrinsic height from the outer list row wrapper. If a rebuilt
+        // `TimelineTurnView` ever lays out taller or shorter than
+        // `expected_row_height` (e.g. after an async image load, font change,
+        // or direct UI surface state mutation), defer the true height so the
+        // row resizes instead of clipping or leaving blank space. When the
+        // height still matches, this reads zero entities and adds zero
+        // retained dependencies.
+        div()
+            .w_full()
+            .min_w_0()
+            .on_prepaint(move |bounds, _, cx| {
+                let measured_height = f32::from(bounds.size.height);
+                if !measured_height.is_finite() || measured_height <= 0.0 {
+                    return;
+                }
+                let normalized = measured_height.ceil().max(72.0);
+                if (normalized - expected_row_height).abs() < 1.0 {
+                    return;
+                }
+                let Some(entity) = measure_workbench.upgrade() else {
+                    return;
+                };
+                entity.update(cx, |this, cx| {
+                    this.defer_timeline_turn_height(
+                        measure_session_id.as_deref(),
+                        turn_index,
+                        turn_id.clone(),
+                        measured_height,
+                        Some(geometry_fingerprint),
+                        cx,
+                    );
+                });
+            })
+            .child(element)
+            .into_any_element()
     }
 }
 
@@ -16349,7 +16434,7 @@ pub struct VibexWorkbench {
     /// which pane it is measuring for; routing the measurement by session id
     /// here is what keeps a split's panes from writing their row heights into
     /// whichever view released last. Keyed by session id, then by turn index.
-    pending_timeline_turn_measurements: BTreeMap<String, BTreeMap<usize, (String, f32)>>,
+    pending_timeline_turn_measurements: BTreeMap<String, PendingTimelineTurnMeasurements>,
     /// Composer bounds prepaint measured for a session, parked until that
     /// session's own view renders again.
     ///
@@ -47660,6 +47745,8 @@ impl VibexWorkbench {
         // Releasing the shrink guard allows its next real measurement to settle
         // without routing the restored view through character-count estimates.
         self.timeline_measured_turn_layout_signatures.clear();
+        self.timeline_settled_turn_measured_fingerprints.clear();
+        self.timeline_turn_views.clear();
         self.timeline_streaming_shrink_candidates.clear();
         // A reader who was not following the bottom gets the anchored row back
         // under the viewport once the render has rebuilt the row table.
@@ -52774,6 +52861,8 @@ impl VibexWorkbench {
             .retain(|turn_id, _| active_turn_ids.contains(turn_id.as_str()));
         self.timeline_measured_turn_layout_signatures
             .retain(|turn_id, _| active_turn_ids.contains(turn_id.as_str()));
+        self.timeline_settled_turn_measured_fingerprints
+            .retain(|turn_id, _| active_turn_ids.contains(turn_id.as_str()));
         self.timeline_streaming_shrink_candidates
             .retain(|turn_id, _| active_turn_ids.contains(turn_id.as_str()));
         self.timeline_estimated_turn_heights
@@ -52828,6 +52917,8 @@ impl VibexWorkbench {
     fn invalidate_timeline_layout_measurements(&mut self) {
         self.timeline_measured_turn_heights.clear();
         self.timeline_measured_turn_layout_signatures.clear();
+        self.timeline_settled_turn_measured_fingerprints.clear();
+        self.timeline_turn_views.clear();
         self.timeline_streaming_shrink_candidates.clear();
         self.timeline_pending_turn_heights.clear();
         self.timeline_estimated_turn_heights.clear();
@@ -52925,6 +53016,8 @@ impl VibexWorkbench {
         self.timeline_estimated_turn_heights.clear();
         self.timeline_turn_layout_signature_cache.clear();
         self.timeline_measured_turn_layout_signatures.clear();
+        self.timeline_settled_turn_measured_fingerprints.clear();
+        self.timeline_turn_views.clear();
         self.timeline_streaming_shrink_candidates.clear();
         self.rebuild_timeline_sizes();
     }
@@ -53085,6 +53178,7 @@ impl VibexWorkbench {
         self.timeline_item_index.get_mut().invalidate();
         self.timeline_measured_turn_heights.clear();
         self.timeline_measured_turn_layout_signatures.clear();
+        self.timeline_settled_turn_measured_fingerprints.clear();
         self.timeline_streaming_shrink_candidates.clear();
         self.timeline_pending_turn_heights.clear();
         self.timeline_estimated_turn_heights.clear();
@@ -53182,9 +53276,11 @@ impl VibexWorkbench {
                 .pending_timeline_turn_measurements
                 .get_mut(session_id.as_str())
         {
-            pending.retain(|_, (id, _)| id != turn_id);
+            pending.retain(|_, entry| entry.turn_id != turn_id);
         }
         self.timeline_measured_turn_layout_signatures
+            .remove(turn_id);
+        self.timeline_settled_turn_measured_fingerprints
             .remove(turn_id);
         self.timeline_streaming_shrink_candidates.remove(turn_id);
         self.timeline_turn_layout_signature_cache.remove(turn_id);
@@ -53612,6 +53708,7 @@ impl VibexWorkbench {
         turn_index: usize,
         turn_id: String,
         measured_height: f32,
+        settled_geometry_fingerprint: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if !measured_height.is_finite() || measured_height <= 0.0 {
@@ -53620,7 +53717,13 @@ impl VibexWorkbench {
         let Some(session_id) = session_id else {
             // No session to route by means no pane owns the measurement, so the
             // borrowed view is the only candidate left.
-            self.record_timeline_turn_height(turn_index, turn_id, measured_height, cx);
+            self.record_timeline_turn_height(
+                turn_index,
+                turn_id,
+                measured_height,
+                settled_geometry_fingerprint,
+                cx,
+            );
             return;
         };
         let view = if self
@@ -53648,6 +53751,13 @@ impl VibexWorkbench {
                         (candidate.height - measured_height.ceil().max(72.0)).abs() < 1.0
                     })
         });
+        let needs_settled_confirm = settled_geometry_fingerprint.is_some_and(|expected| {
+            view.is_some_and(|view| {
+                view.timeline_settled_turn_measured_fingerprints
+                    .get(&turn_id)
+                    != Some(&expected)
+            })
+        });
         let surface_only_height = view.is_some_and(|view| {
             view.timeline_follow.following_bottom
                 && !view.timeline_disclosure_animating
@@ -53656,7 +53766,14 @@ impl VibexWorkbench {
         self.pending_timeline_turn_measurements
             .entry(session_id.to_string())
             .or_default()
-            .insert(turn_index, (turn_id, measured_height));
+            .insert(
+                turn_index,
+                PendingTimelineTurnMeasurement {
+                    turn_id,
+                    measured_height,
+                    settled_geometry_fingerprint,
+                },
+            );
         // Idle history has no stream tick to flush the measurement batch.
         if needs_frame {
             if surface_only_height
@@ -53666,6 +53783,10 @@ impl VibexWorkbench {
             } else {
                 self.notify_timeline_surfaces(cx);
             }
+        } else if needs_settled_confirm
+            && let Some(surface_view) = self.timeline_surface_views.get(session_id)
+        {
+            surface_view.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -53689,7 +53810,15 @@ impl VibexWorkbench {
         // The layout signature reads the projection, so make it current before
         // replaying against turn indices.
         self.conversation_turns_cached();
-        for (turn_index, (turn_id, measured_height)) in measurements {
+        for (
+            turn_index,
+            PendingTimelineTurnMeasurement {
+                turn_id,
+                measured_height,
+                settled_geometry_fingerprint,
+            },
+        ) in measurements
+        {
             // The projection can move between prepaint and this render. A height
             // measured against another turn at that index cannot be trusted.
             if self
@@ -53699,7 +53828,13 @@ impl VibexWorkbench {
             {
                 continue;
             }
-            self.record_timeline_turn_height(turn_index, turn_id, measured_height, cx);
+            self.record_timeline_turn_height(
+                turn_index,
+                turn_id,
+                measured_height,
+                settled_geometry_fingerprint,
+                cx,
+            );
         }
     }
 
@@ -53719,6 +53854,7 @@ impl VibexWorkbench {
         turn_index: usize,
         turn_id: String,
         measured_height: f32,
+        settled_geometry_fingerprint: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if !measured_height.is_finite() || measured_height <= 0.0 {
@@ -53822,6 +53958,20 @@ impl VibexWorkbench {
         let shrink_awaiting_settle = shrink_candidate.is_some_and(|candidate| {
             candidate.confirmations >= AGENT_TIMELINE_STREAMING_SHRINK_CONFIRMATIONS
         });
+        let height_converged_for_cache = shrink_candidate.is_none()
+            && !shrink_awaiting_settle
+            && !self.timeline_disclosure_animating
+            && self.timeline_disclosure_settle_frames == 0;
+        if let Some(geometry_fingerprint) = settled_geometry_fingerprint
+            && height_converged_for_cache
+        {
+            self.timeline_settled_turn_measured_fingerprints
+                .insert(turn_id.clone(), geometry_fingerprint);
+        } else if settled_geometry_fingerprint.is_none() {
+            self.timeline_settled_turn_measured_fingerprints
+                .remove(&turn_id);
+            self.timeline_turn_views.remove(&turn_id);
+        }
         if previous_height.is_some_and(|current| (current - measured_height).abs() < 1.0)
             && self
                 .timeline_row_sizes
@@ -61150,6 +61300,11 @@ impl VibexWorkbench {
                     let (prepared, edits) = crate::markdown::prepare_markdown_source(source);
                     (prepared, Some(edits))
                 };
+                let source_changed =
+                    !unchanged && prepared_source.as_ref() != entry.prepared_source.as_ref();
+                let appended =
+                    source_changed && prepared_source.starts_with(entry.prepared_source.as_ref());
+                let before_committed = state.read(cx).rendered_text();
                 state.update(cx, |state, cx| {
                     crate::markdown::update_timeline_text(
                         state,
@@ -61159,6 +61314,19 @@ impl VibexWorkbench {
                         cx,
                     )
                 });
+                let (after_committed, is_parsing) = {
+                    let read = state.read(cx);
+                    (read.rendered_text(), read.is_parsing())
+                };
+                if is_parsing || (appended && after_committed == before_committed) {
+                    entry.parse_pending = true;
+                } else if source_changed {
+                    entry.parse_pending = false;
+                    if entry.last_committed != after_committed {
+                        entry.last_committed = after_committed;
+                        entry.parse_generation = entry.parse_generation.wrapping_add(1);
+                    }
+                }
                 entry.source = source.clone();
                 entry.prepared_source = prepared_source;
                 if let Some(edits) = prepared_edits {
@@ -61181,10 +61349,14 @@ impl VibexWorkbench {
                 .hit_testable(true)
                 .motion(crate::markdown::timeline_text_motion(streaming))
         });
+        let (last_committed, parse_pending) = {
+            let read = state.read(cx);
+            (read.rendered_text(), read.is_parsing())
+        };
         let key = id.to_string();
         let observed_owner = owner.clone();
-        let observed = cx.observe(&state, move |this, _, cx| {
-            this.refresh_markdown_search_highlights(&observed_owner, &key, cx);
+        let observed = cx.observe(&state, move |this, state, cx| {
+            this.handle_markdown_surface_state_changed(&observed_owner, &key, &state, cx);
         });
         let table = self.markdown_surface_table(&owner);
         if table.len() >= MARKDOWN_TEXT_STATE_LIMIT
@@ -61214,10 +61386,56 @@ impl VibexWorkbench {
                 query,
                 active,
                 searched: None,
+                owner_turn_id: None,
+                last_committed,
+                parse_pending,
+                parse_generation: 0,
                 last_painted,
             },
         );
         state
+    }
+
+    fn handle_markdown_surface_state_changed(
+        &mut self,
+        owner: &MarkdownSurfaceOwner,
+        id: &str,
+        state: &Entity<TextViewState>,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_markdown_search_highlights(owner, id, cx);
+        let (next_committed, is_parsing) = {
+            let read = state.read(cx);
+            (read.rendered_text(), read.is_parsing())
+        };
+        let invalidated_turn_id = if let Some(entry) = markdown_surface_entry(self, owner, id) {
+            let committed_changed = entry.last_committed != next_committed;
+            let pending_cleared = entry.parse_pending && !is_parsing;
+            if committed_changed || pending_cleared {
+                entry.last_committed = next_committed;
+                entry.parse_pending = is_parsing;
+                if committed_changed {
+                    entry.parse_generation = entry.parse_generation.wrapping_add(1);
+                }
+                entry.owner_turn_id.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if *owner == MarkdownSurfaceOwner::BorrowedView
+            && let Some(turn_id) = invalidated_turn_id
+        {
+            let removed_cached = self.timeline_turn_views.remove(&turn_id).is_some();
+            let removed_settled = self
+                .timeline_settled_turn_measured_fingerprints
+                .remove(&turn_id)
+                .is_some();
+            if removed_cached || removed_settled {
+                self.notify_timeline_surface_views_only(cx);
+            }
+        }
     }
 
     /// The session whose timeline owns the Markdown surfaces being painted now.
@@ -95436,7 +95654,11 @@ impl VibexWorkbench {
                                                         let measured_turn_id = turn.id.clone();
                                                         let measured_session_id =
                                                             timeline_measure_session_id.clone();
-                                                        let turn_content = if let Some(cached_turn) =
+                                                        let (
+                                                            turn_content,
+                                                            used_cached_turn,
+                                                            settled_geometry_fingerprint,
+                                                        ) = if let Some(cached_turn) =
                                                             this.try_render_settled_timeline_turn_cached(
                                                                 turn,
                                                                 index,
@@ -95445,15 +95667,29 @@ impl VibexWorkbench {
                                                                 cx,
                                                             )
                                                         {
-                                                            cached_turn
+                                                            (cached_turn, true, None)
                                                         } else {
-                                                            this.render_timeline_turn(
+                                                            this.timeline_painted_markdown_surfaces
+                                                                .clear();
+                                                            let rendered = this.render_timeline_turn(
                                                                 turn,
                                                                 index,
                                                                 index == 0,
                                                                 index + 1 == turn_count,
                                                                 window,
                                                                 cx,
+                                                            );
+                                                            let settled_geometry_fingerprint = this
+                                                                .finalize_inline_timeline_turn_measurement_candidate(
+                                                                    turn,
+                                                                    index,
+                                                                    turn_count,
+                                                                    cx,
+                                                                );
+                                                            (
+                                                                rendered,
+                                                                false,
+                                                                settled_geometry_fingerprint,
                                                             )
                                                         };
                                                         h_flex()
@@ -95493,103 +95729,113 @@ impl VibexWorkbench {
                                                                                 this.max_w(px(max_width))
                                                                             },
                                                                         )
-                                                                        .on_prepaint(
-                                                                            move |bounds, _, cx| {
-                                                                                let measured_height = f32::from(
-                                                                                    bounds.size.height,
-                                                                                );
-                                                                                if !measured_height.is_finite()
-                                                                                    || measured_height <= 0.0
-                                                                                {
-                                                                                    return;
-                                                                                }
-                                                                                let Some(entity) =
-                                                                                    measured_height_entity.upgrade()
-                                                                                else {
-                                                                                    return;
-                                                                                };
-                                                                                let normalized =
-                                                                                    measured_height.ceil().max(72.0);
-                                                                                let already_settled = {
-                                                                                    let this = entity.read(cx);
-                                                                                    let view = match measured_session_id
-                                                                                        .as_deref()
+                                                                        .when(!used_cached_turn, |el| {
+                                                                            el.on_prepaint(
+                                                                                move |bounds, _, cx| {
+                                                                                    let measured_height = f32::from(
+                                                                                        bounds.size.height,
+                                                                                    );
+                                                                                    if !measured_height.is_finite()
+                                                                                        || measured_height <= 0.0
                                                                                     {
-                                                                                        Some(session_id)
-                                                                                            if this
-                                                                                                .timeline
-                                                                                                .session_id
-                                                                                                .as_ref()
-                                                                                                .map(VibexSessionId::as_str)
-                                                                                                != Some(session_id) =>
-                                                                                        {
-                                                                                            this.session_views
-                                                                                                .get(session_id)
-                                                                                        }
-                                                                                        _ => Some(&this.view),
+                                                                                        return;
+                                                                                    }
+                                                                                    let Some(entity) =
+                                                                                        measured_height_entity.upgrade()
+                                                                                    else {
+                                                                                        return;
                                                                                     };
-                                                                                    let has_pending = measured_session_id
-                                                                                        .as_deref()
-                                                                                        .is_some_and(|sid| {
-                                                                                            this.pending_timeline_turn_measurements
-                                                                                                .get(sid)
-                                                                                                .is_some_and(|m| {
-                                                                                                    m.contains_key(&index)
-                                                                                                })
-                                                                                        });
-                                                                                    !has_pending
-                                                                                        && view.is_some_and(|view| {
-                                                                                            (view.timeline_follow.following_bottom
-                                                                                                || view.streaming_row_state
+                                                                                    let normalized =
+                                                                                        measured_height.ceil().max(72.0);
+                                                                                    let already_settled = {
+                                                                                        let this = entity.read(cx);
+                                                                                        let view = match measured_session_id
+                                                                                            .as_deref()
+                                                                                        {
+                                                                                            Some(session_id)
+                                                                                                if this
+                                                                                                    .timeline
+                                                                                                    .session_id
                                                                                                     .as_ref()
-                                                                                                    .is_none_or(|state| {
-                                                                                                        state.turn_id
-                                                                                                            != measured_turn_id
-                                                                                                    }))
-                                                                                                && !view
-                                                                                                    .timeline_streaming_shrink_candidates
-                                                                                                    .contains_key(
-                                                                                                        &measured_turn_id,
-                                                                                                    )
-                                                                                                && view
-                                                                                                    .timeline_measured_turn_heights
-                                                                                                    .get(&measured_turn_id)
-                                                                                                    .is_some_and(|&prev| {
-                                                                                                        (prev - normalized)
-                                                                                                            .abs()
-                                                                                                            < 1.0
+                                                                                                    .map(VibexSessionId::as_str)
+                                                                                                    != Some(session_id) =>
+                                                                                            {
+                                                                                                this.session_views
+                                                                                                    .get(session_id)
+                                                                                            }
+                                                                                            _ => Some(&this.view),
+                                                                                        };
+                                                                                        let has_pending = measured_session_id
+                                                                                            .as_deref()
+                                                                                            .is_some_and(|sid| {
+                                                                                                this.pending_timeline_turn_measurements
+                                                                                                    .get(sid)
+                                                                                                    .is_some_and(|m| {
+                                                                                                        m.contains_key(&index)
                                                                                                     })
-                                                                                                && view
-                                                                                                    .timeline_row_sizes
-                                                                                                    .get(index)
-                                                                                                    .is_some_and(|row| {
-                                                                                                        (f32::from(row.height)
-                                                                                                            - normalized)
-                                                                                                            .abs()
-                                                                                                            < 1.0
-                                                                                                    })
-                                                                                        })
-                                                                                };
-                                                                                if already_settled {
-                                                                                    return;
-                                                                                }
-                                                                                let session_id =
-                                                                                    measured_session_id
-                                                                                        .clone();
-                                                                                entity.update(
-                                                                                    cx,
-                                                                                    |this, cx| {
-                                                                                        this.defer_timeline_turn_height(
-                                                                                            session_id.as_deref(),
-                                                                                            index,
-                                                                                            measured_turn_id.clone(),
-                                                                                            measured_height,
-                                                                                            cx,
-                                                                                        )
-                                                                                    },
-                                                                                );
-                                                                            },
-                                                                        )
+                                                                                            });
+                                                                                        !has_pending
+                                                                                            && view.is_some_and(|view| {
+                                                                                                let geometry_settled = settled_geometry_fingerprint
+                                                                                                    .is_none_or(|expected| {
+                                                                                                        view.timeline_settled_turn_measured_fingerprints
+                                                                                                            .get(&measured_turn_id)
+                                                                                                            == Some(&expected)
+                                                                                                    });
+                                                                                                geometry_settled
+                                                                                                    && (view.timeline_follow.following_bottom
+                                                                                                        || view.streaming_row_state
+                                                                                                            .as_ref()
+                                                                                                            .is_none_or(|state| {
+                                                                                                                state.turn_id
+                                                                                                                    != measured_turn_id
+                                                                                                            }))
+                                                                                                    && !view
+                                                                                                        .timeline_streaming_shrink_candidates
+                                                                                                        .contains_key(
+                                                                                                            &measured_turn_id,
+                                                                                                        )
+                                                                                                    && view
+                                                                                                        .timeline_measured_turn_heights
+                                                                                                        .get(&measured_turn_id)
+                                                                                                        .is_some_and(|&prev| {
+                                                                                                            (prev - normalized)
+                                                                                                                .abs()
+                                                                                                                < 1.0
+                                                                                                        })
+                                                                                                    && view
+                                                                                                        .timeline_row_sizes
+                                                                                                        .get(index)
+                                                                                                        .is_some_and(|row| {
+                                                                                                            (f32::from(row.height)
+                                                                                                                - normalized)
+                                                                                                                .abs()
+                                                                                                                < 1.0
+                                                                                                        })
+                                                                                            })
+                                                                                    };
+                                                                                    if already_settled {
+                                                                                        return;
+                                                                                    }
+                                                                                    let session_id =
+                                                                                        measured_session_id
+                                                                                            .clone();
+                                                                                    entity.update(
+                                                                                        cx,
+                                                                                        |this, cx| {
+                                                                                            this.defer_timeline_turn_height(
+                                                                                                session_id.as_deref(),
+                                                                                                index,
+                                                                                                measured_turn_id.clone(),
+                                                                                                measured_height,
+                                                                                                settled_geometry_fingerprint,
+                                                                                                cx,
+                                                                                            )
+                                                                                        },
+                                                                                    );
+                                                                                },
+                                                                            )
+                                                                        })
                                                                         .child(turn_content),
                                                                 )
                                                                 .into_any_element()
@@ -95689,6 +95935,11 @@ impl VibexWorkbench {
         }
         if disclosure_landed {
             self.resume_timeline_follow_after_disclosure();
+            if let Some(session_id) = self.timeline.session_id.as_ref()
+                && let Some(surface_view) = self.timeline_surface_views.get(session_id.as_str())
+            {
+                surface_view.update(cx, |_, cx| cx.notify());
+            }
         }
         // Resolve a pending bottom scroll only after the row extent is rebuilt:
         // an invalidated size table would otherwise swallow the request because
@@ -99424,7 +99675,19 @@ impl VibexWorkbench {
         // The child Agent rail scrolls by itself, so its disclosures are no
         // reason to release or hang anything in the timeline it is drawn beside.
         if !self.rendering_child_agent_timeline() {
+            let was_animating = self.timeline_disclosure_animating;
             self.timeline_disclosure_animating |= progress != target;
+            if !was_animating
+                && self.timeline_disclosure_animating
+                && self.timeline_disclosure_settle_frames == 0
+            {
+                // Wake the owning `TimelineView` / pane view once when a
+                // disclosure spring starts inside `TimelineSurfaceView` (e.g.
+                // process auto-collapse on turn completion) so
+                // `render_agent_workbench_for` drives the settle countdown and
+                // clears `timeline_disclosure_animating` once the spring lands.
+                self.notify_timeline_surfaces(cx);
+            }
         }
         progress
     }
@@ -106188,7 +106451,7 @@ impl VibexWorkbench {
                 .pending_timeline_turn_measurements
                 .get_mut(session_id.as_str())
         {
-            pending.retain(|_, (id, _)| id != &turn_id);
+            pending.retain(|_, entry| entry.turn_id != turn_id);
         }
         cx.notify();
     }
@@ -115368,14 +115631,28 @@ impl VibexWorkbench {
             return None;
         }
         // Only lock a settled turn into a fixed-height `.cached()` view once
-        // its natural height has already been measured and converged in
-        // `timeline_row_sizes`; unmeasured or remeasuring turns render inline
-        // for one frame so `on_prepaint` observes their true intrinsic height.
+        // its natural height has already been measured inline for its current
+        // geometry (not merely seeded from an earlier running/wider/narrower
+        // layout) and converged in `timeline_row_sizes`.
         let height_settled = self
             .timeline_measured_turn_heights
             .get(&turn.id)
             .is_some_and(|&prev| (prev - f32::from(row_height)).abs() < 1.0);
         if !height_settled {
+            return None;
+        }
+        if self.timeline_turn_has_pending_markdown_parse(&turn.id) {
+            self.timeline_turn_views.remove(&turn.id);
+            return None;
+        }
+        let geometry_fingerprint =
+            self.settled_timeline_turn_geometry_fingerprint(turn, turn_index, turn_count, cx);
+        if self
+            .timeline_settled_turn_measured_fingerprints
+            .get(&turn.id)
+            != Some(&geometry_fingerprint)
+        {
+            self.timeline_turn_views.remove(&turn.id);
             return None;
         }
         let has_pending = self
@@ -115401,6 +115678,8 @@ impl VibexWorkbench {
             turn_index,
             is_first: turn_index == 0,
             is_last: turn_index + 1 == turn_count,
+            expected_row_height: f32::from(row_height),
+            geometry_fingerprint,
         };
         let entity = if let Some(cached) = self.timeline_turn_views.get_mut(&turn.id)
             && cached.fingerprint == fingerprint
@@ -115444,6 +115723,188 @@ impl VibexWorkbench {
                 .cached(StyleRefinement::default().w_full().h(row_height))
                 .into_any_element(),
         )
+    }
+
+    fn timeline_turn_has_pending_markdown_parse(&self, turn_id: &str) -> bool {
+        self.markdown_text_states
+            .values()
+            .any(|entry| entry.parse_pending && entry.owner_turn_id.as_deref() == Some(turn_id))
+    }
+
+    fn finalize_inline_timeline_turn_measurement_candidate(
+        &mut self,
+        turn: &TimelineConversationTurn,
+        turn_index: usize,
+        turn_count: usize,
+        cx: &App,
+    ) -> Option<u64> {
+        let painted_surfaces = std::mem::take(&mut self.timeline_painted_markdown_surfaces);
+        let mut any_markdown_parsing = false;
+        for surface_id in painted_surfaces {
+            if let Some(entry) = self.markdown_text_states.get_mut(&surface_id) {
+                entry.owner_turn_id = Some(turn.id.clone());
+                if entry.parse_pending || entry.state.read(cx).is_parsing() {
+                    entry.parse_pending = true;
+                    any_markdown_parsing = true;
+                }
+            }
+        }
+        if any_markdown_parsing
+            || self.rendering_child_agent_timeline()
+            || !timeline_turn_finished(turn)
+            || self.timeline_disclosure_settle_frames > 0
+            || self.timeline_disclosure_animating
+            || self.conversation_find_open
+            || self.pending_permission_reveal_item_id.is_some()
+            || self.pending_session_search_reveal_item_id.is_some()
+            || self
+                .timeline_streaming_shrink_candidates
+                .contains_key(&turn.id)
+            || turn
+                .conclusion_row
+                .as_ref()
+                .is_some_and(|row| row.streaming)
+            || turn.process_rows.iter().any(|row| row.streaming)
+        {
+            return None;
+        }
+        let process_expanded = timeline_turn_process_expanded(
+            turn,
+            self.timeline_process_expansion.get(&turn.id).copied(),
+        );
+        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return None;
+        }
+        if let Some(edit) = self.inline_user_message_edit.as_ref()
+            && turn
+                .user_row
+                .as_ref()
+                .is_some_and(|row| row.id == edit.row_id)
+        {
+            return None;
+        }
+        Some(self.settled_timeline_turn_geometry_fingerprint(turn, turn_index, turn_count, cx))
+    }
+
+    fn settled_timeline_turn_geometry_fingerprint(
+        &mut self,
+        turn: &TimelineConversationTurn,
+        turn_index: usize,
+        turn_count: usize,
+        cx: &App,
+    ) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let is_first = turn_index == 0;
+        let is_last = turn_index + 1 == turn_count;
+        let process_expansion = self.timeline_process_expansion.get(&turn.id).copied();
+        let process_expanded = timeline_turn_process_expanded(turn, process_expansion);
+        let layout_signature = self.timeline_turn_layout_signature(turn, process_expansion);
+        let session_id = self.timeline.session_id.as_ref().map(VibexSessionId::as_str);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        turn.id.hash(&mut hasher);
+        is_first.hash(&mut hasher);
+        is_last.hash(&mut hasher);
+        layout_signature.hash(&mut hasher);
+        turn.runtime_attribution.hash(&mut hasher);
+        if let Some(user_row) = turn.user_row.as_ref() {
+            user_row.id.hash(&mut hasher);
+            user_row.last_sequence.hash(&mut hasher);
+            user_row.body.len().hash(&mut hasher);
+            user_row.failed.hash(&mut hasher);
+            self.is_user_message_expanded(&user_row.id).hash(&mut hasher);
+            self.timeline_body_reveal
+                .get(&user_row.id)
+                .copied()
+                .hash(&mut hasher);
+            if let Some(sid) = session_id
+                && let Some(entry) = self
+                    .translation_state
+                    .turn_row_translation(sid, &user_row.id)
+            {
+                std::mem::discriminant(&entry.state).hash(&mut hasher);
+                if let crate::translation::TurnRowTranslationState::Ready(md) = &entry.state {
+                    md.len().hash(&mut hasher);
+                }
+            }
+        }
+        turn.process_rows.len().hash(&mut hasher);
+        if process_expanded {
+            for row in &turn.process_rows {
+                row.id.hash(&mut hasher);
+                row.last_sequence.hash(&mut hasher);
+                row.body.len().hash(&mut hasher);
+                row.failed.hash(&mut hasher);
+            }
+        } else {
+            if let Some(first_proc) = turn.process_rows.first() {
+                first_proc.last_sequence.hash(&mut hasher);
+            }
+            if let Some(last_proc) = turn.process_rows.last() {
+                last_proc.last_sequence.hash(&mut hasher);
+            }
+            for row in turn
+                .process_rows
+                .iter()
+                .filter(|row| row.kind == TimelineRowKind::UiSurface)
+            {
+                row.id.hash(&mut hasher);
+                row.last_sequence.hash(&mut hasher);
+                if let Some(resolved) = self.ui_surface_for_row(row) {
+                    resolved.payload.surface_id.as_str().hash(&mut hasher);
+                    resolved.payload.revision.hash(&mut hasher);
+                    resolved.latest_sequence.hash(&mut hasher);
+                    std::mem::discriminant(&resolved.effective_status).hash(&mut hasher);
+                    resolved.payload.fallback_markdown.len().hash(&mut hasher);
+                }
+            }
+        }
+        if let Some(conclusion) = turn.conclusion_row.as_ref() {
+            conclusion.id.hash(&mut hasher);
+            conclusion.last_sequence.hash(&mut hasher);
+            conclusion.body.len().hash(&mut hasher);
+            conclusion.failed.hash(&mut hasher);
+            self.timeline_body_reveal
+                .get(&conclusion.id)
+                .copied()
+                .hash(&mut hasher);
+            if let Some(sid) = session_id
+                && let Some(entry) = self
+                    .translation_state
+                    .turn_row_translation(sid, &conclusion.id)
+            {
+                std::mem::discriminant(&entry.state).hash(&mut hasher);
+                if let crate::translation::TurnRowTranslationState::Ready(md) = &entry.state {
+                    md.len().hash(&mut hasher);
+                }
+            }
+            if let Some(md_state) = self
+                .markdown_text_states
+                .get(&format!("markdown:{}", conclusion.id))
+            {
+                md_state.parse_generation.hash(&mut hasher);
+            }
+        }
+        if let Some((sequence, summary)) = self.timeline_turn_file_changes.get(&turn.id) {
+            sequence.hash(&mut hasher);
+            summary.files.len().hash(&mut hasher);
+        }
+        self.estimated_timeline_content_width()
+            .round()
+            .to_bits()
+            .hash(&mut hasher);
+        std::mem::discriminant(&self.ui_state.session.content_width).hash(&mut hasher);
+        std::mem::discriminant(&self.ui_state.appearance.locale).hash(&mut hasher);
+        self.ui_state.session.turn_preview_rail.hash(&mut hasher);
+        self.timeline_starts_mid_turn.hash(&mut hasher);
+        self.timeline.leading_turn_start.is_some().hash(&mut hasher);
+        let theme = cx.theme();
+        f32::from(theme.font_size).to_bits().hash(&mut hasher);
+        f32::from(theme.mono_font_size).to_bits().hash(&mut hasher);
+        if is_last && let Some(status) = self.code_git_status_snapshot.borrow().as_ref() {
+            status.workspace_id.as_str().hash(&mut hasher);
+            status.changes.len().hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Repaints only the turn preview rail view belonging to `session_id`
@@ -115496,7 +115957,17 @@ impl VibexWorkbench {
                 }
             }
         } else if let Some(view) = self.timeline_view.as_ref() {
-            view.update(cx, |_, cx| cx.notify());
+            view.update(cx, |view, cx| {
+                // `WindowInvalidator::invalidate_view` suppresses `Effect::Notify`
+                // while `draw_phase != DrawPhase::None`, so `observe_self` does
+                // not run when `notify_timeline_surfaces` is called from
+                // prepaint (e.g. `defer_timeline_turn_height` or
+                // `timeline_disclosure_progress`). Flip `sync_needed` directly
+                // so the next frame leaves passthrough and runs
+                // `render_agent_workbench_for`.
+                view.sync_needed = true;
+                cx.notify();
+            });
             notified_any = true;
         }
         // A pane view only mounts its session's surface; it does not notify it.
@@ -142040,6 +142511,10 @@ mod tests {
                     query: None,
                     active: false,
                     searched: None,
+                    owner_turn_id: None,
+                    last_committed: state.read(cx).rendered_text(),
+                    parse_pending: false,
+                    parse_generation: 0,
                     last_painted: 0,
                 },
             );
