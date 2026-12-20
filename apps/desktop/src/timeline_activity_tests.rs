@@ -1115,13 +1115,13 @@ fn repeated_detail_scroll_regions_key_scrollable_after_overflow_y_scrollbar() {
             app,
             "render_process_detail_value",
             "    fn render_process_detail_value(",
-            ".overflow_y_scrollbar()\n            .id(id)",
+            ".overflow_y_lazy_scrollbar(id)",
         ),
         (
             app,
             "render_terminal_detail_card",
             "    fn render_terminal_detail_card(",
-            ".overflow_y_scrollbar()\n                            .id(output_scroll_id)",
+            ".overflow_y_lazy_scrollbar(output_scroll_id)",
         ),
         (
             app,

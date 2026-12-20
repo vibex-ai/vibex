@@ -6986,3 +6986,511 @@ fn timeline_turn_ui_segments_keep_card_and_text_order_stable_across_completion()
         ]
     );
 }
+
+#[gpui::test]
+fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut TestAppContext) {
+    struct LiveTimelineProbe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for LiveTimelineProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let timeline = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+            div().size_full().child(timeline)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_splice_30hz_probe").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.enhanced_command_execution_display = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.agent_turn_pending = true;
+            workbench
+                .pending_agent_turn_session_ids
+                .insert(initial_session_id.to_string());
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+            let mut items = vec![
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    1,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Turn 1 prompt".to_string(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    2,
+                    TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: "Turn 1 completed answer with markdown **bold** and `code`."
+                            .to_string(),
+                        is_final: true,
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    3,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Turn 2 active prompt".to_string(),
+                        ..Default::default()
+                    }),
+                ),
+            ];
+            for step in 0..4i64 {
+                items.push(resume_test_timeline_item(
+                    &initial_session_id,
+                    4 + step,
+                    TimelinePayload::Command(vibex_core::CommandPayload {
+                        command: format!("echo step-{step}"),
+                        cwd: Some("/work".to_string()),
+                        status: vibex_core::CommandStatus::Completed,
+                        exit_code: Some(0),
+                        output_summary: Some(format!("line 1\nline 2\nstep-{step} output")),
+                        raw_extension: None,
+                    }),
+                ));
+            }
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        LiveTimelineProbe { workbench }
+    });
+    let workbench = slot
+        .borrow()
+        .clone()
+        .expect("the probe mounted the workbench");
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let timeline_view = workbench
+        .read_with(cx, |workbench, _| workbench.timeline_view.clone())
+        .expect("timeline view mounted");
+    let surface_view = workbench
+        .read_with(cx, |workbench, _| {
+            workbench
+                .timeline_surface_views
+                .get(session_id.as_str())
+                .cloned()
+        })
+        .expect("timeline surface view mounted");
+    let composer_view = workbench
+        .read_with(cx, |workbench, _| {
+            workbench.composer_views.get(session_id.as_str()).cloned()
+        })
+        .expect("composer view mounted");
+
+    assert!(
+        workbench.read_with(cx, |w, _| w.borrowed_session_turn_is_live()),
+        "active turn must be live so 30Hz ActivityIndicator + ShimmerText animate"
+    );
+
+    // Scenario 1: Active turn with 30Hz ActivityIndicator + ShimmerText, no expanded detail.
+    let s1_timeline_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
+    let s1_surface_before = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let s1_composer_before = composer_view.read_with(cx, |v, _| v.render_count.get());
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let s1_timeline_delta =
+        timeline_view.read_with(cx, |v, _| v.render_count.get()) - s1_timeline_before;
+    let s1_surface_delta =
+        surface_view.read_with(cx, |v, _| v.render_count.get()) - s1_surface_before;
+    let s1_composer_delta =
+        composer_view.read_with(cx, |v, _| v.render_count.get()) - s1_composer_before;
+    eprintln!(
+        "PROBE S1 (clean active turn, 5 ticks): timeline={s1_timeline_delta}, surface={s1_surface_delta}, composer={s1_composer_delta}"
+    );
+
+    // Scenario 2: Expand a command execution card (mounts `.overflow_y_lazy_scrollbar(...)` inside timeline row).
+    workbench.update(cx, |workbench, cx| {
+        let turns = workbench.conversation_turns_cached();
+        let active_turn = turns.last().expect("active turn");
+        let cmd_row_id = active_turn
+            .process_rows
+            .iter()
+            .find(|r| r.kind == TimelineRowKind::Command)
+            .expect("command row")
+            .id
+            .clone();
+        workbench
+            .timeline_command_expansion
+            .insert(cmd_row_id, true);
+        // Also expand any containing process activity group if commands were grouped.
+        for group in timeline_process_activity_groups_for_display(
+            active_turn,
+            workbench
+                .ui_state
+                .session
+                .enhanced_command_execution_display,
+        ) {
+            workbench
+                .timeline_command_expansion
+                .insert(group.id.clone(), true);
+        }
+        cx.notify();
+    });
+    for _ in 0..6 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let s2_has_lazy_scroll = cx.debug_bounds("lazy-scroll-area").is_some();
+    let s2_timeline_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
+    let s2_surface_before = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let s2_composer_before = composer_view.read_with(cx, |v, _| v.render_count.get());
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let s2_timeline_delta =
+        timeline_view.read_with(cx, |v, _| v.render_count.get()) - s2_timeline_before;
+    let s2_surface_delta =
+        surface_view.read_with(cx, |v, _| v.render_count.get()) - s2_surface_before;
+    let s2_composer_delta =
+        composer_view.read_with(cx, |v, _| v.render_count.get()) - s2_composer_before;
+    eprintln!(
+        "PROBE S2 (expanded command lazy scrollbar, lazy_scroll_mounted={s2_has_lazy_scroll}): timeline={s2_timeline_delta}, surface={s2_surface_delta}, composer={s2_composer_delta}"
+    );
+    assert!(
+        s2_has_lazy_scroll,
+        "expanded command detail card must mount LazyScrollable during S2"
+    );
+
+    // Scenario 3: Collapse command card, add 20 tool calls so TimelineProcessRun activates.
+    workbench.update(cx, |workbench, cx| {
+        workbench.timeline_command_expansion.clear();
+        let mut items = workbench.timeline.items.clone();
+        let mut seq = items.last().map(|i| i.sequence).unwrap_or(10) + 1;
+        for step in 0..20usize {
+            items.push(resume_test_timeline_item(
+                &session_id,
+                seq,
+                TimelinePayload::Command(vibex_core::CommandPayload {
+                    command: format!("ls /tmp/dir-{step}"),
+                    cwd: Some("/work".to_string()),
+                    status: vibex_core::CommandStatus::Completed,
+                    exit_code: Some(0),
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ));
+            seq += 1;
+        }
+        workbench
+            .timeline
+            .replace_authoritative(session_id.clone(), items);
+        workbench.rebuild_timeline_sizes();
+        cx.notify();
+    });
+    for _ in 0..6 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let s3_timeline_before = timeline_view.read_with(cx, |v, _| v.render_count.get());
+    let s3_surface_before = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let s3_composer_before = composer_view.read_with(cx, |v, _| v.render_count.get());
+    for _ in 0..5 {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+    let s3_timeline_delta =
+        timeline_view.read_with(cx, |v, _| v.render_count.get()) - s3_timeline_before;
+    let s3_surface_delta =
+        surface_view.read_with(cx, |v, _| v.render_count.get()) - s3_surface_before;
+    let s3_composer_delta =
+        composer_view.read_with(cx, |v, _| v.render_count.get()) - s3_composer_before;
+    eprintln!(
+        "PROBE S3 (TimelineProcessRun 24 cmds): timeline={s3_timeline_delta}, surface={s3_surface_delta}, composer={s3_composer_delta}"
+    );
+
+    assert_eq!(
+        s1_surface_delta, 0,
+        "TimelineSurfaceView must splice 30Hz ticks without rebuilding (S1={s1_surface_delta}, S2={s2_surface_delta}, S3={s3_surface_delta})"
+    );
+    assert_eq!(
+        s2_surface_delta, 0,
+        "Expanded inline command card must not poison TimelineSurfaceView::splice_cached while idle (S2={s2_surface_delta})"
+    );
+    assert_eq!(
+        s3_surface_delta, 0,
+        "TimelineProcessRun with 24 commands must keep splicing 30Hz ticks (S3={s3_surface_delta})"
+    );
+}
+
+#[gpui::test]
+fn settled_turns_elapsed_clock_and_scrolled_up_passthrough_stay_isolated(cx: &mut TestAppContext) {
+    struct Probe {
+        workbench: Entity<VibexWorkbench>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let timeline = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.ensure_timeline_view(cx));
+            div().size_full().child(timeline)
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let session_id = VibexSessionId::parse("session_p5_isolation_probe").unwrap();
+    let initial_session_id = session_id.clone();
+    let slot: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+    let stored = slot.clone();
+    // Anchor Turn 2's start time 25 seconds ago so 1s ticks stay at 2-digit
+    // seconds ("Worked for 25s" -> "Worked for 26s") with stable label width.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let active_started_at_ms = now_ms - 25_000;
+
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        let workbench = cx.new(|cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.session.turn_preview_rail = false;
+            ui_state.session.enhanced_command_execution_display = false;
+            let mut workbench =
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.agent_loading = false;
+            workbench.agent_turn_pending = true;
+            workbench
+                .pending_agent_turn_session_ids
+                .insert(initial_session_id.to_string());
+            workbench.selected_session_id = Some(initial_session_id.clone());
+            workbench.view_session_id = Some(initial_session_id.clone());
+            let mut active_user = resume_test_timeline_item(
+                &initial_session_id,
+                3,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "Turn 2 active prompt".to_string(),
+                    ..Default::default()
+                }),
+            );
+            active_user.timestamp_ms = active_started_at_ms;
+            let mut active_cmd = resume_test_timeline_item(
+                &initial_session_id,
+                4,
+                TimelinePayload::Command(vibex_core::CommandPayload {
+                    command: "cargo check".to_string(),
+                    cwd: Some("/work".to_string()),
+                    status: vibex_core::CommandStatus::Completed,
+                    exit_code: Some(0),
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            );
+            active_cmd.timestamp_ms = active_started_at_ms + 500;
+            let mut streaming_msg = resume_test_timeline_item(
+                &initial_session_id,
+                5,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "Streaming answer word 1".to_string(),
+                    is_final: false,
+                }),
+            );
+            streaming_msg.timestamp_ms = active_started_at_ms + 1_000;
+            let items = vec![
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    1,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "Turn 1 prompt".to_string(),
+                        ..Default::default()
+                    }),
+                ),
+                resume_test_timeline_item(
+                    &initial_session_id,
+                    2,
+                    TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: "Turn 1 settled answer with **markdown** and `code`.".to_string(),
+                        is_final: true,
+                    }),
+                ),
+                active_user,
+                active_cmd,
+                streaming_msg,
+            ];
+            workbench
+                .timeline
+                .replace_authoritative(initial_session_id.clone(), items);
+            workbench.timeline_has_older = false;
+            workbench.timeline_follow.set_following_bottom(true);
+            workbench.request_timeline_scroll_to_latest();
+            workbench.rebuild_timeline_sizes();
+            workbench
+        });
+        *stored.borrow_mut() = Some(workbench.clone());
+        Probe { workbench }
+    });
+    let workbench = slot.borrow().clone().expect("probe mounted workbench");
+
+    for _ in 0..8 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    let surface_view = workbench
+        .read_with(cx, |w, _| {
+            w.timeline_surface_views.get(session_id.as_str()).cloned()
+        })
+        .expect("timeline surface view mounted");
+
+    // 1. P5-2: Settled Turn 1 must mount a retained `TimelineTurnView`, and
+    // streaming a same-line delta into Turn 2 via `notify_timeline_surface_views_only`
+    // must NOT rebuild settled Turn 1.
+    let (settled_turn_id, settled_turn_view) = workbench.read_with(cx, |w, _| {
+        let turns = w.conversation_turns_cache.clone();
+        let turn1_id = turns[0].id.clone();
+        let view = w
+            .timeline_turn_views
+            .get(&turn1_id)
+            .map(|cached| cached.entity.clone())
+            .expect("settled Turn 1 should mount a retained TimelineTurnView");
+        (turn1_id, view)
+    });
+    let turn1_renders_before = settled_turn_view.read_with(cx, |v, _| v.render_count.get());
+    let surface_renders_before = surface_view.read_with(cx, |v, _| v.render_count.get());
+    workbench.update(cx, |w, cx| {
+        if let Some(last) = w.timeline.items.last_mut()
+            && let TimelinePayload::AgentMessage(msg) = &mut last.payload
+        {
+            msg.text.push_str(" word 2");
+        }
+        w.timeline.revision = w.timeline.revision.wrapping_add(1);
+        w.conversation_turns_cache_key = None;
+        let _ = w.conversation_turns_cached();
+        w.notify_timeline_surface_views_only(cx);
+    });
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    let surface_renders_after_stream = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let turn1_renders_after_stream = settled_turn_view.read_with(cx, |v, _| v.render_count.get());
+    assert!(
+        surface_renders_after_stream > surface_renders_before,
+        "streaming delta should redraw TimelineSurfaceView"
+    );
+    assert_eq!(
+        turn1_renders_after_stream, turn1_renders_before,
+        "settled Turn 1 ({settled_turn_id}) must stay retained and not rebuild when Turn 2 streams"
+    );
+
+    // 2. P5-4: 1s elapsed-time clock tick splices ONLY `ElapsedDurationView`
+    // inside `TimelineSurfaceView` without rebuilding the surface or turns.
+    let elapsed_view = workbench.read_with(cx, |w, _| {
+        let turn2_id = w.conversation_turns_cache.last().unwrap().id.clone();
+        w.timeline_elapsed_duration_views
+            .get(&turn2_id)
+            .map(|cached| cached.entity.clone())
+            .expect("active Turn 2 should mount an isolated ElapsedDurationView")
+    });
+    let elapsed_before = elapsed_view.read_with(cx, |v, _| v.render_count.get());
+    let surface_before_clock = surface_view.read_with(cx, |v, _| v.render_count.get());
+    let spliced_clock = workbench.update(cx, |w, cx| w.notify_elapsed_duration_views_only(cx));
+    assert!(
+        spliced_clock,
+        "1s clock tick with stable width must take the isolated ElapsedDurationView fast path"
+    );
+    cx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        elapsed_view.read_with(cx, |v, _| v.render_count.get()),
+        elapsed_before + 1,
+        "ElapsedDurationView must redraw on 1s tick"
+    );
+    assert_eq!(
+        surface_view.read_with(cx, |v, _| v.render_count.get()),
+        surface_before_clock,
+        "1s elapsed-time tick must splice without rebuilding TimelineSurfaceView"
+    );
+
+    // 3. P5-3: `resolved_ui_surfaces_cached` reuses the same Rc across calls
+    // within one timeline revision and refreshes when revision advances.
+    workbench.update(cx, |w, _| {
+        let first = w.resolved_ui_surfaces_cached();
+        let second = w.resolved_ui_surfaces_cached();
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "resolved_ui_surfaces_cached must hit cache within the same timeline revision"
+        );
+        w.timeline.revision = w.timeline.revision.wrapping_add(1);
+        let third = w.resolved_ui_surfaces_cached();
+        assert!(
+            !Rc::ptr_eq(&first, &third),
+            "resolved_ui_surfaces_cached must refresh when timeline revision advances"
+        );
+    });
+
+    // 4. P5-4: Scrolled-up `timeline_bottom_control_mounted` keeps `TimelineView`
+    // on its passthrough shell without falling back to `workbench.update(cx)`.
+    workbench.update(cx, |w, cx| {
+        w.timeline_follow.set_following_bottom(false);
+        w.timeline_bottom_control_mounted = true;
+        w.timeline_bottom_control_visible = true;
+        cx.notify();
+    });
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+    let passthrough_safe_scrolled_up =
+        workbench.read_with(cx, |w, _| w.last_timeline_shell_passthrough_safe);
+    assert!(
+        passthrough_safe_scrolled_up,
+        "TimelineView must remain passthrough-safe while scrolled up with bottom follow control mounted"
+    );
+}

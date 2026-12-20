@@ -302,8 +302,8 @@ use crate::directory_picker::{
     DirectoryBrowseTarget, DirectoryFavoritesHandler, DirectoryPickHandler, DirectoryPickerDialog,
 };
 use crate::gpui_ext::{
-    DOCS_SELF_HOSTED_SERVER_URL, PinnedScrollbar as _, ScrollGutter as _, button_with_aria_label,
-    solid_empty_border, tab_strip_drop_cue,
+    DOCS_SELF_HOSTED_SERVER_URL, LazyScrollableExt as _, PinnedScrollbar as _, ScrollGutter as _,
+    button_with_aria_label, solid_empty_border, tab_strip_drop_cue,
 };
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::{
@@ -8575,6 +8575,14 @@ struct TimelineScrollTrace {
     seeds: u64,
 }
 
+#[derive(Clone)]
+struct ResolvedUiSurfacesCacheEntry {
+    session_id: Option<VibexSessionId>,
+    revision: u64,
+    item_count: usize,
+    surfaces: Rc<BTreeMap<vibex_core::UiSurfaceId, vibex_ui::ResolvedUiSurface>>,
+}
+
 /// Every piece of state that belongs to one session's conversation view.
 ///
 /// A session view is a *complete*, independently owned unit: the timeline and
@@ -8797,6 +8805,17 @@ pub struct SessionView {
     timeline_file_diff_previews: BTreeMap<String, (i64, Rc<AgentFileDiffPreview>)>,
     timeline_file_diff_scrolls: BTreeMap<String, gpui::ScrollHandle>,
     timeline_turn_file_changes: BTreeMap<String, (i64, Rc<TurnFileChangesSummary>)>,
+    /// Revision-keyed cache of [`vibex_ui::resolve_session_ui_surfaces`] so
+    /// per-row UI surface rendering and pinned-strip checks stay O(1) instead
+    /// of rescanning the full timeline on every frame.
+    timeline_resolved_ui_surfaces_cache: RefCell<Option<ResolvedUiSurfacesCacheEntry>>,
+    /// Retained `.cached()` views for settled turns, keyed by turn id, so
+    /// streaming updates to the active turn reuse settled visible turns without
+    /// rebuilding their Markdown, disclosures, or Taffy layout trees.
+    timeline_turn_views: BTreeMap<String, CachedTimelineTurnView>,
+    /// Isolated `.cached()` elapsed-time labels for active incomplete turns so
+    /// 1s duration ticks splice in place without rebuilding `TimelineSurfaceView`.
+    timeline_elapsed_duration_views: BTreeMap<String, CachedElapsedDurationView>,
     conversation_turns_cache: Rc<Vec<Rc<TimelineConversationTurn>>>,
     conversation_turns_render_cache: Rc<RefCell<Rc<Vec<Rc<TimelineConversationTurn>>>>>,
     conversation_turns_cache_key: Option<ConversationTurnsCacheKey>,
@@ -9017,6 +9036,9 @@ impl SessionView {
             timeline_file_diff_previews: BTreeMap::new(),
             timeline_file_diff_scrolls: BTreeMap::new(),
             timeline_turn_file_changes: BTreeMap::new(),
+            timeline_resolved_ui_surfaces_cache: RefCell::new(None),
+            timeline_turn_views: BTreeMap::new(),
+            timeline_elapsed_duration_views: BTreeMap::new(),
             conversation_turns_cache: Rc::new(Vec::new()),
             conversation_turns_render_cache: Rc::new(RefCell::new(Rc::new(Vec::new()))),
             conversation_turns_cache_key: None,
@@ -9143,6 +9165,7 @@ impl SessionView {
             self.timeline_measured_turn_layout_signatures
                 .remove(turn_id);
             self.timeline_turn_layout_signature_cache.remove(turn_id);
+            self.timeline_turn_views.remove(turn_id);
             self.timeline_streaming_shrink_candidates.remove(turn_id);
             self.timeline_estimated_turn_heights.remove(turn_id);
             self.timeline_pending_turn_heights
@@ -9179,6 +9202,9 @@ impl SessionView {
         self.timeline_file_diff_previews.clear();
         self.timeline_file_diff_scrolls.clear();
         self.timeline_turn_file_changes.clear();
+        *self.timeline_resolved_ui_surfaces_cache.borrow_mut() = None;
+        self.timeline_turn_views.clear();
+        self.timeline_elapsed_duration_views.clear();
         self.timeline_inline_attachment_scan_revision = None;
         self.timeline_item_index.get_mut().invalidate();
     }
@@ -13430,6 +13456,83 @@ impl Render for SessionTerminalView {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TimelineBottomControlSnapshot {
+    visible: bool,
+    unread_count: u32,
+    locale: locale::ResolvedLocale,
+    reduced_motion: bool,
+}
+
+fn render_timeline_bottom_control_element(
+    workbench: &WeakEntity<VibexWorkbench>,
+    session_id: Option<VibexSessionId>,
+    snapshot: TimelineBottomControlSnapshot,
+    cx: &App,
+) -> AnyElement {
+    let button = Button::new("follow-agent-bottom").small().primary();
+    let button = if snapshot.unread_count > 0 {
+        button.label(match snapshot.locale {
+            locale::ResolvedLocale::En => format!("{} new", snapshot.unread_count),
+            locale::ResolvedLocale::ZhCn => format!("{} 条新消息", snapshot.unread_count),
+            locale::ResolvedLocale::ZhTw => format!("{} 條新訊息", snapshot.unread_count),
+            _ => format!("{} new", snapshot.unread_count),
+        })
+    } else {
+        button
+            .icon(Icon::new(IconName::ArrowDown).size(px(14.0)))
+            .tooltip(match snapshot.locale {
+                locale::ResolvedLocale::En => "Scroll to conversation bottom",
+                locale::ResolvedLocale::ZhCn => "滚动到会话底部",
+                locale::ResolvedLocale::ZhTw => "捲動到會話底部",
+                _ => "Scroll to conversation bottom",
+            })
+    };
+    let follow_workbench = workbench.clone();
+    let control = h_flex()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(AGENT_TIMELINE_BOTTOM_CONTROL_HEIGHT_PX))
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            button
+                // The button now sits above timeline content, so it
+                // carries the elevation that explains the stacking.
+                .when(cx.theme().shadow, |this| this.shadow_sm())
+                .on_click(move |_, _, cx| {
+                    let _ = follow_workbench.update(cx, |this, cx| {
+                        this.with_session_view_for_render(session_id.as_ref(), |this| {
+                            this.timeline_scroll_wheel_idle_task = None;
+                            this.timeline_follow.set_following_bottom(true);
+                            this.request_timeline_scroll_to_latest();
+                        });
+                        cx.notify();
+                    });
+                }),
+        );
+    if snapshot.reduced_motion {
+        control.into_any_element()
+    } else if snapshot.visible {
+        Transition::new(AGENT_TIMELINE_BOTTOM_CONTROL_TRANSITION_DURATION)
+            .ease(motion::EASE.easing())
+            .height(px(0.0), px(AGENT_TIMELINE_BOTTOM_CONTROL_HEIGHT_PX))
+            .fade(0.0, 1.0)
+            .apply(control, "agent-timeline-bottom-control-open")
+            .into_any_element()
+    } else {
+        Transition::new(AGENT_TIMELINE_BOTTOM_CONTROL_TRANSITION_DURATION)
+            .ease(motion::EASE.easing())
+            .height(px(AGENT_TIMELINE_BOTTOM_CONTROL_HEIGHT_PX), px(0.0))
+            .fade(1.0, 0.0)
+            .apply(control, "agent-timeline-bottom-control-close")
+            .into_any_element()
+    }
+}
+
 /// Cached shell handles allowing [`TimelineView`] to pass through streaming
 /// delta frames (`timeline_surface_only`), 30fps transcript animations, and
 /// composer/companion ticks without calling `workbench.update(cx)` — which
@@ -13442,6 +13545,8 @@ struct TimelineShellSnapshot {
     surface_view: Entity<TimelineSurfaceView>,
     composer_view: Entity<ComposerView>,
     rail_view: Option<Entity<TurnPreviewRailView>>,
+    bottom_control: Option<TimelineBottomControlSnapshot>,
+    live_label_frame_gate: timeline_activity::LiveLabelFrameGate,
 }
 
 fn render_timeline_passthrough_shell(
@@ -13528,7 +13633,15 @@ fn render_timeline_passthrough_shell(
                 // empty `runtime_controls` div so `GlobalElementId`s stay identical across
                 // sync and passthrough frames.
                 .child(div())
-                .child(timeline_surface),
+                .child(timeline_surface)
+                .when_some(snapshot.bottom_control, |this, control| {
+                    this.child(render_timeline_bottom_control_element(
+                        workbench,
+                        live_session_id.clone(),
+                        control,
+                        cx,
+                    ))
+                }),
         )
         .child(snapshot.composer_view.clone())
         .when_some(snapshot.rail_view.clone(), |this, rail| {
@@ -13604,6 +13717,12 @@ impl Render for TimelineView {
             && let Some(snapshot) = self.cached_shell.as_ref()
             && snapshot.passthrough_safe
         {
+            // Keep the live-label frame cadence gate observing passthrough
+            // frames without touching `workbench.update(cx)`.
+            snapshot
+                .live_label_frame_gate
+                .clone()
+                .observe(cx.background_executor().now(), window.refresh_interval(cx));
             return render_timeline_passthrough_shell(&self.workbench, snapshot, window, cx);
         }
         self.sync_needed = false;
@@ -14033,6 +14152,105 @@ impl Render for TurnPreviewRailView {
         motion::schedule_hover_frames_for(owner, window);
         element
     }
+}
+
+#[derive(Clone)]
+struct TimelineTurnRenderParams {
+    turn: Rc<TimelineConversationTurn>,
+    turn_index: usize,
+    is_first: bool,
+    is_last: bool,
+}
+
+/// Retained `.cached()` view boundary for a single settled conversation turn.
+///
+/// Settled turns contain no 30fps animations and rarely change once finalized.
+/// Wrapping each settled turn whose height has converged in its own `.cached()`
+/// view lets streaming delta repaints of the active tail turn reuse every
+/// visible settled turn's retained prepaint and paint records untouched, while
+/// keeping nested `TimelineSurfaceView::splice_cached` intact because every
+/// retained turn boundary is itself `.cached()`.
+struct TimelineTurnView {
+    workbench: WeakEntity<VibexWorkbench>,
+    session_id: Option<VibexSessionId>,
+    params: Rc<RefCell<TimelineTurnRenderParams>>,
+    #[cfg(test)]
+    render_count: Cell<usize>,
+}
+
+impl Render for TimelineTurnView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
+        let Some(workbench) = self.workbench.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let owner = cx.entity_id();
+        let session_id = self.session_id.clone();
+        let params = self.params.borrow().clone();
+        let element = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| {
+                this.with_session_view_for_render(session_id.as_ref(), |this| {
+                    this.render_timeline_turn(
+                        &params.turn,
+                        params.turn_index,
+                        params.is_first,
+                        params.is_last,
+                        window,
+                        cx,
+                    )
+                })
+            })
+        });
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
+struct CachedTimelineTurnView {
+    entity: Entity<TimelineTurnView>,
+    params: Rc<RefCell<TimelineTurnRenderParams>>,
+    fingerprint: u64,
+}
+
+#[derive(Clone)]
+struct ElapsedDurationPayload {
+    prefix: SharedString,
+    started_at_ms: i64,
+}
+
+/// Isolated `.cached()` elapsed-time label (`Worked for Xs`) for an active turn.
+///
+/// Sits over an invisible layout sizer inside the turn header so 1s duration
+/// ticks splice only this tiny text label inside `TimelineSurfaceView` whenever
+/// the formatted label keeps its character width, falling back to a full
+/// surface refresh only on digit-count transitions (`9s` -> `10s`, `59s` -> `1m 0s`).
+struct ElapsedDurationView {
+    payload: Rc<RefCell<ElapsedDurationPayload>>,
+    #[cfg(test)]
+    render_count: Cell<usize>,
+}
+
+impl Render for ElapsedDurationView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        self.render_count.set(self.render_count.get() + 1);
+        let payload = self.payload.borrow().clone();
+        let duration = format_compact_duration(payload.started_at_ms, None);
+        let label = format!("{} {duration}", payload.prefix);
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .whitespace_nowrap()
+            .child(label)
+    }
+}
+
+struct CachedElapsedDurationView {
+    entity: Entity<ElapsedDurationView>,
+    payload: Rc<RefCell<ElapsedDurationPayload>>,
+    sized_label_chars: usize,
 }
 
 /// Where a session tab would land inside a group workspace.
@@ -52272,6 +52490,9 @@ impl VibexWorkbench {
         self.timeline_file_diff_previews.clear();
         self.timeline_file_diff_scrolls.clear();
         self.timeline_turn_file_changes.clear();
+        *self.timeline_resolved_ui_surfaces_cache.borrow_mut() = None;
+        self.timeline_turn_views.clear();
+        self.timeline_elapsed_duration_views.clear();
         self.conversation_turns_cache = Rc::new(Vec::new());
         self.conversation_turns_cache_key = None;
         self.conversation_turns_summary = ConversationTurnsSummary::default();
@@ -52349,6 +52570,7 @@ impl VibexWorkbench {
         self.timeline_streaming_shrink_candidates.remove(turn_id);
         self.timeline_turn_layout_signature_cache.remove(turn_id);
         self.timeline_process_units_cache.remove(turn_id);
+        self.timeline_turn_views.remove(turn_id);
         self.timeline_pending_turn_heights
             .retain(|_, (pending_turn_id, _)| pending_turn_id != turn_id);
     }
@@ -53153,7 +53375,9 @@ impl VibexWorkbench {
                     this.sync_timeline_duration_tick(true, cx);
                     return;
                 }
-                this.notify_timeline_surface_views_only(cx);
+                if !this.notify_elapsed_duration_views_only(cx) {
+                    this.notify_timeline_surface_views_only(cx);
+                }
                 if this.ui_state.session.show_agent_generation_status {
                     for key in this.visible_timeline_surface_keys() {
                         if let Some(view) = this.composer_views.get(&key) {
@@ -93728,6 +93952,20 @@ impl VibexWorkbench {
             .session
             .turn_preview_rail
             .then(|| self.ensure_turn_preview_rail_view(live_session_id.as_ref(), cx));
+        let composer_fullscreen = if self.composer_terminal_mode {
+            self.composer_terminal_expanded
+        } else {
+            self.composer_expanded
+        };
+        let bottom_control =
+            (self.timeline_bottom_control_mounted && !composer_fullscreen).then(|| {
+                TimelineBottomControlSnapshot {
+                    visible: self.timeline_bottom_control_visible,
+                    unread_count: self.timeline_follow.unread_count,
+                    locale: self.resolved_locale(),
+                    reduced_motion: self.ui_state.appearance.reduced_motion,
+                }
+            });
         TimelineShellSnapshot {
             session_id: live_session_id,
             passthrough_safe: self.last_timeline_shell_passthrough_safe,
@@ -93735,6 +93973,8 @@ impl VibexWorkbench {
             surface_view,
             composer_view,
             rail_view,
+            bottom_control,
+            live_label_frame_gate: self.live_label_frame_gate.clone(),
         }
     }
 
@@ -93939,14 +94179,26 @@ impl VibexWorkbench {
                                                         let measured_turn_id = turn.id.clone();
                                                         let measured_session_id =
                                                             timeline_measure_session_id.clone();
-                                                        let turn_content = this.render_timeline_turn(
-                                                            turn,
-                                                            index,
-                                                            index == 0,
-                                                            index + 1 == turn_count,
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        let turn_content = if let Some(cached_turn) =
+                                                            this.try_render_settled_timeline_turn_cached(
+                                                                turn,
+                                                                index,
+                                                                turn_count,
+                                                                row_height,
+                                                                cx,
+                                                            )
+                                                        {
+                                                            cached_turn
+                                                        } else {
+                                                            this.render_timeline_turn(
+                                                                turn,
+                                                                index,
+                                                                index == 0,
+                                                                index + 1 == turn_count,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        };
                                                         h_flex()
                                                                 // A turn keeps its layout node by id
                                                                 // when older history is prepended and
@@ -94425,7 +94677,6 @@ impl VibexWorkbench {
             && !turns.is_empty()
             && !composer_fullscreen
             && !pending_permission
-            && !timeline_bottom_control_mounted
             && pinned_ui_strip.is_none()
             && conversation_find.is_none()
             && self.timeline_disclosure_settle_frames == 0
@@ -98001,6 +98252,20 @@ impl VibexWorkbench {
         } else {
             format!("{} {duration}", strings.agent_worked_for)
         };
+        let header_label_element = if !timeline_turn_finished(turn)
+            && !leading_turn_incomplete
+            && !self.rendering_child_agent_timeline()
+        {
+            self.render_live_elapsed_duration_label(
+                &turn.id,
+                strings.agent_worked_for,
+                turn.started_at_ms,
+                &header_label,
+                cx,
+            )
+        } else {
+            header_label.clone().into_any_element()
+        };
         let mut content = v_flex()
             .id(turn.id.clone())
             .w_full()
@@ -98063,7 +98328,7 @@ impl VibexWorkbench {
                             .when_some(agent_identity.as_ref(), |this, identity| {
                                 this.child(render_header_agent_icon(identity))
                             })
-                            .child(header_label)
+                            .child(header_label_element)
                             .child(
                                 Icon::new(if process_expanded {
                                     IconName::ChevronDown
@@ -98092,7 +98357,7 @@ impl VibexWorkbench {
                     .when_some(agent_identity.as_ref(), |this, identity| {
                         this.child(render_header_agent_icon(identity))
                     })
-                    .child(header_label)
+                    .child(header_label_element)
                     .into_any_element()
             };
             if !turn.process_rows.is_empty() || !timeline_turn_finished(turn) {
@@ -100550,7 +100815,30 @@ impl VibexWorkbench {
         let record_entity = entity;
         let record_row_id = row_id.clone();
         let record = Box::new(move |measurements: &[(usize, f32)], cx: &mut App| {
-            let _ = record_entity.update(cx, |this, _| {
+            let Some(entity) = record_entity.upgrade() else {
+                return;
+            };
+            let already_settled = {
+                let this = entity.read(cx);
+                let Some((cached_revision, window)) =
+                    this.timeline_body_windows.get(&record_row_id)
+                else {
+                    return;
+                };
+                if *cached_revision != revision {
+                    return;
+                }
+                measurements.iter().all(|&(index, height)| {
+                    window
+                        .heights
+                        .get(index)
+                        .is_none_or(|&slot| (slot - height).abs() <= 0.5)
+                })
+            };
+            if already_settled {
+                return;
+            }
+            entity.update(cx, |this, _| {
                 this.record_timeline_body_heights(&record_row_id, revision, measurements);
             });
         });
@@ -105316,8 +105604,78 @@ impl VibexWorkbench {
         let record_turn = turn_id;
         let record_group = group_id;
         let record_row_count = rows.len();
+        let expected_expanded: Rc<Vec<bool>> = Rc::new(
+            rows.iter()
+                .map(|row| self.timeline_group_row_expanded(row))
+                .collect(),
+        );
         let record = Box::new(move |measurements: &[(usize, f32)], cx: &mut App| {
-            let _ = record_entity.update(cx, |this, cx| {
+            let Some(entity) = record_entity.upgrade() else {
+                return;
+            };
+            let already_settled = {
+                let this = entity.read(cx);
+                let view = match record_session.as_ref() {
+                    Some(sid) if this.timeline.session_id.as_ref() != Some(sid) => {
+                        this.session_views.get(sid.as_str())
+                    }
+                    _ => Some(&this.view),
+                };
+                view.is_some_and(|view| {
+                    let width = view.timeline_layout_width;
+                    let Some(turn) = view
+                        .conversation_turns_render_cache
+                        .borrow()
+                        .iter()
+                        .find(|turn| turn.id == record_turn)
+                        .cloned()
+                        .or_else(|| {
+                            view.conversation_turns_cache
+                                .iter()
+                                .find(|turn| turn.id == record_turn)
+                                .cloned()
+                        })
+                    else {
+                        return true;
+                    };
+                    let enhanced = this.ui_state.session.enhanced_command_execution_display;
+                    let Some(rows) = timeline_group_body_rows(&turn, &record_group, enhanced)
+                    else {
+                        return true;
+                    };
+                    if rows.len() != record_row_count {
+                        return true;
+                    }
+                    measurements.iter().all(|&(index, measured)| {
+                        let Some(row) = rows.get(index) else {
+                            return true;
+                        };
+                        if !measured.is_finite() || measured <= 0.0 {
+                            return true;
+                        }
+                        let measured = measured.ceil().max(1.0);
+                        let Some(&expanded) = expected_expanded.get(index) else {
+                            return false;
+                        };
+                        let Some(current) = view.timeline_group_row_heights.get(&row.id) else {
+                            return false;
+                        };
+                        let height = if row.streaming {
+                            current.height.max(measured)
+                        } else {
+                            measured
+                        };
+                        current.last_sequence == row.last_sequence
+                            && current.expanded == expanded
+                            && same_timeline_layout_width(current.layout_width, width)
+                            && (current.height - height).abs() < 1.0
+                    })
+                })
+            };
+            if already_settled {
+                return;
+            }
+            entity.update(cx, |this, cx| {
                 // Prepaint runs after the whole tree is built, so the borrowed
                 // view may already belong to another pane. The measurement
                 // belongs to the session whose rows were laid out, exactly as
@@ -106655,10 +107013,10 @@ impl VibexWorkbench {
         div()
             .min_w_0()
             .max_h(px(160.0))
-            // Key the `Scrollable` state explicitly after `overflow_y_scrollbar()` so
-            // multiple detail boxes do not share a `Location::caller()` scroll handle.
-            .overflow_y_scrollbar()
-            .id(id)
+            // Key the lazy scroll region explicitly by `id` so repeated detail
+            // boxes keep independent `ScrollHandle`s without poisoning
+            // `TimelineSurfaceView::splice_cached` while idle.
+            .overflow_y_lazy_scrollbar(id)
             .rounded_md()
             .bg(cx.theme().muted.opacity(0.55))
             .px(px(10.0))
@@ -107107,10 +107465,10 @@ impl VibexWorkbench {
                         div()
                             .min_w_0()
                             .max_h(px(200.0))
-                            // Key the `Scrollable` state explicitly after `overflow_y_scrollbar()` so
-                            // multiple expanded terminal cards do not share one scroll handle.
-                            .overflow_y_scrollbar()
-                            .id(output_scroll_id)
+                            // Key the lazy scroll region explicitly so repeated
+                            // terminal cards keep independent scroll handles
+                            // without poisoning `TimelineSurfaceView::splice_cached`.
+                            .overflow_y_lazy_scrollbar(output_scroll_id)
                             .border_t_1()
                             .border_color(cx.theme().border.opacity(0.52))
                             .bg(output_surface)
@@ -113397,6 +113755,334 @@ impl VibexWorkbench {
         }
     }
 
+    /// Notifies only the isolated `.cached()` [`ElapsedDurationView`] entities
+    /// for active incomplete turns across visible timeline surfaces when every
+    /// visible active label keeps its current character width.
+    ///
+    /// Returns `true` when all visible active turns were updated in place
+    /// (allowing `TimelineSurfaceView::splice_cached` to skip rebuilding the
+    /// list and turns), or `false` when any label crossed a width boundary
+    /// (e.g. `9s` -> `10s`, `59s` -> `1m 0s`) or no isolated duration view is
+    /// mounted yet so the caller falls back to a surface refresh.
+    fn notify_elapsed_duration_views_only(&self, cx: &mut Context<Self>) -> bool {
+        let keys = self.visible_timeline_surface_keys();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut to_notify: Vec<Entity<ElapsedDurationView>> = Vec::new();
+        for key in &keys {
+            if !self.timeline_surface_views.contains_key(key) {
+                return false;
+            }
+            let view = if self
+                .timeline
+                .session_id
+                .as_ref()
+                .map(VibexSessionId::as_str)
+                == Some(key.as_str())
+            {
+                &self.view
+            } else if let Some(view) = self.session_views.get(key) {
+                view
+            } else {
+                continue;
+            };
+            if !view.conversation_turns_summary.has_incomplete_turn {
+                continue;
+            }
+            if view.timeline_elapsed_duration_views.is_empty() {
+                return false;
+            }
+            for (turn_id, cached) in &view.timeline_elapsed_duration_views {
+                let Some(turn) = view
+                    .conversation_turns_cache
+                    .iter()
+                    .rev()
+                    .find(|turn| &turn.id == turn_id)
+                else {
+                    continue;
+                };
+                if timeline_turn_finished(turn) {
+                    continue;
+                }
+                let payload = cached.payload.borrow();
+                let duration = format_compact_duration(payload.started_at_ms, None);
+                let new_chars = payload.prefix.chars().count() + 1 + duration.chars().count();
+                if new_chars != cached.sized_label_chars {
+                    return false;
+                }
+                to_notify.push(cached.entity.clone());
+            }
+        }
+        if to_notify.is_empty() {
+            return false;
+        }
+        for entity in to_notify {
+            entity.update(cx, |_, cx| cx.notify());
+        }
+        true
+    }
+
+    fn render_live_elapsed_duration_label(
+        &mut self,
+        turn_id: &str,
+        prefix: &'static str,
+        started_at_ms: i64,
+        sized_label: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let sized_label_chars = sized_label.chars().count();
+        let entity = if let Some(cached) = self.timeline_elapsed_duration_views.get_mut(turn_id) {
+            {
+                let mut payload = cached.payload.borrow_mut();
+                payload.prefix = SharedString::new_static(prefix);
+                payload.started_at_ms = started_at_ms;
+            }
+            cached.sized_label_chars = sized_label_chars;
+            cached.entity.clone()
+        } else {
+            if self.timeline_elapsed_duration_views.len() >= 16 {
+                let turns = self.conversation_turns_cache.clone();
+                let active_ids: BTreeSet<&str> = turns
+                    .iter()
+                    .filter(|turn| !timeline_turn_finished(turn))
+                    .map(|turn| turn.id.as_str())
+                    .collect();
+                self.timeline_elapsed_duration_views
+                    .retain(|id, _| active_ids.contains(id.as_str()));
+            }
+            let payload = Rc::new(RefCell::new(ElapsedDurationPayload {
+                prefix: SharedString::new_static(prefix),
+                started_at_ms,
+            }));
+            let view_payload = payload.clone();
+            let entity = cx.new(|_| ElapsedDurationView {
+                payload: view_payload,
+                #[cfg(test)]
+                render_count: Cell::new(0),
+            });
+            self.timeline_elapsed_duration_views.insert(
+                turn_id.to_string(),
+                CachedElapsedDurationView {
+                    entity: entity.clone(),
+                    payload,
+                    sized_label_chars,
+                },
+            );
+            entity
+        };
+
+        div()
+            .relative()
+            .child(
+                div()
+                    .opacity(0.0)
+                    .whitespace_nowrap()
+                    .child(sized_label.to_string()),
+            )
+            .child(entity.cached(StyleRefinement::default().absolute().inset_0()))
+            .into_any_element()
+    }
+
+    fn settled_timeline_turn_fingerprint(
+        &mut self,
+        turn: &TimelineConversationTurn,
+        turn_index: usize,
+        turn_count: usize,
+        row_height: Pixels,
+        cx: &App,
+    ) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let is_first = turn_index == 0;
+        let is_last = turn_index + 1 == turn_count;
+        let process_expansion = self.timeline_process_expansion.get(&turn.id).copied();
+        let layout_signature = self.timeline_turn_layout_signature(turn, process_expansion);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        turn.id.hash(&mut hasher);
+        turn_index.hash(&mut hasher);
+        is_first.hash(&mut hasher);
+        is_last.hash(&mut hasher);
+        f32::from(row_height).to_bits().hash(&mut hasher);
+        layout_signature.hash(&mut hasher);
+        turn.started_at_ms.hash(&mut hasher);
+        turn.ended_at_ms.hash(&mut hasher);
+        turn.runtime_attribution.hash(&mut hasher);
+        if let Some(user_row) = turn.user_row.as_ref() {
+            user_row.id.hash(&mut hasher);
+            user_row.last_sequence.hash(&mut hasher);
+            user_row.body.len().hash(&mut hasher);
+            user_row.failed.hash(&mut hasher);
+            self.timeline_body_reveal
+                .get(&user_row.id)
+                .copied()
+                .hash(&mut hasher);
+        }
+        turn.process_rows.len().hash(&mut hasher);
+        if let Some(first_proc) = turn.process_rows.first() {
+            first_proc.last_sequence.hash(&mut hasher);
+        }
+        if let Some(last_proc) = turn.process_rows.last() {
+            last_proc.last_sequence.hash(&mut hasher);
+        }
+        if let Some(conclusion) = turn.conclusion_row.as_ref() {
+            conclusion.id.hash(&mut hasher);
+            conclusion.last_sequence.hash(&mut hasher);
+            conclusion.body.len().hash(&mut hasher);
+            conclusion.failed.hash(&mut hasher);
+            self.timeline_body_reveal
+                .get(&conclusion.id)
+                .copied()
+                .hash(&mut hasher);
+        }
+        self.timeline_layout_width
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        std::mem::discriminant(&self.ui_state.session.content_width).hash(&mut hasher);
+        std::mem::discriminant(&self.ui_state.appearance.locale).hash(&mut hasher);
+        self.ui_state.appearance.reduced_motion.hash(&mut hasher);
+        self.ui_state.session.turn_preview_rail.hash(&mut hasher);
+        self.agent_action_pending.hash(&mut hasher);
+        self.fork_session_pending.hash(&mut hasher);
+        self.timeline.needs_authoritative_refetch.hash(&mut hasher);
+        self.timeline_starts_mid_turn.hash(&mut hasher);
+        self.timeline.leading_turn_start.is_some().hash(&mut hasher);
+        let theme = cx.theme();
+        theme.is_dark().hash(&mut hasher);
+        f32::from(theme.font_size).to_bits().hash(&mut hasher);
+        f32::from(theme.mono_font_size).to_bits().hash(&mut hasher);
+        theme.background.h.to_bits().hash(&mut hasher);
+        theme.background.s.to_bits().hash(&mut hasher);
+        theme.background.l.to_bits().hash(&mut hasher);
+        theme.foreground.l.to_bits().hash(&mut hasher);
+        theme.primary.h.to_bits().hash(&mut hasher);
+        if is_last && let Some(status) = self.code_git_status_snapshot.borrow().as_ref() {
+            (std::sync::Arc::as_ptr(status) as usize).hash(&mut hasher);
+            status.workspace_id.as_str().hash(&mut hasher);
+            status.changes.len().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn try_render_settled_timeline_turn_cached(
+        &mut self,
+        turn: &Rc<TimelineConversationTurn>,
+        turn_index: usize,
+        turn_count: usize,
+        row_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.rendering_child_agent_timeline()
+            || !timeline_turn_finished(turn)
+            || self.timeline_disclosure_settle_frames > 0
+            || self.timeline_disclosure_animating
+            || self.conversation_find_open
+            || self.pending_permission_reveal_item_id.is_some()
+            || self.pending_session_search_reveal_item_id.is_some()
+            || self
+                .timeline_streaming_shrink_candidates
+                .contains_key(&turn.id)
+            || turn
+                .conclusion_row
+                .as_ref()
+                .is_some_and(|row| row.streaming)
+            || turn
+                .process_rows
+                .iter()
+                .any(|row| row.kind == TimelineRowKind::UiSurface || row.streaming)
+        {
+            return None;
+        }
+        // Keep expanded long process runs uncached so viewport-windowed rows
+        // always track clip masks directly.
+        let process_expanded = timeline_turn_process_expanded(
+            turn,
+            self.timeline_process_expansion.get(&turn.id).copied(),
+        );
+        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return None;
+        }
+        // Inline user-message editing mounts live text inputs inside the turn.
+        if let Some(edit) = self.inline_user_message_edit.as_ref()
+            && turn
+                .user_row
+                .as_ref()
+                .is_some_and(|row| row.id == edit.row_id)
+        {
+            return None;
+        }
+        // Only lock a settled turn into a fixed-height `.cached()` view once
+        // its natural height has already been measured and converged in
+        // `timeline_row_sizes`; unmeasured or remeasuring turns render inline
+        // for one frame so `on_prepaint` observes their true intrinsic height.
+        let height_settled = self
+            .timeline_measured_turn_heights
+            .get(&turn.id)
+            .is_some_and(|&prev| (prev - f32::from(row_height)).abs() < 1.0);
+        if !height_settled {
+            return None;
+        }
+        let has_pending = self
+            .timeline
+            .session_id
+            .as_ref()
+            .and_then(|sid| self.pending_timeline_turn_measurements.get(sid.as_str()))
+            .is_some_and(|pending| pending.contains_key(&turn_index));
+        if has_pending {
+            return None;
+        }
+
+        let fingerprint =
+            self.settled_timeline_turn_fingerprint(turn, turn_index, turn_count, row_height, cx);
+        let next_params = TimelineTurnRenderParams {
+            turn: turn.clone(),
+            turn_index,
+            is_first: turn_index == 0,
+            is_last: turn_index + 1 == turn_count,
+        };
+        let entity = if let Some(cached) = self.timeline_turn_views.get_mut(&turn.id)
+            && cached.fingerprint == fingerprint
+        {
+            *cached.params.borrow_mut() = next_params;
+            cached.entity.clone()
+        } else {
+            if self.timeline_turn_views.len() > self.conversation_turns_cache.len() + 16 {
+                let turns = self.conversation_turns_cache.clone();
+                let live_ids: BTreeSet<&str> = turns.iter().map(|turn| turn.id.as_str()).collect();
+                self.timeline_turn_views
+                    .retain(|id, _| live_ids.contains(id.as_str()));
+            }
+            let params = Rc::new(RefCell::new(next_params));
+            let view_params = params.clone();
+            let workbench = cx.weak_entity();
+            let session_id = self.timeline.session_id.clone();
+            // Replacing the entity when the fingerprint changes guarantees a
+            // same-frame rebuild with zero 1-frame stale paint and without
+            // calling `cx.notify()` mid-prepaint.
+            let entity = cx.new(|_| TimelineTurnView {
+                workbench,
+                session_id,
+                params: view_params,
+                #[cfg(test)]
+                render_count: Cell::new(0),
+            });
+            self.timeline_turn_views.insert(
+                turn.id.clone(),
+                CachedTimelineTurnView {
+                    entity: entity.clone(),
+                    params,
+                    fingerprint,
+                },
+            );
+            entity
+        };
+
+        Some(
+            entity
+                .cached(StyleRefinement::default().w_full().h(row_height))
+                .into_any_element(),
+        )
+    }
+
     /// Repaints only the mounted turn preview rail views (falling back to the
     /// workbench when no rail view exists yet, e.g. direct inline unit probes).
     fn notify_turn_preview_rail_views(&self, cx: &mut Context<Self>) {
@@ -116225,7 +116911,7 @@ fn render_agent_file_diff_scroll_area(
                         .scroll_gutter_both()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
                         .children(rows)
-                        .pinned_scrollbar(scroll, ScrollbarAxis::Both),
+                        .lazy_pinned_scrollbar(scroll, ScrollbarAxis::Both),
                 ),
             ),
         )
@@ -119164,13 +119850,48 @@ impl Element for TimelineProcessRun {
             }
         });
         if !measurements.is_empty() {
-            let units = self.units.clone();
-            let session_id = self.session_id.clone();
-            let _ = self.entity.update(cx, |this, cx| {
-                this.with_session_view_for_render(session_id.as_ref(), |this| {
-                    this.record_timeline_process_unit_heights(&units, &measurements, cx)
+            let Some(entity) = self.entity.upgrade() else {
+                return;
+            };
+            let already_settled = {
+                let this = entity.read(cx);
+                let view = match self.session_id.as_ref() {
+                    Some(sid) if this.timeline.session_id.as_ref() != Some(sid) => {
+                        this.session_views.get(sid.as_str())
+                    }
+                    _ => Some(&this.view),
+                };
+                view.is_some_and(|view| {
+                    let layout_width = view.timeline_layout_width;
+                    measurements.iter().all(|&(index, measured)| {
+                        let Some(unit) = self.units.get(index) else {
+                            return true;
+                        };
+                        if !measured.is_finite() || measured <= 0.0 {
+                            return true;
+                        }
+                        let measured = measured.ceil().max(1.0);
+                        let current = view.timeline_process_unit_heights.get(&unit.id).copied();
+                        let settled = settle_timeline_process_unit_height(
+                            current,
+                            unit.revision,
+                            measured,
+                            unit.streaming,
+                            layout_width,
+                        );
+                        current == Some(settled)
+                    })
                 })
-            });
+            };
+            if !already_settled {
+                let units = self.units.clone();
+                let session_id = self.session_id.clone();
+                entity.update(cx, |this, cx| {
+                    this.with_session_view_for_render(session_id.as_ref(), |this| {
+                        this.record_timeline_process_unit_heights(&units, &measurements, cx)
+                    })
+                });
+            }
         }
     }
 

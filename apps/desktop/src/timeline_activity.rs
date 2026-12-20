@@ -146,10 +146,15 @@ impl LiveLabelGate {
 /// animating" verdict. Keeping the state on the entity removes the question:
 /// one workbench, one clock, one gate.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct LiveLabelFrameGate {
+struct LiveLabelFrameGateState {
     epoch: Option<Instant>,
     last_frame_micros: u64,
     gate: LiveLabelGate,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LiveLabelFrameGate {
+    state: Rc<RefCell<LiveLabelFrameGateState>>,
 }
 
 impl LiveLabelFrameGate {
@@ -160,31 +165,32 @@ impl LiveLabelFrameGate {
     /// inside one frame is not a frame of its own; and a gap this wide means the
     /// timeline went quiet, which says nothing about the budget.
     pub(super) fn observe(&mut self, now: Instant, refresh: Option<Duration>) -> bool {
-        let epoch = *self.epoch.get_or_insert(now);
+        let mut state = self.state.borrow_mut();
+        let epoch = *state.epoch.get_or_insert(now);
         let now_micros = now.saturating_duration_since(epoch).as_micros() as u64;
-        let previous = std::mem::replace(&mut self.last_frame_micros, now_micros);
+        let previous = std::mem::replace(&mut state.last_frame_micros, now_micros);
         if previous == 0 {
-            return self.gate.animate;
+            return state.gate.animate;
         }
         let gap = now_micros.saturating_sub(previous);
         if gap < LIVE_LABEL_SAME_FRAME_GAP.as_micros() as u64
             || gap > LIVE_LABEL_IDLE_GAP.as_micros() as u64
         {
-            return self.gate.animate;
+            return state.gate.animate;
         }
         // Panels on a display that reports no interval keep animating: the gate
         // exists to protect a budget, and without one there is nothing to
         // protect.
         let Some(refresh) = refresh else {
-            return self.gate.animate;
+            return state.gate.animate;
         };
-        self.gate = self.gate.observe(Duration::from_micros(gap), refresh);
-        self.gate.animate
+        state.gate = state.gate.observe(Duration::from_micros(gap), refresh);
+        state.gate.animate
     }
 
     /// Whether a live label may mount its repeating sweep right now.
     pub(super) fn animating(&self) -> bool {
-        self.gate.animate
+        self.state.borrow().gate.animate
     }
 }
 
@@ -633,11 +639,11 @@ pub(super) fn detail(
                 .min_w_0()
                 .flex_1()
                 .max_h_40()
-                // `overflow_y_scrollbar()` defaults its `Scrollable` id to `Location::caller()`,
-                // which would make every detail box share one `ScrollHandle` and clamp long
-                // outputs to shorter sibling boxes (e.g. Command above Output).
-                .overflow_y_scrollbar()
-                .id(id.clone())
+                // Key the lazy scroll region explicitly by `id` so repeated
+                // detail boxes keep independent `ScrollHandle`s, and mount
+                // `Scrollbar` lazily on hover/scroll so idle detail cards
+                // never pollute `TimelineSurfaceView`'s `splice_cached`.
+                .overflow_y_lazy_scrollbar(id.clone())
                 .scroll_gutter()
                 .font_family(cx.theme().mono_font_family.clone())
                 .font_weight(code_font_weight(cx))
