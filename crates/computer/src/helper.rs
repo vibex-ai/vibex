@@ -35,8 +35,11 @@ use tokio::sync::Mutex;
 use vibex_core::{ComputerApplication, ComputerScreenshot, ComputerUnavailableReason};
 
 use crate::engine::{
-    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EngineDelivery, EngineElement,
-    EnginePressKey, EngineProbe, EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineAgentCursorCommand, EngineAppState,
+    EngineCapabilities, EngineClick, EngineCursorHit, EngineDelivery, EngineDiffObservation,
+    EngineDiffRequest, EngineDrag, EngineElement, EnginePressKey, EngineProbe, EngineScroll,
+    EngineSetValue, EngineStateRequest, EngineTypeText, EngineVerifyRequest, EngineVerifyResult,
+    EngineZoomRequest,
 };
 use crate::error::{ComputerError, ComputerResult, codes};
 
@@ -150,6 +153,14 @@ pub mod methods {
     pub const USER_ACTIVITY: &str = "user_activity";
     pub const LAUNCH_APP: &str = "launch_app";
     pub const KILL_APP: &str = "kill_app";
+    pub const CAPABILITIES: &str = "capabilities";
+    pub const DRAG: &str = "drag";
+    pub const ZOOM_REGION: &str = "zoom_region";
+    pub const OBSERVE_DIFF: &str = "observe_diff";
+    pub const CURSOR_POSITION: &str = "cursor_position";
+    pub const AX_HIT_TEST: &str = "ax_hit_test";
+    pub const SET_AGENT_CURSOR: &str = "set_agent_cursor";
+    pub const VERIFY_STATE: &str = "verify_state";
     pub const STOP: &str = "stop";
     pub const RESUME: &str = "resume";
     pub const SHUTDOWN: &str = "shutdown";
@@ -375,6 +386,22 @@ impl From<HelperActionResult> for EngineActionResult {
             tree_digest_after: result.tree_digest_after,
         }
     }
+}
+
+/// Wire payload for [`EngineDiffObservation`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HelperDiffObservation {
+    pub state: HelperAppState,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub ui_tree_revision: Option<u64>,
+    #[serde(default)]
+    pub since_status: Option<String>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub diff_markdown: Option<String>,
 }
 
 /// The helper's own readiness payload.
@@ -654,6 +681,7 @@ where
                         }
                         if stopped.load(std::sync::atomic::Ordering::SeqCst)
                             && request.method != methods::PROBE
+                            && request.method != methods::CAPABILITIES
                         {
                             write_reply(
                                 &mut output,
@@ -764,7 +792,8 @@ async fn action_worker(
                 .await;
             continue;
         }
-        let counts_as_work = request.method != methods::PROBE;
+        let counts_as_work =
+            request.method != methods::PROBE && request.method != methods::CAPABILITIES;
         let reply = handle_helper_request(engine.as_ref(), request).await;
         if counts_as_work {
             release_due = Some(tokio::time::Instant::now() + idle_after);
@@ -905,6 +934,64 @@ async fn handle_helper_request(engine: &dyn ComputerEngine, request: HelperReque
                 "computer_helper_request_invalid",
                 "`app_id` is required",
             )),
+        },
+        methods::CAPABILITIES => encode(&engine.capabilities().await),
+        methods::DRAG => match decode::<EngineDrag>(&request.params) {
+            Ok(params) => engine
+                .drag(params)
+                .await
+                .and_then(|result| encode(&HelperActionResult::from(result))),
+            Err(error) => Err(error),
+        },
+        methods::ZOOM_REGION => match decode::<EngineZoomRequest>(&request.params) {
+            Ok(params) => engine
+                .zoom_region(params)
+                .await
+                .and_then(|shot| encode(&shot)),
+            Err(error) => Err(error),
+        },
+        methods::OBSERVE_DIFF => match decode::<EngineDiffRequest>(&request.params) {
+            Ok(params) => engine.observe_diff(params).await.and_then(|obs| {
+                encode(&HelperDiffObservation {
+                    state: HelperAppState {
+                        app: obs.state.app,
+                        window_id: obs.state.window_id,
+                        window_title: obs.state.window_title,
+                        tree_digest: obs.state.tree_digest,
+                        elements: obs.state.elements.into_iter().map(Into::into).collect(),
+                        truncated: obs.state.truncated,
+                        degraded: obs.state.degraded,
+                        degraded_reason: obs.state.degraded_reason,
+                        screenshot: obs.state.screenshot,
+                        window_bounds: obs.state.window_bounds,
+                    },
+                    snapshot_id: obs.snapshot_id,
+                    ui_tree_revision: obs.ui_tree_revision,
+                    since_status: obs.since_status,
+                    changed: obs.changed,
+                    diff_markdown: obs.diff_markdown,
+                })
+            }),
+            Err(error) => Err(error),
+        },
+        methods::CURSOR_POSITION => engine
+            .cursor_position()
+            .await
+            .and_then(|point| encode(&point)),
+        methods::AX_HIT_TEST => match decode::<(f64, f64)>(&request.params["point"]) {
+            Ok(point) => engine.ax_hit_test(point).await.and_then(|hit| encode(&hit)),
+            Err(error) => Err(error),
+        },
+        methods::SET_AGENT_CURSOR => match decode::<EngineAgentCursorCommand>(&request.params) {
+            Ok(command) => engine.set_agent_cursor(command).await.map(|_| Value::Null),
+            Err(error) => Err(error),
+        },
+        methods::VERIFY_STATE => match decode::<EngineVerifyRequest>(&request.params) {
+            Ok(params) => engine
+                .verify_state(params)
+                .await
+                .and_then(|result| encode(&result)),
+            Err(error) => Err(error),
         },
         other => Err(ComputerError::validation(
             "computer_helper_method_unknown",
@@ -1532,6 +1619,115 @@ impl ComputerEngine for HelperEngine {
         self.call(methods::KILL_APP, json!({ "app_id": app_id }))
             .await
             .map(|_| ())
+    }
+
+    async fn capabilities(&self) -> EngineCapabilities {
+        self.call(methods::CAPABILITIES, json!({}))
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default()
+    }
+
+    async fn drag(&self, request: EngineDrag) -> ComputerResult<EngineActionResult> {
+        let params = encode(&request)?;
+        let value = self.call(methods::DRAG, params).await?;
+        decode_action(value)
+    }
+
+    async fn zoom_region(
+        &self,
+        request: EngineZoomRequest,
+    ) -> ComputerResult<Option<ComputerScreenshot>> {
+        let params = encode(&request)?;
+        let value = self.call(methods::ZOOM_REGION, params).await?;
+        serde_json::from_value(value).map_err(|error| {
+            ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper returned an unreadable zoom screenshot",
+            )
+            .with_diagnostic("error", error.to_string())
+        })
+    }
+
+    async fn observe_diff(
+        &self,
+        request: EngineDiffRequest,
+    ) -> ComputerResult<EngineDiffObservation> {
+        let params = encode(&request)?;
+        let value = self.call(methods::OBSERVE_DIFF, params).await?;
+        let obs: HelperDiffObservation = serde_json::from_value(value).map_err(|error| {
+            ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper returned an unreadable diff observation",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        Ok(EngineDiffObservation {
+            state: EngineAppState {
+                app: obs.state.app,
+                window_id: obs.state.window_id,
+                window_title: obs.state.window_title,
+                tree_digest: obs.state.tree_digest,
+                elements: obs.state.elements.into_iter().map(Into::into).collect(),
+                truncated: obs.state.truncated,
+                degraded: obs.state.degraded,
+                degraded_reason: obs.state.degraded_reason,
+                screenshot: obs.state.screenshot,
+                window_bounds: obs.state.window_bounds,
+            },
+            snapshot_id: obs.snapshot_id,
+            ui_tree_revision: obs.ui_tree_revision,
+            since_status: obs.since_status,
+            changed: obs.changed,
+            diff_markdown: obs.diff_markdown,
+        })
+    }
+
+    async fn cursor_position(&self) -> ComputerResult<Option<(f64, f64)>> {
+        let value = self.call(methods::CURSOR_POSITION, json!({})).await?;
+        serde_json::from_value(value).map_err(|error| {
+            ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper returned an unreadable cursor position",
+            )
+            .with_diagnostic("error", error.to_string())
+        })
+    }
+
+    async fn ax_hit_test(&self, point: (f64, f64)) -> ComputerResult<EngineCursorHit> {
+        let value = self
+            .call(methods::AX_HIT_TEST, json!({ "point": point }))
+            .await?;
+        serde_json::from_value(value).map_err(|error| {
+            ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper returned an unreadable cursor hit test",
+            )
+            .with_diagnostic("error", error.to_string())
+        })
+    }
+
+    async fn set_agent_cursor(&self, command: EngineAgentCursorCommand) -> ComputerResult<()> {
+        let params = encode(&command)?;
+        self.call(methods::SET_AGENT_CURSOR, params)
+            .await
+            .map(|_| ())
+    }
+
+    async fn verify_state(
+        &self,
+        request: EngineVerifyRequest,
+    ) -> ComputerResult<EngineVerifyResult> {
+        let params = encode(&request)?;
+        let value = self.call(methods::VERIFY_STATE, params).await?;
+        serde_json::from_value(value).map_err(|error| {
+            ComputerError::process(
+                codes::HELPER_FAILED,
+                "the computer-use helper returned an unreadable verification result",
+            )
+            .with_diagnostic("error", error.to_string())
+        })
     }
 }
 

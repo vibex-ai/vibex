@@ -1293,6 +1293,56 @@ impl vibex_computer::ComputerEngine for HelperEngineHandle {
     async fn kill_app(&self, app_id: &str) -> vibex_computer::ComputerResult<()> {
         self.0.kill_app(app_id).await
     }
+
+    async fn capabilities(&self) -> vibex_computer::EngineCapabilities {
+        self.0.capabilities().await
+    }
+
+    async fn drag(
+        &self,
+        request: vibex_computer::EngineDrag,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineActionResult> {
+        self.0.drag(request).await
+    }
+
+    async fn zoom_region(
+        &self,
+        request: vibex_computer::EngineZoomRequest,
+    ) -> vibex_computer::ComputerResult<Option<vibex_core::ComputerScreenshot>> {
+        self.0.zoom_region(request).await
+    }
+
+    async fn observe_diff(
+        &self,
+        request: vibex_computer::EngineDiffRequest,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineDiffObservation> {
+        self.0.observe_diff(request).await
+    }
+
+    async fn cursor_position(&self) -> vibex_computer::ComputerResult<Option<(f64, f64)>> {
+        self.0.cursor_position().await
+    }
+
+    async fn ax_hit_test(
+        &self,
+        point: (f64, f64),
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineCursorHit> {
+        self.0.ax_hit_test(point).await
+    }
+
+    async fn set_agent_cursor(
+        &self,
+        command: vibex_computer::EngineAgentCursorCommand,
+    ) -> vibex_computer::ComputerResult<()> {
+        self.0.set_agent_cursor(command).await
+    }
+
+    async fn verify_state(
+        &self,
+        request: vibex_computer::EngineVerifyRequest,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineVerifyResult> {
+        self.0.verify_state(request).await
+    }
 }
 
 /// Adapts [`ComputerRuntime`] to the computer crate's MCP host seam.

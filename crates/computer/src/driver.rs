@@ -57,9 +57,16 @@ use vibex_core::{
     ComputerWindow,
 };
 
+use crate::driver_mcp::{
+    DriverManifestInfo, MCP_HANDSHAKE_TIMEOUT, McpToolOutcome, PersistentMcpClient,
+    capabilities_from_tool_names, parse_manifest_info,
+};
 use crate::engine::{
-    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EngineElement, EnginePressKey,
-    EngineProbe, EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineAgentCursorCommand, EngineAppState,
+    EngineCapabilities, EngineClick, EngineCursorHit, EngineDiffObservation, EngineDiffRequest,
+    EngineDrag, EngineElement, EnginePressKey, EngineProbe, EngineScroll, EngineSetValue,
+    EngineStateRequest, EngineTypeText, EngineVerifyOutcome, EngineVerifyRequest,
+    EngineVerifyResult, EngineZoomRequest, parse_version_triple,
 };
 use crate::error::{ComputerError, ComputerResult, codes};
 
@@ -86,14 +93,26 @@ const DAEMON_STOP_GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A driver binary that speaks the CLI protocol.
+/// State of the optional persistent MCP stdio session owned by a
+/// [`CuaDriverCli`] instance.
+#[derive(Debug, Default)]
+enum McpTransportSlot {
+    /// Not yet attempted.
+    #[default]
+    Unchecked,
+    /// Active persistent JSON-RPC stdio session.
+    Connected(Box<PersistentMcpClient>),
+    /// Driver binary does not expose `manifest` / MCP stdio; fall back to
+    /// one-shot `cua-driver call`.
+    Unavailable,
+}
+
+/// A driver binary that speaks `cua-driver`'s protocol.
 ///
-/// The driver is a daemon plus a client: `list-tools`, `doctor` and `status`
-/// answer on their own, while a tool call goes through `call <tool> <json>` on a
-/// socket. `serve` is what starts that daemon, and this client starts it as its
-/// own child when needed — the process that spawns the daemon is the process
-/// the operating system attaches its screen and accessibility grants to, so a
-/// daemon started here carries the helper's identity rather than a shell's.
+/// Prefers a long-lived `cua-driver mcp` stdio session (eliminating per-action
+/// process-spawn latency and preserving session-scoped `zoom` and agent cursor
+/// state on `cua-driver 0.79.x`), and falls back transparently to one-shot
+/// `call <tool> <json>` against minimal or legacy binaries.
 #[derive(Debug)]
 pub struct CuaDriverCli {
     executable: PathBuf,
@@ -113,6 +132,15 @@ pub struct CuaDriverCli {
     socket: Option<PathBuf>,
     /// The daemon this client started, kept so it dies with the helper.
     daemon: tokio::sync::Mutex<Option<tokio::process::Child>>,
+    /// Long-lived MCP stdio transport when supported by the installed binary.
+    mcp: tokio::sync::Mutex<McpTransportSlot>,
+    /// Cached `cua-driver manifest` probe (read-only, no daemon required).
+    manifest: tokio::sync::Mutex<Option<Option<DriverManifestInfo>>>,
+    /// Conservative probed capabilities of this driver binary.
+    capabilities: tokio::sync::Mutex<Option<EngineCapabilities>>,
+    /// Public session label repeated on session-scoped `0.79.x` tools (`zoom`,
+    /// `set_agent_cursor_*`, `verify_state`).
+    session_label: String,
     /// The driver's own directory: canonical applications with their pid, their
     /// launcher and their integer window ids.
     directory: tokio::sync::Mutex<Option<Directory>>,
@@ -136,6 +164,10 @@ impl Clone for CuaDriverCli {
             // A clone is a second handle on the same daemon, not a second
             // daemon: the child stays with the original.
             daemon: tokio::sync::Mutex::new(None),
+            mcp: tokio::sync::Mutex::new(McpTransportSlot::Unchecked),
+            manifest: tokio::sync::Mutex::new(None),
+            capabilities: tokio::sync::Mutex::new(None),
+            session_label: self.session_label.clone(),
             // Resolved state is cheap to rebuild and must never be shared by
             // reference: a cloned adapter that answered from the original's
             // observations would hand out handles it does not own.
@@ -202,6 +234,10 @@ impl CuaDriverCli {
             windows_desktop: None,
             socket: None,
             daemon: tokio::sync::Mutex::new(None),
+            mcp: tokio::sync::Mutex::new(McpTransportSlot::Unchecked),
+            manifest: tokio::sync::Mutex::new(None),
+            capabilities: tokio::sync::Mutex::new(None),
+            session_label: format!("vibex-{}", std::process::id()),
             directory: tokio::sync::Mutex::new(None),
             tokens: tokio::sync::Mutex::new(Vec::new()),
             handles_released: AtomicBool::new(false),
@@ -311,21 +347,266 @@ impl CuaDriverCli {
 
     /// Runs one driver tool and returns its parsed reply.
     ///
-    /// A call that finds no daemon starts one and retries once: the daemon is
-    /// part of the engine, and asking the user to start it by hand would make
-    /// the settings page's Install button a half-measure.
+    /// Prefers the long-lived MCP stdio session when the installed driver
+    /// supports it, falling back cleanly to one-shot `cua-driver call` (and
+    /// starting the daemon on demand if none is listening yet).
     async fn invoke(&self, tool: &str, params: &Value) -> ComputerResult<Value> {
+        self.invoke_routed(tool, params, DRIVER_TIMEOUT_MS, false)
+            .await
+    }
+
+    /// Runs one driver tool while accepting a partial document (such as a
+    /// capture-only `get_window_state` carrying `screenshot_error`).
+    async fn invoke_partial(
+        &self,
+        tool: &str,
+        params: &Value,
+        timeout_ms: u64,
+    ) -> ComputerResult<Value> {
+        self.invoke_routed(tool, params, timeout_ms, true).await
+    }
+
+    async fn invoke_routed(
+        &self,
+        tool: &str,
+        params: &Value,
+        timeout_ms: u64,
+        accept_partial: bool,
+    ) -> ComputerResult<Value> {
+        if let Some(result) = self
+            .try_invoke_persistent(tool, params, timeout_ms, accept_partial)
+            .await
+        {
+            return result;
+        }
         match self
-            .invoke_with_timeout(tool, params, DRIVER_TIMEOUT_MS)
+            .invoke_inner(tool, params, timeout_ms, accept_partial)
             .await
         {
             Ok(reply) => Ok(reply),
             Err(error) if error.code == "computer_driver_daemon_missing" => {
                 self.ensure_daemon().await?;
-                self.invoke_with_timeout(tool, params, DRIVER_TIMEOUT_MS)
+                self.invoke_inner(tool, params, timeout_ms, accept_partial)
                     .await
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Attempts to execute `tool` over the persistent MCP stdio session.
+    ///
+    /// Returns `None` when the binary does not expose a usable `manifest` /
+    /// MCP stdio transport so the caller falls back cleanly to one-shot CLI.
+    async fn try_invoke_persistent(
+        &self,
+        tool: &str,
+        params: &Value,
+        timeout_ms: u64,
+        accept_partial: bool,
+    ) -> Option<ComputerResult<Value>> {
+        for attempt in 0..2 {
+            // Fast check before doing any external work.
+            {
+                let slot = self.mcp.lock().await;
+                if matches!(*slot, McpTransportSlot::Unavailable) {
+                    return None;
+                }
+            }
+
+            let manifest = match self.probe_manifest().await {
+                Some(info) => info,
+                None => {
+                    *self.mcp.lock().await = McpTransportSlot::Unavailable;
+                    return None;
+                }
+            };
+
+            let needs_connect = {
+                let mut slot = self.mcp.lock().await;
+                match &mut *slot {
+                    McpTransportSlot::Unavailable => return None,
+                    McpTransportSlot::Connected(client) => {
+                        if client.is_alive() {
+                            false
+                        } else {
+                            *slot = McpTransportSlot::Unchecked;
+                            drop(slot);
+                            self.tokens.lock().await.clear();
+                            self.handles_released.store(true, Ordering::Release);
+                            true
+                        }
+                    }
+                    McpTransportSlot::Unchecked => true,
+                }
+            };
+
+            if needs_connect {
+                let use_direct = if self.socket.is_some() {
+                    if let Err(error) = self.ensure_daemon().await {
+                        return Some(Err(error));
+                    }
+                    false
+                } else {
+                    manifest.supports_direct_flag
+                        && !cfg!(target_os = "macos")
+                        && !self.daemon_is_running().await
+                };
+
+                let cmd = self.build_mcp_command(&manifest, use_direct);
+                match PersistentMcpClient::spawn(cmd, Some(&manifest), MCP_HANDSHAKE_TIMEOUT).await
+                {
+                    Ok(client) => {
+                        let caps = client.capabilities().clone();
+                        *self.capabilities.lock().await = Some(caps);
+                        *self.mcp.lock().await = McpTransportSlot::Connected(Box::new(client));
+                    }
+                    Err(_) if !use_direct && attempt == 0 => {
+                        if self.ensure_daemon().await.is_ok() {
+                            continue;
+                        }
+                        *self.mcp.lock().await = McpTransportSlot::Unavailable;
+                        return None;
+                    }
+                    Err(_) => {
+                        *self.mcp.lock().await = McpTransportSlot::Unavailable;
+                        return None;
+                    }
+                }
+            }
+
+            let call_result = {
+                let mut slot = self.mcp.lock().await;
+                let McpTransportSlot::Connected(client) = &mut *slot else {
+                    return None;
+                };
+                match client
+                    .call_tool(tool, params, Duration::from_millis(timeout_ms))
+                    .await
+                {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => {
+                        *slot = McpTransportSlot::Unchecked;
+                        Err(error)
+                    }
+                }
+            };
+
+            match call_result {
+                Ok(McpToolOutcome::Ok(value)) => return Some(Ok(value)),
+                Ok(McpToolOutcome::Refused { structured, text }) => {
+                    if accept_partial
+                        && let Some(value) = structured.as_ref().filter(|v| is_partial_answer(v))
+                    {
+                        return Some(Ok(value.clone()));
+                    }
+                    let error = classify_refusal(tool, structured.as_ref(), &text, "mcp_error");
+                    if error.code == "computer_driver_daemon_missing" && attempt == 0 {
+                        self.drop_persistent_mcp().await;
+                        if let Err(start_error) = self.ensure_daemon().await {
+                            return Some(Err(start_error));
+                        }
+                        continue;
+                    }
+                    return Some(Err(error));
+                }
+                Err(error) => {
+                    self.tokens.lock().await.clear();
+                    self.handles_released.store(true, Ordering::Release);
+                    return Some(Err(error));
+                }
+            }
+        }
+        None
+    }
+
+    fn build_mcp_command(&self, manifest: &DriverManifestInfo, use_direct: bool) -> Command {
+        let mut command = self.command();
+        command.arg("mcp");
+        if manifest.supports_legacy_mcp_flag {
+            command.arg("--legacy-mcp");
+        }
+        if self.socket.is_some() {
+            command.args(self.socket_args());
+        } else if use_direct {
+            command.arg("--direct");
+        }
+        command
+    }
+
+    async fn drop_persistent_mcp(&self) -> bool {
+        let existing = {
+            let mut slot = self.mcp.lock().await;
+            match std::mem::take(&mut *slot) {
+                McpTransportSlot::Connected(client) => Some(client),
+                McpTransportSlot::Unavailable => {
+                    *slot = McpTransportSlot::Unavailable;
+                    None
+                }
+                McpTransportSlot::Unchecked => None,
+            }
+        };
+        if let Some(client) = existing {
+            (*client).shutdown().await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reads `cua-driver manifest` once (read-only, no daemon required).
+    async fn probe_manifest(&self) -> Option<DriverManifestInfo> {
+        {
+            let guard = self.manifest.lock().await;
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let mut command = self.command();
+        command
+            .arg("manifest")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let parsed = match output_within(command, DRIVER_PROBE_TIMEOUT_DURATION).await {
+            Ok(Ok(output)) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                serde_json::from_str::<Value>(stdout.trim())
+                    .ok()
+                    .filter(|value| {
+                        value.get("binary_version").is_some() || value.get("subcommands").is_some()
+                    })
+                    .map(|value| parse_manifest_info(&value))
+            }
+            _ => None,
+        };
+        *self.manifest.lock().await = Some(parsed.clone());
+        parsed
+    }
+
+    /// Whether `get_window_state` on this driver expects `tree_format: "elements"`.
+    async fn wants_tree_format(&self) -> bool {
+        if let Some(caps) = self.capabilities.lock().await.as_ref() {
+            return caps.tree_format;
+        }
+        if let Some(manifest) = self.probe_manifest().await {
+            return manifest
+                .version
+                .as_deref()
+                .and_then(parse_version_triple)
+                .is_some_and(|version| version >= (0, 35, 0));
+        }
+        false
+    }
+
+    async fn set_tree_format_capability(&self, supported: bool) {
+        let mut guard = self.capabilities.lock().await;
+        match guard.as_mut() {
+            Some(caps) => caps.tree_format = supported,
+            None => {
+                *guard = Some(EngineCapabilities {
+                    tree_format: supported,
+                    ..EngineCapabilities::default()
+                });
+            }
         }
     }
 
@@ -406,33 +687,40 @@ impl CuaDriverCli {
     ///
     /// Returns whether a running daemon was stopped.
     pub async fn release_idle_daemon(&self) -> bool {
+        let mcp_released = self.drop_persistent_mcp().await;
         let mut guard = self.daemon.lock().await;
-        let Some(mut child) = guard.take() else {
-            return false;
+        let daemon_released = if let Some(mut child) = guard.take() {
+            let running = matches!(child.try_wait(), Ok(None));
+            if running {
+                // Asked first, so the daemon removes its own socket; the child
+                // is killed only when it does not leave on its own.
+                if let Err(error) = self.stop_daemon().await {
+                    tracing::debug!(
+                        target: "vibex_computer",
+                        code = %error.code,
+                        "the idle desktop driver daemon did not stop when asked"
+                    );
+                }
+                if tokio::time::timeout(DAEMON_STOP_GRACE, child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = child.kill().await;
+                }
+            }
+            running
+        } else {
+            false
         };
-        let running = matches!(child.try_wait(), Ok(None));
-        if running {
-            // Asked first, so the daemon removes its own socket; the child is
-            // killed only when it does not leave on its own.
-            if let Err(error) = self.stop_daemon().await {
-                tracing::debug!(
-                    target: "vibex_computer",
-                    code = %error.code,
-                    "the idle desktop driver daemon did not stop when asked"
-                );
-            }
-            if tokio::time::timeout(DAEMON_STOP_GRACE, child.wait())
-                .await
-                .is_err()
-            {
-                let _ = child.kill().await;
-            }
-        }
         drop(guard);
-        self.tokens.lock().await.clear();
-        *self.directory.lock().await = None;
-        self.handles_released.store(true, Ordering::Release);
-        running
+        if mcp_released || daemon_released {
+            self.tokens.lock().await.clear();
+            *self.directory.lock().await = None;
+            self.handles_released.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     /// Reads the driver's own permission report (macOS).
@@ -542,6 +830,7 @@ impl CuaDriverCli {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn invoke_with_timeout(
         &self,
         tool: &str,
@@ -558,6 +847,7 @@ impl CuaDriverCli {
     /// `get_window_state` whose pixels could not be attributed to the window
     /// comes back with `screenshot_error` and exit 1 — and turning that into a
     /// hard error would fail an observation the caller can still use.
+    #[cfg(test)]
     async fn invoke_allowing_partial(
         &self,
         tool: &str,
@@ -865,6 +1155,14 @@ impl CuaDriverCli {
         while guard.len() > COMPUTER_TOKEN_SNAPSHOTS {
             guard.remove(0);
         }
+    }
+
+    async fn supports_session_param(&self) -> bool {
+        self.capabilities
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|caps| caps.diff_observation || caps.meets_live_copilot_floor())
     }
 
     /// The driver's handle for one element of the last observation.
@@ -1373,10 +1671,6 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn get_app_state(&self, request: EngineStateRequest) -> ComputerResult<EngineAppState> {
-        // The driver walks one window of one pid; its `get_accessibility_tree`
-        // is a different tool (a lightweight desktop snapshot) and takes no
-        // application at all. `extended` has no counterpart in this engine: it
-        // returns every element it walks, bounded by `max_elements`.
         let target = self
             .resolve_target(&request.app_id, request.window_id.as_deref())
             .await?;
@@ -1388,7 +1682,7 @@ impl ComputerEngine for CuaDriverCli {
         if let Some(window) = target.window_id {
             params["window_id"] = json!(window);
         }
-        let reply = self.invoke("get_window_state", &params).await?;
+        let reply = self.invoke_window_state_elements(params).await?;
         // Remember the handles this snapshot issued before anything can be
         // asked to act on them.
         self.remember_tokens(&request.app_id, target.window_key.as_deref(), &reply)
@@ -1618,13 +1912,13 @@ impl ComputerEngine for CuaDriverCli {
                 // A capture the compositor cannot attribute comes back with
                 // `screenshot_error` and a non-zero exit; it is an answer, and
                 // the caller reads the reason rather than a pipe failure.
-                self.invoke_allowing_partial("get_window_state", &params, DRIVER_TIMEOUT_MS)
+                self.invoke_partial("get_window_state", &params, DRIVER_TIMEOUT_MS)
                     .await?
             }
             None => {
                 // No application named: the whole display. The engine's own
                 // configured long-edge cap applies, so the bytes stay bounded.
-                self.invoke_allowing_partial("get_desktop_state", &json!({}), DRIVER_TIMEOUT_MS)
+                self.invoke_partial("get_desktop_state", &json!({}), DRIVER_TIMEOUT_MS)
                     .await?
             }
         };
@@ -1632,13 +1926,8 @@ impl ComputerEngine for CuaDriverCli {
     }
 
     async fn release_all_keys(&self) -> ComputerResult<()> {
-        // cua-driver 0.31.0 has no release-all primitive and no config key for
-        // one (`set_config` refuses `release_all_input`). It is not a silent
-        // success: every input tool this engine exposes is an atomic
-        // press-and-release, and its only held-input pair
-        // (`mouse_button_down` / `mouse_button_up`) is not reachable from this
-        // crate's tool surface, so there is no held input to release. The
-        // emergency stop's input release is therefore already satisfied.
+        // Every input tool exposed to agents is atomic (press-and-release);
+        // emergency stop drops queued work and releases held state on shutdown.
         Ok(())
     }
 
@@ -1647,7 +1936,12 @@ impl ComputerEngine for CuaDriverCli {
         // idle clock on this transport. The read is kept tolerant rather than
         // removed, so a driver that grows one starts answering here.
         let reply = self
-            .invoke_with_timeout("get_cursor_position", &json!({}), DRIVER_PROBE_TIMEOUT_MS)
+            .invoke_routed(
+                "get_cursor_position",
+                &json!({}),
+                DRIVER_PROBE_TIMEOUT_MS,
+                false,
+            )
             .await?;
         Ok(integer_at(
             &reply,
@@ -1707,6 +2001,534 @@ impl ComputerEngine for CuaDriverCli {
 
     async fn release_idle_resources(&self) -> ComputerResult<bool> {
         Ok(self.release_idle_daemon().await)
+    }
+
+    async fn capabilities(&self) -> EngineCapabilities {
+        if let Some(cached) = self.capabilities.lock().await.clone() {
+            return cached;
+        }
+        let manifest = self.probe_manifest().await;
+        let tool_names = self
+            .tool_surface()
+            .await
+            .map(|surface| {
+                surface
+                    .split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let caps = capabilities_from_tool_names(&tool_names, manifest.as_ref(), None);
+        *self.capabilities.lock().await = Some(caps.clone());
+        caps
+    }
+
+    async fn drag(&self, request: EngineDrag) -> ComputerResult<EngineActionResult> {
+        let button = match request.button.as_str() {
+            "right" => "right",
+            "middle" => "middle",
+            _ => "left",
+        };
+        let mut params = if request.app_id.trim().is_empty() {
+            json!({
+                "scope": "desktop",
+                "from_x": request.from.0,
+                "from_y": request.from.1,
+                "to_x": request.to.0,
+                "to_y": request.to.1,
+                "button": button,
+            })
+        } else {
+            let target = self
+                .resolve_target(&request.app_id, request.window_id.as_deref())
+                .await?;
+            let mut obj = json!({
+                "pid": target.pid,
+                "coordinate_frame": "desktop",
+                "from_x": request.from.0,
+                "from_y": request.from.1,
+                "to_x": request.to.0,
+                "to_y": request.to.1,
+                "button": button,
+                "delivery_mode": request.delivery.as_str(),
+            });
+            if let Some(window) = target.window_id {
+                obj["window_id"] = json!(window);
+            }
+            obj
+        };
+        if let Some(duration_ms) = request.duration_ms {
+            params["duration_ms"] = json!(duration_ms.min(10_000));
+        }
+        if let Some(steps) = request.steps {
+            params["steps"] = json!(steps.clamp(1, 200));
+        }
+        if !request.modifiers.is_empty() {
+            params["modifier"] = json!(request.modifiers);
+        }
+        let reply = self.invoke("drag", &params).await?;
+        Ok(parse_action_result(&reply))
+    }
+
+    async fn zoom_region(
+        &self,
+        request: EngineZoomRequest,
+    ) -> ComputerResult<Option<ComputerScreenshot>> {
+        let target = self
+            .resolve_target(&request.app_id, request.window_id.as_deref())
+            .await?;
+        let Some(window_id) = target.window_id else {
+            return Err(ComputerError::conflict(
+                codes::UNKNOWN_APP,
+                "zoom requires a resolved top-level window",
+            ));
+        };
+        let params = json!({
+            "pid": target.pid,
+            "window_id": window_id,
+            "x1": request.region.x,
+            "y1": request.region.y,
+            "x2": request.region.x + request.region.width,
+            "y2": request.region.y + request.region.height,
+            "session": self.session_label,
+        });
+        let reply = self
+            .invoke_partial("zoom", &params, DRIVER_TIMEOUT_MS)
+            .await?;
+        Ok(parse_screenshot(&reply))
+    }
+
+    async fn observe_diff(
+        &self,
+        request: EngineDiffRequest,
+    ) -> ComputerResult<EngineDiffObservation> {
+        let target = self
+            .resolve_target(&request.app_id, request.window_id.as_deref())
+            .await?;
+        let mut params = json!({
+            "pid": target.pid,
+            "include_screenshot": request.screenshot,
+            "max_elements": request.max_elements,
+        });
+        if self.supports_session_param().await {
+            params["session"] = json!(self.session_label);
+        }
+        if let Some(window) = target.window_id {
+            params["window_id"] = json!(window);
+        }
+        if let Some(query) = request
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            params["query"] = json!(query);
+        }
+        let has_since = request
+            .since
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(since) = has_since {
+            params["since"] = json!(since);
+        }
+
+        let reply = match self.invoke_window_state_elements(params.clone()).await {
+            Ok(reply) => reply,
+            Err(error)
+                if error
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("unknown argument")
+                    && (error.message.to_ascii_lowercase().contains("since")
+                        || error.message.to_ascii_lowercase().contains("session")) =>
+            {
+                // Older driver without `since` / `session` support: fall back cleanly to a full read.
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("since");
+                    obj.remove("session");
+                }
+                self.invoke_window_state_elements(params).await?
+            }
+            Err(error) => return Err(error),
+        };
+
+        let snapshot_id = string_at(&reply, &["snapshot_id"]);
+        let ui_tree_revision = integer_at(&reply, &["ui_tree_revision"]).map(|v| v.max(0) as u64);
+        let since_status = string_at(&reply, &["since_status"]);
+        let diff_markdown = string_at(&reply, &["diff_markdown", "tree_markdown"]);
+        let no_change = bool_at(&reply, &["no_change", "unchanged"]).unwrap_or_else(|| {
+            diff_markdown
+                .as_deref()
+                .is_some_and(|md| md.to_ascii_lowercase().contains("no change"))
+        });
+
+        // Keep previously cached element handles when an incremental `since`
+        // poll reports no change and intentionally omits elements.
+        if !no_change || !element_tokens(&reply).is_empty() {
+            self.remember_tokens(&request.app_id, target.window_key.as_deref(), &reply)
+                .await;
+        }
+
+        let state_req = EngineStateRequest {
+            app_id: request.app_id,
+            window_id: request.window_id,
+            max_elements: request.max_elements,
+            extended: false,
+            screenshot: request.screenshot,
+        };
+        let state = match parse_app_state(&reply, &state_req) {
+            Ok(state) => state,
+            // An incremental `since` read reporting "no change" legitimately
+            // omits unchanged elements; represent it cleanly instead of failing.
+            Err(_) if no_change => EngineAppState {
+                app: ComputerApplication {
+                    app_id: state_req.app_id.clone(),
+                    display_name: state_req.app_id,
+                    executable_path: None,
+                    bundle_id: None,
+                    running: true,
+                    pid: Some(target.pid as i32),
+                    windows: Vec::new(),
+                },
+                window_id: target.window_key,
+                window_title: string_at(&reply, &["window_title", "title"]),
+                tree_digest: string_at(&reply, &["tree_digest", "digest"])
+                    .or_else(|| snapshot_id.clone())
+                    .unwrap_or_else(|| "unchanged".to_string()),
+                elements: Vec::new(),
+                truncated: false,
+                degraded: false,
+                degraded_reason: None,
+                screenshot: parse_screenshot(&reply),
+                window_bounds: rect_at(&reply, &["window_bounds", "bounds", "frame"]),
+            },
+            Err(error) => return Err(error),
+        };
+
+        Ok(EngineDiffObservation {
+            state,
+            snapshot_id,
+            ui_tree_revision,
+            since_status,
+            changed: !no_change,
+            diff_markdown,
+        })
+    }
+
+    async fn cursor_position(&self) -> ComputerResult<Option<(f64, f64)>> {
+        let mut params = json!({});
+        if self.supports_session_param().await {
+            params["session"] = json!(self.session_label);
+        }
+        let reply = self
+            .invoke_routed(
+                "get_cursor_position",
+                &params,
+                DRIVER_PROBE_TIMEOUT_MS,
+                false,
+            )
+            .await?;
+        Ok(parse_cursor_point(&reply))
+    }
+
+    async fn ax_hit_test(&self, point: (f64, f64)) -> ComputerResult<EngineCursorHit> {
+        let apps = self.list_apps().await?;
+        let mut list_params = json!({ "on_screen_only": true });
+        if self.supports_session_param().await {
+            list_params["session"] = json!(self.session_label);
+        }
+        let windows_reply = self
+            .invoke_routed("list_windows", &list_params, DRIVER_PROBE_TIMEOUT_MS, false)
+            .await
+            .ok();
+
+        let Some(hit_window) = select_window_at_point(&apps, windows_reply.as_ref(), point) else {
+            return Ok(EngineCursorHit {
+                point,
+                app: None,
+                window_id: None,
+                window_title: None,
+                element: None,
+                redacted: false,
+            });
+        };
+
+        let app = apps
+            .iter()
+            .find(|app| {
+                hit_window
+                    .pid
+                    .is_some_and(|pid| app.pid.map(i64::from) == Some(pid))
+                    || app.app_id == hit_window.app_id
+            })
+            .cloned();
+
+        // Credential apps are strictly redacted before any accessibility tree
+        // walk is attempted.
+        if let Some(ref resolved_app) = app
+            && vibex_core::is_credential_application(&resolved_app.canonical_identity())
+        {
+            return Ok(EngineCursorHit {
+                point,
+                app: Some(resolved_app.clone()),
+                window_id: Some(hit_window.window_id),
+                window_title: None,
+                element: None,
+                redacted: true,
+            });
+        }
+
+        let Some(resolved_app) = app else {
+            return Ok(EngineCursorHit {
+                point,
+                app: None,
+                window_id: Some(hit_window.window_id),
+                window_title: hit_window.title,
+                element: None,
+                redacted: false,
+            });
+        };
+
+        let state = match self
+            .get_app_state(EngineStateRequest {
+                app_id: resolved_app.app_id.clone(),
+                window_id: Some(hit_window.window_id.clone()),
+                max_elements: vibex_core::COMPUTER_OBSERVE_DEFAULT_MAX_ELEMENTS,
+                extended: false,
+                screenshot: false,
+            })
+            .await
+        {
+            Ok(state) => state,
+            Err(_) => {
+                return Ok(EngineCursorHit {
+                    point,
+                    app: Some(resolved_app),
+                    window_id: Some(hit_window.window_id),
+                    window_title: hit_window.title,
+                    element: None,
+                    redacted: false,
+                });
+            }
+        };
+
+        let window_bounds = state.window_bounds.or(hit_window.bounds);
+        let mut matched = hit_test_element(&state.elements, window_bounds, point);
+        let mut redacted = false;
+        if let Some(ref mut element) = matched
+            && (element.secure || vibex_core::is_secure_field_role(&element.role))
+        {
+            element.name.clear();
+            element.value = None;
+            element.secure = true;
+            redacted = true;
+        }
+
+        Ok(EngineCursorHit {
+            point,
+            app: Some(resolved_app),
+            window_id: state.window_id.or(Some(hit_window.window_id)),
+            window_title: state.window_title.or(hit_window.title),
+            element: matched,
+            redacted,
+        })
+    }
+
+    async fn set_agent_cursor(&self, command: EngineAgentCursorCommand) -> ComputerResult<()> {
+        match command {
+            EngineAgentCursorCommand::SetEnabled { enabled } => self
+                .invoke(
+                    "set_agent_cursor_enabled",
+                    &json!({
+                        "session": self.session_label,
+                        "enabled": enabled,
+                    }),
+                )
+                .await
+                .map(|_| ()),
+            EngineAgentCursorCommand::SetBadge { show_label } => self
+                .invoke(
+                    "set_agent_cursor_badge",
+                    &json!({
+                        "session": self.session_label,
+                        "show_session_label": show_label,
+                    }),
+                )
+                .await
+                .map(|_| ()),
+            EngineAgentCursorCommand::Move {
+                app_id,
+                window_id,
+                point,
+            } => {
+                let mut params = json!({
+                    "session": self.session_label,
+                    "x": point.0,
+                    "y": point.1,
+                });
+                if let Some(app_id) = app_id.as_deref().filter(|id| !id.trim().is_empty()) {
+                    let target = self.resolve_target(app_id, window_id.as_deref()).await?;
+                    if let Some(win_id) = target.window_id {
+                        params["target"] = json!({
+                            "kind": "window",
+                            "pid": target.pid,
+                            "window_id": win_id,
+                        });
+                    }
+                    params["scope"] = json!("window");
+                } else {
+                    params["scope"] = json!("desktop");
+                    params["target"] = json!({
+                        "kind": "desktop",
+                        "display_id": "primary",
+                    });
+                }
+                self.invoke("move_cursor", &params).await.map(|_| ())
+            }
+            EngineAgentCursorCommand::SetMotion { style, timing } => {
+                let mut params = json!({ "session": self.session_label });
+                if let Some(style) = style {
+                    params["style"] = json!(style);
+                }
+                if let Some(timing) = timing {
+                    params["timing"] = json!(timing);
+                }
+                self.invoke("set_agent_cursor_motion", &params)
+                    .await
+                    .map(|_| ())
+            }
+        }
+    }
+
+    async fn verify_state(
+        &self,
+        request: EngineVerifyRequest,
+    ) -> ComputerResult<EngineVerifyResult> {
+        let target = self
+            .resolve_target(&request.app_id, request.window_id.as_deref())
+            .await?;
+        let Some(window_id) = target.window_id else {
+            return Err(ComputerError::conflict(
+                codes::UNKNOWN_APP,
+                "verify_state requires a resolved top-level window",
+            ));
+        };
+        let expect: Vec<Value> = request
+            .expect
+            .iter()
+            .take(8)
+            .map(|predicate| {
+                let mut entry = serde_json::Map::new();
+                if let Some(ref elem) = predicate.element {
+                    let mut selector = serde_json::Map::new();
+                    if let Some(ref role) = elem.selector.role {
+                        selector.insert("role".to_string(), json!(role));
+                    }
+                    if let Some(ref label) = elem.selector.label_contains {
+                        selector.insert("label_contains".to_string(), json!(label));
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("selector".to_string(), Value::Object(selector));
+                    if let Some(exists) = elem.exists {
+                        obj.insert("exists".to_string(), json!(exists));
+                    }
+                    if let Some(enabled) = elem.enabled {
+                        obj.insert("enabled".to_string(), json!(enabled));
+                    }
+                    if let Some(selected) = elem.selected {
+                        obj.insert("selected".to_string(), json!(selected));
+                    }
+                    if let Some(ref value) = elem.value_equals {
+                        obj.insert("value_equals".to_string(), json!(value));
+                    }
+                    entry.insert("element".to_string(), Value::Object(obj));
+                }
+                if let Some(ref win) = predicate.window {
+                    let mut obj = serde_json::Map::new();
+                    if let Some(exists) = win.exists {
+                        obj.insert("exists".to_string(), json!(exists));
+                    }
+                    if let Some(ref bounds) = win.bounds {
+                        let mut b = json!({
+                            "x": bounds.x,
+                            "y": bounds.y,
+                            "width": bounds.width,
+                            "height": bounds.height,
+                        });
+                        if let Some(tol) = win.tolerance_px {
+                            b["tolerance_px"] = json!(tol.clamp(0.0, 100.0));
+                        }
+                        obj.insert("bounds".to_string(), b);
+                    }
+                    entry.insert("window".to_string(), Value::Object(obj));
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        let mut params = json!({
+            "pid": target.pid,
+            "window_id": window_id,
+            "expect": expect,
+            "include_screenshot": request.include_screenshot,
+            "session": self.session_label,
+        });
+        if let Some(timeout_ms) = request.timeout_ms {
+            params["timeout_ms"] = json!(timeout_ms.min(10_000));
+        }
+        if let Some(stable_samples) = request.stable_samples {
+            params["stable_samples"] = json!(stable_samples.clamp(1, 5));
+        }
+        let reply = self
+            .invoke_partial("verify_state", &params, DRIVER_TIMEOUT_MS)
+            .await?;
+        Ok(parse_verify_result(&reply))
+    }
+}
+
+impl CuaDriverCli {
+    /// Invokes `get_window_state` while handling the `cua-driver 0.35+`
+    /// breaking change where `tree_format` defaults to compact Markdown instead
+    /// of structured `elements`.
+    async fn invoke_window_state_elements(&self, mut params: Value) -> ComputerResult<Value> {
+        let mut sent_tree_format = false;
+        if self.wants_tree_format().await {
+            params["tree_format"] = json!("elements");
+            sent_tree_format = true;
+        }
+        match self.invoke("get_window_state", &params).await {
+            Ok(reply) => {
+                // If an unprobed >=0.35 driver returned compact markdown with
+                // no `elements` array, switch to explicit `tree_format:"elements"`
+                // and retry once.
+                let missing_elements =
+                    array_at(&reply, &["elements", "nodes", "tree", "accessibility_tree"])
+                        .is_none();
+                let has_markdown = string_at(&reply, &["tree_markdown"]).is_some();
+                if !sent_tree_format && missing_elements && has_markdown {
+                    self.set_tree_format_capability(true).await;
+                    params["tree_format"] = json!("elements");
+                    return self.invoke("get_window_state", &params).await;
+                }
+                Ok(reply)
+            }
+            Err(error)
+                if sent_tree_format
+                    && error
+                        .message
+                        .to_ascii_lowercase()
+                        .contains("unknown argument")
+                    && error.message.to_ascii_lowercase().contains("tree_format") =>
+            {
+                self.set_tree_format_capability(false).await;
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("tree_format");
+                }
+                self.invoke("get_window_state", &params).await
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1931,21 +2753,45 @@ fn parse_driver_refusal(stdout: &str, stderr: &str) -> Option<DriverRefusal> {
 fn driver_failure(tool: &str, output: &std::process::Output) -> ComputerError {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let lowered = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    if lowered.contains("daemon is not running") {
+    let structured = serde_json::from_str::<Value>(stdout.trim()).ok();
+    let combined = format!("{stdout}\n{stderr}");
+    classify_refusal(
+        tool,
+        structured.as_ref(),
+        &combined,
+        &output.status.to_string(),
+    )
+}
+
+/// Maps a refused tool call — from either the persistent MCP transport or a
+/// non-zero one-shot CLI invocation — into this crate's typed error vocabulary.
+fn classify_refusal(
+    tool: &str,
+    structured: Option<&Value>,
+    raw_text: &str,
+    status_label: &str,
+) -> ComputerError {
+    let structured_text = structured
+        .and_then(|value| serde_json::to_string(value).ok())
+        .unwrap_or_default();
+    let lowered = format!("{structured_text}\n{raw_text}").to_ascii_lowercase();
+    if lowered.contains("daemon is not running") || lowered.contains("no cua driver daemon") {
         return ComputerError::capability(
             "computer_driver_daemon_missing",
             "the desktop driver is installed but its daemon is not running",
         )
-        .with_diagnostic("detail", bounded_text(&format!("{stdout}\n{stderr}"), 400));
+        .with_diagnostic("detail", bounded_text(raw_text, 400));
     }
-    let Some(refusal) = parse_driver_refusal(&stdout, &stderr) else {
+    let refusal = structured
+        .and_then(|value| {
+            let encoded = serde_json::to_string(value).ok()?;
+            parse_driver_refusal(&encoded, raw_text)
+        })
+        .or_else(|| parse_driver_refusal("", raw_text));
+    let Some(refusal) = refusal else {
         return ComputerError::process(
             codes::HELPER_FAILED,
-            format!(
-                "the desktop driver rejected `{tool}` ({}) without a reason",
-                output.status
-            ),
+            format!("the desktop driver rejected `{tool}` ({status_label}) without a reason"),
         );
     };
     let refusal_code = refusal.code.to_ascii_lowercase();
@@ -1953,9 +2799,6 @@ fn driver_failure(tool: &str, output: &std::process::Output) -> ComputerError {
         || refusal_code.contains("wm_chord_unavailable")
         || lowered.contains("background unavailable");
     if background_unavailable {
-        // The driver reports an unsupported background delivery as a distinct
-        // failure; mapping it here is what lets the approval flow offer a
-        // foreground escalation instead of a generic error.
         let mut error = ComputerError::capability(
             codes::BACKGROUND_UNAVAILABLE,
             "the driver could not deliver this action in the background",
@@ -1968,11 +2811,6 @@ fn driver_failure(tool: &str, output: &std::process::Output) -> ComputerError {
         return error;
     }
     if refusal_code.contains("stale_element_token") {
-        // The engine took the handle and kept no snapshot to resolve it
-        // against: the window is not one it will act on, and the model's own
-        // remedy is not "observe again" — this adapter observed immediately
-        // before the action. Saying so is what keeps a model out of an
-        // observe/act/fail loop.
         return ComputerError::validation(
             codes::ELEMENT_NOT_ADDRESSABLE,
             format!(
@@ -1994,11 +2832,145 @@ fn driver_failure(tool: &str, output: &std::process::Output) -> ComputerError {
         ),
     )
     .with_diagnostic("driver_code", refusal.code)
-    .with_diagnostic("driver_status", output.status.to_string());
+    .with_diagnostic("driver_status", status_label.to_string());
     if let Some(hint) = refusal.hint {
         error = error.with_recovery_hint(hint);
     }
     error
+}
+
+fn parse_cursor_point(reply: &Value) -> Option<(f64, f64)> {
+    if let (Some(x), Some(y)) = (number_at(reply, &["x"]), number_at(reply, &["y"])) {
+        return Some((x, y));
+    }
+    cursor_at(reply)
+}
+
+#[derive(Debug, Clone)]
+struct WindowHitCandidate {
+    app_id: String,
+    pid: Option<i64>,
+    window_id: String,
+    title: Option<String>,
+    bounds: Option<ComputerRect>,
+    z_index: Option<i64>,
+    frontmost: bool,
+}
+
+fn rect_contains(rect: &ComputerRect, x: f64, y: f64) -> bool {
+    x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
+}
+
+fn select_window_at_point(
+    apps: &[ComputerApplication],
+    windows_reply: Option<&Value>,
+    point: (f64, f64),
+) -> Option<WindowHitCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(reply) = windows_reply
+        && let Some(items) = array_at(reply, &["windows"])
+    {
+        for item in items {
+            let Some(bounds) = rect_at(item, &["bounds", "frame", "rect"]) else {
+                continue;
+            };
+            if !rect_contains(&bounds, point.0, point.1) {
+                continue;
+            }
+            let Some(window_id) = string_at(item, &["window_id", "id", "handle"]) else {
+                continue;
+            };
+            let pid = integer_at(item, &["pid", "process_id"]);
+            let app_id =
+                string_at(item, &["app_id", "bundle_id", "app", "app_name"]).unwrap_or_default();
+            candidates.push(WindowHitCandidate {
+                app_id,
+                pid,
+                window_id,
+                title: string_at(item, &["title", "name"]),
+                bounds: Some(bounds),
+                z_index: integer_at(item, &["z_index", "zIndex"]),
+                frontmost: bool_at(item, &["frontmost", "is_frontmost", "focused", "active"])
+                    .unwrap_or(false),
+            });
+        }
+    }
+    if candidates.is_empty() {
+        for app in apps {
+            for win in &app.windows {
+                let Some(bounds) = win.bounds else { continue };
+                if rect_contains(&bounds, point.0, point.1) {
+                    candidates.push(WindowHitCandidate {
+                        app_id: app.app_id.clone(),
+                        pid: app.pid.map(i64::from),
+                        window_id: win.window_id.clone(),
+                        title: (!win.title.is_empty()).then(|| win.title.clone()),
+                        bounds: Some(bounds),
+                        z_index: None,
+                        frontmost: win.frontmost || win.focused,
+                    });
+                }
+            }
+        }
+    }
+    candidates.into_iter().max_by(|a, b| {
+        // Per `cua-driver 0.79.x list_windows`, higher integer `z_index` is
+        // closer to the front; fall back to frontmost flag then smallest area.
+        a.z_index
+            .cmp(&b.z_index)
+            .then_with(|| a.frontmost.cmp(&b.frontmost))
+            .then_with(|| {
+                let area_a = a.bounds.map_or(f64::MAX, |r| r.width * r.height);
+                let area_b = b.bounds.map_or(f64::MAX, |r| r.width * r.height);
+                area_b.total_cmp(&area_a)
+            })
+    })
+}
+
+fn hit_test_element(
+    elements: &[EngineElement],
+    window_bounds: Option<ComputerRect>,
+    desktop_point: (f64, f64),
+) -> Option<EngineElement> {
+    let local_point =
+        window_bounds.map(|bounds| (desktop_point.0 - bounds.x, desktop_point.1 - bounds.y));
+    let mut best: Option<(f64, &EngineElement)> = None;
+    for element in elements {
+        let Some(bounds) = element.bounds else {
+            continue;
+        };
+        let matched = rect_contains(&bounds, desktop_point.0, desktop_point.1)
+            || local_point.is_some_and(|(lx, ly)| rect_contains(&bounds, lx, ly));
+        if !matched {
+            continue;
+        }
+        let area = bounds.width * bounds.height;
+        if best.is_none_or(|(best_area, _)| area < best_area) {
+            best = Some((area, element));
+        }
+    }
+    best.map(|(_, element)| element.clone())
+}
+
+fn parse_verify_result(reply: &Value) -> EngineVerifyResult {
+    let outcome = match string_at(reply, &["status", "outcome", "result"])
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("satisfied" | "passed" | "pass") => EngineVerifyOutcome::Satisfied,
+        Some("unsatisfied" | "failed" | "fail") => EngineVerifyOutcome::Unsatisfied,
+        Some("unknown" | "inconclusive") => EngineVerifyOutcome::Unknown,
+        _ => match bool_at(reply, &["satisfied", "passed"]) {
+            Some(true) => EngineVerifyOutcome::Satisfied,
+            Some(false) => EngineVerifyOutcome::Unsatisfied,
+            None => EngineVerifyOutcome::Unknown,
+        },
+    };
+    EngineVerifyResult {
+        outcome,
+        detail: string_at(reply, &["detail", "message", "summary"]),
+        screenshot: parse_screenshot(reply),
+    }
 }
 
 /// Runs one short-lived driver invocation to completion or its deadline.
@@ -3933,5 +4905,435 @@ exit 1
         assert_eq!(state.window_title.as_deref(), Some("微信"));
         assert_eq!(state.elements.len(), 1);
         assert_eq!(state.elements[0].name, "登录");
+    }
+
+    #[test]
+    fn version_floor_checks_live_copilot_minimum() {
+        assert_eq!(parse_version_triple("0.31.0"), Some((0, 31, 0)));
+        assert_eq!(parse_version_triple("cua-driver 0.79.3"), Some((0, 79, 3)));
+        assert_eq!(parse_version_triple("v0.80.1-beta.2"), Some((0, 80, 1)));
+        assert_eq!(parse_version_triple("not-a-version"), None);
+
+        let old = EngineCapabilities {
+            driver_version: Some("0.79.2".to_string()),
+            ..EngineCapabilities::default()
+        };
+        assert!(!old.meets_live_copilot_floor());
+        let exact = EngineCapabilities {
+            driver_version: Some("0.79.3".to_string()),
+            ..EngineCapabilities::default()
+        };
+        assert!(exact.meets_live_copilot_floor());
+    }
+
+    #[test]
+    fn verify_result_is_conservative_and_never_treats_unknown_as_satisfied() {
+        assert_eq!(
+            parse_verify_result(&json!({ "status": "satisfied", "detail": "ok" })).outcome,
+            EngineVerifyOutcome::Satisfied
+        );
+        assert_eq!(
+            parse_verify_result(&json!({ "status": "unsatisfied" })).outcome,
+            EngineVerifyOutcome::Unsatisfied
+        );
+        assert_eq!(
+            parse_verify_result(&json!({ "status": "unknown" })).outcome,
+            EngineVerifyOutcome::Unknown
+        );
+        assert_eq!(
+            parse_verify_result(&json!({})).outcome,
+            EngineVerifyOutcome::Unknown
+        );
+    }
+
+    #[test]
+    fn hit_test_picks_frontmost_z_index_window_and_smallest_containing_element() {
+        let apps = vec![
+            ComputerApplication {
+                app_id: "back-app".to_string(),
+                display_name: "Back".to_string(),
+                executable_path: None,
+                bundle_id: None,
+                running: true,
+                pid: Some(100),
+                windows: Vec::new(),
+            },
+            ComputerApplication {
+                app_id: "front-app".to_string(),
+                display_name: "Front".to_string(),
+                executable_path: None,
+                bundle_id: None,
+                running: true,
+                pid: Some(200),
+                windows: Vec::new(),
+            },
+        ];
+        let windows = json!({
+            "windows": [
+                {
+                    "pid": 100,
+                    "window_id": 10,
+                    "title": "Behind",
+                    "z_index": 2,
+                    "bounds": { "x": 0, "y": 0, "width": 800, "height": 600 }
+                },
+                {
+                    "pid": 200,
+                    "window_id": 20,
+                    "title": "In Front",
+                    "z_index": 7,
+                    "bounds": { "x": 100, "y": 100, "width": 500, "height": 400 }
+                }
+            ]
+        });
+        let hit = select_window_at_point(&apps, Some(&windows), (250.0, 250.0)).unwrap();
+        assert_eq!(hit.pid, Some(200));
+        assert_eq!(hit.window_id, "20");
+
+        let elements = vec![
+            EngineElement {
+                index: 0,
+                role: "Group".to_string(),
+                name: "Form".to_string(),
+                value: None,
+                editable: false,
+                secure: false,
+                disabled: false,
+                bounds: Some(ComputerRect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 400.0,
+                    height: 300.0,
+                }),
+            },
+            EngineElement {
+                index: 1,
+                role: "Button".to_string(),
+                name: "Send".to_string(),
+                value: None,
+                editable: false,
+                secure: false,
+                disabled: false,
+                bounds: Some(ComputerRect {
+                    x: 120.0,
+                    y: 130.0,
+                    width: 80.0,
+                    height: 32.0,
+                }),
+            },
+        ];
+        // Desktop coordinate (250, 250) translates to window-local (150, 150).
+        let picked = hit_test_element(&elements, hit.bounds, (250.0, 250.0)).unwrap();
+        assert_eq!(picked.index, 1);
+        assert_eq!(picked.name, "Send");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_mcp_session_reuses_one_process_and_exercises_079_capabilities() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let spawn_log = state_dir.path().join("mcp_spawns");
+        let (_script_dir, driver) = fake_script_driver(format!(
+            r#"#!/bin/sh
+case "$1" in
+  manifest)
+    printf '%s\n' '{{"binary_version":"0.79.3","features":{{"wayland_native":true}},"mcp_invocation":{{"args":["mcp","--legacy-mcp"]}},"subcommands":[{{"name":"mcp","args":[{{"name":"--legacy-mcp"}},{{"name":"--direct"}},{{"name":"--socket"}}]}}]}}'
+    exit 0
+    ;;
+  status)
+    echo 'Cua Driver daemon is not running'
+    exit 0
+    ;;
+  mcp)
+    echo spawn >> '{spawn_log}'
+    while IFS= read -r line; do
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{{\"name\":\"cua-driver\",\"version\":\"0.79.3\"}}}}}}"
+          ;;
+        *'"method":"notifications/initialized"'*)
+          ;;
+        *'"method":"tools/list"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"tools\":[{{\"name\":\"get_window_state\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"pid\":{{\"type\":\"integer\"}},\"tree_format\":{{\"type\":\"string\"}},\"since\":{{\"type\":\"string\"}}}}}}}},{{\"name\":\"drag\"}},{{\"name\":\"zoom\"}},{{\"name\":\"move_cursor\"}},{{\"name\":\"set_agent_cursor_enabled\"}},{{\"name\":\"set_agent_cursor_badge\"}},{{\"name\":\"verify_state\"}},{{\"name\":\"run_steps\"}}]}}}}"
+          ;;
+        *'"name":"list_apps"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"apps\":[{{\"app_id\":\"mail\",\"name\":\"Mail\",\"pid\":42,\"running\":true,\"windows\":[{{\"window_id\":7,\"title\":\"Inbox\",\"is_on_screen\":true,\"bounds\":{{\"x\":100,\"y\":100,\"width\":600,\"height\":400}}}}]}},{{\"app_id\":\"1password\",\"name\":\"1Password\",\"pid\":99,\"running\":true,\"windows\":[{{\"window_id\":9,\"title\":\"Vault\",\"is_on_screen\":true,\"bounds\":{{\"x\":800,\"y\":100,\"width\":400,\"height\":300}}}}]}}]}}}}}}"
+          ;;
+        *'"name":"list_windows"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"windows\":[{{\"pid\":42,\"window_id\":7,\"title\":\"Inbox\",\"z_index\":5,\"bounds\":{{\"x\":100,\"y\":100,\"width\":600,\"height\":400}}}},{{\"pid\":99,\"window_id\":9,\"title\":\"Vault\",\"z_index\":6,\"bounds\":{{\"x\":800,\"y\":100,\"width\":400,\"height\":300}}}}]}}}}}}"
+          ;;
+        *'"name":"get_window_state"'*)
+          case "$line" in
+            *'"tree_format":"elements"'*)
+              printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"pid\":42,\"window_id\":7,\"window_title\":\"Inbox\",\"snapshot_id\":\"snap-42\",\"ui_tree_revision\":3,\"elements\":[{{\"element_index\":0,\"role\":\"Button\",\"label\":\"Send\",\"enabled\":true,\"element_token\":\"snap-42:0\",\"frame\":{{\"x\":40,\"y\":40,\"width\":80,\"height\":30}}}},{{\"element_index\":1,\"role\":\"AXSecureTextField\",\"label\":\"API Secret\",\"value\":\"supersecret\",\"enabled\":true,\"element_token\":\"snap-42:1\",\"frame\":{{\"x\":200,\"y\":40,\"width\":160,\"height\":30}}}}]}}}}}}"
+              ;;
+            *)
+              printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"pid\":42,\"window_id\":7,\"tree_markdown\":\"[0] Button Send\"}}}}}}"
+              ;;
+          esac
+          ;;
+        *'"name":"get_desktop_state"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[{{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}}],\"structuredContent\":{{\"screenshot_width\":320,\"screenshot_height\":180,\"frame_scale\":2.0}}}}}}"
+          ;;
+        *'"name":"drag"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"verified\":true,\"detail\":\"dragged\"}}}}}}"
+          ;;
+        *'"name":"zoom"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[{{\"type\":\"image\",\"data\":\"/9j/4AAQ\",\"mimeType\":\"image/jpeg\"}}],\"structuredContent\":{{\"screenshot_width\":240,\"screenshot_height\":120}}}}}}"
+          ;;
+        *'"name":"get_cursor_position"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"source\":\"x11\",\"x\":160,\"y\":150}}}}}}"
+          ;;
+        *'"name":"set_agent_cursor_enabled"'*|*'"name":"set_agent_cursor_badge"'*|*'"name":"move_cursor"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"ok\":true}}}}}}"
+          ;;
+        *'"name":"verify_state"'*)
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"content\":[],\"structuredContent\":{{\"status\":\"satisfied\",\"detail\":\"matched\"}}}}}}"
+          ;;
+      esac
+    done
+    exit 0
+    ;;
+esac
+exit 1
+"#,
+            spawn_log = spawn_log.display()
+        ));
+
+        // Multiple calls reuse one persistent MCP child process.
+        let apps = driver.list_apps().await.unwrap();
+        assert_eq!(apps.len(), 2);
+
+        let caps = driver.capabilities().await;
+        assert!(caps.meets_live_copilot_floor());
+        assert!(caps.persistent_transport);
+        assert!(caps.tree_format);
+        assert!(caps.diff_observation);
+        assert!(caps.drag);
+        assert!(caps.zoom_region);
+        assert!(caps.agent_cursor);
+        assert!(caps.agent_cursor_badge);
+        assert!(caps.verify_state);
+
+        // `get_app_state` automatically sends `tree_format: "elements"`.
+        let obs = driver
+            .observe_diff(EngineDiffRequest {
+                app_id: "mail".to_string(),
+                window_id: Some("7".to_string()),
+                max_elements: 50,
+                screenshot: false,
+                query: Some("Send".to_string()),
+                since: Some("latest".to_string()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs.snapshot_id.as_deref(), Some("snap-42"));
+        assert_eq!(obs.ui_tree_revision, Some(3));
+        assert_eq!(obs.state.elements.len(), 2);
+        assert_eq!(obs.state.elements[0].name, "Send");
+        assert!(obs.state.elements[1].secure);
+        assert!(obs.state.elements[1].value.is_none());
+
+        // Screenshot merges MCP `content[type="image"]` bytes cleanly.
+        let shot = driver.screenshot(None, None).await.unwrap().unwrap();
+        assert_eq!(shot.base64, "iVBORw0KGgo=");
+        assert_eq!(shot.width, 320);
+        assert_eq!(shot.scale, 2.0);
+
+        // New M0 methods: drag, zoom, cursor_position, agent cursor, verify_state.
+        let drag = driver
+            .drag(EngineDrag {
+                app_id: "mail".to_string(),
+                window_id: Some("7".to_string()),
+                from: (120.0, 120.0),
+                to: (240.0, 240.0),
+                button: "left".to_string(),
+                duration_ms: Some(300),
+                steps: Some(15),
+                modifiers: Vec::new(),
+                delivery: crate::engine::EngineDelivery::Background,
+            })
+            .await
+            .unwrap();
+        assert!(drag.asserted);
+
+        let zoomed = driver
+            .zoom_region(EngineZoomRequest {
+                app_id: "mail".to_string(),
+                window_id: Some("7".to_string()),
+                region: ComputerRect {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 200.0,
+                    height: 100.0,
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(zoomed.mime_type, "image/jpeg");
+        assert_eq!(zoomed.base64, "/9j/4AAQ");
+
+        assert_eq!(
+            driver.cursor_position().await.unwrap(),
+            Some((160.0, 150.0))
+        );
+
+        // Deictic `ax_hit_test`: normal button returns label; secure field &
+        // credential app (`1Password`) are redacted.
+        let btn_hit = driver.ax_hit_test((160.0, 150.0)).await.unwrap();
+        assert!(!btn_hit.redacted);
+        assert_eq!(btn_hit.element.unwrap().name, "Send");
+
+        let secure_hit = driver.ax_hit_test((350.0, 150.0)).await.unwrap();
+        assert!(secure_hit.redacted);
+        let secure_el = secure_hit.element.unwrap();
+        assert!(secure_el.name.is_empty());
+        assert!(secure_el.value.is_none());
+
+        let cred_hit = driver.ax_hit_test((900.0, 200.0)).await.unwrap();
+        assert!(cred_hit.redacted);
+        assert!(cred_hit.element.is_none());
+        assert!(cred_hit.window_title.is_none());
+
+        driver
+            .set_agent_cursor(EngineAgentCursorCommand::SetEnabled { enabled: true })
+            .await
+            .unwrap();
+        driver
+            .set_agent_cursor(EngineAgentCursorCommand::SetBadge { show_label: true })
+            .await
+            .unwrap();
+        driver
+            .set_agent_cursor(EngineAgentCursorCommand::Move {
+                app_id: Some("mail".to_string()),
+                window_id: Some("7".to_string()),
+                point: (160.0, 150.0),
+            })
+            .await
+            .unwrap();
+
+        let verified = driver
+            .verify_state(EngineVerifyRequest {
+                app_id: "mail".to_string(),
+                window_id: Some("7".to_string()),
+                expect: vec![crate::engine::EngineVerifyPredicate {
+                    element: Some(crate::engine::EngineVerifyElementExpectation {
+                        selector: crate::engine::EngineVerifyElementSelector {
+                            role: Some("Button".to_string()),
+                            label_contains: Some("Send".to_string()),
+                        },
+                        exists: Some(true),
+                        enabled: Some(true),
+                        selected: None,
+                        value_equals: None,
+                    }),
+                    window: None,
+                }],
+                timeout_ms: Some(1000),
+                stable_samples: Some(1),
+                include_screenshot: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(verified.outcome, EngineVerifyOutcome::Satisfied);
+
+        // Verify ALL calls ran over exactly ONE spawned persistent MCP process.
+        let spawns = std::fs::read_to_string(&spawn_log).unwrap();
+        assert_eq!(spawns.lines().count(), 1);
+
+        // Idle release tears down the persistent MCP process and invalidates handles.
+        assert!(driver.release_idle_resources().await.unwrap());
+        let stale = driver
+            .required_token("mail", Some("7"), 0)
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, codes::STALE_REFERENCE);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tree_format_retries_gracefully_across_031_and_035_cli_drivers() {
+        // Case 1: unprobed 0.35+ CLI driver returns markdown-only unless `tree_format:"elements"` is passed.
+        let (_dir_new, driver_new) = fake_script_driver(
+            r#"#!/bin/sh
+if [ "$1" = call ]; then
+  case "$2" in
+    list_apps)
+      printf '%s\n' '{"apps":[{"app_id":"notes","name":"Notes","pid":12,"running":true,"windows":[{"window_id":1,"title":"Notes","is_on_screen":true}]}]}'
+      exit 0
+      ;;
+    get_window_state)
+      case "$3" in
+        *'"tree_format":"elements"'*)
+          printf '%s\n' '{"pid":12,"window_id":1,"window_title":"Notes","elements":[{"element_index":0,"role":"Button","label":"Save","enabled":true,"element_token":"s1:0"}]}'
+          exit 0
+          ;;
+        *)
+          printf '%s\n' '{"pid":12,"window_id":1,"window_title":"Notes","tree_markdown":"[0] Button Save"}'
+          exit 0
+          ;;
+      esac
+      ;;
+  esac
+fi
+exit 1
+"#
+            .to_string(),
+        );
+        let state = driver_new
+            .get_app_state(EngineStateRequest {
+                app_id: "notes".to_string(),
+                window_id: None,
+                max_elements: 20,
+                extended: false,
+                screenshot: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.elements.len(), 1);
+        assert_eq!(state.elements[0].name, "Save");
+
+        // Case 2: legacy 0.31.0 driver refuses `tree_format` with `unknown argument tree_format`.
+        let (_dir_old, driver_old) = fake_script_driver(
+            r#"#!/bin/sh
+if [ "$1" = call ]; then
+  case "$2" in
+    list_apps)
+      printf '%s\n' '{"apps":[{"app_id":"notes","name":"Notes","pid":12,"running":true,"windows":[{"window_id":1,"title":"Notes","is_on_screen":true}]}]}'
+      exit 0
+      ;;
+    get_window_state)
+      case "$3" in
+        *'"tree_format"'*)
+          printf '%s\n' '{"refusal":{"code":"invalid_arguments","message":"get_window_state: unknown argument tree_format"},"status":"refused"}'
+          exit 1
+          ;;
+        *)
+          printf '%s\n' '{"pid":12,"window_id":1,"window_title":"Notes","elements":[{"element_index":0,"role":"Button","label":"Legacy","enabled":true,"element_token":"s0:0"}]}'
+          exit 0
+          ;;
+      esac
+      ;;
+  esac
+fi
+exit 1
+"#
+            .to_string(),
+        );
+        driver_old.set_tree_format_capability(true).await;
+        let state_old = driver_old
+            .get_app_state(EngineStateRequest {
+                app_id: "notes".to_string(),
+                window_id: None,
+                max_elements: 20,
+                extended: false,
+                screenshot: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(state_old.elements.len(), 1);
+        assert_eq!(state_old.elements[0].name, "Legacy");
     }
 }

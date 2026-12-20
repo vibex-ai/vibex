@@ -23,8 +23,10 @@ use vibex_core::{ComputerApplication, ComputerScreenshot};
 
 use crate::driver::CuaDriverCli;
 use crate::engine::{
-    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EnginePressKey, EngineProbe,
-    EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineAgentCursorCommand, EngineAppState,
+    EngineCapabilities, EngineClick, EngineCursorHit, EngineDiffObservation, EngineDiffRequest,
+    EngineDrag, EnginePressKey, EngineProbe, EngineScroll, EngineSetValue, EngineStateRequest,
+    EngineTypeText, EngineVerifyRequest, EngineVerifyResult, EngineZoomRequest,
 };
 use crate::error::ComputerResult;
 
@@ -320,6 +322,47 @@ impl ComputerEngine for VirtualDesktopEngine {
 
     async fn release_idle_resources(&self) -> ComputerResult<bool> {
         self.inner.release_idle_resources().await
+    }
+
+    async fn capabilities(&self) -> EngineCapabilities {
+        self.inner.capabilities().await
+    }
+
+    async fn drag(&self, request: EngineDrag) -> ComputerResult<EngineActionResult> {
+        self.inner.drag(request).await
+    }
+
+    async fn zoom_region(
+        &self,
+        request: EngineZoomRequest,
+    ) -> ComputerResult<Option<ComputerScreenshot>> {
+        self.inner.zoom_region(request).await
+    }
+
+    async fn observe_diff(
+        &self,
+        request: EngineDiffRequest,
+    ) -> ComputerResult<EngineDiffObservation> {
+        self.inner.observe_diff(request).await
+    }
+
+    async fn cursor_position(&self) -> ComputerResult<Option<(f64, f64)>> {
+        self.inner.cursor_position().await
+    }
+
+    async fn ax_hit_test(&self, point: (f64, f64)) -> ComputerResult<EngineCursorHit> {
+        self.inner.ax_hit_test(point).await
+    }
+
+    async fn set_agent_cursor(&self, command: EngineAgentCursorCommand) -> ComputerResult<()> {
+        self.inner.set_agent_cursor(command).await
+    }
+
+    async fn verify_state(
+        &self,
+        request: EngineVerifyRequest,
+    ) -> ComputerResult<EngineVerifyResult> {
+        self.inner.verify_state(request).await
     }
 }
 

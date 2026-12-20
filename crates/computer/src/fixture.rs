@@ -24,8 +24,11 @@ use vibex_core::{
 };
 
 use crate::engine::{
-    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EngineDelivery, EngineElement,
-    EnginePressKey, EngineProbe, EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineAgentCursorCommand, EngineAppState,
+    EngineCapabilities, EngineClick, EngineCursorHit, EngineDelivery, EngineDiffObservation,
+    EngineDiffRequest, EngineDrag, EngineElement, EnginePressKey, EngineProbe, EngineScroll,
+    EngineSetValue, EngineStateRequest, EngineTypeText, EngineVerifyOutcome, EngineVerifyRequest,
+    EngineVerifyResult, EngineZoomRequest,
 };
 use crate::error::{ComputerError, ComputerResult, codes};
 
@@ -404,6 +407,163 @@ impl ComputerEngine for FixtureEngine {
     async fn release_idle_resources(&self) -> ComputerResult<bool> {
         self.idle_releases.fetch_add(1, Ordering::SeqCst);
         Ok(true)
+    }
+
+    async fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            driver_version: Some("0.79.3".to_string()),
+            persistent_transport: true,
+            tree_format: true,
+            diff_observation: true,
+            drag: true,
+            zoom_region: true,
+            agent_cursor: true,
+            agent_cursor_badge: true,
+            verify_state: true,
+            run_steps: true,
+            wayland_native: false,
+        }
+    }
+
+    async fn drag(&self, _request: EngineDrag) -> ComputerResult<EngineActionResult> {
+        self.guard_available()?;
+        self.action_count.fetch_add(1, Ordering::SeqCst);
+        Ok(EngineActionResult::asserted())
+    }
+
+    async fn zoom_region(
+        &self,
+        request: EngineZoomRequest,
+    ) -> ComputerResult<Option<ComputerScreenshot>> {
+        self.guard_available()?;
+        let _ = self.find_app(&request.app_id)?;
+        Ok(Some(ComputerScreenshot {
+            mime_type: "image/jpeg".to_string(),
+            base64: "Zml4dHVyZQ==".to_string(),
+            width: (request.region.width.max(1.0) as u32).min(500),
+            height: (request.region.height.max(1.0) as u32).min(500),
+            scale: 1.0,
+        }))
+    }
+
+    async fn observe_diff(
+        &self,
+        request: EngineDiffRequest,
+    ) -> ComputerResult<EngineDiffObservation> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let state = self
+            .get_app_state(EngineStateRequest {
+                app_id: request.app_id,
+                window_id: request.window_id,
+                max_elements: request.max_elements,
+                extended: false,
+                screenshot: request.screenshot,
+            })
+            .await?;
+        let snapshot_id = format!("snap-{generation}");
+        let unchanged = request.since.as_deref() == Some(snapshot_id.as_str());
+        Ok(EngineDiffObservation {
+            state,
+            snapshot_id: Some(snapshot_id),
+            ui_tree_revision: Some(generation),
+            since_status: request.since.map(|_| {
+                if unchanged {
+                    "unchanged".to_string()
+                } else {
+                    "diff".to_string()
+                }
+            }),
+            changed: !unchanged,
+            diff_markdown: None,
+        })
+    }
+
+    async fn cursor_position(&self) -> ComputerResult<Option<(f64, f64)>> {
+        self.guard_available()?;
+        Ok(Some((200.0, 200.0)))
+    }
+
+    async fn ax_hit_test(&self, point: (f64, f64)) -> ComputerResult<EngineCursorHit> {
+        self.guard_available()?;
+        for app in &self.apps {
+            for win in &app.windows {
+                let Some(bounds) = win.bounds else { continue };
+                if point.0 >= bounds.x
+                    && point.0 <= bounds.x + bounds.width
+                    && point.1 >= bounds.y
+                    && point.1 <= bounds.y + bounds.height
+                {
+                    if vibex_core::is_credential_application(&app.canonical_identity()) {
+                        return Ok(EngineCursorHit {
+                            point,
+                            app: Some(app.clone()),
+                            window_id: Some(win.window_id.clone()),
+                            window_title: None,
+                            element: None,
+                            redacted: true,
+                        });
+                    }
+                    let elements = self.elements(&app.app_id);
+                    let mut element = elements.into_iter().find(|el| {
+                        el.bounds.is_some_and(|b| {
+                            point.0 >= b.x
+                                && point.0 <= b.x + b.width
+                                && point.1 >= b.y
+                                && point.1 <= b.y + b.height
+                        })
+                    });
+                    let mut redacted = false;
+                    if let Some(ref mut el) = element
+                        && (el.secure || vibex_core::is_secure_field_role(&el.role))
+                    {
+                        el.name.clear();
+                        el.value = None;
+                        el.secure = true;
+                        redacted = true;
+                    }
+                    return Ok(EngineCursorHit {
+                        point,
+                        app: Some(app.clone()),
+                        window_id: Some(win.window_id.clone()),
+                        window_title: Some(win.title.clone()),
+                        element,
+                        redacted,
+                    });
+                }
+            }
+        }
+        Ok(EngineCursorHit {
+            point,
+            app: None,
+            window_id: None,
+            window_title: None,
+            element: None,
+            redacted: false,
+        })
+    }
+
+    async fn set_agent_cursor(&self, _command: EngineAgentCursorCommand) -> ComputerResult<()> {
+        self.guard_available()?;
+        Ok(())
+    }
+
+    async fn verify_state(
+        &self,
+        request: EngineVerifyRequest,
+    ) -> ComputerResult<EngineVerifyResult> {
+        self.guard_available()?;
+        let _ = self.find_app(&request.app_id)?;
+        Ok(EngineVerifyResult {
+            outcome: EngineVerifyOutcome::Satisfied,
+            detail: Some("fixture predicates satisfied".to_string()),
+            screenshot: request.include_screenshot.then(|| ComputerScreenshot {
+                mime_type: "image/png".to_string(),
+                base64: "Zml4dHVyZQ==".to_string(),
+                width: 1280,
+                height: 800,
+                scale: 1.0,
+            }),
+        })
     }
 }
 

@@ -33,6 +33,7 @@
 pub mod cli;
 pub mod doctor;
 pub mod driver;
+mod driver_mcp;
 pub mod engine;
 pub mod error;
 pub mod fixture;
@@ -50,8 +51,13 @@ pub mod virtual_desktop;
 
 pub use driver::{CuaDriverCli, DRIVER_COMMAND, DRIVER_PATH_ENV};
 pub use engine::{
-    ComputerEngine, EngineActionResult, EngineAppState, EngineClick, EngineDelivery, EngineElement,
-    EnginePressKey, EngineProbe, EngineScroll, EngineSetValue, EngineStateRequest, EngineTypeText,
+    ComputerEngine, EngineActionResult, EngineAgentCursorCommand, EngineAppState,
+    EngineCapabilities, EngineClick, EngineCursorHit, EngineDelivery, EngineDiffObservation,
+    EngineDiffRequest, EngineDrag, EngineElement, EnginePressKey, EngineProbe, EngineScroll,
+    EngineSetValue, EngineStateRequest, EngineTypeText, EngineVerifyElementExpectation,
+    EngineVerifyElementSelector, EngineVerifyOutcome, EngineVerifyPredicate, EngineVerifyRequest,
+    EngineVerifyResult, EngineVerifyWindowExpectation, EngineZoomRequest,
+    MIN_LIVE_COPILOT_DRIVER_VERSION, parse_version_triple,
 };
 pub use error::{ComputerError, ComputerResult};
 pub use helper::{
