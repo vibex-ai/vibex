@@ -2,7 +2,8 @@
 //! narrative panel with Replay / Back to live, and searchable / filterable
 //! Request Records table with local day range selector, Load older, and Clear.
 //!
-//! 100% borderless tonal design — zero `.border*` calls, zero price/cost/quota.
+//! Three-tier surface hierarchy with 1px soft hairlines — strictly zero
+//! price/cost/quota or remaining-% displays.
 
 use std::sync::Arc;
 

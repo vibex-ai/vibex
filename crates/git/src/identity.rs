@@ -24,13 +24,25 @@ pub fn same_path_identity(left: impl AsRef<Path>, right: impl AsRef<Path>) -> bo
 
 pub fn repository_identity(repo_path: impl AsRef<Path>) -> VibexResult<GitRepositoryIdentity> {
     let (repository_root, common_dir) = repository_root_and_common_dir(repo_path.as_ref())?;
+    Ok(build_repository_identity(repository_root, common_dir))
+}
+
+fn build_repository_identity(
+    repository_root: PathBuf,
+    common_dir: PathBuf,
+) -> GitRepositoryIdentity {
     let repository_root = canonical_path_identity(repository_root);
     let git_common_dir = canonical_path_identity(common_dir);
-    Ok(GitRepositoryIdentity {
+    GitRepositoryIdentity {
         comparison_key: format!("git-common:{}", git_common_dir.comparison_key),
         repository_root,
         git_common_dir,
-    })
+    }
+}
+
+fn repository_identity_verified_worktree(repo_path: &Path) -> VibexResult<GitRepositoryIdentity> {
+    let (repository_root, common_dir) = repository_root_and_common_dir_verified(repo_path)?;
+    Ok(build_repository_identity(repository_root, common_dir))
 }
 
 /// Resolves the on-disk path of the repository's common Git directory
@@ -49,6 +61,10 @@ pub fn repository_common_dir(repo_path: impl AsRef<Path>) -> VibexResult<PathBuf
 
 fn repository_root_and_common_dir(repo_path: &Path) -> VibexResult<(PathBuf, PathBuf)> {
     ensure_working_tree(repo_path)?;
+    repository_root_and_common_dir_verified(repo_path)
+}
+
+fn repository_root_and_common_dir_verified(repo_path: &Path) -> VibexResult<(PathBuf, PathBuf)> {
     let repository_root = git_stdout(repo_path, &["rev-parse", "--show-toplevel"])?;
     let repository_root = PathBuf::from(repository_root.trim());
     let common_dir = git_stdout(&repository_root, &["rev-parse", "--git-common-dir"])?;
@@ -110,7 +126,7 @@ pub fn project_git_eligibility(
         );
     }
 
-    let repository_identity = match repository_identity(project_path) {
+    let repository_identity = match repository_identity_verified_worktree(project_path) {
         Ok(identity) => identity,
         Err(_) => {
             return ineligible(
@@ -121,7 +137,7 @@ pub fn project_git_eligibility(
         }
     };
     let root = Path::new(&repository_identity.repository_root.normalized_path);
-    let observed_head = match resolve_ref_head(root, "HEAD") {
+    let observed_head = match resolve_ref_head_at_root(root, "HEAD") {
         Ok(head) => head,
         Err(_) => {
             return ineligible_with_repository(
@@ -138,9 +154,8 @@ pub fn project_git_eligibility(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     let default_base_ref = current_branch.clone().or_else(|| Some("HEAD".to_string()));
-    if default_base_ref
-        .as_deref()
-        .is_none_or(|base_ref| resolve_ref_head(root, base_ref).is_err())
+    if let Some(branch) = current_branch.as_deref()
+        && resolve_ref_head_at_root(root, branch).is_err()
     {
         return ineligible_with_repository(
             project_id,
@@ -180,6 +195,15 @@ pub fn resolve_ref_head(repo_path: impl AsRef<Path>, reference: &str) -> VibexRe
     super::validate_ref_arg(reference)?;
     let identity = repository_identity(repo_path)?;
     let root = Path::new(&identity.repository_root.normalized_path);
+    resolve_ref_head_at_root(root, reference)
+}
+
+fn is_valid_commit_oid(head: &str) -> bool {
+    head.len() >= 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn resolve_ref_head_at_root(root: &Path, reference: &str) -> VibexResult<String> {
+    super::validate_ref_arg(reference)?;
     let reference = format!("{reference}^{{commit}}");
     let output = git_output(root, &["rev-parse", "--verify", &reference])?;
     if !output.status.success() {
@@ -193,7 +217,7 @@ pub fn resolve_ref_head(repo_path: impl AsRef<Path>, reference: &str) -> VibexRe
         .map_err(|_| VibexError::process("git_output_not_utf8", "Git output was not valid UTF-8"))?
         .trim()
         .to_string();
-    if head.len() < 40 || !head.chars().all(|character| character.is_ascii_hexdigit()) {
+    if !is_valid_commit_oid(&head) {
         return Err(VibexError::process(
             "git_head_invalid",
             "Git returned an invalid commit identity",
@@ -223,24 +247,48 @@ fn selectable_base_refs(root: &Path, default_base_ref: Option<&str>) -> Vec<Stri
     if let Some(default_base_ref) = default_base_ref {
         refs.insert(default_base_ref.to_string());
     }
+    // Resolve commit-backed refs in a single `for-each-ref` call instead of
+    // spawning `repository_identity` + `rev-parse --verify` per branch, which
+    // otherwise forks 4 subprocesses per ref on every eligibility probe.
     if let Ok(output) = git_stdout(
         root,
         &[
             "for-each-ref",
-            "--format=%(refname:short)",
+            "--format=%(objecttype)%09%(*objecttype)%09%(objectname)%09%(*objectname)%09%(refname:short)",
             "refs/heads",
             "refs/remotes",
         ],
     ) {
-        for reference in output
-            .lines()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            if reference.ends_with("/HEAD") || refs.len() >= MAX_SELECTABLE_BASE_REFS {
+        for line in output.lines() {
+            if refs.len() >= MAX_SELECTABLE_BASE_REFS {
+                break;
+            }
+            let mut fields = line.splitn(5, '\t');
+            let (
+                Some(object_type),
+                Some(peeled_type),
+                Some(object_name),
+                Some(peeled_name),
+                Some(reference),
+            ) = (
+                fields.next().map(str::trim),
+                fields.next().map(str::trim),
+                fields.next().map(str::trim),
+                fields.next().map(str::trim),
+                fields.next().map(str::trim),
+            )
+            else {
+                continue;
+            };
+            if reference.is_empty()
+                || reference.ends_with("/HEAD")
+                || super::validate_ref_arg(reference).is_err()
+            {
                 continue;
             }
-            if resolve_ref_head(root, reference).is_ok() {
+            let resolves_to_commit = (object_type == "commit" && is_valid_commit_oid(object_name))
+                || (peeled_type == "commit" && is_valid_commit_oid(peeled_name));
+            if resolves_to_commit {
                 refs.insert(reference.to_string());
             }
         }
@@ -712,6 +760,62 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(bare);
         let _ = std::fs::remove_dir_all(unborn);
+    }
+
+    #[test]
+    fn eligibility_selectable_base_refs_matches_commit_refs_in_one_pass() {
+        let root = temp_path("eligibility-base-refs");
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo_with_commit(&root);
+        run_git_raw(&root, &["branch", "feature/alpha"]);
+        run_git_raw(&root, &["branch", "release/v1"]);
+        // A remote symbolic HEAD should be excluded while the remote branch is kept.
+        let head = resolve_head(&root).unwrap();
+        run_git_raw(&root, &["update-ref", "refs/remotes/origin/main", &head]);
+        run_git_raw(
+            &root,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        let snapshot = project_git_eligibility(ProjectId::new(), &root);
+        assert!(snapshot.is_eligible());
+        assert!(
+            snapshot
+                .selectable_base_refs
+                .iter()
+                .any(|r| r == "feature/alpha")
+        );
+        assert!(
+            snapshot
+                .selectable_base_refs
+                .iter()
+                .any(|r| r == "release/v1")
+        );
+        assert!(
+            snapshot
+                .selectable_base_refs
+                .iter()
+                .any(|r| r == "origin/main")
+        );
+        assert!(
+            !snapshot
+                .selectable_base_refs
+                .iter()
+                .any(|r| r.ends_with("/HEAD")),
+            "remote symbolic HEAD must be excluded from selectable_base_refs"
+        );
+        for reference in &snapshot.selectable_base_refs {
+            assert!(
+                resolve_ref_head(&root, reference).is_ok(),
+                "every selectable base ref ({reference}) must resolve to a commit"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn temp_path(label: &str) -> PathBuf {

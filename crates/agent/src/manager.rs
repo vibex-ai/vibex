@@ -110,6 +110,7 @@ const MAX_AGENT_DELEGATION_IDEMPOTENCY_KEY_CHARS: usize = 160;
 const AGENT_DELEGATION_OBSERVE_INTERVAL: Duration = Duration::from_millis(400);
 static LOCAL_HISTORY_IMPORT_GUARD: OnceLock<AsyncMutex<()>> = OnceLock::new();
 pub const PROVIDER_SELECTED_MODEL_METADATA_KEY: &str = "selectedModel";
+pub const PROVIDER_SELECTED_MODE_METADATA_KEY: &str = "selectedMode";
 pub const PROVIDER_SELECTED_REASONING_EFFORT_METADATA_KEY: &str = "selectedReasoningEffort";
 
 /// How often a runtime that installed the expiry sweep looks for cards whose
@@ -8509,6 +8510,12 @@ impl AgentManager {
             metadata.push(ProviderBindingMetadata {
                 key: PROVIDER_SELECTED_MODEL_METADATA_KEY.to_string(),
                 value: model_id.to_string(),
+            });
+        }
+        if let Some(mode_id) = required_runtime.mode_id.as_deref() {
+            metadata.push(ProviderBindingMetadata {
+                key: PROVIDER_SELECTED_MODE_METADATA_KEY.to_string(),
+                value: mode_id.to_string(),
             });
         }
         if let Some(reasoning_effort) = required_runtime.reasoning_effort.as_deref() {

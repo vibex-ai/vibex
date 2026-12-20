@@ -2968,7 +2968,9 @@ impl RemoteAccessPairing {
             return;
         };
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             let tone = match notice.tone {
                 RemoteAccessNoticeTone::Success => NotificationType::Success,
                 RemoteAccessNoticeTone::Error => NotificationType::Error,

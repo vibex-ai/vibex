@@ -78,6 +78,7 @@ futures-channel.workspace = true
 # bodies under the remote-resource byte cap.
 futures-util = { workspace = true, features = ["io"] }
 smallvec.workspace = true
+command-group.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tracing.workspace = true
@@ -152,6 +153,7 @@ gpui = { workspace = true, features = ["test-support"] }
 # in Korean text on screen.
 ttf-parser = "0.25"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 vibex-db = { path = "../../crates/db" }
 vibex-remote-client = { path = "../../crates/vibex-remote-client" }
 vibex-remote = { path = "../../crates/remote" }

@@ -25,7 +25,7 @@ use vibex_management_ui::{
     ProviderPresetRegionView, ProviderPresetView, ProviderRouteGroupRefView, ProviderSidebarItem,
     ProviderWorkspaceSelection, ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView,
     RouteGroupDetailTab as NshRouteGroupDetailTab, RouteGroupDetailView, RouteGroupFormSeed,
-    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RouteGroupMemberView, RouteGroupSidebarItem, RouteGroupSidebarMember, RoutePaletteProviderView,
     RoutePaletteSuggestionView, TrafficMetricsView, TrafficRangeKind, classify_preset_category,
     nearest_rank_percentile, provider_tls_override_locked,
 };
@@ -109,6 +109,20 @@ impl ManagementCenter {
                 let has_enabled_model = profile.configured_models.iter().any(|m| m.enabled);
                 let bound_agent_ids: Vec<String> =
                     row.agents.iter().map(|a| a.as_str().to_string()).collect();
+                let primary_model = profile
+                    .default_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        profile
+                            .configured_models
+                            .iter()
+                            .find(|m| m.enabled)
+                            .map(|m| m.id.clone())
+                    })
+                    .or_else(|| profile.configured_models.first().map(|m| m.id.clone()));
                 ProviderSidebarItem {
                     brand_identity: provider_brand_identity(profile),
                     favorite: self.provider_favorites.contains(&id),
@@ -122,6 +136,8 @@ impl ManagementCenter {
                     health_tone: map_health_tone(health_status),
                     health_label: health_label.to_string(),
                     endpoint_url: primary_api_endpoint(profile),
+                    wire_api: explicit_wire_api(profile, primary_model.as_deref()),
+                    primary_model,
                     model_ids: profile
                         .configured_models
                         .iter()
@@ -148,14 +164,32 @@ impl ManagementCenter {
                     .filter(|b| b.model_route_id == route.id && b.deleted_at_ms.is_none())
                     .map(|b| b.agent_id.as_str().to_string())
                     .collect();
+                let members: Vec<RouteGroupSidebarMember> = route
+                    .members
+                    .iter()
+                    .map(|member| RouteGroupSidebarMember {
+                        provider_name: self
+                            .workspace_provider_label(&member.model_provider_profile_id, None),
+                        model_id: member.model_id.clone(),
+                        enabled: member.enabled,
+                    })
+                    .collect();
                 RouteGroupSidebarItem {
                     id: route.id.as_str().to_string(),
                     display_name: route.display_name.clone(),
                     enabled: route.status == RouteStatus::Enabled,
                     hidden: route.unlists,
                     strategy: route.strategy,
+                    agent_model_id: route
+                        .agent_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     enabled_member_count: route.members.iter().filter(|m| m.enabled).count(),
                     total_member_count: route.members.len(),
+                    rule_count: route.rules.len(),
+                    members,
                     bound_agent_ids,
                 }
             })
@@ -422,7 +456,7 @@ impl ManagementCenter {
         }
     }
 
-    fn project_preset(&self, preset: &ProviderPreset) -> ProviderPresetView {
+    pub(super) fn project_preset(&self, preset: &ProviderPreset) -> ProviderPresetView {
         let is_user_defined = preset.is_user_defined();
         let wire_api = preset
             .default_wire_api()
@@ -471,12 +505,13 @@ impl ManagementCenter {
         ProviderPresetView {
             id: preset.id.clone(),
             display_name: preset.display_name.clone(),
-            brand_identity: format!(
-                "{} {} {}",
-                preset.icon.as_deref().unwrap_or(""),
-                preset.id,
-                preset.display_name
-            ),
+            brand_identity: join_brand_candidates(&[
+                preset.catalog_id.as_deref(),
+                preset.icon.as_deref(),
+                preset.source_provider_id.as_deref(),
+                Some(preset.id.as_str()),
+                Some(preset.display_name.as_str()),
+            ]),
             wire_api,
             category,
             is_user_defined,
@@ -495,7 +530,7 @@ impl ManagementCenter {
         }
     }
 
-    fn build_route_palette(
+    pub(super) fn build_route_palette(
         &self,
     ) -> (
         Vec<RoutePaletteProviderView>,
@@ -1682,13 +1717,24 @@ fn project_gateway_status(
     }
 }
 
+pub(super) fn join_brand_candidates(candidates: &[Option<&str>]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for candidate in candidates.iter().flatten() {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !parts.contains(&trimmed) {
+            parts.push(trimmed);
+        }
+    }
+    parts.join("|")
+}
+
 fn provider_brand_identity(profile: &ModelProviderProfile) -> String {
-    format!(
-        "{} {} {}",
-        profile.metadata.icon.as_deref().unwrap_or(""),
-        profile.vendor_hint.as_deref().unwrap_or(""),
-        profile.display_name
-    )
+    join_brand_candidates(&[
+        profile.metadata.catalog_id.as_deref(),
+        profile.metadata.icon.as_deref(),
+        profile.vendor_hint.as_deref(),
+        Some(profile.display_name.as_str()),
+    ])
 }
 
 fn primary_api_endpoint(profile: &ModelProviderProfile) -> String {
@@ -1704,6 +1750,28 @@ fn primary_api_endpoint(profile: &ModelProviderProfile) -> String {
         })
         .map(|e| e.url.clone())
         .unwrap_or_default()
+}
+
+fn explicit_wire_api(
+    profile: &ModelProviderProfile,
+    primary_model_id: Option<&str>,
+) -> Option<ProviderModelWireApi> {
+    if let Some(model_id) = primary_model_id
+        && let Some(model) = profile.configured_models.iter().find(|m| m.id == model_id)
+        && let Some(wire) = model
+            .metadata
+            .iter()
+            .find(|m| m.key == "wireApi" || m.key == "wire_protocol_id")
+            .and_then(|m| ProviderModelWireApi::from_wire_protocol_id(&m.value))
+    {
+        return Some(wire);
+    }
+    profile
+        .endpoints
+        .iter()
+        .find(|e| e.kind == ModelProviderEndpointKind::Api && e.wire_protocol_id.is_some())
+        .and_then(|e| e.wire_protocol_id.as_deref())
+        .and_then(ProviderModelWireApi::from_wire_protocol_id)
 }
 
 fn primary_wire_api(profile: &ModelProviderProfile) -> ProviderModelWireApi {
@@ -1977,21 +2045,23 @@ mod tests {
 
     #[test]
     fn serialize_provider_overrides_json_projects_eight_fields_and_object_aliases() {
-        let mut metadata = vibex_core::ModelProviderMetadata::default();
-        metadata.auth_header_mode = Some("x-api-key".into());
-        metadata.user_agent_mode = Some("custom".into());
-        metadata.tls_accept_invalid = true;
-        metadata.connect_timeout_ms = Some(5000);
-        metadata.request_timeout_ms = Some(60000);
-        metadata.stream_idle_timeout_ms = Some(30000);
-        metadata.auto_refresh_models = true;
-        metadata.model_aliases = vec![vibex_core::ProviderModelAlias {
-            alias: "fast".into(),
-            upstream: "gpt-4o-mini".into(),
-        }];
-        // Unrelated metadata fields must not leak into overrides JSON.
-        metadata.note = Some("internal note".into());
-        metadata.catalog_id = Some("openai".into());
+        let metadata = vibex_core::ModelProviderMetadata {
+            auth_header_mode: Some("x-api-key".into()),
+            user_agent_mode: Some("custom".into()),
+            tls_accept_invalid: true,
+            connect_timeout_ms: Some(5000),
+            request_timeout_ms: Some(60000),
+            stream_idle_timeout_ms: Some(30000),
+            auto_refresh_models: true,
+            model_aliases: vec![vibex_core::ProviderModelAlias {
+                alias: "fast".into(),
+                upstream: "gpt-4o-mini".into(),
+            }],
+            // Unrelated metadata fields must not leak into overrides JSON.
+            note: Some("internal note".into()),
+            catalog_id: Some("openai".into()),
+            ..Default::default()
+        };
 
         let json = serialize_provider_overrides_json(&metadata);
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid overrides JSON");

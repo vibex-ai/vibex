@@ -1,6 +1,7 @@
-//! Prompts management workspace: Master sidebar with search & 2-line preview,
-//! full-height borderless Markdown editor, Cmd/Ctrl+S save shortcut, and live
-//! dirty-state tracking.
+//! Unified full-canvas Prompts workspace: 1120px centered overview grid with
+//! compact header, status filter/search dock, and precision prompt cards,
+//! drilling cleanly into a 900px centered full-height Markdown writing studio
+//! with sticky breadcrumb toolbar, Cmd/Ctrl+S shortcut, and dirty-state guard.
 
 use std::sync::Arc;
 
@@ -11,8 +12,10 @@ use nsh_core::{
 };
 use vibex_core::{Prompt, PromptStatus};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, danger_btn, empty_state, icons, keycap, muted_pill, primary_btn,
-    search_bar, secondary_btn, status_badge, status_pill, text_field,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns, centered_stage,
+    danger_btn, empty_state, icons, keycap, muted_pill, search_bar, secondary_btn,
+    segmented_control, status_badge, status_pill, text_field, toggle_switch,
+    workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -22,13 +25,21 @@ use crate::{
     },
     i18n,
     overlays::ConfirmModalState,
-    shared::{resource_sidebar_row, resource_sidebar_skeleton},
+    shared::{
+        PROMPT_WRITING_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH,
+        card_footer_meta_text, card_summary_text, catalog_card_frame, catalog_card_skeleton,
+        centered_full_height_stage, resource_mark_slot, workbench_section_header,
+        workbench_toolbar_dock,
+    },
 };
 
-/// Local NSH Signals owned by the Prompts editor so typing stays zero-latency
-/// and IME-safe, notifying the host only when `dirty` flips.
+/// Local NSH Signals owned by the Prompts workspace so typing stays
+/// zero-latency and IME-safe, notifying the host only when `dirty` flips.
 #[derive(Clone, Copy)]
 pub struct PromptsLocalState {
+    pub editor_open: Signal<bool>,
+    /// `0` = All, `1` = Enabled, `2` = Disabled
+    pub status_filter: Signal<usize>,
     pub sidebar_search: Signal<String>,
     pub editor_nonce: Signal<u64>,
     pub draft_selected_id: Signal<Option<String>>,
@@ -40,6 +51,8 @@ pub struct PromptsLocalState {
 impl PromptsLocalState {
     pub fn init() -> Self {
         Self {
+            editor_open: signal(false),
+            status_filter: signal(0),
             sidebar_search: signal(String::new()),
             editor_nonce: signal(0),
             draft_selected_id: signal(None),
@@ -100,122 +113,338 @@ pub fn filter_prompts<'a>(
         .collect()
 }
 
-/// Master sidebar for the Prompts section.
+/// Unified full-canvas Prompts workbench router (overview grid → writing studio).
+pub fn render_prompts_workbench(
+    snap: ManagementSnapshot,
+    local: PromptsLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    dynamic(move || {
+        if local.editor_open.get() {
+            return render_prompts_detail(
+                snap.clone(),
+                local,
+                confirm_modal,
+                theme,
+                bridge.clone(),
+            );
+        }
+        render_prompts_overview_with_width(
+            snap.clone(),
+            local,
+            workbench_width,
+            theme,
+            bridge.clone(),
+        )
+    })
+    .into_element()
+}
+
+/// Full-canvas Prompts overview grid matching Agents, Providers, MCP, and Skills.
 pub fn render_prompts_sidebar(
     snap: ManagementSnapshot,
     local: PromptsLocalState,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    render_prompts_overview_with_width(snap, local, WORKBENCH_STAGE_MAX_WIDTH, theme, bridge)
+}
+
+fn render_prompts_overview_with_width(
+    snap: ManagementSnapshot,
+    local: PromptsLocalState,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
     let locale = snap.locale;
-    let b_new = bridge.clone();
+    let total_count = snap.prompts.prompts.len();
+    let enabled_count = snap
+        .prompts
+        .prompts
+        .iter()
+        .filter(|p| matches!(p.status, PromptStatus::Enabled))
+        .count();
+    let busy = snap.prompts.busy_action.is_some();
 
-    let header = view()
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            text(locale.tr("Prompt management", "提示词管理", "提示詞管理"))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .truncate(),
+    let grid_inner_width =
+        (workbench_width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+    let columns = card_grid_columns(grid_inner_width);
+
+    let summary = Some(if total_count > 0 {
+        locale.tr_fmt(
+            "{enabled} enabled · type / in composer to insert",
+            "已启用 {enabled} 条 · 在输入框键入 / 快速插入",
+            "已啟用 {enabled} 條 · 在輸入框鍵入 / 快速插入",
+            &[("enabled", enabled_count.to_string())],
         )
-        .child(primary_btn(
-            locale.tr("New", "新建", "新增"),
-            None,
-            false,
-            28.0,
-            theme,
-            move || b_new.send(ManagementCommand::NewPrompt),
-        ));
+    } else {
+        locale
+            .tr(
+                "Reusable prompt templates inserted from the composer / menu",
+                "可在输入框通过 / 菜单快速插入的可复用提示词库",
+                "可在輸入框透過 / 選單快速插入的可重複使用提示詞庫",
+            )
+            .to_string()
+    });
 
-    let search = search_bar(
+    let b_new = bridge.clone();
+    let header_row = workbench_section_header(
+        locale.tr("Prompts", "提示词", "提示詞"),
+        summary,
+        vec![accent_cta_btn(
+            locale.tr("New prompt", "新建提示词", "新增提示詞"),
+            Some(icons::plus()),
+            busy,
+            30.0,
+            theme,
+            move || {
+                local.editor_open.set(true);
+                b_new.send(ManagementCommand::NewPrompt);
+            },
+        )],
+        theme,
+    );
+
+    let search = view().w(px(252.0)).flex_shrink_0().child(search_bar(
         local.sidebar_search,
         locale.tr("Search prompts", "搜索提示词", "搜尋提示詞"),
         false,
         32.0,
         theme,
         move |val| local.sidebar_search.set(val),
-    );
+    ));
 
-    let list = dynamic(move || {
+    let disabled_count = total_count.saturating_sub(enabled_count);
+    let toolbar_dock = dynamic(move || {
+        let active_filter = local.status_filter.get();
+        let switcher = segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("All", "全部", "全部")),
+                SegmentItem::text(if enabled_count > 0 {
+                    format!(
+                        "{} {}",
+                        locale.tr("Enabled", "已启用", "已啟用"),
+                        enabled_count
+                    )
+                } else {
+                    locale.tr("Enabled", "已启用", "已啟用").to_string()
+                }),
+                SegmentItem::text(if disabled_count > 0 {
+                    format!(
+                        "{} {}",
+                        locale.tr("Disabled", "已停用", "已停用"),
+                        disabled_count
+                    )
+                } else {
+                    locale.tr("Disabled", "已停用", "已停用").to_string()
+                }),
+            ],
+            active_filter,
+            false,
+            32.0,
+            false,
+            theme,
+            move |idx| local.status_filter.set(idx),
+        );
+
+        workbench_toolbar_dock(switcher, search.clone().into_element())
+    });
+
+    let snap_for_grid = snap;
+    let bridge_for_grid = bridge;
+    let grid_body = dynamic(move || {
         let query = local.sidebar_search.get();
-        let prompts = &snap.prompts;
+        let status_filter = local.status_filter.get();
+        let prompts = &snap_for_grid.prompts;
+
         if prompts.loading && prompts.prompts.is_empty() {
-            return resource_sidebar_skeleton(5, theme);
+            let skeletons: Vec<AnyElement> = (0..6).map(|_| catalog_card_skeleton(theme)).collect();
+            return card_grid(skeletons, columns, 16.0).into_element();
         }
-        let filtered = filter_prompts(&prompts.prompts, &query, locale);
+
+        let filtered: Vec<&Prompt> = filter_prompts(&prompts.prompts, &query, locale)
+            .into_iter()
+            .filter(|p| match status_filter {
+                1 => matches!(p.status, PromptStatus::Enabled),
+                2 => !matches!(p.status, PromptStatus::Enabled),
+                _ => true,
+            })
+            .collect();
+
         if filtered.is_empty() {
-            let desc = if query.trim().is_empty() {
-                locale.tr(
-                    "Create reusable prompts to insert quickly from the composer's / menu.",
-                    "创建可复用提示词，在输入框输入 / 即可快速插入。",
-                    "建立可重複使用提示詞，在輸入框輸入 / 即可快速插入。",
-                )
-            } else {
-                locale.tr(
-                    "No prompts match the current filter.",
-                    "没有匹配当前搜索词的提示词。",
-                    "沒有符合目前搜尋詞的提示詞。",
-                )
-            };
+            if prompts.prompts.is_empty() {
+                let b_create = bridge_for_grid.clone();
+                return empty_state(
+                    icons::file_text(),
+                    locale.tr("No prompts yet", "暂无提示词", "暫無提示詞"),
+                    Some(
+                        locale
+                            .tr(
+                                "Create reusable prompts to insert quickly from the composer's / menu.",
+                                "创建可复用提示词，在输入框输入 / 即可快速插入。",
+                                "建立可重複使用提示詞，在輸入框輸入 / 即可快速插入。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(accent_cta_btn(
+                        locale.tr("New prompt", "新建提示词", "新增提示詞"),
+                        Some(icons::plus()),
+                        busy,
+                        30.0,
+                        theme,
+                        move || {
+                            local.editor_open.set(true);
+                            b_create.send(ManagementCommand::NewPrompt);
+                        },
+                    )),
+                    theme,
+                );
+            }
+
             return empty_state(
                 icons::file_text(),
-                locale.tr("No prompts yet", "暂无提示词", "暫無提示詞"),
-                Some(desc.to_string()),
-                None,
+                locale.tr(
+                    "No matching prompts",
+                    "未找到匹配的提示词",
+                    "找不到符合的提示詞",
+                ),
+                Some(
+                    locale
+                        .tr(
+                            "Try another search query or reset the status filter.",
+                            "请尝试其他搜索词或重置状态筛选。",
+                            "請嘗試其他搜尋詞或重設狀態篩選。",
+                        )
+                        .to_string(),
+                ),
+                Some(secondary_btn(
+                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                    None,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || {
+                        local.sidebar_search.set(String::new());
+                        local.status_filter.set(0);
+                    },
+                )),
                 theme,
             );
         }
 
-        let mut col = view().w_full().flex_col().gap(px(6.0));
-        for prompt in filtered {
-            let id = prompt.id.as_str().to_string();
-            let is_selected = prompts.selected_id.as_deref() == Some(id.as_str());
-            let enabled = matches!(prompt.status, PromptStatus::Enabled);
-            let preview = prompt_body_preview(&prompt.body);
-            let b_sel = bridge.clone();
-            let id_click = id.clone();
+        let cards: Vec<AnyElement> = filtered
+            .into_iter()
+            .map(|prompt| {
+                let id = prompt.id.as_str().to_string();
+                let enabled = matches!(prompt.status, PromptStatus::Enabled);
+                let preview = prompt_body_preview(&prompt.body);
+                let preview_empty = preview.trim().is_empty();
+                let body = card_summary_text(
+                    if preview_empty {
+                        locale.tr(
+                            "Empty prompt body. Click to start writing in Markdown.",
+                            "暂无正文内容，点击进入 Markdown 编辑视图。",
+                            "暫無正文內容，點擊進入 Markdown 編輯檢視。",
+                        )
+                    } else {
+                        preview.as_str()
+                    },
+                    preview_empty,
+                    theme,
+                );
 
-            col = col.child(resource_sidebar_row(
-                prompt.display_name.clone(),
-                preview,
-                None,
-                icons::file_text(),
-                enabled,
-                is_selected,
-                &[],
-                &[],
-                theme,
-                move || {
-                    if !is_selected {
+                let status_dot = view()
+                    .size(px(6.5))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(if enabled {
+                        theme.success
+                    } else {
+                        theme.fg_muted
+                    })
+                    .into_element();
+
+                let footer_meta = card_footer_meta_text(
+                    format!(
+                        "{} · {}",
+                        i18n::prompt_scope_label(prompt.scope_kind, locale),
+                        i18n::prompt_kind_label(prompt.kind, locale),
+                    ),
+                    false,
+                    None,
+                    theme,
+                );
+
+                let id_status = id.clone();
+                let next_status = if enabled {
+                    PromptStatus::Disabled
+                } else {
+                    PromptStatus::Enabled
+                };
+                let b_status = bridge_for_grid.clone();
+                let trailing_action = toggle_switch(enabled, busy, theme, move || {
+                    b_status.send(ManagementCommand::SetPromptStatus {
+                        id: id_status.clone(),
+                        status: next_status,
+                    });
+                });
+
+                let icon = resource_mark_slot(None, icons::file_text(), 36.0, theme).into_element();
+                let b_sel = bridge_for_grid.clone();
+                let id_open = id;
+
+                catalog_card_frame(
+                    icon,
+                    prompt.display_name.clone(),
+                    Some(status_dot),
+                    None,
+                    None,
+                    body,
+                    footer_meta,
+                    trailing_action,
+                    theme,
+                    move || {
+                        local.editor_open.set(true);
                         b_sel.send(ManagementCommand::SelectPrompt {
-                            id: id_click.clone(),
+                            id: id_open.clone(),
                         });
-                    }
-                },
-            ));
-        }
-        col.into_element()
+                    },
+                )
+            })
+            .collect();
+
+        card_grid(cards, columns, 16.0).into_element()
     });
 
-    view()
-        .size_full()
+    let stage = view()
+        .w_full()
+        .pt(px(22.0))
+        .pb(px(48.0))
         .flex_col()
+        .gap(px(16.0))
+        .child(header_row)
+        .child(toolbar_dock)
+        .child(view().w_full().pt(px(2.0)).child(grid_body));
+
+    scroll()
+        .size_full()
         .min_h(px(0.0))
-        .bg(theme.surface_card)
-        .p(px(14.0))
-        .gap(px(10.0))
-        .child(header)
-        .child(search)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(list))
+        .min_w(px(0.0))
+        .child(centered_stage(
+            WORKBENCH_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            stage,
+        ))
         .into_element()
 }
 
-/// Full-height borderless Markdown Prompt editor workbench.
+/// Full-height centered Markdown Prompt writing workbench with sticky
+/// breadcrumb top toolbar.
 pub fn render_prompts_detail(
     snap: ManagementSnapshot,
     local: PromptsLocalState,
@@ -231,6 +460,7 @@ pub fn render_prompts_detail(
         .as_deref()
         .and_then(|id| snap.prompts.prompts.iter().find(|p| p.id.as_str() == id))
         .cloned();
+    let is_editing = selected.is_some();
 
     let saved_for_name = selected.clone();
     let saved_for_body = selected.clone();
@@ -254,18 +484,111 @@ pub fn render_prompts_detail(
         }
     });
 
+    let current_title = selected
+        .as_ref()
+        .map(|p| p.display_name.clone())
+        .unwrap_or_else(|| {
+            locale
+                .tr("New prompt", "新建提示词", "新增提示詞")
+                .to_string()
+        });
+
+    let b_save = bridge.clone();
+    let b_shortcut = bridge.clone();
+
+    let mut toolbar_actions: Vec<AnyElement> = Vec::new();
+    if let Some(prompt) = &selected {
+        let next_status = if prompt.status == PromptStatus::Enabled {
+            PromptStatus::Disabled
+        } else {
+            PromptStatus::Enabled
+        };
+        let toggle_label = if prompt.status == PromptStatus::Enabled {
+            locale.tr("Disable", "停用", "停用")
+        } else {
+            locale.tr("Enable", "启用", "啟用")
+        };
+        let id_status = prompt.id.as_str().to_string();
+        let b_status = bridge.clone();
+        let id_del = prompt.id.as_str().to_string();
+        let name_del = prompt.display_name.clone();
+
+        toolbar_actions.push(secondary_btn(
+            toggle_label,
+            None,
+            busy,
+            false,
+            28.0,
+            theme,
+            move || {
+                b_status.send(ManagementCommand::SetPromptStatus {
+                    id: id_status.clone(),
+                    status: next_status,
+                });
+            },
+        ));
+        toolbar_actions.push(danger_btn(
+            locale.tr("Delete", "删除", "刪除"),
+            None,
+            false,
+            busy,
+            28.0,
+            theme,
+            move || {
+                confirm_modal.set(Some(ConfirmModalState::DeletePrompt {
+                    id: id_del.clone(),
+                    name: name_del.clone(),
+                }));
+            },
+        ));
+    }
+
+    toolbar_actions.push(accent_cta_btn(
+        if is_editing {
+            locale.tr("Save", "保存", "儲存")
+        } else {
+            locale.tr("Create", "创建", "建立")
+        },
+        None,
+        busy,
+        28.0,
+        theme,
+        move || {
+            b_save.send(ManagementCommand::SavePrompt {
+                selected_id: local.draft_selected_id.get_untracked(),
+                name: local.draft_name.get_untracked(),
+                body: local.draft_body.get_untracked(),
+            });
+        },
+    ));
+
+    let toolbar = view()
+        .w_full()
+        .flex_shrink_0()
+        .child(workbench_breadcrumb_bar(
+            locale.tr("Prompts", "提示词", "提示詞"),
+            current_title,
+            Some(dirty_badge.into_element()),
+            toolbar_actions,
+            WORKBENCH_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            theme,
+            move || {
+                if local.dirty.get_untracked() {
+                    confirm_modal.set(Some(ConfirmModalState::DiscardPromptBackToList));
+                } else {
+                    local.editor_open.set(false);
+                }
+            },
+        ));
+
     let mut meta_row = view()
+        .w_full()
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .flex_wrap()
-        .gap(px(6.0))
-        .child(
-            text(locale.tr("Prompt", "提示词", "提示詞"))
-                .text_size(px(17.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg),
-        );
-
+        .gap(px(6.0));
     if let Some(prompt) = &selected {
         let tone = match prompt.status {
             PromptStatus::Enabled => theme.success,
@@ -295,95 +618,21 @@ pub fn render_prompts_detail(
             theme,
         ));
     }
-    meta_row = meta_row.child(dirty_badge);
-
-    let mut header_actions = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .flex_shrink_0();
-
-    if let Some(prompt) = &selected {
-        let next_status = if prompt.status == PromptStatus::Enabled {
-            PromptStatus::Disabled
-        } else {
-            PromptStatus::Enabled
-        };
-        let toggle_label = if prompt.status == PromptStatus::Enabled {
-            locale.tr("Disable", "停用", "停用")
-        } else {
-            locale.tr("Enable", "启用", "啟用")
-        };
-        let id_status = prompt.id.as_str().to_string();
-        let b_status = bridge.clone();
-        let id_del = prompt.id.as_str().to_string();
-        let name_del = prompt.display_name.clone();
-
-        header_actions = header_actions
-            .child(secondary_btn(
-                toggle_label,
-                None,
-                busy,
-                false,
-                30.0,
-                theme,
-                move || {
-                    b_status.send(ManagementCommand::SetPromptStatus {
-                        id: id_status.clone(),
-                        status: next_status,
-                    });
-                },
-            ))
-            .child(danger_btn(
-                locale.tr("Delete", "删除", "刪除"),
-                None,
-                false,
-                busy,
-                30.0,
-                theme,
-                move || {
-                    confirm_modal.set(Some(ConfirmModalState::DeletePrompt {
-                        id: id_del.clone(),
-                        name: name_del.clone(),
-                    }));
-                },
-            ));
-    }
-
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .pt(px(18.0))
-        .pb(px(12.0))
-        .flex_row()
-        .items_start()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(4.0))
-                .child(meta_row)
-                .child(
-                    text(locale.tr(
-                        "Reusable prompts that the composer's / menu inserts as quick phrases.",
-                        "可在对话输入框中通过 / 菜单快速插入的可复用提示词。",
-                        "可在對話輸入框中透過 / 選單快速插入的可重複使用提示詞。",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                ),
-        )
-        .child(header_actions);
+    meta_row = meta_row.child(
+        text(locale.tr(
+            "Inserted via / in the session composer.",
+            "可在会话输入框通过 / 快捷插入。",
+            "可在工作階段輸入框透過 / 快速插入。",
+        ))
+        .text_size(px(12.0))
+        .text_color(theme.fg_muted),
+    );
 
     let name_field = view()
         .w_full()
         .flex_shrink_0()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(
             text(locale.tr("Name", "名称", "名稱"))
                 .text_size(px(12.0))
@@ -405,13 +654,13 @@ pub fn render_prompts_detail(
             },
         ));
 
-    // Full remaining viewport height borderless Markdown editor
+    // Full remaining viewport height Markdown editor inside the 900px writing canvas
     let body_editor = view()
         .flex_1()
         .min_h(px(180.0))
         .w_full()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .child(
             view()
                 .w_full()
@@ -453,9 +702,11 @@ pub fn render_prompts_detail(
                 .flex_1()
                 .min_h(px(160.0))
                 .w_full()
-                .rounded(px(10.0))
-                .bg(theme.field_bg(false))
-                .p(px(12.0))
+                .rounded(px(12.0))
+                .bg(theme.card_surface)
+                .border_1()
+                .border_color(theme.card_border)
+                .p(px(16.0))
                 .child(
                     input()
                         .multiline(true)
@@ -466,10 +717,10 @@ pub fn render_prompts_detail(
                             "在此使用 Markdown 編寫可重複使用提示詞正文",
                         ))
                         .placeholder_color(theme.fg_muted)
-                        .caret_color(theme.primary)
+                        .caret_color(theme.info)
                         .font_family(SharedString::from("monospace"))
-                        .text_size(px(12.5))
-                        .line_height(px(19.5))
+                        .text_size(px(13.0))
+                        .line_height(px(21.0))
                         .text_color(theme.fg)
                         .size_full()
                         .on_change(move |v: &str| {
@@ -480,51 +731,6 @@ pub fn render_prompts_detail(
                         }),
                 ),
         );
-
-    let b_cancel = bridge.clone();
-    let b_save = bridge.clone();
-    let b_shortcut = bridge;
-    let is_editing = selected.is_some();
-
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0))
-        .children(is_editing.then(|| {
-            secondary_btn(
-                locale.tr("Cancel", "取消", "取消"),
-                None,
-                busy,
-                false,
-                32.0,
-                theme,
-                move || b_cancel.send(ManagementCommand::NewPrompt),
-            )
-        }))
-        .child(primary_btn(
-            if is_editing {
-                locale.tr("Save", "保存", "儲存")
-            } else {
-                locale.tr("Create", "创建", "建立")
-            },
-            None,
-            busy,
-            32.0,
-            theme,
-            move || {
-                b_save.send(ManagementCommand::SavePrompt {
-                    selected_id: local.draft_selected_id.get_untracked(),
-                    name: local.draft_name.get_untracked(),
-                    body: local.draft_body.get_untracked(),
-                });
-            },
-        ));
 
     // Scoped Cmd/Ctrl+S save shortcut active even while focused inside text inputs.
     let save_keybinding = dynamic(move || {
@@ -558,20 +764,23 @@ pub fn render_prompts_detail(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
+        .bg(theme.canvas_bg)
         .child(save_keybinding)
-        .child(header)
-        .child(
+        .child(toolbar)
+        .child(centered_full_height_stage(
+            PROMPT_WRITING_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .px(px(24.0))
-                .pb(px(16.0))
+                .pt(px(18.0))
+                .pb(px(24.0))
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(14.0))
+                .child(meta_row)
                 .child(name_field)
                 .child(body_editor),
-        )
-        .child(footer)
+        ))
         .into_element()
 }

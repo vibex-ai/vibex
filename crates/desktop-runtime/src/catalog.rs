@@ -2409,7 +2409,7 @@ mod tests {
     #[test]
     fn snapshots_from_another_adapter_release_are_reprobed() {
         let claude = AgentId::parse("claude").unwrap();
-        let installed = RuntimeOptionSnapshotAdapterIdentity::new("claude-agent-acp", "0.117.0");
+        let installed = RuntimeOptionSnapshotAdapterIdentity::new("claude-agent-acp", "0.118.1");
         let previous = RuntimeOptionSnapshotAdapterIdentity::new("claude-agent-acp", "0.99.1");
         let config = AgentSessionConfigProbe {
             modes: vec![mode("auto", None)],

@@ -359,9 +359,35 @@ fn trivial_command_runs(program: &Path, distro: &str) -> Option<bool> {
 /// Holds a WSL2 distro open for the lifetime of a runtime. WSL terminates the
 /// distro when its last Windows client exits; a detached server alone is not
 /// enough on current WSL builds.
+///
+/// Spawned via `command-group` so that on Windows `wsl.exe` is bound to a
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object (reaped automatically by the
+/// kernel even if the desktop crashes or is force-killed), while explicitly
+/// preserving `CREATE_NO_WINDOW` on the group builder.
 #[derive(Debug)]
 pub struct WslKeepalive {
-    child: std::process::Child,
+    child: command_group::GroupChild,
+}
+
+fn spawn_wsl_keepalive_command(
+    mut command: std::process::Command,
+) -> std::io::Result<command_group::GroupChild> {
+    use command_group::CommandGroup as _;
+
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        vibex_core::process_environment::attach_parent_death_signal(&mut command);
+        let mut group = command.group();
+        // `command-group` starts with `creation_flags = 0` and overwrites any
+        // flags set on the inner `Command` when adding `CREATE_SUSPENDED`, so
+        // `CREATE_NO_WINDOW` must be re-applied directly on the group builder.
+        #[cfg(windows)]
+        group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        // On Windows this sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on the
+        // Job Object so the kernel terminates `wsl.exe` even on abrupt parent
+        // termination.
+        group.kill_on_drop(true);
+        group.spawn()
+    })
 }
 
 impl WslKeepalive {
@@ -375,7 +401,8 @@ impl WslKeepalive {
         binary: &str,
         log_file: &str,
     ) -> Result<Self, WslError> {
-        let child = hidden_command(program)
+        let mut command = hidden_command(program);
+        command
             .args([
                 "-d",
                 distro,
@@ -392,18 +419,17 @@ impl WslKeepalive {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    WslError::new("wsl_missing", "wsl.exe is not available")
-                } else {
-                    WslError::new(
-                        "wsl_runtime_spawn_failed",
-                        format!("the WSL runtime could not start: {error}"),
-                    )
-                }
-            })?;
+            .stderr(Stdio::null());
+        let child = spawn_wsl_keepalive_command(command).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                WslError::new("wsl_missing", "wsl.exe is not available")
+            } else {
+                WslError::new(
+                    "wsl_runtime_spawn_failed",
+                    format!("the WSL runtime could not start: {error}"),
+                )
+            }
+        })?;
         Ok(Self { child })
     }
 
@@ -412,22 +438,22 @@ impl WslKeepalive {
     }
 
     pub fn spawn(program: &Path, distro: &str) -> Result<Self, WslError> {
-        let child = hidden_command(program)
+        let mut command = hidden_command(program);
+        command
             .args(["-d", distro, "--cd", "~", "--exec", "sleep", "infinity"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    WslError::new("wsl_missing", "wsl.exe is not available")
-                } else {
-                    WslError::new(
-                        "wsl_keepalive_failed",
-                        format!("the WSL keepalive could not start: {error}"),
-                    )
-                }
-            })?;
+            .stderr(Stdio::null());
+        let child = spawn_wsl_keepalive_command(command).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                WslError::new("wsl_missing", "wsl.exe is not available")
+            } else {
+                WslError::new(
+                    "wsl_keepalive_failed",
+                    format!("the WSL keepalive could not start: {error}"),
+                )
+            }
+        })?;
         Ok(Self { child })
     }
 }
@@ -1003,5 +1029,47 @@ mod tests {
             .unwrap();
         let reserved_port = reserved.local_addr().unwrap().port();
         assert!(!localhost_forwarded(reserved_port));
+    }
+
+    #[test]
+    fn wsl_keepalive_binds_windows_job_object_no_window_and_linux_pdeathsig() {
+        let source = include_str!("wsl.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("wsl.rs test module boundary");
+        let (_, helper_body) = production
+            .split_once("fn spawn_wsl_keepalive_command(")
+            .expect("spawn_wsl_keepalive_command must exist");
+        let helper_body = helper_body
+            .split_once("impl WslKeepalive {")
+            .map(|(head, _)| head)
+            .unwrap_or(helper_body);
+        assert!(helper_body.contains("spawn_on_parent_death_signal_thread"));
+        assert!(helper_body.contains("attach_parent_death_signal"));
+        assert!(helper_body.contains("command.group()"));
+        assert!(helper_body.contains(
+            "group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW)"
+        ));
+        assert!(helper_body.contains("group.kill_on_drop(true)"));
+
+        let (_, keepalive_impl) = production
+            .split_once("impl WslKeepalive {")
+            .expect("impl WslKeepalive must exist");
+        let keepalive_impl = keepalive_impl
+            .split_once("impl Drop for WslKeepalive {")
+            .map(|(head, _)| head)
+            .unwrap_or(keepalive_impl);
+        assert_eq!(
+            keepalive_impl
+                .matches("spawn_wsl_keepalive_command(")
+                .count(),
+            2,
+            "both WslKeepalive::spawn_runtime and WslKeepalive::spawn must use spawn_wsl_keepalive_command"
+        );
+        assert!(
+            !keepalive_impl.contains(".spawn()"),
+            "WslKeepalive must not bypass spawn_wsl_keepalive_command with raw .spawn()"
+        );
     }
 }

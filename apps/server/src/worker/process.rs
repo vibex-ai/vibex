@@ -4,7 +4,8 @@
 //! environment, stdin closed and both output streams piped. Teardown signals
 //! the whole group: `SIGTERM`, then `SIGKILL` after a grace period, and once
 //! more `SIGKILL` after the leader is gone so a background child that kept
-//! the group alive dies with it. A process that deliberately leaves the group
+//! the group alive dies with it; teardown then waits, bounded, until the
+//! group has no members left, so the wipe never races a dying child. A process that deliberately leaves the group
 //! (`setsid`) is outside this boundary; cgroup/container containment is the
 //! Phase 3 isolation mode, and a wipe that a straggler defeats fails its
 //! verification and stops the worker taking jobs.
@@ -22,6 +23,10 @@ use vibex_core::{VibexError, VibexResult, compute_codes};
 /// How long a job's processes get between `SIGTERM` and `SIGKILL`.
 #[cfg(unix)]
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// How long teardown waits for the last members of a killed group to be gone.
+#[cfg(unix)]
+const GROUP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// What to run, already resolved and validated by the engine.
 #[derive(Debug, Clone)]
@@ -127,7 +132,7 @@ pub async fn kill_tree(job: &mut SpawnedJob) -> ExitInfo {
             job.child.wait().await.ok()
         }
     };
-    reap_group(job.pgid);
+    reap_group(job.pgid).await;
     status.map(exit_info).unwrap_or_default()
 }
 
@@ -137,14 +142,29 @@ pub async fn kill_tree(job: &mut SpawnedJob) -> ExitInfo {
     ExitInfo::default()
 }
 
-/// Kills whatever is left in the group after the leader ended on its own.
+/// Kills whatever is left in the group after the leader ended, then waits
+/// (up to `GROUP_EXIT_WAIT`) until no member remains. A killed background
+/// child is orphaned and stays visible until init reaps it, so returning right
+/// after the signal could let the wipe start while it still exists.
 #[cfg(unix)]
-pub fn reap_group(pgid: i32) {
+pub async fn reap_group(pgid: i32) {
     signal_group(pgid, libc::SIGKILL);
+    let deadline = tokio::time::Instant::now() + GROUP_EXIT_WAIT;
+    while group_exists(pgid) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[cfg(not(unix))]
-pub fn reap_group(_pgid: i32) {}
+pub async fn reap_group(_pgid: i32) {}
+
+/// Whether any process, a not-yet-reaped one included, is still in the group.
+#[cfg(unix)]
+fn group_exists(pgid: i32) -> bool {
+    // SAFETY: signal 0 only probes the group; `kill` takes plain integers and
+    // has no memory effects.
+    pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
+}
 
 #[cfg(unix)]
 pub fn exit_info(status: std::process::ExitStatus) -> ExitInfo {

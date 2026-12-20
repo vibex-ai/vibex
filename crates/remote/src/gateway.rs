@@ -8905,6 +8905,7 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
         "agent",
         "workspace_file",
         "git",
+        "git_stash",
         "git_worktree_read",
         "terminal",
         "provider_settings",

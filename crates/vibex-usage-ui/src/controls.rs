@@ -93,8 +93,20 @@ pub fn segmented_control(
 ) -> View {
     let on_select = Arc::new(on_select);
     let inner_h = (height_px - 4.0).max(18.0);
+    let count = items.len();
+    let fingerprint =
+        vibex_nsh_ui::segment_labels_fingerprint(items.iter().map(|item| item.label.as_str()));
+    let slide = vibex_nsh_ui::SegmentedSlideState::new(
+        format!("usage:seg:{fingerprint}"),
+        count,
+        active_index,
+    );
+    let active_idx = slide.active_idx();
+    let active_ref = slide.active_ref();
 
     let mut track = view()
+        .role(AccessibilityRole::Tablist)
+        .relative()
         .flex_row()
         .items_center()
         .flex_shrink_0()
@@ -103,23 +115,24 @@ pub fn segmented_control(
         .rounded(px(8.0))
         .bg(theme.segmented_track(on_card));
 
+    if let Some(indicator) = slide.indicator(2.0, inner_h, 6.0, theme.surface_tile) {
+        track = track.child(indicator.shadow_sm());
+    }
+
     for (idx, item) in items.into_iter().enumerate() {
-        let selected = idx == active_index;
+        let selected = idx == active_idx;
         let on_select = on_select.clone();
-        let bg = if selected {
-            theme.surface_tile
-        } else {
-            rgba(0x00000000).into()
-        };
-        let hover_bg = if selected {
-            theme.surface_tile
-        } else {
-            theme.surface_hover
-        };
+        let record_press = slide.press_recorder(idx);
         let fg = if selected { theme.fg } else { theme.fg_muted };
 
         let mut seg = button()
-            .on_press(move || on_select(idx))
+            .role(AccessibilityRole::Tab)
+            .selected(selected)
+            .on_layout(slide.layout_recorder(idx))
+            .on_press(move || {
+                record_press();
+                on_select(idx);
+            })
             .flex_row()
             .items_center()
             .justify_center()
@@ -128,15 +141,18 @@ pub fn segmented_control(
             .px(px(9.0))
             .rounded(px(6.0))
             .flex_shrink_0()
-            .bg(bg)
-            .transition_all()
-            .duration(120.0)
-            .ease_out()
-            .hover(move |s| s.bg(hover_bg))
-            .active(|s| s.opacity(0.86));
+            .bg(rgba(0x00000000));
 
         if selected {
-            seg = seg.shadow_sm();
+            seg = seg.element_ref(&active_ref);
+        } else {
+            let hover_bg = theme.surface_hover;
+            seg = seg
+                .transition_colors()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.opacity(0.86));
         }
 
         if let Some(ic) = item.icon {

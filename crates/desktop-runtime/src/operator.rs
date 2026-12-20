@@ -403,6 +403,7 @@ impl RuntimeOperatorPort {
                 HumanAgentMessageRequest {
                     message: send_req,
                     mentions: effective_mentions,
+                    side_chat_parent_session_id: None,
                 },
                 Self::operator_identity(ctx),
             )?

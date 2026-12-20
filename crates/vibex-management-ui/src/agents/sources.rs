@@ -465,13 +465,14 @@ fn render_route_group_row(
         .duration(110.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .on_press(move || {
+            b_select.send(ManagementCommand::SelectAgentRouteGroup {
+                route_id: rid_select.clone(),
+            });
+        })
         .child(
-            button()
-                .on_press(move || {
-                    b_select.send(ManagementCommand::SelectAgentRouteGroup {
-                        route_id: rid_select.clone(),
-                    });
-                })
+            view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -479,14 +480,12 @@ fn render_route_group_row(
                 .gap(px(10.0))
                 .child(
                     view()
-                        .size(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(theme.segmented_track(true))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .child(svg(icons::route()).size(px(15.0)).text_color(
+                        .child(svg(icons::route()).size(px(20.0)).text_color(
                             if group.is_default {
                                 theme.primary
                             } else {
@@ -498,27 +497,37 @@ fn render_route_group_row(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
+                        .overflow_hidden()
                         .flex_col()
                         .gap(px(3.0))
                         .child(
                             view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
                                 .flex_row()
                                 .items_center()
-                                .flex_wrap()
                                 .gap(px(6.0))
                                 .child(
                                     text(group.display_name.clone())
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.fg)
                                         .truncate(),
                                 )
-                                .child(badges),
+                                .child(view().flex_shrink_0().child(badges)),
                         )
                         .child(model_line),
                 ),
         )
-        .child(actions)
+        .child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(actions),
+        )
         .into_element()
 }
 
@@ -812,29 +821,42 @@ fn render_provider_profile_row(
     let mut info_col = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(3.0))
         .child(
             view()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .flex_wrap()
                 .gap(px(6.0))
                 .child(
                     text(profile.display_name.clone())
+                        .flex_shrink(1.0)
+                        .min_w(px(0.0))
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg)
                         .truncate(),
                 )
                 .child(if profile.is_default {
-                    status_badge(locale.tr("Default", "默认", "預設"), theme.primary).into_element()
+                    view()
+                        .flex_shrink_0()
+                        .child(status_badge(
+                            locale.tr("Default", "默认", "預設"),
+                            theme.primary,
+                        ))
+                        .into_element()
                 } else {
                     view().size(px(0.0)).into_element()
                 }),
         )
         .child(
             text(subtitle)
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted)
                 .truncate(),
@@ -843,6 +865,8 @@ fn render_provider_profile_row(
     if let Some((msg, failed)) = profile.test_status.as_ref() {
         info_col = info_col.child(
             text(msg.clone())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.0))
                 .text_color(if *failed { theme.danger } else { theme.success })
                 .truncate(),
@@ -866,13 +890,14 @@ fn render_provider_profile_row(
         .duration(110.0)
         .ease_out()
         .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .on_press(move || {
+            b_select.send(ManagementCommand::SelectAgentProviderProfile {
+                profile_id: pid_select.clone(),
+            });
+        })
         .child(
-            button()
-                .on_press(move || {
-                    b_select.send(ManagementCommand::SelectAgentProviderProfile {
-                        profile_id: pid_select.clone(),
-                    });
-                })
+            view()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex_row()
@@ -887,7 +912,12 @@ fn render_provider_profile_row(
                 ))
                 .child(info_col),
         )
-        .child(actions)
+        .child(
+            view()
+                .flex_shrink_0()
+                .on_press(|_: &PressEvent| {})
+                .child(actions),
+        )
         .into_element()
 }
 
@@ -926,14 +956,12 @@ fn empty_invitation_tile(
                 .gap(px(10.0))
                 .child(
                     view()
-                        .size(px(32.0))
-                        .rounded(px(8.0))
-                        .bg(theme.segmented_track(true))
+                        .size(px(28.0))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
                         .justify_center()
-                        .child(svg(icon).size(px(15.0)).text_color(theme.primary)),
+                        .child(svg(icon).size(px(20.0)).text_color(theme.primary)),
                 )
                 .child(
                     view()

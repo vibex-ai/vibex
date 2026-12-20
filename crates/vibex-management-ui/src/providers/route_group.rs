@@ -1,8 +1,8 @@
 //! Route Group detail workbench (Overview, Members, Settings) and full-pane
 //! Create Route Group authoring view.
 //!
-//! 100% borderless tonal design — zero `.border*` calls, zero price/cost/quota
-//! or remaining-% displays.
+//! Three-tier surface hierarchy with 1px soft hairlines inside a 1160px
+//! centered detail stage — zero price/cost/quota or remaining-% displays.
 
 use std::sync::Arc;
 
@@ -10,10 +10,10 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{GatewayTokenWindow, ProviderReasoningEffortLevel, RouteStrategy};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, danger_btn, ghost_btn, icon_btn, icons,
-    muted_pill, primary_btn, reorder_controls, search_bar, secondary_btn, section_card,
-    segmented_control, status_pill, text_field, toggle_switch, tonal_card, tonal_tile,
-    tonal_tooltip, underline_tabs, with_alpha,
+    NshLocale, NshTheme, SegmentItem, UnderlineTabItem, accent_cta_btn, centered_stage, danger_btn,
+    ghost_btn, icon_btn, icons, muted_pill, primary_btn, reorder_controls, search_bar,
+    secondary_btn, section_card, segmented_control, status_pill, text_field, toggle_switch,
+    tonal_card, tonal_tile, tonal_tooltip, underline_tabs, with_alpha,
 };
 
 use crate::{
@@ -27,8 +27,9 @@ use crate::{
     providers::{
         ProvidersLocalState, RouteGroupFormSignals, strategy_description, strategy_label,
         token_window_label, ws_agent_bindings_section, ws_bare_provider_mark, ws_header_icon_plate,
-        ws_page_header, ws_stat_tile, ws_traffic_card,
+        ws_kpi_strip, ws_page_header, ws_stat_tile, ws_traffic_card,
     },
+    shared::PROVIDERS_STAGE_MAX_WIDTH,
 };
 
 const WEIGHT_CHOICES: [u32; 4] = [1, 2, 3, 5];
@@ -50,12 +51,16 @@ pub fn render_route_group_detail(
 
     // ── Sticky Identity Header ───────────────────────────────────────────
     let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .min_w(px(0.0))
         .child(
             text(detail.display_name.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .text_size(px(18.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.fg)
@@ -198,18 +203,24 @@ pub fn render_route_group_detail(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(18.0))
-                .pb(px(4.0))
-                .flex_col()
-                .gap(px(12.0))
                 .bg(theme.canvas_bg)
-                .child(header)
-                .child(tab_bar),
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view()
+                        .w_full()
+                        .pt(px(18.0))
+                        .pb(px(4.0))
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(header)
+                        .child(tab_bar),
+                )),
         )
         .child(
             scroll()
@@ -217,17 +228,18 @@ pub fn render_route_group_detail(
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .px(px(24.0))
                         .pt(px(14.0))
                         .pb(px(32.0))
                         .flex_col()
                         .gap(px(16.0))
                         .child(body),
-                ),
+                )),
         )
         .into_element()
 }
@@ -285,46 +297,53 @@ pub fn render_create_route_group(
     let footer = view()
         .w_full()
         .flex_shrink_0()
-        .px(px(24.0))
-        .py(px(12.0))
-        .bg(theme.surface_card)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(view().flex_1().min_w(px(0.0)).children(err.map(|msg| {
-            text(msg)
-                .text_size(px(12.0))
-                .text_color(theme.danger)
-                .truncate()
-        })))
-        .child(
+        .bg(theme.card_surface)
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .child(centered_stage(
+            PROVIDERS_STAGE_MAX_WIDTH,
+            24.0,
             view()
+                .w_full()
+                .py(px(12.0))
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .child(ghost_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    false,
-                    busy,
-                    30.0,
-                    theme,
-                    move || {
-                        b_cancel.send(ManagementCommand::CancelCreateRouteGroupPage);
-                    },
-                ))
-                .child(primary_btn(
-                    locale.tr("Create route group", "创建路由组", "建立路由組"),
-                    None,
-                    busy,
-                    30.0,
-                    theme,
-                    move || {
-                        submit_route_group_form(None, form, locale, &b_save);
-                    },
-                )),
-        );
+                .justify_between()
+                .gap(px(12.0))
+                .child(view().flex_1().min_w(px(0.0)).children(err.map(|msg| {
+                    text(msg)
+                        .text_size(px(12.0))
+                        .text_color(theme.danger)
+                        .truncate()
+                })))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(ghost_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            busy,
+                            30.0,
+                            theme,
+                            move || {
+                                b_cancel.send(ManagementCommand::CancelCreateRouteGroupPage);
+                            },
+                        ))
+                        .child(accent_cta_btn(
+                            locale.tr("Create route group", "创建路由组", "建立路由組"),
+                            None,
+                            busy,
+                            30.0,
+                            theme,
+                            move || {
+                                submit_route_group_form(None, form, locale, &b_save);
+                            },
+                        )),
+                ),
+        ));
 
     view()
         .w_full()
@@ -332,15 +351,19 @@ pub fn render_create_route_group(
         .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
+        .bg(theme.canvas_bg)
         .child(
             view()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.0))
-                .pt(px(18.0))
-                .pb(px(10.0))
                 .bg(theme.canvas_bg)
-                .child(header),
+                .border_b_1()
+                .border_color(theme.divider_border)
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
+                    view().w_full().pt(px(18.0)).pb(px(14.0)).child(header),
+                )),
         )
         .child(
             scroll()
@@ -348,12 +371,13 @@ pub fn render_create_route_group(
                 .w_full()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .child(
+                .child(centered_stage(
+                    PROVIDERS_STAGE_MAX_WIDTH,
+                    24.0,
                     view()
                         .w_full()
                         .min_w(px(0.0))
-                        .px(px(24.0))
-                        .pt(px(6.0))
+                        .pt(px(14.0))
                         .pb(px(28.0))
                         .flex_col()
                         .gap(px(16.0))
@@ -362,7 +386,7 @@ pub fn render_create_route_group(
                         .child(strategy_section)
                         .child(limits_section)
                         .child(visibility_section),
-                ),
+                )),
         )
         .child(footer)
         .into_element()
@@ -402,47 +426,47 @@ fn render_route_group_overview(
             .unwrap_or_else(|| "—".to_string())
     };
 
-    let kpis = view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap(px(10.0))
-        .child(ws_stat_tile(
-            locale.tr("Members", "成员", "成員"),
-            format!(
-                "{}/{}",
-                detail.enabled_member_count, detail.total_member_count
+    let kpis = ws_kpi_strip(
+        vec![
+            ws_stat_tile(
+                locale.tr("Members", "成员", "成員"),
+                format!(
+                    "{}/{}",
+                    detail.enabled_member_count, detail.total_member_count
+                ),
+                strategy_label(detail.strategy, locale),
+                None,
+                theme,
             ),
-            strategy_label(detail.strategy, locale),
-            None,
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Requests", "请求", "請求"),
-            detail.traffic.total.to_string(),
-            success_caption,
-            None,
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Latency p50", "延迟 p50", "延遲 p50"),
-            fmt_ms(detail.traffic.p50_ms),
-            format!("p95 {}", fmt_ms(detail.traffic.p95_ms)),
-            None,
-            theme,
-        ))
-        .child(ws_stat_tile(
-            locale.tr("Agents", "Agent", "Agent"),
-            bound_count.to_string(),
-            locale.tr_fmt(
-                "Default for {count}",
-                "{count} 个默认使用",
-                "{count} 個預設使用",
-                &[("count", default_count.to_string())],
+            ws_stat_tile(
+                locale.tr("Requests", "请求", "請求"),
+                detail.traffic.total.to_string(),
+                success_caption,
+                None,
+                theme,
             ),
-            None,
-            theme,
-        ));
+            ws_stat_tile(
+                locale.tr("Latency p50", "延迟 p50", "延遲 p50"),
+                fmt_ms(detail.traffic.p50_ms),
+                format!("p95 {}", fmt_ms(detail.traffic.p95_ms)),
+                None,
+                theme,
+            ),
+            ws_stat_tile(
+                locale.tr("Agents", "Agent", "Agent"),
+                bound_count.to_string(),
+                locale.tr_fmt(
+                    "Default for {count}",
+                    "{count} 个默认使用",
+                    "{count} 個預設使用",
+                    &[("count", default_count.to_string())],
+                ),
+                None,
+                theme,
+            ),
+        ],
+        theme,
+    );
 
     let traffic_card = ws_traffic_card(
         &detail.traffic,
@@ -971,8 +995,11 @@ fn render_members_editor(
                                 .flex_col()
                                 .min_w(px(0.0))
                                 .flex_1()
+                                .overflow_hidden()
                                 .child(
                                     text(member.provider_name.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg)
@@ -980,6 +1007,8 @@ fn render_members_editor(
                                 )
                                 .child(
                                     text(member.model_id.clone())
+                                        .w_full()
+                                        .min_w(px(0.0))
                                         .text_size(px(11.5))
                                         .font_family("monospace")
                                         .text_color(theme.fg_muted)
@@ -1046,9 +1075,9 @@ fn render_members_editor(
     let pipeline_card = section_card(
         Some(locale.tr("Pipeline", "成员顺序", "成員順序")),
         Some(locale.tr(
-            "Up to 8 Provider models. Reorder to set failover priority or tune per-member effort.",
-            "最多 8 个供应商模型；调整顺序即可设置故障转移优先级，或按成员覆盖推理深度。",
-            "最多 8 個供應商模型；調整順序即可設定容錯移轉優先順序，或按成員覆寫推理深度。",
+            "Up to 16 Provider models. Reorder to set failover priority or tune per-member effort.",
+            "最多 16 个供应商模型；调整顺序即可设置故障转移优先级，或按成员覆盖推理深度。",
+            "最多 16 個供應商模型；調整順序即可設定容錯移轉優先順序，或按成員覆寫推理深度。",
         )),
         Some(muted_pill(format!("{count}/{MAX_ROUTE_GROUP_MEMBERS}"), true, theme).into_element()),
         vec![
@@ -1881,7 +1910,7 @@ fn submit_route_group_form(
     ));
 }
 
-fn add_suggestion_members(
+pub(crate) fn add_suggestion_members(
     form: RouteGroupFormSignals,
     model_id: &str,
     provider_ids: &[String],
@@ -1914,7 +1943,7 @@ fn add_suggestion_members(
     form.members.set(list);
 }
 
-fn apply_route_template(
+pub(crate) fn apply_route_template(
     kind: RouteTemplateKind,
     form: RouteGroupFormSignals,
     providers: &[RoutePaletteProviderView],

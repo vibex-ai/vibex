@@ -5,48 +5,23 @@
 //! durable records and side effects stay behind `DesktopRuntime::management`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+#[cfg(test)]
 use std::num::IntErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Anchor, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    FontWeight, Hsla, IntoElement, KeyDownEvent, Pixels, Render, Role, ScrollAnchor, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Subscription, Task, Window, div, point,
-    prelude::*, px,
+    Anchor, AnyElement, App, Context, Entity, EventEmitter, IntoElement, Render, Task, Window,
+    prelude::*,
 };
 use gpui_component::{
-    ActiveTheme as _, ColorName, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    Theme, WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _, Toggle},
-    checkbox::Checkbox,
-    collapsible::Collapsible,
-    dialog::DialogEntrance,
-    empty::{
-        Empty as EmptyState, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia,
-        EmptyMediaVariant, EmptyTitle,
-    },
-    form::{Field, Form},
-    h_flex,
-    input::{
-        EditorState, Enter as InputEnter, Escape as InputEscape, Input, InputEvent, InputState,
-        MoveLeft as InputMoveLeft, MoveRight as InputMoveRight, Textarea, TextareaState,
-    },
-    menu::{DropdownMenu as _, PopupMenuItem},
+    ColorName, Sizable as _, Theme,
+    input::{EditorState, InputEvent, InputState, TextareaState},
     notification::NotificationType,
-    scroll::ScrollableElement as _,
-    separator::Separator,
-    switch::Switch,
-    tab::{Tab, TabBar},
     tag::Tag,
-    tooltip::Tooltip,
-    v_flex,
 };
-use vibex_backend::{
-    AgentModelOwnedCatalogRequest, BackendFacade, ManagementProfileSelectionRequest,
-    MutationRequest,
-};
+use vibex_backend::{BackendFacade, ManagementProfileSelectionRequest, MutationRequest};
 use vibex_core::{
     AgentAuthBrowserHandoff, AgentAuthCatalog, AgentAuthContext,
     AgentAuthContextAuthenticateRequest, AgentAuthContextCancelAuthenticationRequest,
@@ -55,19 +30,17 @@ use vibex_core::{
     AgentAuthEnvironmentUpdateRequest, AgentAuthEnvironmentValue, AgentAuthMethodEffect,
     AgentAuthMethodKind, AgentAuthModelCatalogSnapshot, AgentAuthStatus, AgentAuthenticateRequest,
     AgentAuthenticationCancelRequest, AgentAuthenticationOperationId, AgentId, AgentListRequest,
-    AgentRuntimeOptionProbeRequest, AgentSnapshotEntry, AgentUpdateConfigRequest, ProviderKind,
+    AgentRuntimeOptionProbeRequest, AgentSnapshotEntry, AgentUpdateConfigRequest,
     TerminalAuthActionDescriptor, VibexError, VibexResult, unix_timestamp_ms,
 };
 #[cfg(test)]
-use vibex_core::{ProviderSecretBackend, ProviderSecretSetupState};
+use vibex_core::{ProviderKind, ProviderSecretBackend, ProviderSecretSetupState};
 use vibex_desktop_model::{
     AgentOrdering, ManagementNavigation, ManagementSection, PairingContextProjection,
     ProviderCenterSnapshot,
 };
 use vibex_desktop_runtime::{DesktopRuntime, validate_external_open_url};
 use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
-
-use crate::assets::{agent_brand_icon, model_brand_icon};
 
 mod auth_terminal_modal;
 mod controller_agents;
@@ -76,7 +49,6 @@ mod controller_resources;
 mod nsh_bridge;
 mod nsh_bridge_providers;
 mod provider_workspace;
-use crate::gpui_ext::{ScrollGutter as _, solid_empty_border};
 use crate::hint_layer::{self, hint_notification};
 use crate::locale::{self, ResolvedLocale};
 use crate::terminal_surface::TerminalSurface;
@@ -84,43 +56,6 @@ use crate::terminal_transport::{
     LocalTerminalTransport, RemoteTerminalTransport, TerminalTransport,
 };
 
-/// The size both authoring dialogs open at: adding a Provider and composing a
-/// route group are two steps of one flow, so the window must not resize between
-/// them. The bounds keep a short window usable and a large one from turning a
-/// dialog into a page.
-fn management_authoring_dialog_size(window: &Window) -> (f32, f32) {
-    let viewport = window.viewport_size();
-    let window_width = f32::from(viewport.width);
-    let window_height = f32::from(viewport.height);
-    (
-        (window_width - 32.0).clamp(360.0, 1040.0),
-        (window_height - 32.0).clamp(360.0, 760.0),
-    )
-}
-/// How many sources one line of the preset library holds.
-///
-/// A fixed count rather than a wrapping row: a wrap stretches the line it does
-/// fill and leaves the last one short, which reads as ragged columns. Three
-/// fits the narrowest dialog the chooser opens at without truncating a name.
-const PROVIDER_SOURCE_COLUMNS: usize = 3;
-/// Below this the Provider editor stacks its Model picker and its settings
-/// instead of showing them side by side.
-const MANAGEMENT_PROFILE_PANES_MIN_WIDTH: f32 = 960.0;
-/// A stacked Model list stops growing at this height, so a long catalogue
-/// cannot push the dialog's own actions out of reach.
-const MANAGEMENT_PROFILE_PANE_MAX_HEIGHT: f32 = 260.0;
-/// The identity and connection band stops growing at this height, so the Model
-/// panes keep the rest of the dialog even when a disclosure opens.
-const MANAGEMENT_PROFILE_FORM_BAND_MAX_HEIGHT: f32 = 320.0;
-/// How much foreground the caption and command strips of a pane carry.
-///
-/// A strip is read as part of the panel it belongs to, so it lifts from the
-/// dialog surface by a hair rather than becoming a second, competing plate.
-const MANAGEMENT_PANEL_STRIP_WASH: f32 = 0.05;
-/// The wash a picker row takes while the settings pane is showing it.
-const MANAGEMENT_PANEL_ROW_SELECTED_WASH: f32 = 0.10;
-/// The wash a row, chip, or disclosure takes under the pointer.
-const MANAGEMENT_PANEL_ROW_HOVER_WASH: f32 = 0.05;
 const AGENT_AUTH_TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// The bottom drawer that offers route groups no one has created yet.
 ///
@@ -132,27 +67,13 @@ const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_DEFAULT_HEIGHT: f32 = 260.0;
 /// Releasing the drag below this closes the drawer, the way the changed-files
 /// drawer does, so a suggestion panel can be thrown away with the seam alone.
 const MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD: f32 = 172.0;
-#[cfg(test)]
-/// The fixed leading slot every management sidebar card reserves for its mark.
-///
-/// Keeping the slot identical across Agents, Providers, MCP servers, Skills,
-/// and Prompts makes their text columns share one spine even when the mark
-/// itself is a brand image, a market icon, or a bundled glyph.
-const MANAGEMENT_SIDEBAR_MARK_SLOT_SIZE: f32 = 36.0;
 const MANAGEMENT_AGENT_INSTALL_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
-/// How long a draft waits after the last keystroke before it fetches models.
-///
-/// A Key and an address are typed or pasted as two separate fields, so the
-/// fetch cannot hang off either one alone: it runs once both are present, and
-/// the pause is what keeps a paste from asking the endpoint per character.
-const PROVIDER_AUTO_FETCH_DEBOUNCE: Duration = Duration::from_millis(700);
 /// How long a market query waits after the last keystroke before it searches.
 ///
 /// The field is a live search, but the registry is a network read: the pause
 /// turns a typed word into one request instead of one per character. Enter and
 /// the Search button still ask immediately.
 const MARKET_AUTO_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
-const PROVIDER_API_KEY_PLACEHOLDER: &str = "sk-…";
 const PROVIDER_OPTION_WEBSITE_URL: &str = "ccSwitchWebsiteUrl";
 const PROVIDER_OPTION_CC_SWITCH_DB_PATH: &str = "ccSwitchDbPath";
 /// The mutation id a models.dev catalogue refresh holds while it runs.
@@ -232,65 +153,15 @@ fn serialize_profile_header_override(entries: &[(String, ProfileHeaderOverrideVa
     serde_json::Value::Object(object).to_string()
 }
 
-/// The headers' human name in the editor's variable picker.
-fn provider_header_variable_label(
-    variable: vibex_core::ModelProviderHeaderVariable,
-) -> &'static str {
-    match variable {
-        vibex_core::ModelProviderHeaderVariable::SessionId => {
-            management_locale_text("Session ID", "会话 ID", "工作階段 ID")
-        }
-    }
-}
-
 /// The part of a request address that identifies the OpenCode Zen gateway.
-///
-/// Zen answers behind the same host as the rest of OpenCode's site, so the path
-/// — not the host — is what marks it.
+#[cfg(test)]
 const OPENCODE_ZEN_ENDPOINT_MARKER: &str = "opencode.ai/zen/go";
 
-/// The header that names the serving session to the OpenCode Zen gateway.
-const OPENCODE_ZEN_SESSION_HEADER: &str = "x-opencode-session";
-
-/// Whether one request address names the OpenCode Zen gateway.
-///
-/// Matched case-insensitively and by containment, so a pasted
-/// `https://opencode.ai/zen/go/v1` counts and a host spelled in capitals is
-/// still recognised.
+#[cfg(test)]
 fn request_url_names_opencode_zen(url: &str) -> bool {
     url.trim()
         .to_ascii_lowercase()
         .contains(OPENCODE_ZEN_ENDPOINT_MARKER)
-}
-
-/// What the editor tells the user when it enables the session header for an
-/// OpenCode Go subscription address.
-///
-/// The message names the header: the row it added sits in a section the user may
-/// never have opened, so the hint has to say what changed.
-fn opencode_zen_session_header_notice() -> String {
-    management_locale_text(
-        "OpenCode Go subscription address detected: the x-opencode-session request header was enabled for you.",
-        "检测到 OpenCode Go 订阅地址，已自动为你启用 x-opencode-session 请求头。",
-        "偵測到 OpenCode Go 訂閱位址，已自動為你啟用 x-opencode-session 請求標頭。",
-    )
-    .to_string()
-}
-
-/// Headers the editor offers as one-click additions.
-fn provider_common_headers() -> Vec<(
-    &'static str,
-    Option<vibex_core::ModelProviderHeaderVariable>,
-)> {
-    vec![
-        (
-            OPENCODE_ZEN_SESSION_HEADER,
-            Some(vibex_core::ModelProviderHeaderVariable::SessionId),
-        ),
-        ("User-Agent", None),
-        ("HTTP-Referer", None),
-        ("X-Title", None),
-    ]
 }
 
 fn management_input_changed(event: &InputEvent) -> bool {
@@ -327,18 +198,12 @@ pub(crate) enum ManagementEvent {
     /// to the Provider page keep the drawer closed by default until the user
     /// explicitly opens it again.
     RouteGroupRecommendationsDismissed,
-}
-
-/// Which control inside the open Model editor produced a message.
-/// One request-header row in the Provider editor.
-///
-/// `variable` selects a value the runtime fills from the session; while it is
-/// `Some`, the literal input is kept (so switching back restores it) but the
-/// row shows the variable instead.
-struct ProfileHeaderDraft {
-    name: Entity<InputState>,
-    value: Entity<InputState>,
-    variable: Option<vibex_core::ModelProviderHeaderVariable>,
+    /// A per-Agent managed update override (mode override, pin state, or
+    /// restored skipped version) changed in the Management -> Agents card.
+    AgentUpdatePolicyChanged {
+        agent_id: String,
+        policy: Option<vibex_core::AgentPerAgentUpdatePolicy>,
+    },
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.
@@ -361,85 +226,6 @@ impl McpMarketRequest {
     }
 }
 
-/// What one Model editor renders, resolved from the Agent projection once per
-/// frame instead of per row.
-struct ProfileModelEditorContext {
-    agent_owns_catalog: bool,
-    catalog_choices: Vec<(String, Option<vibex_core::ProviderModelWireApi>)>,
-    /// The integration that would carry a protocol, when the projection has one.
-    integration_kinds: Vec<(
-        vibex_core::ProviderModelWireApi,
-        Option<vibex_core::AgentModelInterfaceIntegrationKind>,
-    )>,
-    pending: bool,
-}
-
-impl ProfileModelEditorContext {
-    /// The protocols the shared editor may offer this Agent, with what the
-    /// projection says about each one.
-    fn wire_choices(&self) -> Vec<provider_workspace::WireChoice> {
-        self.integration_kinds
-            .iter()
-            .map(|(wire_api, integration)| provider_workspace::WireChoice {
-                api: *wire_api,
-                support: integration.map(|integration| {
-                    SharedString::from(provider_interface_integration_label(integration))
-                }),
-                supported: integration.is_some(),
-            })
-            .collect()
-    }
-}
-
-/// One row of the Model picker.
-///
-/// A row is the union of what the endpoint advertised, what the draft already
-/// configures, and what the user released by unchecking it, so a Model can be
-/// recognised by the endpoint, chosen by the user, released but still restorable,
-/// or any combination of those. `configured_index` is what makes the checkbox
-/// state and the removal path read from the same list the editor writes, and
-/// `released` is what keeps a hand-typed Model's row on screen after it is
-/// unchecked instead of letting it vanish from the list.
-#[derive(Debug, Clone)]
-struct ProfileCandidateRow {
-    id: String,
-    display_name: Option<String>,
-    wire_api: Option<vibex_core::ProviderModelWireApi>,
-    capabilities: vibex_core::ProviderModelCapabilities,
-    configured_index: Option<usize>,
-    released: bool,
-}
-
-impl ProfileCandidateRow {
-    fn is_configured(&self) -> bool {
-        self.configured_index.is_some()
-    }
-
-    /// Whether the draft still holds a declaration this row can delete.
-    ///
-    /// A released Model keeps its declaration for a later re-check, so the row
-    /// offers the same delete command as a configured one; a row the draft never
-    /// held has nothing to delete.
-    fn is_declared(&self) -> bool {
-        self.is_configured() || self.released
-    }
-
-    /// The Model this row would contribute to the draft when it is chosen.
-    fn as_configured_model(&self) -> vibex_core::ProviderConfiguredModel {
-        vibex_core::ProviderConfiguredModel {
-            id: self.id.clone(),
-            display_name: self.display_name.clone(),
-            enabled: true,
-            wire_api: self.wire_api,
-            capabilities: self.capabilities.clone(),
-        }
-    }
-}
-
-/// Disclosures the Provider editor owns, named so the toggle can find them.
-const PROFILE_PROTOCOL_DISCLOSURE_ID: &str = "provider-protocol-overrides";
-const PROFILE_HEADERS_DISCLOSURE_ID: &str = "provider-request-headers";
-
 struct ManagementCenterFeedbackNotification;
 
 #[cfg(test)]
@@ -447,21 +233,6 @@ struct ManagementCenterFeedbackNotification;
 struct ManagementRouteGroupSuggestionsResizeState {
     start_window_y: f32,
     start_height: f32,
-}
-
-struct ManagementProfileDialog {
-    center: Entity<ManagementCenter>,
-    _center_subscription: Subscription,
-}
-
-impl ManagementProfileDialog {
-    fn new(center: Entity<ManagementCenter>, cx: &mut Context<Self>) -> Self {
-        let center_subscription = cx.observe(&center, |_, _, cx| cx.notify());
-        Self {
-            center,
-            _center_subscription: center_subscription,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -793,61 +564,6 @@ pub struct ManagementCenter {
     /// used to own this form is a different question — which model source one
     /// Agent should use — that the global page must not ask.
     provider_create_page_open: bool,
-    /// The preset the editor's draft started from, until it is saved.
-    ///
-    /// It is kept beside the draft rather than inside it because a preset is a
-    /// starting point, not a Provider property: once saved, the Provider's own
-    /// model list is what matters.
-    provider_preset_draft: Option<vibex_core::ProviderPreset>,
-    /// The Preset region whose endpoints the draft currently carries.
-    ///
-    /// A region only rewrites addresses, so the choice is remembered here so
-    /// the picker can show it and a second change can replace the first one's
-    /// endpoints rather than only its own.
-    provider_preset_region: Option<String>,
-    /// Whether the open Provider editor is creating a shared Provider rather
-    /// than an Agent-scoped one.
-    ///
-    /// Whether saving the new Provider also enables it for the Agent whose
-    /// card opened the dialog.
-    ///
-    /// The record is always shared. This flag only decides whether the create
-    /// ends with a bind, and therefore whether the form is opened from an
-    /// Agent card (bind) or from the global Providers page (no Agent to bind).
-    provider_editor_bind_agent: bool,
-    /// Whether a new Provider's dialog is still on the "which preset" step.
-    ///
-    /// Creating a Provider starts with the choice rather than with a blank
-    /// form: the fields a preset fills are the ones most users cannot fill
-    /// from memory, and a blank form hides that the choice existed.
-    provider_preset_picker: bool,
-    /// Which half of the chooser is on screen: saved Providers or route groups.
-    ///
-    /// Both answer "which model source will this Agent use", but they are
-    /// different records with different authors: a Provider is an address and a
-    /// Key, a route group is a composition of saved Providers. Reading them as
-    /// two tabs keeps each list's own actions beside it instead of stacking one
-    /// under the other.
-    provider_picker_tab: ProviderPickerTab,
-    /// The row the keyboard is on in the picker.
-    ///
-    /// The chooser is a list of unlike records, so the roving selection is a
-    /// value rather than an index: re-filtering, switching tabs, or a refresh
-    /// can move every row, and an index would then point at a different source.
-    provider_picker_choice: Option<ProviderPickerChoice>,
-    /// The focus the picker falls back to when the Providers tab's search field
-    /// goes away. The group half has no filter, but the arrow keys must keep
-    /// working after the tab switches.
-    provider_picker_focus: FocusHandle,
-    /// The picker list's scroll position and the anchor the selected row uses
-    /// to bring itself into view.
-    provider_picker_scroll: ScrollHandle,
-    provider_picker_scroll_anchor: ScrollAnchor,
-    /// Where the picker was reached from, so a form opened from it can return.
-    provider_picker_origin: ProviderPickerOrigin,
-    /// Whether the open Provider form came from the picker rather than from an
-    /// edit, which is what gives it a Back button instead of a Close one.
-    provider_form_from_picker: bool,
     provider_detail_tab: ProviderDetailTab,
     route_group_detail_tab: RouteGroupDetailTab,
     /// The gateway detail's selected section, so its cards stay one page
@@ -855,23 +571,10 @@ pub struct ManagementCenter {
     gateway_detail_tab: GatewayDetailTab,
     traffic_range: TrafficRange,
     provider_model_edit_id: Option<String>,
-    /// The Models tab's measured row list, with the rows it describes.
-    ///
     /// The in-flight catalogue lookup for the model the inline editor has open.
     provider_model_capability_task: Option<Task<()>>,
-    /// The one model editor's draft, used by the Agent dialog.
-    model_editor: provider_workspace::ModelEditDraft,
-    /// The Models tab's "add a model by id" field.
     provider_endpoint_probes: Option<Vec<vibex_core::ModelProviderEndpointProbe>>,
     provider_endpoint_probes_profile: Option<vibex_core::ModelProviderProfileId>,
-    /// The Provider whose request-body fields are open, and the rows it holds.
-    ///
-    /// The target is separate from the metadata editor's because the two are
-    /// independent disclosures: opening one must not close the other, and a
-    /// save from either must not pick up the other's half-typed draft.
-    /// The picker's filter. It matches id, name, and address, because those
-    /// are the three things a user remembers about a vendor.
-    provider_preset_query: Entity<InputState>,
     /// Whether the Providers page is showing its own route-group editor.
     ///
     /// The page version is the same draft the Agent dialog authors, but it is
@@ -1094,6 +797,9 @@ pub struct ManagementCenter {
     /// cards render the same on a paired seat, which has no local manager to
     /// ask; the workbench pushes the list here whenever it changes.
     agent_tools: vibex_core::AgentToolPreferences,
+    /// Desktop managed Agent update settings mirrored from the workbench so
+    /// each managed Agent card can render and edit per-Agent overrides.
+    agent_update_settings: vibex_core::AgentUpdateSettings,
     /// Whether computer use is set up and running on this authority.
     ///
     /// Until it is, a per-Agent computer switch cannot mean anything — the
@@ -1146,89 +852,8 @@ pub struct ManagementCenter {
     /// preview list is the only record and Save writes it.
     selected_mcp_id: Option<String>,
     selected_skill_id: Option<String>,
-    profile_editor_open: bool,
-    editing_profile_id: Option<String>,
-    /// The catalogue id a saved Provider remembers, held for this edit session.
-    profile_saved_catalog_id: Option<String>,
-    /// Whether the stored Secret exists, shown as state.
-    profile_secret_configured: bool,
-    /// The stored Secret the editor read back, if the read succeeded.
-    ///
-    /// The field shows it masked and the eye reveals it. Remembering the loaded
-    /// value is also what lets a save tell "the user left it alone" from "the
-    /// user typed a replacement", so an untouched field never rewrites it.
-    profile_secret_loaded: Option<String>,
-    /// The in-flight read that fills the API key field.
+    /// The in-flight read that fills the API key field for the NSH Agent modal.
     profile_secret_task: Option<Task<()>>,
-    /// Counts every draft edit the auto-fetch watches, so a fetch scheduled by
-    /// an earlier keystroke can tell it was overtaken before it runs.
-    profile_auto_fetch_generation: u64,
-    /// The pending debounce between a typed address/Key and the fetch itself.
-    profile_auto_fetch_task: Option<Task<()>>,
-    /// The address and Key the last automatic fetch asked about, so an edit
-    /// that lands back on an already-asked pair does not ask again.
-    profile_auto_fetch_requested: Option<(String, String)>,
-    /// The in-flight catalogue read that fills a preset's model list.
-    ///
-    /// A preset names a catalogue entry, not a list, so applying one asks the
-    /// authority which models the entry offers. The answer is what the draft's
-    /// rows are built from; a failed read leaves the list empty and the regular
-    /// fetch fills it once the Key is in.
-    provider_preset_models_task: Option<Task<()>>,
-    /// Which preset the pending catalogue read is for, so a late answer cannot
-    /// fill the rows of a preset the reader has already replaced.
-    provider_preset_models_target: Option<String>,
-    /// Set only by the explicit Clear command, so an empty field on its own
-    /// never deletes a stored Secret.
-    profile_secret_clear: bool,
-    /// Provider-name problem, rendered under the field and cleared on edit.
-    profile_name_error: Option<String>,
-    profile_configured_models: Vec<vibex_core::ProviderConfiguredModel>,
-    /// The Model catalogue the endpoint advertised on the last fetch. It is
-    /// discovery data rather than a draft: the picker shows it so the user can
-    /// choose, and only a chosen row becomes a configured Model.
-    profile_available_models: Vec<vibex_core::ProviderConfiguredModel>,
-    /// Configurations released by unchecking a row, keyed by Model id. Keeping
-    /// them lets a re-checked row restore its declared capabilities instead of
-    /// starting from nothing.
-    profile_detached_models: Vec<vibex_core::ProviderConfiguredModel>,
-    /// The Model the settings pane is showing, by id.
-    ///
-    /// It is an id rather than an index because the picker also lists Models
-    /// that are not configured yet, and because editing a Model's id must not
-    /// move the selection to whatever now sits at that position.
-    profile_model_selection: Option<String>,
-    /// The open Model editor's problem, tagged with the field it belongs to so
-    /// the message lands next to the control that produced it.
-    /// Per-protocol endpoint overrides stay behind a disclosure: most Providers
-    /// only ever configure the default address.
-    profile_protocol_advanced_open: bool,
-    /// User-configured request headers, in editor row order.
-    profile_headers: Vec<ProfileHeaderDraft>,
-    /// The headers' editor starts collapsed; it opens itself when the Profile
-    /// already declares one, or after a rejected save.
-    profile_headers_open: bool,
-    /// The JSON import surface, shown only while the user asked for it.
-    profile_headers_import_open: bool,
-    profile_headers_import: Entity<TextareaState>,
-    /// The headers editor's problem, rendered inside the section.
-    profile_headers_error: Option<String>,
-    /// Whether the OpenCode Zen session header was already offered to the
-    /// Profile the editor is holding.
-    ///
-    /// The address field is read on every keystroke, so this is what keeps one
-    /// detection from adding the row again — including after the user deleted
-    /// the row they did not ask for.
-    profile_opencode_session_header_offered: bool,
-    profile_provider_options: vibex_core::ProviderOptions,
-    profile_name: Entity<InputState>,
-    profile_note: Entity<InputState>,
-    profile_website_url: Entity<InputState>,
-    profile_base_url: Entity<InputState>,
-    profile_protocol_base_urls: Vec<(vibex_core::ProviderModelWireApi, Entity<InputState>)>,
-    profile_model_draft: Entity<InputState>,
-    profile_model_search: Entity<InputState>,
-    profile_api_key: Entity<InputState>,
     prompt_name: Entity<InputState>,
     /// The Prompt body, edited with the Markdown grammar.
     prompt_body: Entity<EditorState>,
@@ -1325,52 +950,6 @@ impl ManagementCenter {
                 "Skill 說明。",
             ))
         });
-        let profile_name = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Profile name",
-                "配置名称",
-                "配置名稱",
-            ))
-        });
-        let profile_note = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text("Note", "备注", "備註"))
-        });
-        let profile_website_url =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://provider.example"));
-        let profile_base_url =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://provider.example/v1"));
-        let profile_model_draft = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "e.g. deepseek-chat",
-                "例如 deepseek-chat",
-                "例如 deepseek-chat",
-            ))
-        });
-        let profile_model_search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(management_locale_text(
-                "Search models",
-                "搜索模型",
-                "搜尋模型",
-            ))
-        });
-        let provider_preset_query = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(ProviderPickerTab::Providers.search_placeholder())
-        });
-        let profile_api_key = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(PROVIDER_API_KEY_PLACEHOLDER)
-                .masked(true)
-        });
-        let profile_headers_import = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(4)
-                .placeholder(management_locale_text(
-                    "{\"x-opencode-session\": {\"variable\": \"session_id\"}}",
-                    "{\"x-opencode-session\": {\"variable\": \"session_id\"}}",
-                    "{\"x-opencode-session\": {\"variable\": \"session_id\"}}",
-                ))
-        });
         // Both Prompt fields stay empty: the examples that used to be seeded
         // as values are placeholders now, so nothing a user did not type can
         // be mistaken for content or saved by accident.
@@ -1437,108 +1016,6 @@ impl ManagementCenter {
             cx.subscribe(&skill_description_draft, |_, _, _: &InputEvent, cx| {
                 cx.notify()
             }),
-            cx.subscribe(&profile_name, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.profile_name_error = None;
-                this.projection_editor.mark_draft_changed();
-                this.navigation.mark_dirty(ManagementSection::Agents, true);
-                cx.notify();
-            }),
-            cx.subscribe(&profile_note, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.projection_editor.mark_draft_changed();
-                this.navigation.mark_dirty(ManagementSection::Agents, true);
-                cx.notify();
-            }),
-            cx.subscribe(&profile_website_url, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                this.projection_editor.mark_draft_changed();
-                this.navigation.mark_dirty(ManagementSection::Agents, true);
-                cx.notify();
-            }),
-            cx.subscribe_in(
-                &profile_base_url,
-                window,
-                |this, _, event: &InputEvent, window, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.projection_editor.mark_draft_changed();
-                    this.navigation.mark_dirty(ManagementSection::Agents, true);
-                    this.sync_opencode_session_header(window, cx);
-                    // An address alone cannot answer a model fetch, but once a
-                    // Key is already in the field it completes the pair; the
-                    // debounce settles the two-field paste.
-                    this.schedule_profile_draft_auto_fetch(cx);
-                    cx.notify();
-                },
-            ),
-            // Enter in the Model-id field adds the row it names. Enter is also
-            // the Dialog's own confirm, so this field answers it and stops it
-            // there instead of letting the keystroke reach Save.
-            cx.subscribe_in(
-                &profile_model_draft,
-                window,
-                |this, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
-                        this.projection_editor.mark_draft_changed();
-                        this.navigation.mark_dirty(ManagementSection::Agents, true);
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { .. } => {
-                        this.add_profile_model(window, cx);
-                        cx.stop_propagation();
-                    }
-                    InputEvent::Focus | InputEvent::Blur => {}
-                },
-            ),
-            cx.subscribe(&profile_model_search, |_, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                cx.notify();
-            }),
-            cx.subscribe(&provider_preset_query, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                // The filter changes which rows exist, so the row the keyboard
-                // was on may have moved out of the list. Rendering re-seats the
-                // selection on the first match instead of keeping a source the
-                // term hides.
-                if this.provider_preset_picker {
-                    this.provider_picker_choice = None;
-                }
-                cx.notify();
-            }),
-            // Typing a value replaces the stored Secret; a value the user
-            // removes again only stops that replacement, it never clears what
-            // is stored. Clearing is its own command.
-            cx.subscribe(&profile_api_key, |this, _, event: &InputEvent, cx| {
-                if !management_input_changed(event) {
-                    return;
-                }
-                let typed = !this.profile_api_key.read(cx).value().trim().is_empty();
-                if typed {
-                    this.profile_secret_clear = false;
-                }
-                this.projection_editor.set_secret_intent(
-                    typed || this.profile_secret_clear,
-                    this.profile_secret_clear,
-                );
-                this.projection_editor.mark_draft_changed();
-                this.navigation.mark_dirty(ManagementSection::Agents, true);
-                // A Key typed into a draft whose address is already set is the
-                // other half of what a model fetch waits for.
-                this.schedule_profile_draft_auto_fetch(cx);
-                cx.notify();
-            }),
             cx.subscribe(&prompt_name, |this, _, event: &InputEvent, cx| {
                 if !management_input_changed(event) {
                     return;
@@ -1554,10 +1031,6 @@ impl ManagementCenter {
                 cx.notify();
             }),
         ];
-        let provider_picker_focus = cx.focus_handle();
-        let provider_picker_scroll = ScrollHandle::new();
-        let provider_picker_scroll_anchor =
-            ScrollAnchor::for_handle(provider_picker_scroll.clone());
         Self {
             runtime: None,
             backend: None,
@@ -1663,6 +1136,7 @@ impl ManagementCenter {
             route_group_display_order: BTreeMap::new(),
             selected_agent_id: None,
             agent_tools: vibex_core::AgentToolPreferences::default(),
+            agent_update_settings: vibex_core::AgentUpdateSettings::default(),
             computer_tools_ready: false,
             selected_provider_profile_id: None,
             selected_agent_route_id: None,
@@ -1719,27 +1193,14 @@ impl ManagementCenter {
             revealing_provider_key: None,
             provider_key_reveal_task: None,
             provider_create_page_open: false,
-            provider_preset_draft: None,
-            provider_preset_region: None,
-            provider_preset_picker: false,
-            provider_picker_tab: ProviderPickerTab::default(),
-            provider_picker_choice: None,
-            provider_picker_focus,
-            provider_picker_scroll,
-            provider_picker_scroll_anchor,
-            provider_picker_origin: ProviderPickerOrigin::default(),
-            provider_form_from_picker: false,
             provider_detail_tab: ProviderDetailTab::Overview,
             route_group_detail_tab: RouteGroupDetailTab::Overview,
             gateway_detail_tab: GatewayDetailTab::Overview,
             traffic_range: TrafficRange::Day,
             provider_model_edit_id: None,
             provider_model_capability_task: None,
-            model_editor: provider_workspace::ModelEditDraft::new(window, cx),
             provider_endpoint_probes: None,
             provider_endpoint_probes_profile: None,
-            provider_editor_bind_agent: false,
-            provider_preset_query,
             route_group_page_open: false,
             route_group_recommendations_open: true,
             route_group_recommendations_dismissed: false,
@@ -1763,39 +1224,7 @@ impl ManagementCenter {
             dismissed_user_presets_path: None,
             providers_sidebar_tab: ProviderSidebarTab::Providers,
             selected_global_route_id: None,
-            profile_editor_open: false,
-            editing_profile_id: None,
-            profile_saved_catalog_id: None,
-            profile_secret_configured: false,
-            profile_secret_loaded: None,
             profile_secret_task: None,
-            profile_auto_fetch_generation: 0,
-            profile_auto_fetch_task: None,
-            profile_auto_fetch_requested: None,
-            provider_preset_models_task: None,
-            provider_preset_models_target: None,
-            profile_secret_clear: false,
-            profile_name_error: None,
-            profile_configured_models: Vec::new(),
-            profile_available_models: Vec::new(),
-            profile_detached_models: Vec::new(),
-            profile_model_selection: None,
-            profile_protocol_advanced_open: false,
-            profile_headers: Vec::new(),
-            profile_headers_open: false,
-            profile_headers_import_open: false,
-            profile_headers_import,
-            profile_headers_error: None,
-            profile_opencode_session_header_offered: false,
-            profile_provider_options: vibex_core::ProviderOptions::empty(),
-            profile_name,
-            profile_note,
-            profile_website_url,
-            profile_base_url,
-            profile_protocol_base_urls: Vec::new(),
-            profile_model_draft,
-            profile_model_search,
-            profile_api_key,
             prompt_name,
             prompt_body,
             selected_prompt_id: None,
@@ -1804,21 +1233,75 @@ impl ManagementCenter {
         }
     }
 
+    /// Clears cached data from the previous authority so switching instances
+    /// never lingers on stale UI before the next refresh starts.
+    fn reset_for_instance_switch(&mut self, cx: &mut Context<Self>) {
+        self.generation = self.generation.saturating_add(1);
+        self.refresh_pending = false;
+        self.refresh_stage = ManagementRefreshStage::Idle;
+        self.refresh_full_after_content = false;
+        // Leave `loading = false` here so the immediately following `refresh(cx)`
+        // enters `start_agent_refresh(cx)` instead of mistaking this reset for an
+        // in-flight load. `start_agent_refresh(cx)` sets `loading = true` and
+        // notifies synchronously on the same tick.
+        self.loading = false;
+        self.details_ready = false;
+        self.refresh_task = None;
+        self.mutation = None;
+        self.mutation_task = None;
+        self.snapshot = ProviderCenterSnapshot::default();
+        self.provider_profiles.clear();
+        self.model_provider_agent_ids.clear();
+        self.agent_profile_states.clear();
+        self.projection_states.clear();
+        self.health_summaries.clear();
+        self.gateway = vibex_core::GatewaySnapshot::default();
+        self.providers.clear();
+        self.provider_bindings.clear();
+        self.model_routes.clear();
+        self.agent_model_route_bindings.clear();
+        self.agent_model_source_defaults.clear();
+        self.selected_global_provider_id = None;
+        self.nsh.agent_detail_open = false;
+        self.nsh.agent_provider_modal.open = false;
+        self.nsh.native_import_modal_open = false;
+        self.profile_secret_task = None;
+        self.provider_create_page_open = false;
+        self.route_group_page_open = false;
+        self.pending_provider_bindings.clear();
+        self.pending_provider_unbinds.clear();
+        self.pending_provider_deletes.clear();
+        self.agent_auth_generation = self.agent_auth_generation.saturating_add(1);
+        self.agent_auth_task = None;
+        self.clear_agent_auth_terminal(cx);
+        self.agent_auth_scope = None;
+        self.agent_auth_catalog = None;
+        self.agent_auth_context = None;
+        self.agent_auth_model_catalog = None;
+        self.agent_auth_logout_preview = None;
+        self.agent_auth_reauthentication = false;
+        self.agent_auth_error = None;
+        self.agent_auth_inputs.clear();
+        self.agent_auth_clear_values.clear();
+        self.error = None;
+        self.notice = None;
+        self.nsh.clear_inline_feedback();
+        cx.notify();
+    }
+
     /// Installs the authority-agnostic backend handle.
     ///
     /// A local authority also installs `runtime`; a paired remote authority
     /// installs only this, and every section reads the capabilities it needs
     /// from the facade instead of assuming a local runtime exists.
     pub fn set_backend(&mut self, backend: BackendFacade, cx: &mut Context<Self>) {
+        self.runtime = None;
         self.terminal_transport = Some(Arc::new(RemoteTerminalTransport::new(
             backend.terminal().clone(),
             gpui_tokio::Tokio::handle(cx),
         )));
         self.backend = Some(backend);
-        self.error = None;
-        if self.runtime.is_none() {
-            self.notice = None;
-        }
+        self.reset_for_instance_switch(cx);
         self.refresh(cx);
     }
 
@@ -1871,6 +1354,84 @@ impl ManagementCenter {
         cx.notify();
     }
 
+    pub fn set_agent_update_settings(
+        &mut self,
+        settings: vibex_core::AgentUpdateSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_update_settings == settings {
+            return;
+        }
+        self.agent_update_settings = settings;
+        cx.notify();
+    }
+
+    fn emit_agent_update_policy(
+        &mut self,
+        agent_id: String,
+        mutate: impl FnOnce(&mut vibex_core::AgentPerAgentUpdatePolicy),
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self
+            .agent_update_settings
+            .agent_overrides
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_default();
+        mutate(&mut policy);
+        let stored =
+            if policy.mode_override.is_none() && !policy.pinned && policy.ignored_version.is_none()
+            {
+                self.agent_update_settings.agent_overrides.remove(&agent_id);
+                None
+            } else {
+                self.agent_update_settings
+                    .agent_overrides
+                    .insert(agent_id.clone(), policy.clone());
+                Some(policy)
+            };
+        cx.emit(ManagementEvent::AgentUpdatePolicyChanged {
+            agent_id,
+            policy: stored,
+        });
+        cx.notify();
+    }
+
+    fn set_agent_update_mode_override(
+        &mut self,
+        agent_id: String,
+        mode_override: Option<vibex_core::AgentAutoUpdateMode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.mode_override = mode_override;
+            },
+            cx,
+        );
+    }
+
+    fn set_agent_update_pinned(&mut self, agent_id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.pinned = pinned;
+            },
+            cx,
+        );
+    }
+
+    fn clear_agent_skipped_version(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.ignored_version = None;
+            },
+            cx,
+        );
+    }
+
     pub fn set_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
         // A local authority serves the sign-in terminal from the in-process
         // manager; installing the runtime therefore replaces the transport a
@@ -1882,28 +1443,10 @@ impl ManagementCenter {
             .runtime
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(current, &runtime));
+        let local_facade = Arc::new(vibex_backend::NativeBackend::new(runtime.clone())).facade();
+        self.backend = Some(local_facade);
         if runtime_changed {
-            self.generation = self.generation.saturating_add(1);
-            self.refresh_pending = false;
-            self.refresh_stage = ManagementRefreshStage::Idle;
-            self.refresh_full_after_content = false;
-            self.pending_provider_bindings.clear();
-            self.pending_provider_unbinds.clear();
-            self.pending_provider_deletes.clear();
-            self.loading = false;
-            self.details_ready = false;
-            self.refresh_task = None;
-            self.agent_auth_generation = self.agent_auth_generation.saturating_add(1);
-            self.clear_agent_auth_terminal(cx);
-            self.agent_auth_scope = None;
-            self.agent_auth_catalog = None;
-            self.agent_auth_context = None;
-            self.agent_auth_model_catalog = None;
-            self.agent_auth_logout_preview = None;
-            self.agent_auth_reauthentication = false;
-            self.agent_auth_error = None;
-            self.agent_auth_inputs.clear();
-            self.agent_auth_clear_values.clear();
+            self.reset_for_instance_switch(cx);
         }
         self.runtime = Some(runtime);
         self.error = None;
@@ -1914,33 +1457,15 @@ impl ManagementCenter {
     }
 
     pub fn sync_locale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let placeholders = [
-            (&self.profile_name, ("Profile name", "配置名称", "配置名稱")),
-            (&self.profile_note, ("Note", "备注", "備註")),
-            (
-                &self.profile_model_draft,
-                (
-                    "e.g. deepseek-chat",
-                    "例如 deepseek-chat",
-                    "例如 deepseek-chat",
-                ),
-            ),
-            (
-                &self.profile_model_search,
-                ("Search models", "搜索模型", "搜尋模型"),
-            ),
-            (
-                &self.prompt_name,
-                ("e.g. Review command", "例如 检查命令", "例如 檢查命令"),
-            ),
-        ];
-        for (input, (en, zh_cn, zh_tw)) in placeholders {
-            input.update(cx, |input, cx| {
-                input.set_placeholder(locale::text(en, zh_cn, zh_tw), window, cx)
-            });
-        }
+        self.prompt_name.update(cx, |input, cx| {
+            input.set_placeholder(
+                locale::text("e.g. Review command", "例如 检查命令", "例如 檢查命令"),
+                window,
+                cx,
+            )
+        });
         // The Prompt body is the Markdown editor, so it cannot share the
-        // single-line placeholder array above.
+        // single-line placeholder above.
         self.prompt_body.update(cx, |input, cx| {
             input.set_placeholder(
                 locale::text(
@@ -1989,6 +1514,7 @@ impl ManagementCenter {
         self.skill_discovery = None;
         self.native_import_preview = None;
         self.nsh.native_import_modal_open = false;
+        self.nsh.agent_provider_modal.open = false;
         self.native_import_picker = None;
         self.native_import_empty_note = None;
         self.native_import_generation = self.native_import_generation.wrapping_add(1);
@@ -4074,6 +3600,16 @@ impl ManagementCenter {
         true
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn trigger_manual_refresh(&mut self, cx: &mut Context<Self>) {
+        self.nsh.clear_inline_feedback();
+        self.refresh(cx);
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         // Once the first snapshot is on screen, every later refresh is a
         // content update: it only has to repaint what a mutation changed, so
@@ -4097,7 +3633,7 @@ impl ManagementCenter {
             }
             return;
         }
-        if self.loading {
+        if self.loading && self.refresh_task.is_some() {
             self.refresh_pending = true;
             return;
         }
@@ -4175,6 +3711,7 @@ impl ManagementCenter {
                 }
             });
         }));
+        cx.notify();
     }
 
     /// Returns a failed refresh to idle and runs the request that arrived while
@@ -4278,6 +3815,7 @@ impl ManagementCenter {
                 }
             });
         }));
+        cx.notify();
     }
 
     fn start_full_refresh(&mut self, cx: &mut Context<Self>) {
@@ -4610,1512 +4148,6 @@ impl ManagementCenter {
         }));
     }
 
-    /// Opens the chooser from a known surface, on the half that surface asked
-    /// for.
-    ///
-    /// The add buttons on the Agent card and on the global Providers page open
-    /// the same chooser but disagree about what a save binds, so the origin is
-    /// recorded here rather than guessed at save time. The tab is a parameter
-    /// because an empty list's placeholder knows which record it is inviting,
-    /// while the heading's Add button has no list to speak for it.
-    fn open_profile_creator_from(
-        &mut self,
-        window: &mut Window,
-        origin: ProviderPickerOrigin,
-        tab: ProviderPickerTab,
-        cx: &mut Context<Self>,
-    ) {
-        self.provider_picker_origin = origin;
-        self.provider_picker_tab = tab;
-        self.sync_provider_picker_search_placeholder(window, cx);
-        // The dialog is opened from an Agent card, so the new shared record is
-        // enabled for that Agent after it is written.
-        self.provider_editor_bind_agent = true;
-        // The editor is Agent-scoped: the projection descriptor is what says
-        // whether a Key field exists and what a model catalogue means for this
-        // Agent. A new Provider has no legacy profile, so a selection left over
-        // from the previous edit must not decide which projection descriptor
-        // the form borrows.
-        self.selected_provider_profile_id = None;
-        // Re-sync after clearing it: readiness below is a fact about the
-        // selected Agent's projection, not about the profile that was open.
-        self.sync_projection_editor();
-        // A configurable Agent is only usable here when its descriptor actually
-        // carries the Key field and a Model catalogue. A leftover selection of
-        // an Agent-managed provider (Cursor, Devin, ...) has a capability too,
-        // but it is the wrong one: it would hide both the Key field and the
-        // Model panes.
-        let current_ready = self
-            .projection_editor
-            .shows(vibex_core::AgentProjectionFormControl::ApiKey)
-            && self
-                .projection_editor
-                .shows(vibex_core::AgentProjectionFormControl::Model);
-        // Only the global Providers page has no Agent of its own, so only it
-        // borrows a configurable Agent. The Agent card keeps the Agent it is
-        // showing even when that Agent's projection cannot author a Provider;
-        // silently selecting another Agent moved the page away from the card
-        // the reader had just clicked.
-        if origin == ProviderPickerOrigin::ProvidersPage
-            && (self.selected_agent_id.is_none() || !current_ready)
-        {
-            let configurable = vibex_core::model_provider_configurable_agent_ids().ok();
-            let chosen = self
-                .projection_states
-                .iter()
-                .filter(|state| {
-                    configurable
-                        .as_ref()
-                        .is_none_or(|ids| ids.iter().any(|id| id.as_str() == state.agent_id))
-                })
-                .find(|state| {
-                    state
-                        .capability
-                        .form_controls
-                        .contains(&vibex_core::AgentProjectionFormControl::ApiKey)
-                        && state
-                            .capability
-                            .form_controls
-                            .contains(&vibex_core::AgentProjectionFormControl::Model)
-                })
-                .map(|state| state.agent_id.clone())
-                .or_else(|| {
-                    self.snapshot
-                        .agents
-                        .iter()
-                        .find(|agent| {
-                            configurable.as_ref().is_none_or(|ids| {
-                                ids.iter().any(|id| id.as_str() == agent.id.as_str())
-                            })
-                        })
-                        .map(|agent| agent.id.as_str().to_string())
-                });
-            if let Some(agent_id) = chosen {
-                self.selected_agent_id = Some(agent_id);
-            }
-        }
-        self.sync_projection_editor();
-        self.provider_preset_draft = None;
-        self.provider_preset_region = None;
-        self.cancel_profile_auto_fetch();
-        // Every new Provider starts by choosing; even "none of these" is a
-        // choice the user makes rather than one the form makes for them.
-        self.provider_preset_picker = true;
-        self.provider_picker_choice = None;
-        self.provider_picker_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        self.provider_preset_query
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.sync_projection_editor();
-        self.projection_editor.preview = None;
-        self.profile_name.update(cx, |state, cx| {
-            state.set_value(
-                management_locale_text(
-                    "Local model provider config",
-                    "本地模型供应商配置",
-                    "本機模型供應商設定",
-                ),
-                window,
-                cx,
-            )
-        });
-        self.profile_note
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_website_url
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_base_url
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_model_draft
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_model_search
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_api_key.update(cx, |state, cx| {
-            state.set_masked(true, window, cx);
-            state.set_placeholder(PROVIDER_API_KEY_PLACEHOLDER, window, cx);
-            state.set_value("", window, cx);
-        });
-        self.editing_profile_id = None;
-        self.projection_editor.draft_revision = 0;
-        self.profile_secret_configured = false;
-        self.profile_secret_loaded = None;
-        self.profile_secret_clear = false;
-        self.profile_name_error = None;
-        self.projection_editor.set_secret_intent(false, false);
-        self.profile_configured_models.clear();
-        self.profile_available_models.clear();
-        self.profile_detached_models.clear();
-        self.profile_model_selection = None;
-        self.profile_protocol_advanced_open = false;
-        self.profile_provider_options = vibex_core::ProviderOptions::empty();
-        self.clear_profile_headers(window, cx);
-        self.rebuild_profile_protocol_base_urls(window, cx);
-        self.profile_editor_open = true;
-        self.error = None;
-        self.navigation.mark_dirty(ManagementSection::Agents, false);
-        self.present_profile_editor_dialog(window, cx);
-        self.focus_provider_picker_search(window, cx);
-        cx.notify();
-    }
-
-    fn open_profile_editor(
-        &mut self,
-        profile: vibex_desktop_model::ProviderProfileProjection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_provider_profile(profile.id.clone(), cx);
-        // A saved Provider fetches nothing on open: its stored catalogue is the
-        // answer, and only an explicit fetch asks the endpoint again.
-        self.cancel_profile_auto_fetch();
-        let full_profile = self
-            .provider_profiles
-            .iter()
-            .find(|candidate| candidate.id.as_str() == profile.id)
-            .cloned();
-        let website_url = full_profile
-            .as_ref()
-            .and_then(|profile| {
-                profile
-                    .provider_options
-                    .entries
-                    .iter()
-                    .find(|entry| entry.key == PROVIDER_OPTION_WEBSITE_URL)
-            })
-            .map(|entry| entry.value.clone())
-            .unwrap_or_default();
-        self.profile_name.update(cx, |state, cx| {
-            state.set_value(profile.display_name.clone(), window, cx)
-        });
-        self.profile_note.update(cx, |state, cx| {
-            state.set_value(
-                profile.account_alias.clone().unwrap_or_default(),
-                window,
-                cx,
-            )
-        });
-        self.profile_website_url
-            .update(cx, |state, cx| state.set_value(website_url, window, cx));
-        self.profile_base_url.update(cx, |state, cx| {
-            state.set_value(profile.base_url.clone().unwrap_or_default(), window, cx)
-        });
-        self.profile_model_draft
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_model_search
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_api_key.update(cx, |state, cx| {
-            state.set_masked(true, window, cx);
-            state.set_placeholder(PROVIDER_API_KEY_PLACEHOLDER, window, cx);
-            state.set_value("", window, cx);
-        });
-        self.profile_configured_models = full_profile
-            .as_ref()
-            .map(|profile| profile.configured_models.clone())
-            .unwrap_or_default();
-        // An agent-owned Profile may still pin a protocol this Agent cannot
-        // speak — a Provider created from a multi-protocol preset before the
-        // preset chose for the Agent. The row belongs to this Agent, so there
-        // is no other Agent's choice to preserve: leaving the protocol unset
-        // lets the Agent's own default apply, which is what the save needs.
-        if !self.projection_editor.supported_wire_apis().is_empty() {
-            for model in &mut self.profile_configured_models {
-                if model
-                    .wire_api
-                    .is_some_and(|wire_api| !self.projection_editor.accepts_wire_api(wire_api))
-                {
-                    model.wire_api = None;
-                }
-            }
-        }
-        // The catalogue is not persisted with the profile, so a reopened editor
-        // starts with only the configured Models as known rows until the user
-        // asks the endpoint again.
-        self.profile_available_models.clear();
-        self.profile_detached_models.clear();
-        self.profile_model_selection = None;
-        self.profile_provider_options = full_profile
-            .map(|profile| profile.provider_options)
-            .unwrap_or_else(vibex_core::ProviderOptions::empty);
-        // The record's own catalogue id, remembered for this edit session: a
-        // Provider saved before the option was written keeps it here, and the
-        // capability lookup needs it to answer at all.
-        self.profile_saved_catalog_id = self
-            .providers
-            .iter()
-            .find(|candidate| candidate.id.as_str() == profile.id)
-            .and_then(|candidate| candidate.metadata.catalog_id.clone());
-        self.editing_profile_id = Some(profile.id.clone());
-        self.rebuild_profile_protocol_base_urls(window, cx);
-        self.load_profile_headers(window, cx);
-        // An override the user already set stays visible instead of hiding
-        // behind a disclosure that looks empty.
-        self.profile_protocol_advanced_open = self.pending_protocol_overrides() > 0;
-        // Editing an existing Provider is never a preset session: it already
-        // has its own addresses and models, and a preset left over from an
-        // abandoned draft must not filter the next model fetch here.
-        self.provider_preset_draft = None;
-        self.provider_preset_region = None;
-        self.provider_preset_picker = false;
-        self.provider_editor_bind_agent = false;
-        self.projection_editor.draft_revision = 0;
-        // The stored Secret is read back so the field can show it masked and
-        // reveal it on request; until the read lands the field stays blank,
-        // which is the "keep the stored value" answer either way.
-        self.profile_secret_configured = profile.secret_configured;
-        self.profile_secret_loaded = None;
-        self.profile_secret_clear = false;
-        if profile.secret_configured {
-            self.load_profile_secret(profile.id.clone(), window, cx);
-        }
-        self.profile_name_error = None;
-        self.projection_editor.set_secret_intent(false, false);
-        self.profile_editor_open = true;
-        self.error = None;
-        self.navigation.mark_dirty(ManagementSection::Agents, false);
-        self.present_profile_editor_dialog(window, cx);
-        cx.notify();
-    }
-
-    fn close_profile_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_profile_editor_state(window, cx);
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
-        }
-    }
-
-    /// Reads the stored Secret back so the API key field can show it.
-    ///
-    /// The field renders it masked and the eye reveals it, so the value is only
-    /// ever legible on the user's own request. The read fills the field only
-    /// while the same Provider is still open and the user has typed nothing, so
-    /// a late answer can never overwrite a replacement; a failed read leaves the
-    /// blank field, which is still the "keep the stored value" answer.
-    fn load_profile_secret(&mut self, profile_id: String, window: &Window, cx: &mut Context<Self>) {
-        let (Ok(provider_profile_id), Some(agent_id), Some(backend)) = (
-            vibex_core::ProviderProfileId::parse(profile_id.clone()),
-            self.selected_agent_id
-                .clone()
-                .and_then(|agent_id| AgentId::parse(agent_id).ok()),
-            self.backend.clone(),
-        ) else {
-            return;
-        };
-        let entity = cx.weak_entity();
-        self.profile_secret_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let outcome = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .get_agent_model_provider_profile_secret_value(
-                        vibex_core::AgentModelProviderProfileSecretValueRequest {
-                            agent_id,
-                            provider_profile_id,
-                        },
-                    )
-                    .await
-            })
-            .await;
-            let _ = entity.update_in(cx, |this, window, cx| {
-                if this.editing_profile_id.as_deref() != Some(profile_id.as_str())
-                    || !this.profile_api_key.read(cx).value().is_empty()
-                {
-                    return;
-                }
-                let Ok(response) = outcome else {
-                    return;
-                };
-                let Some(secret) = response.value.filter(|value| !value.trim().is_empty()) else {
-                    return;
-                };
-                this.profile_secret_loaded = Some(secret.clone());
-                this.profile_api_key.update(cx, |state, cx| {
-                    state.set_masked(true, window, cx);
-                    state.set_value(secret, window, cx);
-                });
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Returns from the Provider form to the chooser that opened it.
-    ///
-    /// The draft is abandoned on the way back: the chooser is where a source is
-    /// chosen, and keeping half-filled fields behind it would let a later
-    /// choice inherit addresses the user had already walked away from.
-    fn return_to_provider_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            return;
-        }
-        self.reset_profile_draft_fields(window, cx);
-        self.error = None;
-        self.editing_profile_id = None;
-        self.provider_form_from_picker = false;
-        self.provider_preset_picker = true;
-        self.provider_picker_choice = None;
-        self.provider_picker_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        self.provider_preset_query
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.sync_provider_picker_search_placeholder(window, cx);
-        self.focus_provider_picker_search(window, cx);
-        self.navigation.mark_dirty(ManagementSection::Agents, false);
-        cx.notify();
-    }
-
-    /// Empties the Provider draft without changing which step is on screen.
-    ///
-    /// Both answers that leave a half-filled form — Back to the chooser, and
-    /// "custom" replacing the preset the reader had applied — call this, so the
-    /// form can never inherit addresses from a choice that was abandoned.
-    fn reset_profile_draft_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_preset_draft = None;
-        self.provider_preset_region = None;
-        self.cancel_profile_auto_fetch();
-        self.profile_name
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_note
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_website_url
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_base_url
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_api_key.update(cx, |state, cx| {
-            state.set_placeholder(PROVIDER_API_KEY_PLACEHOLDER, window, cx);
-            state.set_value("", window, cx);
-        });
-        self.profile_configured_models.clear();
-        self.profile_available_models.clear();
-        self.profile_detached_models.clear();
-        self.profile_model_selection = None;
-        self.profile_name_error = None;
-        // A preset may have written header rows; none of them belongs to the
-        // empty form this call produces.
-        self.clear_profile_headers(window, cx);
-    }
-
-    fn reset_profile_editor_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.profile_api_key.update(cx, |state, cx| {
-            state.set_placeholder(PROVIDER_API_KEY_PLACEHOLDER, window, cx);
-            state.set_value("", window, cx);
-        });
-        self.profile_model_search
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.profile_editor_open = false;
-        self.editing_profile_id = None;
-        self.provider_preset_draft = None;
-        self.provider_preset_region = None;
-        self.cancel_profile_auto_fetch();
-        self.provider_preset_picker = false;
-        self.projection_editor.draft_revision = 0;
-        self.profile_secret_configured = false;
-        self.profile_secret_loaded = None;
-        self.profile_secret_clear = false;
-        self.profile_name_error = None;
-        self.projection_editor.set_secret_intent(false, false);
-        self.profile_configured_models.clear();
-        self.profile_available_models.clear();
-        self.profile_detached_models.clear();
-        self.profile_model_selection = None;
-        self.model_capability_suggestion = None;
-        self.model_capability_task = None;
-        self.profile_protocol_advanced_open = false;
-        self.profile_provider_options = vibex_core::ProviderOptions::empty();
-        self.profile_protocol_base_urls.clear();
-        self.clear_profile_headers(window, cx);
-        self.navigation.mark_dirty(ManagementSection::Agents, false);
-        cx.notify();
-    }
-
-    fn rebuild_profile_protocol_base_urls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.profile_protocol_base_urls.clear();
-        // A shared Provider is not narrowed to one Agent's interfaces: an Agent
-        // that speaks Messages and another that speaks Chat can bind the same
-        // record, so its per-protocol addresses have to be enterable up front.
-        // The borrowed projection still decides the form controls, but not how
-        // many protocols the record may describe.
-        let wire_apis = if self.editing_profile_id.is_none() {
-            let mut all = self.projection_editor.supported_wire_apis();
-            for wire_api in [
-                vibex_core::ProviderModelWireApi::OpenaiChatCompletions,
-                vibex_core::ProviderModelWireApi::OpenaiResponses,
-                vibex_core::ProviderModelWireApi::AnthropicMessages,
-                vibex_core::ProviderModelWireApi::GoogleGenerativeAi,
-            ] {
-                if !all.contains(&wire_api) {
-                    all.push(wire_api);
-                }
-            }
-            all
-        } else {
-            self.projection_editor.supported_wire_apis()
-        };
-        for wire_api in wire_apis {
-            let option_key = wire_api.protocol_base_url_option_key();
-            let value = provider_option_value(&self.profile_provider_options, &option_key)
-                .unwrap_or_default()
-                .to_string();
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value(value)
-                    .placeholder("https://provider.example")
-            });
-            self._subscriptions.push(cx.subscribe_in(
-                &input,
-                window,
-                |this, _, event, window, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.projection_editor.mark_draft_changed();
-                    this.navigation.mark_dirty(ManagementSection::Agents, true);
-                    this.sync_opencode_session_header(window, cx);
-                    cx.notify();
-                },
-            ));
-            self.profile_protocol_base_urls.push((wire_api, input));
-        }
-    }
-
-    /// Per-protocol endpoint overrides the user has already filled in.
-    fn pending_protocol_overrides(&self) -> usize {
-        self.profile_protocol_base_urls
-            .iter()
-            .filter(|(wire_api, _)| {
-                provider_option_value(
-                    &self.profile_provider_options,
-                    &wire_api.protocol_base_url_option_key(),
-                )
-                .is_some_and(|value| !value.trim().is_empty())
-            })
-            .count()
-    }
-
-    /// Empties the request-header editor.
-    ///
-    /// Forgetting the OpenCode Zen answer here is what gives the next Profile
-    /// its own one: every path that opens an editor replaces the rows through
-    /// this call, so a Profile that already carries the header is recognised as
-    /// such instead of being offered it again.
-    fn clear_profile_headers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.profile_headers.clear();
-        self.profile_headers_open = false;
-        self.profile_headers_import_open = false;
-        self.profile_headers_error = None;
-        self.profile_opencode_session_header_offered = false;
-        self.profile_headers_import
-            .update(cx, |state, cx| state.set_value("", window, cx));
-    }
-
-    /// Fills the request-header editor from the Profile's stored override.
-    fn load_profile_headers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_profile_headers(window, cx);
-        let Some(raw) = provider_option_value(
-            &self.profile_provider_options,
-            PROVIDER_OPTION_HEADER_OVERRIDE,
-        ) else {
-            return;
-        };
-        let entries = parse_profile_header_override(raw);
-        self.profile_headers_open = !entries.is_empty();
-        for (name, value) in entries {
-            let (literal, variable) = match value {
-                ProfileHeaderOverrideValue::Literal(value) => (value, None),
-                ProfileHeaderOverrideValue::Variable(variable) => (String::new(), Some(variable)),
-            };
-            self.push_profile_header(name, literal, variable, window, cx);
-        }
-    }
-
-    /// Appends one request-header row and subscribes to its inputs.
-    fn push_profile_header(
-        &mut self,
-        name: String,
-        value: String,
-        variable: Option<vibex_core::ModelProviderHeaderVariable>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(name)
-                .placeholder(management_locale_text(
-                    "Header name",
-                    "请求头名称",
-                    "請求標頭名稱",
-                ))
-        });
-        let value_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(value)
-                .placeholder(management_locale_text("Value", "请求头值", "請求標頭值"))
-        });
-        for input in [&name_input, &value_input] {
-            self._subscriptions
-                .push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
-                    if !management_input_changed(event) {
-                        return;
-                    }
-                    this.profile_headers_error = None;
-                    this.projection_editor.mark_draft_changed();
-                    this.navigation.mark_dirty(ManagementSection::Agents, true);
-                    cx.notify();
-                }));
-        }
-        self.profile_headers.push(ProfileHeaderDraft {
-            name: name_input,
-            value: value_input,
-            variable,
-        });
-    }
-
-    fn add_profile_header_row(
-        &mut self,
-        name: String,
-        variable: Option<vibex_core::ModelProviderHeaderVariable>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.profile_headers_open = true;
-        self.profile_headers_error = None;
-        self.push_profile_header(name, String::new(), variable, window, cx);
-        cx.notify();
-    }
-
-    fn remove_profile_header(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.profile_headers.len() {
-            return;
-        }
-        self.profile_headers.remove(index);
-        self.profile_headers_error = None;
-        self.projection_editor.mark_draft_changed();
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    fn set_profile_header_variable(
-        &mut self,
-        index: usize,
-        variable: Option<vibex_core::ModelProviderHeaderVariable>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(draft) = self.profile_headers.get_mut(index) else {
-            return;
-        };
-        draft.variable = variable;
-        self.profile_headers_error = None;
-        self.projection_editor.mark_draft_changed();
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    /// Enables the request header OpenCode Zen needs as soon as the address the
-    /// user typed names its gateway, and says what it did.
-    ///
-    /// Zen rejects a request that does not carry `x-opencode-session` with a
-    /// failure that names nothing the user configured, and the address field is
-    /// the only thing in the editor that says a Provider talks to Zen — the
-    /// Agent does not decide it, because the same Agent can be pointed at any
-    /// gateway. The editor therefore adds the header the address implies rather
-    /// than leaving the user to find the requirement in Zen's documentation.
-    ///
-    /// It only ever adds, and only once per editing session: a row the user
-    /// deleted is not restored by their next keystroke in the address field, and
-    /// a Profile that already declares the header is never given a second row.
-    ///
-    /// Callers record the draft change themselves — the address edit that
-    /// triggered this is the change, and the row is part of it.
-    fn sync_opencode_session_header(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile_opencode_session_header_offered {
-            return;
-        }
-        // An Agent without a header map stores a row no request ever carries, so
-        // the section, and this with it, stays out of that editor.
-        if !self.projection_editor.supports_request_headers() {
-            return;
-        }
-        if !self.draft_request_url_names_opencode_zen(cx) {
-            return;
-        }
-        // The answer is recorded before the row is added, so a detection that
-        // finds the header already configured is answered once and for all.
-        self.profile_opencode_session_header_offered = true;
-        if self.profile_declares_opencode_session_header(cx) {
-            return;
-        }
-        self.push_profile_header(
-            OPENCODE_ZEN_SESSION_HEADER.to_string(),
-            String::new(),
-            Some(vibex_core::ModelProviderHeaderVariable::SessionId),
-            window,
-            cx,
-        );
-        // The row is only useful if the user can see it, so the section opens
-        // itself and the hint says where the row came from.
-        self.profile_headers_open = true;
-        self.profile_headers_error = None;
-        self.notice = Some(opencode_zen_session_header_notice());
-        cx.notify();
-    }
-
-    /// Whether the request addresses the draft holds name the OpenCode Zen
-    /// gateway.
-    ///
-    /// The per-protocol overrides count: they are the same Provider's request
-    /// addresses, and the header map they would need is the one this Provider
-    /// owns.
-    fn draft_request_url_names_opencode_zen(&self, cx: &Context<Self>) -> bool {
-        request_url_names_opencode_zen(&self.profile_base_url.read(cx).value())
-            || self
-                .profile_protocol_base_urls
-                .iter()
-                .any(|(_, input)| request_url_names_opencode_zen(&input.read(cx).value()))
-    }
-
-    /// Whether the header editor already declares the Zen session header.
-    ///
-    /// The name is compared as an HTTP field name is, case-insensitively, so a
-    /// row the user spelled `X-OpenCode-Session` still counts as the same header
-    /// and is left exactly as the user wrote it.
-    fn profile_declares_opencode_session_header(&self, cx: &Context<Self>) -> bool {
-        self.profile_headers.iter().any(|draft| {
-            draft
-                .name
-                .read(cx)
-                .value()
-                .trim()
-                .eq_ignore_ascii_case(OPENCODE_ZEN_SESSION_HEADER)
-        })
-    }
-
-    /// Reads the editor's rows into the shape the override persists.
-    ///
-    /// A row with a blank name and blank value is an unfinished new row the
-    /// user abandoned, not a header; it is dropped. Anything else is validated
-    /// here so a rejected save names the row the user can see.
-    fn profile_header_entries(
-        &self,
-        cx: &Context<Self>,
-    ) -> Result<Vec<(String, ProfileHeaderOverrideValue)>, String> {
-        let mut entries: Vec<(String, ProfileHeaderOverrideValue)> = Vec::new();
-        let mut seen = BTreeSet::new();
-        for draft in &self.profile_headers {
-            let name = draft.name.read(cx).value().trim().to_string();
-            let literal = draft.value.read(cx).value().trim().to_string();
-            if name.is_empty() {
-                if literal.is_empty() && draft.variable.is_none() {
-                    continue;
-                }
-                return Err(management_locale_text(
-                    "A request header needs a name",
-                    "请求头需要填写名称",
-                    "請求標頭需要填寫名稱",
-                )
-                .to_string());
-            }
-            if !seen.insert(name.to_ascii_lowercase()) {
-                return Err(format!(
-                    "{}{name}",
-                    management_locale_text(
-                        "Duplicate request header: ",
-                        "请求头名称重复：",
-                        "請求標頭名稱重複：",
-                    )
-                ));
-            }
-            let value = match draft.variable {
-                Some(variable) => ProfileHeaderOverrideValue::Variable(variable),
-                None => ProfileHeaderOverrideValue::Literal(literal),
-            };
-            entries.push((name, value));
-        }
-        Ok(entries)
-    }
-
-    /// Applies the JSON import surface, replacing the current rows.
-    fn apply_profile_headers_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.profile_headers_import.read(cx).value().to_string();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            self.profile_headers_error = None;
-            self.profile_headers_import_open = false;
-            cx.notify();
-            return;
-        }
-        let Some(object) = serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|value| value.as_object().cloned())
-        else {
-            self.profile_headers_error = Some(
-                management_locale_text(
-                    "Import expects a JSON object of header names to values",
-                    "导入内容应为「请求头名称 → 值」的 JSON 对象",
-                    "匯入內容應為「請求標頭名稱 → 值」的 JSON 物件",
-                )
-                .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        let mut entries = Vec::with_capacity(object.len());
-        for (name, value) in object {
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let parsed = match &value {
-                serde_json::Value::String(literal) => {
-                    ProfileHeaderOverrideValue::Literal(literal.clone())
-                }
-                serde_json::Value::Object(fields) => {
-                    let Some(variable) = fields
-                        .get("variable")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(vibex_core::ModelProviderHeaderVariable::from_id)
-                    else {
-                        self.profile_headers_error = Some(format!(
-                            "{}{name}",
-                            management_locale_text(
-                                "Unknown variable in header: ",
-                                "请求头使用了未知动态变量：",
-                                "請求標頭使用了未知動態變數：",
-                            )
-                        ));
-                        cx.notify();
-                        return;
-                    };
-                    ProfileHeaderOverrideValue::Variable(variable)
-                }
-                _ => {
-                    self.profile_headers_error = Some(format!(
-                        "{}{name}",
-                        management_locale_text(
-                            "Header values must be strings or variables: ",
-                            "请求头值必须是字符串或动态变量：",
-                            "請求標頭值必須是字串或動態變數：",
-                        )
-                    ));
-                    cx.notify();
-                    return;
-                }
-            };
-            entries.push((name, parsed));
-        }
-        self.profile_headers.clear();
-        self.profile_headers_error = None;
-        self.profile_headers_open = true;
-        self.profile_headers_import_open = false;
-        self.profile_headers_import
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        for (name, value) in entries {
-            let (literal, variable) = match value {
-                ProfileHeaderOverrideValue::Literal(value) => (value, None),
-                ProfileHeaderOverrideValue::Variable(variable) => (String::new(), Some(variable)),
-            };
-            self.push_profile_header(name, literal, variable, window, cx);
-        }
-        self.projection_editor.mark_draft_changed();
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    fn present_profile_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let center = cx.entity();
-        let dialog_center = center.clone();
-        let confirm_center = center.clone();
-        let cancel_center = center.clone();
-        let dialog_content = cx.new(|cx| ManagementProfileDialog::new(center.clone(), cx));
-        // Wide enough for the Model picker and its settings side by side, and
-        // tall enough that the two panes, not the whole form, are what scrolls.
-        let (dialog_width, dialog_height) = management_authoring_dialog_size(window);
-        let title = if self.editing_profile_id.is_some() {
-            management_locale_text("Edit model provider", "编辑模型供应商", "編輯模型供應商")
-        } else if self.provider_preset_picker {
-            // The overlay's first step is choosing a source, and it covers both
-            // a Provider and a route group; the Provider form comes after it.
-            management_locale_text("Add configuration", "添加配置", "新增配置")
-        } else {
-            management_locale_text("Add model provider", "添加模型供应商", "新增模型供應商")
-        };
-        let content_view = dialog_content.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let dialog_center = dialog_center.clone();
-            let confirm_center = confirm_center.clone();
-            let cancel_center = cancel_center.clone();
-            let content_view = content_view.clone();
-            dialog
-                .title(title)
-                .w(px(dialog_width))
-                .max_w(px(dialog_width))
-                .h(px(dialog_height))
-                // This overlay is a step in a flow that swaps its own body: the
-                // chooser, the Provider form, and the group form replace one
-                // another in place. A fresh entrance on each swap would replay
-                // the drop-in every time the reader moved one step, so the
-                // surface appears at rest.
-                .entrance(DialogEntrance::None)
-                // `content`, not `child`: the kit's default body is one
-                // auto-height scroll region, which makes the whole dialog page
-                // scroll. The Model picker and its settings are two panes that
-                // must share the dialog's height and scroll inside themselves,
-                // so the body is handed a definite one.
-                .content(move |content, _, _| {
-                    content
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(content_view.clone())
-                })
-                // The Dialog answers Enter with its own confirm action, whose
-                // default is "close this overlay". The step decides what Enter
-                // means: on the picker it runs the highlighted source, and in
-                // the form it commits. The dialog is closed by the save path
-                // only after the backend accepted it.
-                .on_ok(move |_, window, cx| {
-                    confirm_center
-                        .update(cx, |center, cx| center.confirm_profile_dialog(window, cx));
-                    false
-                })
-                .on_cancel(move |_, window, cx| {
-                    cancel_center.update(cx, |center, cx| center.escape_profile_dialog(window, cx))
-                })
-                .on_close(move |_, window, cx| {
-                    dialog_center.update(cx, |center, cx| {
-                        center.reset_profile_editor_state(window, cx);
-                    });
-                })
-        });
-    }
-
-    /// Answers Escape in the Provider overlay.
-    ///
-    /// The form is one step past the chooser, so Escape there walks back to the
-    /// chooser instead of discarding the whole flow; on the chooser itself —
-    /// and on an edit, which has no step behind it — it closes the overlay. A
-    /// save in flight owns the overlay, so Escape waits for it to settle.
-    fn escape_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.mutation.is_some() {
-            return false;
-        }
-        if self.provider_form_from_picker {
-            self.return_to_provider_picker(window, cx);
-            return false;
-        }
-        true
-    }
-
-    fn add_profile_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let model_id = self.profile_model_draft.read(cx).value().trim().to_string();
-        if model_id.is_empty() {
-            return;
-        }
-        self.choose_profile_model(model_id.clone(), None);
-        self.profile_model_draft
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        // A hand-typed Model has no row to click, so adding it is also the
-        // gesture that opens its settings.
-        self.select_profile_model(model_id, window, cx);
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    /// Adds the Model the settings pane is showing and opens its editor.
-    fn add_selected_profile_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(model_id) = self.profile_model_selection.clone() else {
-            return;
-        };
-        let entry = self
-            .profile_candidate_rows()
-            .into_iter()
-            .find(|row| row.id == model_id)
-            .map(|row| row.as_configured_model());
-        if self.choose_profile_model(model_id.clone(), entry) {
-            self.navigation.mark_dirty(ManagementSection::Agents, true);
-        }
-        self.select_profile_model(model_id, window, cx);
-    }
-
-    /// Moves one Model id into the draft, restoring a released configuration
-    /// when the id was unchecked earlier.
-    ///
-    /// Returns whether the draft changed, so a bulk caller can decide if it
-    /// needs to mark the section dirty.
-    fn choose_profile_model(
-        &mut self,
-        model_id: String,
-        catalogue_entry: Option<vibex_core::ProviderConfiguredModel>,
-    ) -> bool {
-        if self
-            .profile_configured_models
-            .iter()
-            .any(|model| model.id == model_id)
-        {
-            return false;
-        }
-        let restored = self
-            .profile_detached_models
-            .iter()
-            .position(|model| model.id == model_id)
-            .map(|index| self.profile_detached_models.remove(index));
-        let model =
-            restored
-                .or(catalogue_entry)
-                .unwrap_or_else(|| vibex_core::ProviderConfiguredModel {
-                    id: model_id,
-                    display_name: None,
-                    enabled: true,
-                    wire_api: None,
-                    capabilities: Default::default(),
-                });
-        self.profile_configured_models.push(model);
-        true
-    }
-
-    /// Releases a configured Model at `index` while keeping its declaration
-    /// available for a later re-check.
-    fn detach_profile_model_at(&mut self, index: usize) -> bool {
-        if index >= self.profile_configured_models.len() {
-            return false;
-        }
-        let model = self.profile_configured_models.remove(index);
-        if !self
-            .profile_detached_models
-            .iter()
-            .any(|detached| detached.id == model.id)
-        {
-            self.profile_detached_models.push(model);
-        }
-        true
-    }
-
-    /// The configured Model the settings pane is editing, if the selection
-    /// still names one.
-    fn selected_profile_model_index(&self) -> Option<usize> {
-        let selected = self.profile_model_selection.as_deref()?;
-        self.profile_configured_models
-            .iter()
-            .position(|model| model.id == selected)
-    }
-
-    /// Checks or unchecks one picker row against the draft.
-    ///
-    /// Checking answers whether the Provider offers the Model, not which Model
-    /// the settings pane is showing. When that Model is the one on screen
-    /// either way, though, the pane follows the draft: its fields are the only
-    /// copy of the declaration the checkbox just created or released.
-    fn select_profile_candidate(
-        &mut self,
-        row: &ProfileCandidateRow,
-        selected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let changed = if selected {
-            self.choose_profile_model(row.id.clone(), Some(row.as_configured_model()))
-        } else {
-            match self
-                .profile_configured_models
-                .iter()
-                .position(|model| model.id == row.id)
-            {
-                Some(index) => self.detach_profile_model_at(index),
-                None => false,
-            }
-        };
-        if changed {
-            self.navigation.mark_dirty(ManagementSection::Agents, true);
-        }
-        // The pane follows the Model it names whenever that Model is the row
-        // this click answered, so its fields are the only copy of the
-        // declaration the click just created or released.
-        if self.profile_model_selection.as_deref() == Some(row.id.as_str()) {
-            self.sync_profile_model_editor(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Points the settings pane at the Model one picker row names, offering
-    /// that Model when the draft does not hold it yet.
-    ///
-    /// A row click only ever offers: releasing a Model is the checkbox's own
-    /// command, so a click that lands on an already-offered row opens its
-    /// settings instead of dropping a declaration the user did not aim at. The
-    /// pane follows every row click, because it would otherwise keep describing
-    /// whichever Model was opened last while the header named this one.
-    fn open_profile_candidate_row(
-        &mut self,
-        row: &ProfileCandidateRow,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.profile_model_selection = Some(row.id.clone());
-        // Choosing an already-declared Model is a no-op on the draft itself, so
-        // the configured case re-points the pane without touching the row.
-        self.select_profile_candidate(row, true, window, cx);
-    }
-
-    /// The picker's rows: what the endpoint advertised, plus every configured
-    /// Model the last answer did not mention, plus every Model the user released
-    /// by unchecking it, so nothing already saved or hand-typed can silently
-    /// disappear from the list.
-    fn profile_candidate_rows(&self) -> Vec<ProfileCandidateRow> {
-        let mut rows: Vec<ProfileCandidateRow> = Vec::new();
-        for model in &self.profile_available_models {
-            match rows.iter_mut().find(|row| row.id == model.id) {
-                Some(row) => {
-                    if row.display_name.is_none() {
-                        row.display_name = model.display_name.clone();
-                    }
-                    if row.wire_api.is_none() {
-                        row.wire_api = model.wire_api;
-                    }
-                    if row.capabilities.is_empty() {
-                        row.capabilities = model.capabilities.clone();
-                    }
-                }
-                None => rows.push(ProfileCandidateRow {
-                    id: model.id.clone(),
-                    display_name: model.display_name.clone(),
-                    wire_api: model.wire_api,
-                    capabilities: model.capabilities.clone(),
-                    configured_index: None,
-                    released: false,
-                }),
-            }
-        }
-        for (index, model) in self.profile_configured_models.iter().enumerate() {
-            match rows.iter_mut().find(|row| row.id == model.id) {
-                Some(row) => {
-                    row.configured_index = Some(index);
-                    // A declared capability is user data, so it outranks the
-                    // catalogue's own answer for the same Model.
-                    if !model.capabilities.is_empty() {
-                        row.capabilities = model.capabilities.clone();
-                    }
-                    if row.display_name.is_none() {
-                        row.display_name = model.display_name.clone();
-                    }
-                    if row.wire_api.is_none() {
-                        row.wire_api = model.wire_api;
-                    }
-                }
-                None => rows.push(ProfileCandidateRow {
-                    id: model.id.clone(),
-                    display_name: model.display_name.clone(),
-                    wire_api: model.wire_api,
-                    capabilities: model.capabilities.clone(),
-                    configured_index: Some(index),
-                    released: false,
-                }),
-            }
-        }
-        for model in &self.profile_detached_models {
-            match rows.iter_mut().find(|row| row.id == model.id) {
-                Some(row) => {
-                    // Unchecking keeps the row where it was, unchecked and
-                    // still holding the declaration a re-check restores.
-                    row.released = true;
-                    if !model.capabilities.is_empty() {
-                        row.capabilities = model.capabilities.clone();
-                    }
-                    if row.display_name.is_none() {
-                        row.display_name = model.display_name.clone();
-                    }
-                    if row.wire_api.is_none() {
-                        row.wire_api = model.wire_api;
-                    }
-                }
-                None => rows.push(ProfileCandidateRow {
-                    id: model.id.clone(),
-                    display_name: model.display_name.clone(),
-                    wire_api: model.wire_api,
-                    capabilities: model.capabilities.clone(),
-                    configured_index: None,
-                    released: true,
-                }),
-            }
-        }
-        rows
-    }
-
-    /// Removes a Model from the draft entirely, wherever its declaration lives.
-    ///
-    /// Unchecking a row only releases a Model and keeps its declaration for a
-    /// later re-check; the row's delete command is the stronger answer, so it
-    /// drops the declaration too and leaves a catalogue row as the plain,
-    /// unconfigured row it started as.
-    fn delete_profile_model(
-        &mut self,
-        model_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut removed = false;
-        if let Some(index) = self
-            .profile_configured_models
-            .iter()
-            .position(|model| model.id == model_id)
-        {
-            self.profile_configured_models.remove(index);
-            removed = true;
-        }
-        if let Some(index) = self
-            .profile_detached_models
-            .iter()
-            .position(|model| model.id == model_id)
-        {
-            self.profile_detached_models.remove(index);
-            removed = true;
-        }
-        if !removed {
-            return;
-        }
-        // The settings pane must not keep editing a Model the draft no longer
-        // holds, so deleting the open one closes it.
-        if self.profile_model_selection.as_deref() == Some(model_id.as_str()) {
-            self.profile_model_selection = None;
-            self.clear_profile_model_editor(window, cx);
-        }
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    /// Flips one of the Provider editor's disclosures.
-    fn toggle_profile_editor_disclosure(&mut self, id: &str, cx: &mut Context<Self>) {
-        match id {
-            PROFILE_PROTOCOL_DISCLOSURE_ID => {
-                self.profile_protocol_advanced_open = !self.profile_protocol_advanced_open;
-            }
-            PROFILE_HEADERS_DISCLOSURE_ID => {
-                self.profile_headers_open = !self.profile_headers_open;
-            }
-            _ => return,
-        }
-        cx.notify();
-    }
-
-    /// Points the settings pane at one picker row.
-    ///
-    /// A row the Provider does not configure yet has no settings to show, so
-    /// the pane presents the command that adds it instead of an editor. The
-    /// fields are emptied with it: the previous Model's values would otherwise
-    /// be presented as this row's settings the moment it is checked.
-    fn select_profile_model(
-        &mut self,
-        model_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.profile_model_selection = Some(model_id.clone());
-        match self
-            .profile_configured_models
-            .iter()
-            .position(|model| model.id == model_id)
-        {
-            Some(index) => {
-                self.load_profile_model_editor(index, window, cx);
-            }
-            None => {
-                self.clear_profile_model_editor(window, cx);
-                cx.notify();
-            }
-        }
-    }
-
-    /// Asks the authority which models a preset's catalogue entry offers, for
-    /// the Provider dialog's draft.
-    ///
-    /// The preset carries the vendor and the endpoint; the list is the
-    /// catalogue's, so a vendor's new model reaches the draft without a
-    /// release. The answer builds the draft's rows with the same protocol the
-    /// save will write, and a failed read simply leaves them empty for the
-    /// fetch to fill once a Key is in.
-    fn request_profile_preset_catalog_models(
-        &mut self,
-        preset: vibex_core::ProviderPreset,
-        start_wire_api: Option<vibex_core::ProviderModelWireApi>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let Some(provider_id) = preset.catalog_id.clone() else {
-            // A preset the catalogue does not know (Magpie, or a plan whose
-            // vendor publishes no entry) keeps an empty list: its ids come from
-            // the gateway's own fetch.
-            return;
-        };
-        let only = preset.only.clone();
-        let preset_id = preset.id.clone();
-        self.provider_preset_models_target = Some(preset_id.clone());
-        self.provider_preset_models_task = None;
-        let entity = cx.weak_entity();
-        self.provider_preset_models_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let models = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .catalog_offered_models(vibex_core::CatalogOfferedModelsRequest {
-                        provider_id,
-                        only,
-                    })
-                    .await
-            })
-            .await
-            .unwrap_or_default();
-            let _ = entity.update_in(cx, |this, window, cx| {
-                // A later preset replaced this one, so this answer describes a
-                // draft that is no longer on screen.
-                if this.provider_preset_models_target.as_deref() != Some(preset_id.as_str()) {
-                    return;
-                }
-                this.provider_preset_models_task = None;
-                this.profile_configured_models = models
-                    .iter()
-                    .map(|model| vibex_core::ProviderConfiguredModel {
-                        id: model.id.clone(),
-                        display_name: model.display_name.clone(),
-                        enabled: true,
-                        wire_api: start_wire_api,
-                        capabilities: Default::default(),
-                    })
-                    .collect();
-                this.profile_available_models = this.profile_configured_models.clone();
-                if this.profile_configured_models.is_empty() {
-                    this.profile_model_selection = None;
-                    this.clear_profile_model_editor(window, cx);
-                } else {
-                    this.load_profile_model_editor(0, window, cx);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Asks the authority what the catalogue suggests for the Model in the
-    /// settings pane.
-    ///
-    /// The answer is advisory and may be absent for any reason, so a failure
-    /// clears the suggestion instead of surfacing an error: a catalogue that
-    /// cannot answer must not look like a broken editor.
-    fn request_model_capability_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        let model_id = self.model_editor.id.read(cx).value().trim().to_string();
-        if model_id.is_empty() {
-            self.model_capability_suggestion = None;
-            return;
-        }
-        // The catalogue is keyed by provider slug, which is what the preset id
-        // records; a hand-made Provider simply gets no suggestion.
-        let provider_id = self
-            .profile_provider_options
-            .entries
-            .iter()
-            .find(|entry| entry.key == "catalogId")
-            .map(|entry| entry.value.clone())
-            // A Provider saved before the option was written still remembers
-            // its catalogue id on the record itself.
-            .or_else(|| {
-                self.profile_saved_catalog_id
-                    .as_ref()
-                    .map(|catalog_id| catalog_id.to_string())
-            })
-            .or_else(|| {
-                // Last resort for a hand-made Provider: its name, slugged. A
-                // display name rarely matches a catalogue slug, so this mostly
-                // yields nothing rather than a wrong vendor.
-                let name = self.profile_name.read(cx).value().to_lowercase();
-                let slug = name
-                    .chars()
-                    .map(|character| {
-                        if character.is_ascii_alphanumeric() {
-                            character
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect::<String>()
-                    .trim_matches('-')
-                    .to_string();
-                (!slug.is_empty()).then_some(slug)
-            });
-        let Some(provider_id) = provider_id.filter(|id| !id.is_empty()) else {
-            self.model_capability_suggestion = None;
-            return;
-        };
-        self.model_capability_suggestion = None;
-        let entity = cx.weak_entity();
-        let requested_model = model_id.clone();
-        self.model_capability_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let suggestion = management_off_thread(cx, async move {
-                backend
-                    .management()
-                    .model_capability_suggestion(vibex_core::ModelCapabilitySuggestionRequest {
-                        provider_id,
-                        model_id,
-                    })
-                    .await
-            })
-            .await
-            .ok()
-            .flatten();
-            let _ = entity.update_in(cx, |this, window, cx| {
-                // A late answer must not describe a Model the pane has already
-                // left, so the selection is the guard rather than a generation
-                // counter: the pane names exactly one Model at a time.
-                if this.profile_model_selection.as_deref() != Some(requested_model.as_str()) {
-                    return;
-                }
-                this.model_capability_suggestion = suggestion;
-                this.auto_fill_profile_model_capabilities(window, cx);
-                cx.notify();
-            });
-        }));
-    }
-
-    /// Fills the fields the Model does not declare yet from the suggestion.
-    ///
-    /// The catalogue is only a default answer, so it may write where nothing
-    /// is declared and nowhere else: a value the user already declared stays,
-    /// and adopting it remains an explicit click in the suggestion list. The
-    /// fields that were filled are still listed there, because a user who
-    /// edits one may want the catalogue's value back.
-    fn auto_fill_profile_model_capabilities(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(suggestion) = self.model_capability_suggestion.clone() else {
-            return;
-        };
-        let Some(index) = self.selected_profile_model_index() else {
-            return;
-        };
-        let Some(model) = self.profile_configured_models.get(index) else {
-            return;
-        };
-        let mut capabilities = model.capabilities.clone();
-        // The field on screen is the answer the user is looking at, so a limit
-        // only counts as undeclared while its box is empty as well.
-        let context_box_empty = self
-            .model_editor
-            .context_tokens
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty();
-        let output_box_empty = self
-            .model_editor
-            .output_tokens
-            .read(cx)
-            .value()
-            .trim()
-            .is_empty();
-        let mut filled = 0usize;
-        for field in suggestion
-            .fields
-            .iter()
-            .map(|entry| entry.field.as_str())
-            .collect::<Vec<_>>()
-        {
-            let unset = match field {
-                "contextTokens" => context_box_empty && capabilities.context_tokens.is_none(),
-                "outputTokens" => output_box_empty && capabilities.output_tokens.is_none(),
-                "reasoning" => capabilities.reasoning.is_none(),
-                "imageInput" => capabilities.image_input.is_none(),
-                "pdfInput" => capabilities.pdf_input.is_none(),
-                "temperature" => capabilities.temperature.is_none(),
-                _ => false,
-            };
-            if unset && suggestion.adopt(&mut capabilities, field) {
-                filled += 1;
-            }
-        }
-        if filled == 0 {
-            return;
-        }
-        let context_tokens = capabilities.context_tokens;
-        let output_tokens = capabilities.output_tokens;
-        if let Some(model) = self.profile_configured_models.get_mut(index) {
-            model.capabilities = capabilities;
-        }
-        // The visible fields follow the declaration they now hold.
-        if let Some(value) = context_tokens
-            && context_box_empty
-        {
-            self.model_editor.context_tokens.update(cx, |state, cx| {
-                state.set_value(value.to_string(), window, cx)
-            });
-        }
-        if let Some(value) = output_tokens
-            && output_box_empty
-        {
-            self.model_editor.output_tokens.update(cx, |state, cx| {
-                state.set_value(value.to_string(), window, cx)
-            });
-        }
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        cx.notify();
-    }
-
-    /// Points the settings pane at the Model the pane is showing.
-    ///
-    /// A row can become the selection before the draft holds it — the pane
-    /// offers to add it — and a checkbox can put it in the draft afterwards.
-    /// Loading and clearing therefore travel together, so the fields always
-    /// describe the Model named by the pane's header.
-    fn sync_profile_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.selected_profile_model_index() {
-            Some(index) => self.load_profile_model_editor(index, window, cx),
-            None => self.clear_profile_model_editor(window, cx),
-        }
-    }
-
-    /// Empties the settings pane, for a selection the draft no longer holds.
-    fn clear_profile_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.model_editor.clear(window, cx);
-        self.model_capability_task = None;
-    }
-
-    /// Loads one configured Model into the settings pane's fields.
-    fn load_profile_model_editor(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(model) = self.profile_configured_models.get(index).cloned() else {
-            return;
-        };
-        let was_dirty = self.navigation.is_dirty(ManagementSection::Agents);
-        self.load_model_editor(&model, window, cx);
-        self.model_editor.target_id = Some(model.id.clone());
-        self.profile_model_selection = Some(model.id);
-        self.navigation
-            .mark_dirty(ManagementSection::Agents, was_dirty);
-        // Every path that shows a Model's settings asks the catalogue, not only
-        // the "add a custom id" one: a row click and a checkbox answer land in
-        // this same pane.
-        self.request_model_capability_suggestion(window, cx);
-        cx.notify();
-    }
-
-    /// Writes the open Model editor's fields into the draft as they are typed.
-    ///
-    /// The editor has no Apply step, so nothing typed here can be left behind
-    /// when the dialog saves. Each field is written only while it parses: a
-    /// half-typed level list or token count keeps the Model's previous value
-    /// and reports the problem under the field it came from.
-    fn apply_profile_model_edit(&mut self, cx: &mut Context<Self>) {
-        // One entrance for changes that arrive outside the shared body (a token
-        // preset writes its field and then calls this). The host's choice was
-        // recorded on the draft during render: the Agent dialog writes through,
-        // the Models tab waits for its Save button.
-        if self.model_editor.write_through {
-            self.apply_model_editor(cx);
-        } else {
-            cx.notify();
-        }
-    }
-
     fn duplicate_provider_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
         let Some(profile) = self
             .provider_profiles
@@ -6175,587 +4207,6 @@ impl ManagementCenter {
             };
             Ok(message)
         });
-    }
-
-    /// Writes a Provider that belongs to no Agent.
-    ///
-    /// The draft is the same one the Agent-scoped editor uses, because the
-    /// fields are the same; what changes is the record it becomes. A shared
-    /// Provider keeps its addresses and its protocol per endpoint, so one
-    /// record can serve an Agent that speaks Messages and another that speaks
-    /// Chat. The protocol is therefore not a property of the Provider at all —
-    /// it is chosen when an Agent binds it.
-    fn save_shared_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        let name = self.profile_name.read(cx).value().trim().to_string();
-        self.profile_name_error = name.is_empty().then(|| {
-            management_error_text(
-                "Provider name is required",
-                "请填写供应商名称",
-                "請填寫供應商名稱",
-            )
-            .to_string()
-        });
-        if self.profile_name_error.is_some() {
-            self.error = None;
-            cx.notify();
-            return;
-        }
-        // One endpoint per address the draft holds. The single request-URL field
-        // is the provider-wide fallback; each per-protocol override becomes its
-        // own endpoint, which is what lets a binding pick by protocol.
-        let mut endpoints = Vec::new();
-        let base_url = self.profile_base_url.read(cx).value().trim().to_string();
-        if !base_url.is_empty() {
-            endpoints.push(vibex_core::ModelProviderEndpoint {
-                id: "api".to_string(),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url: base_url,
-                wire_protocol_id: None,
-            });
-        }
-        for (wire_api, input) in &self.profile_protocol_base_urls {
-            let url = input.read(cx).value().trim().to_string();
-            if url.is_empty() {
-                continue;
-            }
-            endpoints.push(vibex_core::ModelProviderEndpoint {
-                id: format!("api-{}", wire_api.wire_protocol_id().replace('_', "-")),
-                kind: vibex_core::ModelProviderEndpointKind::Api,
-                url,
-                wire_protocol_id: Some(wire_api.wire_protocol_id().to_string()),
-            });
-        }
-        if endpoints.is_empty() {
-            self.error = Some(
-                management_error_text(
-                    "Enter at least one address for this Provider",
-                    "请至少填写一个接口地址",
-                    "請至少填寫一個介面位址",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let configured_models = normalized_provider_models(&self.profile_configured_models);
-        let default_model_id = configured_models
-            .iter()
-            .find(|model| model.enabled)
-            .map(|model| model.id.clone());
-        let models = configured_models
-            .iter()
-            .map(|model| vibex_core::ModelProviderCatalogEntry {
-                id: model.id.clone(),
-                display_name: model.display_name.clone(),
-                enabled: model.enabled,
-                metadata: model
-                    .wire_api
-                    .map(|wire_api| {
-                        vec![vibex_core::ProviderBindingMetadata {
-                            key: "wireApi".to_string(),
-                            value: wire_api.wire_protocol_id().to_string(),
-                        }]
-                    })
-                    .unwrap_or_default(),
-                capabilities: model.capabilities.clone(),
-            })
-            .collect::<Vec<_>>();
-        let api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        let request = vibex_core::ModelProviderProfileCreateRequest {
-            display_name: name,
-            vendor_hint: None,
-            endpoints,
-            proxy_policy: vibex_core::ModelProviderProxyPolicy::InheritSystem,
-            credentials: Vec::new(),
-            configured_models: models,
-            default_model_id,
-            headers: Vec::new(),
-            // The Agent dialog collects the same note and website as the page,
-            // so a Provider authored here is not born missing them.
-            metadata: vibex_core::ModelProviderMetadata {
-                note: (!self.profile_note.read(cx).value().trim().is_empty())
-                    .then(|| self.profile_note.read(cx).value().trim().to_string()),
-                website_url: (!self.profile_website_url.read(cx).value().trim().is_empty())
-                    .then(|| self.profile_website_url.read(cx).value().trim().to_string()),
-                // A Provider made here from a user-defined template is a copy
-                // of a saved record, so it must not become a template itself;
-                // that is how a library would grow a copy of a copy of a copy.
-                preset_source_provider_id: self
-                    .provider_preset_draft
-                    .as_ref()
-                    .filter(|preset| preset.is_user_defined())
-                    .and_then(|preset| preset.source_provider_id.clone()),
-                ..Default::default()
-            },
-            status: vibex_core::ModelProviderProfileStatus::Enabled,
-        };
-        let active_locale = locale::current_locale();
-        let catalog_id = self
-            .provider_preset_draft
-            .as_ref()
-            .and_then(|preset| preset.catalog_id.clone());
-        // The record is written once as a shared v2 Provider. When the dialog
-        // came from an Agent card, that same write also enables it for the
-        // Agent; the first Provider an Agent gets becomes its default, and a
-        // later one does not silently take over.
-        let bind_agent = self
-            .provider_editor_bind_agent
-            .then(|| {
-                self.selected_agent_id
-                    .as_deref()
-                    .and_then(|id| vibex_core::AgentId::parse(id.to_string()).ok())
-            })
-            .flatten();
-        let make_default = bind_agent.as_ref().is_some_and(|agent_id| {
-            self.resolved_agent_default_source(agent_id.as_str())
-                .is_none()
-        });
-        self.mutation = Some(ManagementMutation::ProfileCreate);
-        self.error = None;
-        let this = cx.entity();
-        self.mutation_task = Some(cx.spawn_in(window, async move |_, cx| {
-            // Creating a Provider writes SQLite and the OS keychain. Both block
-            // the thread that polls them, so the whole sequence runs on the
-            // Tokio runtime and only its answer returns to this GPUI task.
-            let runner = management_off_thread(cx, async move {
-                let mut profile = backend
-                    .management()
-                    .create_model_provider_profile(vibex_backend::MutationRequest::new(request))
-                    .await?;
-                // The catalogue id is advisory metadata and has no field on the
-                // create request. Write it before the Key so a failure leaves
-                // the Provider editable rather than half-created.
-                if let Some(catalog_id) = catalog_id.clone() {
-                    profile.metadata.catalog_id = Some(catalog_id);
-                    let expected_revision = profile.revision;
-                    profile = backend
-                        .management()
-                        .update_model_provider_profile(vibex_backend::MutationRequest::new(
-                            vibex_core::ModelProviderProfileUpdateRequest {
-                                profile,
-                                expected_revision,
-                            },
-                        ))
-                        .await?;
-                }
-                // The Key is written through the v2 credential API rather than
-                // carried on the create request, because that is the path that
-                // also stores the Secret and advances the revision the bindings
-                // read.
-                if !api_key.is_empty() {
-                    backend
-                        .management()
-                        .add_model_provider_credential(vibex_backend::MutationRequest::new(
-                            vibex_core::AddModelProviderCredentialRequest {
-                                model_provider_profile_id: profile.id.clone(),
-                                display_name: None,
-                                value: api_key,
-                            },
-                        ))
-                        .await?;
-                }
-                // A shared record has no legacy identity of its own. The bind
-                // path materialises the per-Agent launch row from the shared
-                // id, so the legacy id in the request is only a wire-shape
-                // placeholder.
-                let verification = match bind_agent.as_ref() {
-                    Some(agent_id) => {
-                        let bound = backend
-                            .management()
-                            .bind_agent_model_provider(vibex_backend::MutationRequest::new(
-                                vibex_core::AgentModelProviderBindRequest {
-                                    provider_profile_id: vibex_core::ProviderProfileId::new(),
-                                    model_provider_profile_id: Some(profile.id.clone()),
-                                    agent_id: agent_id.clone(),
-                                    make_default,
-                                },
-                            ))
-                            .await?;
-                        Some((bound.id.clone(), agent_id.clone()))
-                    }
-                    None => None,
-                };
-                Ok::<_, vibex_backend::BackendError>((profile, verification))
-            });
-            let outcome = runner.await.map_err(crate::app::remote_error_into_vibex);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok((profile, verification)) => {
-                        let display_name = profile.display_name.clone();
-                        let profile_id = profile.id.as_str().to_string();
-                        let bound = verification.is_some();
-                        if let Some((bound_profile_id, _)) = verification.as_ref() {
-                            this.selected_provider_profile_id =
-                                Some(bound_profile_id.as_str().to_string());
-                        }
-                        // Apply the created record before the refresh runs so
-                        // the sidebar and the detail pane change with the
-                        // toast instead of waiting for another backend read.
-                        this.apply_shared_provider_success(profile);
-                        this.notice = Some(format!(
-                            "{} · {}",
-                            if bound {
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Provider created and enabled",
-                                    "供应商已创建并已启用",
-                                    "供應商已建立並已啟用",
-                                )
-                            } else {
-                                management_locale_text_for(
-                                    active_locale,
-                                    "Provider created",
-                                    "供应商已创建",
-                                    "供應商已建立",
-                                )
-                            },
-                            display_name
-                        ));
-                        this.selected_global_provider_id = Some(profile_id);
-                        this.profile_editor_open = false;
-                        this.editing_profile_id = None;
-                        this.provider_editor_bind_agent = false;
-                        this.provider_preset_draft = None;
-                        this.provider_preset_region = None;
-                        this.profile_secret_clear = false;
-                        this.projection_editor.set_secret_intent(false, false);
-                        // The dialog is gone, so a debounce still holding its
-                        // address and Key must not ask for a catalogue the
-                        // saved record already stores. That answer would also
-                        // mark the Agent page dirty again after the save.
-                        this.cancel_profile_auto_fetch();
-                        // The dialog is the Agent page's authoring surface, and
-                        // its fields mark that section dirty. A successful save
-                        // therefore retires the same flag; leaving it set made a
-                        // saved Provider still look unsaved when the reader
-                        // switched sections.
-                        this.navigation.mark_dirty(ManagementSection::Agents, false);
-                        // Close the overlay with the state that retires it, not
-                        // in a later frame: the host renders an empty body once
-                        // this flag is false, and an empty modal left up while
-                        // the backend refresh starts reads as a stalled close.
-                        if window.has_active_dialog(cx) {
-                            window.close_dialog(cx);
-                        }
-                        cx.notify();
-                        this.refresh(cx);
-                        if let Some((bound_profile_id, agent_id)) = verification {
-                            this.verify_new_provider(
-                                bound_profile_id.as_str().to_string(),
-                                agent_id,
-                                active_locale,
-                                cx,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-    }
-
-    fn save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // A new Provider is always a shared v2 record. When the dialog came
-        // from an Agent card, the create path enables it for that Agent; the
-        // record itself stays available for other Agents to bind.
-        if self.editing_profile_id.is_none() {
-            self.save_shared_provider(window, cx);
-            return;
-        }
-        let Some(agent) = self.snapshot.agents.iter().find(|agent| {
-            agent.added && self.selected_agent_id.as_deref() == Some(agent.id.as_str())
-        }) else {
-            self.error = Some(
-                management_error_text(
-                    "Select an Agent before creating a provider profile",
-                    "请先选择 Agent，再创建供应商配置",
-                    "請先選擇 Agent，再建立供應商配置",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let name = self.profile_name.read(cx).value().trim().to_string();
-        // The name is the one field the backend refuses outright, so it reports
-        // under its own control instead of on the dialog's failure lane.
-        self.profile_name_error = name.is_empty().then(|| {
-            management_error_text(
-                "Provider name is required",
-                "请填写供应商名称",
-                "請填寫供應商名稱",
-            )
-            .to_string()
-        });
-        if self.profile_name_error.is_some() {
-            self.error = None;
-            cx.notify();
-            return;
-        }
-        let note = self.profile_note.read(cx).value().trim().to_string();
-        let website_url = self.profile_website_url.read(cx).value().trim().to_string();
-        // An Agent-owned endpoint is stored as the value the Agent calls, never
-        // as whatever the draft input happens to hold.
-        let fixed_endpoint = self.projection_editor.fixed_endpoint().map(str::to_string);
-        let base_url = match &fixed_endpoint {
-            Some(endpoint) => endpoint.clone(),
-            None => self.profile_base_url.read(cx).value().trim().to_string(),
-        };
-        let api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        // A value the editor loaded and the user left alone is not a
-        // replacement: writing it back would rewrite the same Secret for no
-        // reason. Only a different value counts as the user's new key.
-        let secret_edited = self.profile_secret_loaded.as_deref() != Some(api_key.as_str());
-        let configured_models = normalized_provider_models(&self.profile_configured_models);
-        let default_model = configured_models
-            .iter()
-            .find(|model| model.enabled)
-            .map(|model| model.id.clone());
-        let mut provider_options = with_provider_option(
-            self.profile_provider_options.clone(),
-            PROVIDER_OPTION_WEBSITE_URL,
-            (!website_url.is_empty()).then_some(website_url),
-        );
-        for (wire_api, input) in &self.profile_protocol_base_urls {
-            // A pinned endpoint cannot be overridden per protocol, so a stale
-            // override is cleared instead of being persisted.
-            let value = if fixed_endpoint.is_some() {
-                String::new()
-            } else {
-                input.read(cx).value().trim().to_string()
-            };
-            provider_options = with_provider_option(
-                provider_options,
-                &wire_api.protocol_base_url_option_key(),
-                (!value.is_empty()).then_some(value),
-            );
-        }
-        // Request headers are part of the Provider, not of one save: a
-        // rejected row names itself and keeps the dialog open so the draft is
-        // not half-applied.
-        let profile_header_entries = match self.profile_header_entries(cx) {
-            Ok(entries) => entries,
-            Err(message) => {
-                self.profile_headers_error = Some(message);
-                self.profile_headers_open = true;
-                self.error = None;
-                cx.notify();
-                return;
-            }
-        };
-        provider_options = with_provider_option(
-            provider_options,
-            PROVIDER_OPTION_HEADER_OVERRIDE,
-            (!profile_header_entries.is_empty())
-                .then(|| serialize_profile_header_override(&profile_header_entries)),
-        );
-        let editing_profile_id = match self
-            .editing_profile_id
-            .as_deref()
-            .map(vibex_core::ProviderProfileId::parse)
-            .transpose()
-        {
-            Ok(id) => id,
-            Err(_) => {
-                self.error = Some(
-                    management_error_text(
-                        "Provider profile identity is invalid",
-                        "供应商配置标识无效",
-                        "供應商配置識別碼無效",
-                    )
-                    .into(),
-                );
-                cx.notify();
-                return;
-            }
-        };
-        let agent_id = agent.id.clone();
-        // A typed value replaces the stored Secret; an untouched field keeps it,
-        // and only the explicit Clear command removes it.
-        let secret_surface =
-            self.projection_editor.credential_surface() == ProjectionCredentialSurface::ApiKey;
-        let secret_clear = secret_surface && self.profile_secret_clear;
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(
-            editing_profile_id
-                .as_ref()
-                .map(|id| ManagementMutation::ProfileUpdate(id.as_str().to_string()))
-                .unwrap_or(ManagementMutation::ProfileCreate),
-        );
-        let active_locale = locale::current_locale();
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let updating = editing_profile_id.is_some();
-            let agent_id_for_verification = agent_id.clone();
-            let profile = if let Some(provider_profile_id) = editing_profile_id {
-                backend
-                    .management()
-                    .update_agent_model_provider_profile(MutationRequest::new(
-                        vibex_core::AgentModelProviderProfileUpdateRequest {
-                            agent_id: agent_id.clone(),
-                            provider_profile_id,
-                            display_name: Some(name),
-                            status: None,
-                            account_alias: (!note.is_empty()).then_some(note),
-                            base_url: (!base_url.is_empty()).then_some(base_url),
-                            default_model: default_model.clone(),
-                            small_model: None,
-                            large_model: None,
-                            configured_models: Some(configured_models.clone()),
-                            reasoning_effort: None,
-                            sandbox_defaults: None,
-                            network_defaults: None,
-                            permission_defaults: None,
-                            provider_options: Some(provider_options.clone()),
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)?
-            } else {
-                backend
-                    .management()
-                    .create_agent_model_provider_profile(MutationRequest::new(
-                        vibex_core::AgentModelProviderProfileCreateRequest {
-                            agent_id: agent_id.clone(),
-                            display_name: name,
-                            account_alias: (!note.is_empty()).then_some(note),
-                            base_url: (!base_url.is_empty()).then_some(base_url),
-                            default_model,
-                            small_model: None,
-                            large_model: None,
-                            configured_models,
-                            reasoning_effort: None,
-                            sandbox_defaults: None,
-                            network_defaults: None,
-                            permission_defaults: None,
-                            provider_options: Some(provider_options),
-                            secret_references: Vec::new(),
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)?
-            };
-            let saved_profile_id = profile.id.as_str().to_string();
-            let replaces_secret = !api_key.is_empty() && secret_edited;
-            if replaces_secret || secret_clear {
-                backend
-                    .management()
-                    .mutate_agent_model_provider_profile_secret(MutationRequest::new(
-                        vibex_core::AgentModelProviderProfileSecretValueUpdateRequest {
-                            agent_id: agent_id.clone(),
-                            provider_profile_id: profile.id.clone(),
-                            value: replaces_secret.then_some(api_key),
-                            clear: secret_clear,
-                        },
-                    ))
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)?;
-            }
-            let message = if updating {
-                management_locale_text_for(
-                    active_locale,
-                    "Provider configuration updated",
-                    "供应商配置已更新",
-                    "供應商配置已更新",
-                )
-                .to_string()
-            } else {
-                management_locale_text_for(
-                    active_locale,
-                    "Provider configuration created",
-                    "供应商配置已创建",
-                    "供應商配置已建立",
-                )
-                .to_string()
-            };
-            Ok::<_, VibexError>((
-                message,
-                saved_profile_id,
-                updating,
-                agent_id_for_verification,
-            ))
-        });
-        self.mutation_task = Some(cx.spawn_in(window, async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update_in(cx, |this, window, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok((message, saved_profile_id, updating, agent_id))) => {
-                        this.navigation.mark_dirty(ManagementSection::Agents, false);
-                        this.profile_editor_open = false;
-                        this.editing_profile_id = None;
-                        // The preset has done its job: from here the saved
-                        // Provider's own models are the only list that matters.
-                        this.provider_preset_draft = None;
-                        this.provider_preset_region = None;
-                        this.selected_provider_profile_id = Some(saved_profile_id.clone());
-                        this.profile_secret_clear = false;
-                        this.projection_editor.set_secret_intent(false, false);
-                        this.notice = Some(message);
-                        if window.has_active_dialog(cx) {
-                            window.close_dialog(cx);
-                        }
-                        cx.notify();
-                        this.refresh(cx);
-                        // A new Provider's Key is checked the moment it is
-                        // saved: "it was written" and "it works" are different
-                        // answers, and only the second one is what the user
-                        // came for.
-                        if !updating {
-                            this.verify_new_provider(saved_profile_id, agent_id, active_locale, cx);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{}: {}", error.code, error.message));
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "Provider configuration save failed",
-                                "供应商配置保存失败",
-                                "供應商配置儲存失敗",
-                            )
-                        ));
-                        cx.notify();
-                    }
-                }
-            });
-        }));
     }
 
     /// Checks a Provider the create just wrote, with a real minimal request.
@@ -6849,241 +4300,6 @@ impl ManagementCenter {
         }));
     }
 
-    fn test_provider_draft(&mut self, agent_id: String, cx: &mut Context<Self>) {
-        let Ok(agent_id) = AgentId::parse(agent_id) else {
-            self.error = Some(
-                management_error_text(
-                    "Agent identity is invalid",
-                    "Agent 标识无效",
-                    "Agent 識別碼無效",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let base_url = self.profile_base_url.read(cx).value().trim().to_string();
-        let api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        let no_key = self
-            .provider_preset_draft
-            .as_ref()
-            .is_some_and(|preset| preset.no_key);
-        if base_url.is_empty() || (!no_key && api_key.is_empty()) {
-            self.error = Some(
-                if base_url.is_empty() {
-                    management_error_text(
-                        "Enter a request URL before testing",
-                        "请先填写接口地址再测试",
-                        "請先填寫介面位址再測試",
-                    )
-                } else {
-                    management_error_text(
-                        "Enter a request URL and a key before testing",
-                        "请先填写接口地址和 Key 再测试",
-                        "請先填寫介面位址和 Key 再測試",
-                    )
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(ManagementMutation::ProviderProbe(format!(
-            "draft-test:{}",
-            agent_id.as_str()
-        )));
-        self.error = None;
-        self.notice = None;
-        let configured_models = self.profile_configured_models.clone();
-        let provider_options = Some(self.profile_provider_options.clone());
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .fetch_agent_model_provider_draft_models(
-                    vibex_core::AgentModelProviderDraftFetchModelsRequest {
-                        agent_id,
-                        base_url,
-                        api_key,
-                        configured_models,
-                        provider_options,
-                    },
-                )
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let failed =
-                management_error_text("Connection test failed", "连接测试失败", "連線測試失敗");
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok(response)) => {
-                        let latency = response
-                            .diagnostics
-                            .iter()
-                            .find(|diagnostic| diagnostic.key == "latencyMs")
-                            .map(|diagnostic| format!(" · {} ms", diagnostic.value))
-                            .unwrap_or_default();
-                        this.notice = Some(format!(
-                            "{} · {}{latency}",
-                            management_locale_text("Connection passed", "连接通过", "連線通過"),
-                            management_model_count(response.models.len())
-                        ));
-                    }
-                    Ok(Err(error)) => {
-                        this.error = Some(format!("{failed}: {}: {}", error.code, error.message));
-                    }
-                    Err(error) => this.error = Some(format!("{failed}: {error}")),
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn detect_provider_apis(&mut self, agent_id: String, cx: &mut Context<Self>) {
-        let Ok(agent_id) = AgentId::parse(agent_id) else {
-            return;
-        };
-        let base_url = self.profile_base_url.read(cx).value().trim().to_string();
-        let api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        let no_key = self
-            .provider_preset_draft
-            .as_ref()
-            .is_some_and(|preset| preset.no_key);
-        if base_url.is_empty() || (!no_key && api_key.is_empty()) {
-            self.error = Some(
-                if base_url.is_empty() {
-                    management_error_text(
-                        "Enter a request URL before detecting",
-                        "请先填写接口地址再检测",
-                        "請先填寫介面位址再偵測",
-                    )
-                } else {
-                    management_error_text(
-                        "Enter a request URL and a key before detecting",
-                        "请先填写接口地址和 Key 再检测",
-                        "請先填寫介面位址和 Key 再偵測",
-                    )
-                }
-                .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(ManagementMutation::ProviderProbe(format!(
-            "detect:{}",
-            agent_id.as_str()
-        )));
-        self.error = None;
-        self.notice = None;
-        let provider_options = Some(self.profile_provider_options.clone());
-        // Ask the protocols this Agent can speak first. The loop returns on the
-        // first answer, so a Claude Provider must not be labelled Chat just
-        // because its endpoint also answers there: the saved `wireApi` would
-        // name an interface Claude cannot use.
-        let mut candidates = Vec::new();
-        for wire_api in [
-            vibex_core::ProviderModelWireApi::OpenaiChatCompletions,
-            vibex_core::ProviderModelWireApi::OpenaiResponses,
-            vibex_core::ProviderModelWireApi::AnthropicMessages,
-            vibex_core::ProviderModelWireApi::GoogleGenerativeAi,
-        ] {
-            if self.projection_editor.accepts_wire_api(wire_api) {
-                candidates.push(wire_api);
-            }
-        }
-        for wire_api in [
-            vibex_core::ProviderModelWireApi::OpenaiChatCompletions,
-            vibex_core::ProviderModelWireApi::OpenaiResponses,
-            vibex_core::ProviderModelWireApi::AnthropicMessages,
-            vibex_core::ProviderModelWireApi::GoogleGenerativeAi,
-        ] {
-            if !candidates.contains(&wire_api) {
-                candidates.push(wire_api);
-            }
-        }
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            for wire_api in candidates {
-                let probe = vibex_core::ProviderConfiguredModel {
-                    id: "__vibex_probe__".to_string(),
-                    display_name: None,
-                    enabled: true,
-                    wire_api: Some(wire_api),
-                    capabilities: Default::default(),
-                };
-                let outcome = backend
-                    .management()
-                    .fetch_agent_model_provider_draft_models(
-                        vibex_core::AgentModelProviderDraftFetchModelsRequest {
-                            agent_id: agent_id.clone(),
-                            base_url: base_url.clone(),
-                            api_key: api_key.clone(),
-                            configured_models: vec![probe],
-                            provider_options: provider_options.clone(),
-                        },
-                    )
-                    .await;
-                if let Ok(response) = outcome {
-                    return Ok((wire_api, response.models.len()));
-                }
-            }
-            Err(management_error_text(
-                "No supported API answered",
-                "没有受支持的 API 响应",
-                "沒有受支援的 API 回應",
-            )
-            .to_string())
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.mutation = None;
-                match outcome {
-                    Ok(Ok((wire_api, count))) => {
-                        this.profile_provider_options = with_provider_option(
-                            this.profile_provider_options.clone(),
-                            "wireApi",
-                            Some(wire_api.wire_protocol_id().to_string()),
-                        );
-                        this.notice = Some(format!(
-                            "{} · {} · {}",
-                            management_locale_text("Detected", "已检测", "已偵測"),
-                            wire_api.wire_protocol_id(),
-                            management_model_count(count)
-                        ));
-                    }
-                    Ok(Err(message)) => this.error = Some(message),
-                    Err(error) => {
-                        this.error = Some(format!(
-                            "{}: {error}",
-                            management_error_text(
-                                "API detection failed",
-                                "API 检测失败",
-                                "API 偵測失敗"
-                            )
-                        ));
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     fn test_provider_profile(
         &mut self,
         profile_id: String,
@@ -7130,353 +4346,6 @@ impl ManagementCenter {
                     })
             },
         );
-    }
-
-    /// Applies a Model-discovery answer to the picker.
-    ///
-    /// Discovery fills the catalogue; it never writes the draft. Which of these
-    /// Models this Provider offers is the user's answer, so a fetch must not
-    /// silently configure anything. An authoritative catalogue replaces the
-    /// previous one, because ids the Agent no longer advertises cannot be
-    /// selected and keeping them would offer dead rows.
-    ///
-    /// `quiet` is the automatic fetch's lane: it runs on its own, before the
-    /// user has pressed anything, so a rejected half-typed Key must not raise a
-    /// failure banner the way the button's own fetch does. The catalogue it
-    /// filled still shows, which is the feedback that belongs to it.
-    fn apply_fetched_models(
-        &mut self,
-        outcome: Result<
-            VibexResult<Vec<vibex_core::ProviderConfiguredModel>>,
-            gpui_tokio::JoinError,
-        >,
-        authoritative: bool,
-        active_locale: ResolvedLocale,
-        quiet: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.mutation = None;
-        match outcome {
-            Ok(Ok(models)) => {
-                // A preset's `only` prefix filters the vendor's answer, and a
-                // preset whose plan models are absent from that answer supplies
-                // its own list instead. Without this the filter existed in the
-                // data and reached nothing.
-                let models = match self.provider_preset_draft.as_ref() {
-                    Some(preset) => configured_models_from_preset(
-                        preset,
-                        &models
-                            .iter()
-                            .map(|model| model.id.clone())
-                            .collect::<Vec<_>>(),
-                    ),
-                    None => models,
-                };
-                let count = models.len();
-                if authoritative {
-                    replace_provider_models_keeping_capabilities(
-                        &mut self.profile_available_models,
-                        models,
-                    );
-                } else {
-                    merge_provider_models(&mut self.profile_available_models, models);
-                }
-                self.navigation.mark_dirty(ManagementSection::Agents, true);
-                self.notice = Some(match active_locale {
-                    ResolvedLocale::En => format!("Fetched {count} model(s)"),
-                    ResolvedLocale::ZhCn => format!("已拉取 {count} 个模型"),
-                    ResolvedLocale::ZhTw => format!("已擷取 {count} 個模型"),
-                    _ => format!("Fetched {count} model(s)"),
-                });
-            }
-            Ok(Err(error)) => {
-                // A vendor's `/models` often answers with the metered catalogue
-                // only, and a plan key cannot spend those ids. The rows the
-                // catalogue already filled for this preset are the better
-                // answer, so a failed vendor list keeps them and says so
-                // instead of emptying the picker.
-                let catalogue_count = self.profile_available_models.len();
-                if self.provider_preset_draft.is_some() && catalogue_count > 0 {
-                    self.notice = Some(match active_locale {
-                        ResolvedLocale::En => format!(
-                            "The vendor list was unavailable; showing {catalogue_count} model(s) from the catalogue"
-                        ),
-                        ResolvedLocale::ZhCn => {
-                            format!("厂商列表不可用，已显示目录中的 {catalogue_count} 个模型")
-                        }
-                        ResolvedLocale::ZhTw => {
-                            format!("廠商清單不可用，已顯示目錄中的 {catalogue_count} 個模型")
-                        }
-                        _ => format!(
-                            "The vendor list was unavailable; showing {catalogue_count} model(s) from the catalogue"
-                        ),
-                    });
-                }
-                // so its failure rides the dialog's failure lane — the light
-                // hint `present_feedback` puts above the dialog — rather than a
-                // band the dialog has to remember to clear. An automatic fetch
-                // has no press behind it and stays silent.
-                if !quiet {
-                    self.error = Some(format!("{}: {}", error.code, error.message));
-                }
-            }
-            Err(error) => {
-                if !quiet {
-                    let failed = management_error_text(
-                        "Model detection failed",
-                        "模型探测失败",
-                        "模型探測失敗",
-                    );
-                    self.error = Some(format!("{}: {error}", failed));
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn fetch_provider_models(
-        &mut self,
-        profile_id: String,
-        agent_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let (Ok(provider_profile_id), Ok(agent_id), Some(backend)) = (
-            vibex_core::ProviderProfileId::parse(profile_id.clone()),
-            AgentId::parse(agent_id),
-            self.backend.clone(),
-        ) else {
-            self.error = Some(
-                management_error_text(
-                    "Provider profile identity is invalid",
-                    "供应商配置标识无效",
-                    "供應商配置識別碼無效",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(ManagementMutation::ProviderProbe(format!(
-            "models:{profile_id}"
-        )));
-        let active_locale = locale::current_locale();
-        let entity = cx.weak_entity();
-        let agent_owns_catalog = vibex_core::agent_owns_model_catalog(&agent_id);
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if agent_owns_catalog {
-                // The Agent owns the catalogue, so discovery launches the
-                // installed bridge on whichever runtime owns it.
-                backend
-                    .agent()
-                    .discover_agent_owned_model_catalog(AgentModelOwnedCatalogRequest {
-                        agent_id: agent_id.clone(),
-                        provider_profile_id: provider_profile_id.clone(),
-                    })
-                    .await
-                    .map_err(crate::app::remote_error_into_vibex)
-            } else {
-                backend
-                    .management()
-                    .fetch_agent_model_provider_profile_models(
-                        vibex_core::AgentModelProviderProfileFetchModelsRequest {
-                            agent_id,
-                            provider_profile_id,
-                        },
-                    )
-                    .await
-                    .map(|response| response.models)
-                    .map_err(crate::app::remote_error_into_vibex)
-            }
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                this.apply_fetched_models(outcome, agent_owns_catalog, active_locale, false, cx);
-            });
-        }));
-    }
-
-    /// Fetches the catalogue of the endpoint the editor is drafting.
-    ///
-    /// Nothing is saved first: the typed address and key are what the request
-    /// carries, and the key is used for this call only. The draft's own Models
-    /// and per-protocol address overrides still decide which protocol and
-    /// endpoint the fetch speaks, so the answer is the one a save would get.
-    fn fetch_provider_draft_models(
-        &mut self,
-        agent_id: String,
-        base_url: String,
-        api_key: String,
-        quiet: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(agent_id) = AgentId::parse(agent_id).ok() else {
-            self.error = Some(
-                management_error_text(
-                    "Select an Agent before fetching models",
-                    "请先选择 Agent，再拉取模型",
-                    "請先選擇 Agent，再擷取模型",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        let Some(backend) = self.backend.clone() else {
-            self.error = Some(
-                management_error_text(
-                    "Management runtime is not connected",
-                    "配置中心运行时未连接",
-                    "配置中心執行階段未連線",
-                )
-                .into(),
-            );
-            cx.notify();
-            return;
-        };
-        if self.mutation.is_some() {
-            return;
-        }
-        self.mutation = Some(ManagementMutation::ProviderProbe(format!(
-            "draft-models:{agent_id}"
-        )));
-        let active_locale = locale::current_locale();
-        let entity = cx.weak_entity();
-        let configured_models = normalized_provider_models(&self.profile_configured_models);
-        let provider_options = self.draft_provider_options(cx);
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .fetch_agent_model_provider_draft_models(
-                    vibex_core::AgentModelProviderDraftFetchModelsRequest {
-                        agent_id,
-                        base_url,
-                        api_key,
-                        configured_models,
-                        provider_options: Some(provider_options),
-                    },
-                )
-                .await
-                .map(|response| response.models)
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                // The endpoint is the draft's only catalogue source, so its
-                // answer is authoritative for the rows it advertises.
-                this.apply_fetched_models(outcome, true, active_locale, quiet, cx);
-            });
-        }));
-    }
-
-    /// Whether the dialog draft holds what a model fetch needs.
-    ///
-    /// The same answers the picker's own fetch command reads: a draft (a saved
-    /// Provider already has a stored catalogue), an Agent whose projection takes
-    /// a caller-supplied endpoint, and an address. A Key is needed too unless
-    /// the applied preset says its service authenticates nothing. Nothing in
-    /// flight counts, because a fetch already owns that lane.
-    fn profile_draft_auto_fetch_ready(&self, cx: &Context<Self>) -> bool {
-        if self.editing_profile_id.is_some() || self.mutation.is_some() {
-            return false;
-        }
-        let selected_agent_id = self.selected_agent_id.clone().unwrap_or_default();
-        if selected_agent_id.is_empty() {
-            return false;
-        }
-        let endpoint_editable = self
-            .projection_editor
-            .shows(vibex_core::AgentProjectionFormControl::Endpoint)
-            && self.projection_editor.fixed_endpoint().is_none()
-            && self.projection_editor.credential_surface() == ProjectionCredentialSurface::ApiKey;
-        let key_ready = self
-            .provider_preset_draft
-            .as_ref()
-            .is_some_and(|preset| preset.no_key)
-            || !self.profile_api_key.read(cx).value().trim().is_empty();
-        endpoint_editable && !self.profile_base_url.read(cx).value().trim().is_empty() && key_ready
-    }
-
-    /// Drops a pending automatic fetch and forgets what it last asked for.
-    ///
-    /// Every path that abandons or replaces the draft calls this, so a timer
-    /// left over from the previous form cannot fetch against fields the next
-    /// form has already moved.
-    fn cancel_profile_auto_fetch(&mut self) {
-        self.profile_auto_fetch_generation = self.profile_auto_fetch_generation.wrapping_add(1);
-        self.profile_auto_fetch_task = None;
-        self.profile_auto_fetch_requested = None;
-    }
-
-    /// Fetches the catalogue once the draft's address and Key are both in.
-    ///
-    /// A Key and an address arrive one field after the other, so no single
-    /// change event is "finished typing"; the debounce is what waits for the
-    /// pair. The last pair asked for is remembered, which is what makes this
-    /// one automatic fetch rather than a request per keystroke: correcting the
-    /// same value again changes nothing, while a different address or Key is a
-    /// different question and is asked again.
-    fn schedule_profile_draft_auto_fetch(&mut self, cx: &mut Context<Self>) {
-        self.profile_auto_fetch_generation = self.profile_auto_fetch_generation.wrapping_add(1);
-        let generation = self.profile_auto_fetch_generation;
-        self.profile_auto_fetch_task = None;
-        if !self.profile_draft_auto_fetch_ready(cx) {
-            return;
-        }
-        let Some(agent_id) = self.selected_agent_id.clone() else {
-            return;
-        };
-        let base_url = self.profile_base_url.read(cx).value().trim().to_string();
-        let api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        if self.profile_auto_fetch_requested.as_ref() == Some(&(base_url.clone(), api_key.clone()))
-        {
-            return;
-        }
-        let entity = cx.weak_entity();
-        self.profile_auto_fetch_task = Some(cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .timer(PROVIDER_AUTO_FETCH_DEBOUNCE)
-                .await;
-            let _ = entity.update(cx, |this, cx| {
-                // A later keystroke has already scheduled its own answer.
-                if this.profile_auto_fetch_generation != generation {
-                    return;
-                }
-                this.profile_auto_fetch_task = None;
-                if !this.profile_draft_auto_fetch_ready(cx) {
-                    return;
-                }
-                let base_url = this.profile_base_url.read(cx).value().trim().to_string();
-                let api_key = this.profile_api_key.read(cx).value().trim().to_string();
-                if this.profile_auto_fetch_requested.as_ref()
-                    == Some(&(base_url.clone(), api_key.clone()))
-                {
-                    return;
-                }
-                this.profile_auto_fetch_requested = Some((base_url.clone(), api_key.clone()));
-                this.fetch_provider_draft_models(agent_id.clone(), base_url, api_key, true, cx);
-            });
-        }));
-    }
-
-    /// The Provider options a draft fetch honors: every per-protocol address
-    /// override the editor holds, so the endpoint asked is the one a save would
-    /// record.
-    fn draft_provider_options(&self, cx: &Context<Self>) -> vibex_core::ProviderOptions {
-        let mut options = self.profile_provider_options.clone();
-        for (wire_api, input) in &self.profile_protocol_base_urls {
-            let value = input.read(cx).value().trim().to_string();
-            options = with_provider_option(
-                options,
-                &wire_api.protocol_base_url_option_key(),
-                (!value.is_empty()).then_some(value),
-            );
-        }
-        options
     }
 
     fn toggle_agent(&mut self, agent_id: String, enabled: bool, cx: &mut Context<Self>) {
@@ -8660,7 +5529,9 @@ impl ManagementCenter {
         };
 
         window.defer(cx, move |window, cx| {
-            Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            if Theme::global(cx).notification.placement != Anchor::TopCenter {
+                Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+            }
             hint_layer::push(
                 window,
                 notification
@@ -9483,42 +6354,47 @@ impl ManagementCenter {
         if wanted.is_empty() {
             return;
         }
-        let wanted_ids = wanted
-            .iter()
-            .map(|entry| entry.id.clone())
-            .collect::<Vec<_>>();
-        for id in &wanted_ids {
-            self.skill_market_summary_pending.insert(id.clone());
-        }
-        let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .management()
-                .skill_market_summaries(vibex_core::SkillMarketSummaryRequest { entries: wanted })
-                .await
-                .map_err(crate::app::remote_error_into_vibex)
-        });
-        self.mutation_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                for id in &wanted_ids {
-                    this.skill_market_summary_pending.remove(id);
-                }
-                if let Ok(Ok(response)) = outcome {
-                    for (id, summary) in response.summaries {
-                        this.skill_market_summaries.entry(id).or_insert(summary);
-                    }
-                    // An entry the catalog answered without a description is
-                    // remembered as empty, so paging back to it does not ask
-                    // the same question again. A failed request is not
-                    // remembered, so the next visit can retry it.
-                    for id in wanted_ids {
-                        this.skill_market_summaries.entry(id).or_default();
-                    }
-                }
-                cx.notify();
+        let wanted_chunks: Vec<Vec<vibex_core::SkillMarketEntry>> =
+            wanted.chunks(4).map(|chunk| chunk.to_vec()).collect();
+        for chunk in wanted_chunks {
+            let chunk_ids: Vec<String> = chunk.iter().map(|entry| entry.id.clone()).collect();
+            for id in &chunk_ids {
+                self.skill_market_summary_pending.insert(id.clone());
+            }
+            let backend = backend.clone();
+            let entity = cx.weak_entity();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .management()
+                    .skill_market_summaries(vibex_core::SkillMarketSummaryRequest {
+                        entries: chunk,
+                    })
+                    .await
+                    .map_err(crate::app::remote_error_into_vibex)
             });
-        }));
+            cx.spawn(async move |_, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    for id in &chunk_ids {
+                        this.skill_market_summary_pending.remove(id);
+                    }
+                    if let Ok(Ok(response)) = outcome {
+                        for (id, summary) in response.summaries {
+                            this.skill_market_summaries.entry(id).or_insert(summary);
+                        }
+                        // An entry the catalog answered without a description is
+                        // remembered as empty, so paging back to it does not ask
+                        // the same question again. A failed request is not
+                        // remembered, so the next visit can retry it.
+                        for id in chunk_ids {
+                            this.skill_market_summaries.entry(id).or_default();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// Fetch the document before offering install.
@@ -11290,55 +8166,6 @@ impl ManagementCenter {
         cx.notify();
     }
 
-    /// The confirmation in front of a template removal.
-    ///
-    /// It names the saved Provider, because that is the record the reader might
-    /// expect to lose — and the sentence says it stays.
-    fn confirm_dismiss_user_preset(
-        &mut self,
-        preset: vibex_core::ProviderPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.weak_entity();
-        let active_locale = locale::current_locale();
-        let title = match active_locale {
-            ResolvedLocale::En => format!("Remove the {} template?", preset.display_name),
-            ResolvedLocale::ZhCn => format!("移除“{}”模板？", preset.display_name),
-            ResolvedLocale::ZhTw => format!("移除「{}」範本？", preset.display_name),
-            _ => format!("Remove the {} template?", preset.display_name),
-        };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            let preset = preset.clone();
-            alert
-                .entrance(DialogEntrance::FadeSlide)
-                .title(title.clone())
-                .description(management_locale_text_for(
-                    active_locale,
-                    "The template stops appearing in the preset list. The Provider it was built from keeps working, with its Key and its models.",
-                    "该模板不再出现在预设列表中。生成它的供应商不受影响，Key 和模型都保留。",
-                    "該範本不再出現在預設清單中。產生它的供應商不受影響，Key 和模型都保留。",
-                ))
-                .confirm()
-                .ok_text(management_delete_profile_label())
-                .cancel_text(management_locale_text_for(
-                    active_locale,
-                    "Cancel",
-                    "取消",
-                    "取消",
-                ))
-                .cancel_variant(ButtonVariant::Secondary)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dismiss_user_preset(&preset, cx)
-                    });
-                    true
-                })
-        });
-    }
-
     /// Brings back every template the user removed.
     ///
     /// This is the way out of a dismissal, and it is a page-level command
@@ -11633,76 +8460,9 @@ impl ManagementCenter {
         }));
     }
 
-    fn close_shared_provider_model_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_shared_provider_model_editor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.provider_model_edit_id = None;
-        self.model_editor.clear(window, cx);
         self.provider_model_capability_task = None;
-        cx.notify();
-    }
-
-    #[cfg(test)]
-    /// Stores one Model's suggestion and fills the fields nothing declared.
-    ///
-    /// The fill goes into the editor's own copy, not the saved record: the
-    /// inline editor already waits for "Save model" for the limits, and a
-    /// lookup that wrote on its own would change a Provider merely because its
-    /// Models tab was opened. Only a field still showing its empty state is
-    /// filled, so a value the user typed is never replaced.
-    fn apply_provider_model_capability_suggestion(
-        &mut self,
-        suggestion: Option<vibex_core::GatewayCapabilitySuggestion>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.model_editor.suggestion.clone_from(&suggestion);
-        self.model_editor.suggestion_auto_filled = 0;
-        let Some(suggestion) = suggestion else {
-            cx.notify();
-            return;
-        };
-        let mut filled = 0usize;
-        if let Some(value) = suggestion.number("contextTokens")
-            && self
-                .model_editor
-                .context_tokens
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
-        {
-            self.model_editor.context_tokens.update(cx, |state, cx| {
-                state.set_value(value.to_string(), window, cx);
-            });
-            filled += 1;
-        }
-        if let Some(value) = suggestion.number("outputTokens")
-            && self
-                .model_editor
-                .output_tokens
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
-        {
-            self.model_editor.output_tokens.update(cx, |state, cx| {
-                state.set_value(value.to_string(), window, cx);
-            });
-            filled += 1;
-        }
-        for (field, slot) in [
-            ("imageInput", &mut self.model_editor.image_input),
-            ("pdfInput", &mut self.model_editor.pdf_input),
-            ("temperature", &mut self.model_editor.temperature),
-            ("reasoning", &mut self.model_editor.reasoning),
-        ] {
-            if slot.is_none()
-                && let Some(value) = suggestion.flag(field)
-            {
-                *slot = Some(value);
-                filled += 1;
-            }
-        }
-        self.model_editor.suggestion_auto_filled = filled;
         cx.notify();
     }
 
@@ -11842,29 +8602,6 @@ impl ManagementCenter {
             ),
             cx,
         );
-    }
-
-    fn open_shared_provider_editor_by_id(
-        &mut self,
-        profile_id: vibex_core::ModelProviderProfileId,
-        cx: &mut Context<Self>,
-    ) {
-        if !self
-            .providers
-            .iter()
-            .any(|profile| profile.id == profile_id)
-        {
-            return;
-        }
-        self.navigation.active = ManagementSection::Providers;
-        self.providers_sidebar_tab = ProviderSidebarTab::Providers;
-        self.selected_global_provider_id = Some(profile_id.as_str().to_string());
-        self.selected_global_route_id = None;
-        self.provider_detail_tab = ProviderDetailTab::Advanced;
-        self.provider_create_page_open = false;
-        self.route_group_page_open = false;
-        self.nsh.bump_provider_form();
-        cx.notify();
     }
 
     /// Reveals one Key on request, or folds it back to its mask.
@@ -12509,1347 +9246,6 @@ impl ManagementCenter {
         }));
     }
 
-    /// The picker: every Model the endpoint advertised, plus the ones the draft
-    /// already configures, each with the checkbox that decides whether this
-    /// Provider offers it.
-    fn render_profile_candidates_pane(
-        &mut self,
-        bounded: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected_agent_id = self.selected_agent_id.clone().unwrap_or_default();
-        let pending =
-            self.mutation.is_some() || self.agent_mutations.contains_key(&selected_agent_id);
-        let editing_profile_id = self.editing_profile_id.clone();
-        // A saved Profile fetches from its stored address and Secret. A draft
-        // has neither yet, so its fetch appears once the editor itself holds
-        // what a fetch needs — a request URL, and a key unless the preset says
-        // its local service needs none — and the Agent accepts a
-        // caller-supplied endpoint. An Agent that pins its own endpoint owns its
-        // catalogue too, and that one is only discovered after saving.
-        let draft_endpoint_editable = self
-            .projection_editor
-            .shows(vibex_core::AgentProjectionFormControl::Endpoint)
-            && self.projection_editor.fixed_endpoint().is_none()
-            && self.projection_editor.credential_surface() == ProjectionCredentialSurface::ApiKey;
-        let draft_available = editing_profile_id.is_none()
-            && draft_endpoint_editable
-            && !selected_agent_id.is_empty();
-        let draft_base_url = self.profile_base_url.read(cx).value().trim().to_string();
-        let draft_api_key = self.profile_api_key.read(cx).value().trim().to_string();
-        let draft_no_key = self
-            .provider_preset_draft
-            .as_ref()
-            .is_some_and(|preset| preset.no_key);
-        let draft_ready = draft_available
-            && !draft_base_url.is_empty()
-            && (draft_no_key || !draft_api_key.is_empty());
-        let fetchable = editing_profile_id.is_some() || draft_available;
-        let fetching_models = match &self.mutation {
-            Some(ManagementMutation::ProviderProbe(action)) => match &editing_profile_id {
-                Some(profile_id) => action == &format!("models:{profile_id}"),
-                None => action == &format!("draft-models:{selected_agent_id}"),
-            },
-            _ => false,
-        };
-        let filter = self
-            .profile_model_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let rows = self.profile_candidate_rows();
-        let total = rows.len();
-        let visible = rows
-            .into_iter()
-            .filter(|row| profile_candidate_matches(row, &filter))
-            .collect::<Vec<_>>();
-        let configured = self.profile_configured_models.len();
-        let selected_visible = visible.iter().filter(|row| row.is_configured()).count();
-        let all_selected = !visible.is_empty() && selected_visible == visible.len();
-
-        // The pane's caption names the list and counts what the Provider
-        // actually offers, which the size of a whole catalogue does not say.
-        let offered = if configured == 0 {
-            management_locale_text("None offered", "尚未提供", "尚未提供").to_string()
-        } else {
-            management_model_count(configured)
-        };
-        let shows_fetch = editing_profile_id.is_some() || draft_ready;
-        let fetch = shows_fetch.then(|| {
-            let agent_id = selected_agent_id.clone();
-            let profile_id = editing_profile_id.clone();
-            let base_url = draft_base_url.clone();
-            let api_key = draft_api_key.clone();
-            div()
-                .debug_selector(|| "provider-candidates-fetch".to_string())
-                .child(
-                    Button::new("provider-candidates-fetch")
-                        .xsmall()
-                        .secondary()
-                        // A refresh glyph, not the search glyph: this asks the
-                        // endpoint for its list instead of filtering one.
-                        .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
-                        .label(if fetching_models {
-                            management_locale_text("Fetching...", "获取中...", "取得中...")
-                        } else {
-                            management_fetch_models_label()
-                        })
-                        .loading(fetching_models)
-                        .disabled(pending)
-                        .on_click(cx.listener(move |this, _, _, cx| match &profile_id {
-                            Some(profile_id) => {
-                                this.fetch_provider_models(profile_id.clone(), agent_id.clone(), cx)
-                            }
-                            None => this.fetch_provider_draft_models(
-                                agent_id.clone(),
-                                base_url.clone(),
-                                api_key.clone(),
-                                false,
-                                cx,
-                            ),
-                        })),
-                )
-                .into_any_element()
-        });
-        let header = profile_pane_header(
-            management_locale_text("Available models", "可选模型", "可選模型"),
-            Some(offered.into()),
-            fetch,
-            cx,
-        );
-
-        // "Select all" only means something once there is a choice to make, the
-        // bulk switches need a list worth batching, and the search earns its
-        // row once the list is long enough to scan.
-        let shows_select_all = visible.len() > 1;
-        let shows_bulk = configured > 3;
-        let shows_search = total > 3;
-        let mut controls = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(cx.theme().border);
-        if shows_select_all {
-            controls = controls.child(
-                Checkbox::new("provider-candidates-select-all")
-                    .small()
-                    .checked(all_selected)
-                    .accessibility_label(management_locale_text("Select all", "全选", "全選"))
-                    .disabled(pending)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text("Select all", "全选", "全選")),
-                    )
-                    .on_click(cx.listener(move |this, checked, window, cx| {
-                        this.set_visible_profile_candidates_selected(*checked, window, cx);
-                    })),
-            );
-        }
-        if shows_bulk {
-            controls = controls
-                .child(
-                    Button::new("provider-models-enable-all")
-                        .xsmall()
-                        .ghost()
-                        .compact()
-                        .label(management_locale_text("Enable all", "全部启用", "全部啟用"))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_visible_profile_models_enabled(true, cx)
-                        })),
-                )
-                .child(
-                    Button::new("provider-models-disable-all")
-                        .xsmall()
-                        .ghost()
-                        .compact()
-                        .label(management_locale_text(
-                            "Disable all",
-                            "全部停用",
-                            "全部停用",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_visible_profile_models_enabled(false, cx)
-                        })),
-                );
-        }
-        if shows_search {
-            controls = controls.child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(management_search_input(&self.profile_model_search, cx)),
-            );
-        }
-
-        let mut body = v_flex().w_full().gap_1().p_1p5();
-        if total == 0 {
-            // The empty state names the command that is actually available: a
-            // saved Profile already has what a fetch needs, a draft needs the
-            // two fields a fetch reads, and an Agent-owned catalogue is only
-            // discovered after saving.
-            let description = if !fetchable {
-                management_locale_text(
-                    "Save this Provider to fetch models, or add a model ID directly.",
-                    "保存后可以拉取模型，也可以直接添加模型 ID。",
-                    "儲存後可以擷取模型，也可以直接新增模型 ID。",
-                )
-            } else if editing_profile_id.is_some() || draft_ready {
-                management_locale_text(
-                    "Fetch the endpoint's list, or add a model ID directly.",
-                    "可以拉取模型，也可以直接添加模型 ID。",
-                    "可以擷取模型，也可以直接新增模型 ID。",
-                )
-            } else {
-                management_locale_text(
-                    "Enter an API key and request URL and the models load on their own; a model ID can also be added directly.",
-                    "填写 API Key 与请求地址后会自动拉取模型，也可以直接添加模型 ID。",
-                    "填寫 API Key 與請求位址後會自動擷取模型，也可以直接新增模型 ID。",
-                )
-            };
-            body = body.child(bare_empty_state(
-                management_locale_text("No models fetched", "尚未获取模型", "尚未取得模型"),
-                description,
-                cx,
-            ));
-        } else if visible.is_empty() {
-            body = body.child(
-                EmptyState::new()
-                    .flex_none()
-                    .gap_2()
-                    .p_4()
-                    .header(
-                        EmptyHeader::new().description(EmptyDescription::new().text_xs().child(
-                            management_locale_text(
-                                "No model matches this search.",
-                                "没有匹配该搜索的模型。",
-                                "沒有符合這個搜尋的模型。",
-                            ),
-                        )),
-                    )
-                    .content(
-                        EmptyContent::new().child(
-                            Button::new("provider-candidates-clear-search")
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .label(management_locale_text(
-                                    "Clear search",
-                                    "清除搜索",
-                                    "清除搜尋",
-                                ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.profile_model_search
-                                        .update(cx, |state, cx| state.set_value("", window, cx));
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
-            );
-        } else {
-            for row in &visible {
-                body = body.child(self.render_profile_candidate_row(row, pending, cx));
-            }
-        }
-
-        let list = if bounded {
-            body.min_h_0()
-                .flex_1()
-                .overflow_y_scrollbar()
-                .scroll_gutter()
-        } else {
-            body.max_h(px(MANAGEMENT_PROFILE_PANE_MAX_HEIGHT))
-                .overflow_y_scrollbar()
-                .scroll_gutter()
-        };
-
-        // A hand-typed Model is a row the catalogue did not offer, so the field
-        // that creates it belongs to the list it joins — and it sits in the
-        // pane's own foot rather than floating under a list of any length.
-        let add_row = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .items_end()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .bg(management_surface_wash(cx, MANAGEMENT_PANEL_STRIP_WASH))
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(div().min_w_0().flex_1().child(management_input_field(
-                management_locale_text("Custom model", "自定义模型", "自訂模型"),
-                &self.profile_model_draft,
-                false,
-                cx,
-            )))
-            .child(
-                Button::new("provider-model-add")
-                    .small()
-                    .secondary()
-                    .icon(IconName::Plus)
-                    .label(management_add_label())
-                    .disabled(pending)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.add_profile_model(window, cx)),
-                    ),
-            );
-
-        // A preset's caveats say what its own data cannot: which models the
-        // vendor's list leaves out and why. They sit directly above the list
-        // because they change the way it should be read, and a model the preset
-        // knows about but the endpoint never returns would otherwise look like
-        // a bug in the fetch.
-        let mut caveats = v_flex().w_full().gap_1p5().px_3().py_2();
-        let mut shows_caveats = false;
-        if let Some(preset) = self.provider_preset_draft.as_ref() {
-            for caveat in &preset.caveats {
-                shows_caveats = true;
-                caveats = caveats.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_start()
-                        .gap_1p5()
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(cx.theme().info)
-                        .p_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().info)
-                                .child(provider_preset_caveat_text(*caveat)),
-                        ),
-                );
-            }
-        }
-
-        let mut body_column = v_flex().min_w_0().min_h_0().flex_1();
-        if shows_caveats {
-            body_column = body_column.child(caveats);
-        }
-        body_column = body_column.child(list);
-        if shows_select_all || shows_bulk || shows_search {
-            body_column = v_flex()
-                .min_w_0()
-                .min_h_0()
-                .flex_1()
-                .child(controls)
-                .child(body_column);
-        }
-
-        profile_pane_shell(
-            "provider-candidates-pane",
-            bounded,
-            header,
-            body_column.into_any_element(),
-            Some(add_row.into_any_element()),
-            cx,
-        )
-    }
-
-    /// One picker row: the checkbox that decides whether the Provider offers
-    /// the Model, the body that opens its settings, and the delete command that
-    /// takes it back out of the draft.
-    ///
-    /// A click anywhere on the strip offers the Model and opens its settings,
-    /// instead of asking for a second click in the settings pane. It never
-    /// releases one: only the checkbox unchecks, so a stray click on a Model
-    /// already added cannot drop its declaration. The settings pane follows
-    /// every click, because the row it names is the one the click just offered
-    /// or opened.
-    fn render_profile_candidate_row(
-        &self,
-        row: &ProfileCandidateRow,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let configured = row.is_configured();
-        let opened = self.profile_model_selection.as_deref() == Some(row.id.as_str());
-        // The id leads the second line only when the first one shows a friendly
-        // name; otherwise the id is already the row's identity.
-        let mut meta = Vec::new();
-        if row.display_name.is_some() {
-            meta.push(row.id.clone());
-        }
-        if let Some(wire_api) = row.wire_api {
-            meta.push(provider_wire_api_label(wire_api).to_string());
-        }
-        if let Some(limits) = profile_model_limits_label(&row.capabilities) {
-            meta.push(limits);
-        }
-        let meta = meta.join(" · ");
-        let title = row.display_name.clone().unwrap_or_else(|| row.id.clone());
-        let toggled = row.clone();
-        let clicked = row.clone();
-        let deleted_id = row.id.clone();
-        let row_id = row.id.clone();
-        let debug_id = row.id.clone();
-        h_flex()
-            .id(SharedString::from(format!(
-                "provider-candidate-row-{row_id}"
-            )))
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .rounded(px(4.0))
-            // The leading edge is reserved at rest so the row does not shift
-            // when it becomes the one the settings pane is showing.
-            .border_l_2()
-            .pl_1p5()
-            .pr_2()
-            .py_1p5()
-            .debug_selector(move || format!("provider-candidate-row-{debug_id}"))
-            // The wash and the leading edge mark which Model the settings pane
-            // is showing; whether the Provider offers it is the checkbox's own
-            // answer, and hover is only a pointer cue.
-            .border_color(if opened {
-                cx.theme().primary.opacity(0.75)
-            } else {
-                cx.theme().transparent
-            })
-            .when(opened, |row| {
-                row.bg(cx
-                    .theme()
-                    .primary
-                    .opacity(MANAGEMENT_PANEL_ROW_SELECTED_WASH))
-            })
-            .when(!opened, |row| {
-                row.hover(|row| {
-                    row.bg(management_surface_wash(cx, MANAGEMENT_PANEL_ROW_HOVER_WASH))
-                })
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_profile_candidate_row(&clicked, window, cx);
-            }))
-            .child(
-                // The checkbox answers the same question the row does, and it
-                // is the one control that can release a Model: the click it
-                // takes is the click the row must not read as a removal.
-                div()
-                    .id(SharedString::from(format!(
-                        "provider-candidate-check-{}",
-                        row.id
-                    )))
-                    .debug_selector({
-                        let check_id = row_id.clone();
-                        move || format!("provider-candidate-check-{check_id}")
-                    })
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        Checkbox::new(SharedString::from(format!("provider-candidate-{}", row.id)))
-                            .small()
-                            .checked(configured)
-                            .accessibility_label(SharedString::from(title.clone()))
-                            .disabled(pending)
-                            .on_click(cx.listener(move |this, checked, window, cx| {
-                                this.select_profile_candidate(&toggled, *checked, window, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div().min_w_0().flex_1().child(
-                    v_flex()
-                        .min_w_0()
-                        .w_full()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_medium()
-                                // An unoffered Model is a name in the
-                                // catalogue, not a name in use: it stays
-                                // legible but visibly secondary until it is
-                                // checked, which is what makes a long
-                                // catalogue scannable.
-                                .text_color(if configured {
-                                    cx.theme().foreground
-                                } else {
-                                    cx.theme().foreground.opacity(0.75)
-                                })
-                                .child(title),
-                        )
-                        .when(!meta.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(meta),
-                            )
-                        }),
-                ),
-            )
-            .when(row.is_declared(), |row| {
-                row.child(
-                    // The delete command is on the row it deletes, so the Model
-                    // it removes is the Model the pointer is on, and the trash
-                    // keeps its own intention instead of also opening settings.
-                    div()
-                        .id(SharedString::from(format!(
-                            "provider-candidate-delete-wrap-{}",
-                            row_id
-                        )))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "provider-candidate-delete-{}",
-                                row_id
-                            )))
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .danger()
-                            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                            .tooltip(management_locale_text(
-                                "Delete this model",
-                                "删除该模型",
-                                "刪除該模型",
-                            ))
-                            .disabled(pending)
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.delete_profile_model(deleted_id.clone(), window, cx)
-                                },
-                            )),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The settings pane: the editable fields of the Model the picker has
-    /// selected, or the command that adds it when the Provider does not offer
-    /// it yet.
-    fn render_profile_settings_pane(
-        &mut self,
-        bounded: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected_agent_id = self.selected_agent_id.clone().unwrap_or_default();
-        let pending =
-            self.mutation.is_some() || self.agent_mutations.contains_key(&selected_agent_id);
-        let agent_owns_catalog = AgentId::parse(selected_agent_id)
-            .is_ok_and(|agent_id| vibex_core::agent_owns_model_catalog(&agent_id));
-        // An Agent that owns its catalogue accepts only the ids it advertises,
-        // so its Model field is a closed choice list rather than a free-text
-        // id. The picker's rows are that list, because a fetch fills them.
-        let catalog_choices = if agent_owns_catalog {
-            self.profile_candidate_rows()
-                .into_iter()
-                .map(|row| (row.id, row.wire_api))
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let editor_context = ProfileModelEditorContext {
-            agent_owns_catalog,
-            catalog_choices,
-            integration_kinds: self
-                .projection_editor
-                .wire_api_choices()
-                .into_iter()
-                .map(|wire_api| {
-                    (
-                        wire_api,
-                        self.projection_editor.wire_api_integration_kind(wire_api),
-                    )
-                })
-                .collect(),
-            pending,
-        };
-        let selection = self.profile_model_selection.clone();
-        let selected_index = self.selected_profile_model_index();
-        let selected_title = selection.as_deref().map(|id| {
-            self.profile_configured_models
-                .iter()
-                .find(|model| model.id == id)
-                .and_then(|model| model.display_name.clone())
-                .unwrap_or_else(|| id.to_string())
-        });
-
-        let header = profile_pane_header(
-            management_locale_text("Model settings", "模型设置", "模型設定"),
-            selected_title.clone().map(SharedString::from),
-            None,
-            cx,
-        );
-
-        let body = match selected_index {
-            Some(index) => {
-                let model = self.profile_configured_models[index].clone();
-                if self.model_editor.target_id.as_deref() != Some(model.id.as_str()) {
-                    self.load_model_editor(&model, window, cx);
-                    self.model_editor.target_id = Some(model.id.clone());
-                }
-                let footer = h_flex().w_full().justify_end().child(
-                    Button::new("provider-model-reset")
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text(
-                            "Revert this model",
-                            "丢弃该模型的修改",
-                            "捨棄該模型的修改",
-                        ))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if let Some(index) = this.selected_profile_model_index() {
-                                let model = this.profile_configured_models[index].clone();
-                                this.load_model_editor(&model, window, cx);
-                            }
-                        })),
-                );
-                let config = provider_workspace::ModelEditorConfig {
-                    id_prefix: "profile",
-                    wire_choices: editor_context.wire_choices(),
-                    editable_id: !editor_context.agent_owns_catalog,
-                    catalog_choices: editor_context.catalog_choices.clone(),
-                    pending: editor_context.pending,
-                    shows_enabled: true,
-                    write_through: true,
-                };
-                self.render_model_editor(config, footer.into_any_element(), cx)
-            }
-            None => match selected_title {
-                Some(title) => v_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .p_4()
-                    .child(div().text_sm().font_medium().child(title))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(management_locale_text(
-                                "This Provider does not offer this model yet.",
-                                "该供应商尚未提供这个模型。",
-                                "該供應商尚未提供這個模型。",
-                            )),
-                    )
-                    .child(
-                        Button::new("provider-model-add-selected")
-                            .small()
-                            .secondary()
-                            .icon(IconName::Plus)
-                            .label(management_locale_text(
-                                "Add this model",
-                                "添加该模型",
-                                "新增該模型",
-                            ))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_selected_profile_model(window, cx)
-                            })),
-                    )
-                    .into_any_element(),
-                None => bare_empty_state(
-                    management_locale_text("No model selected", "未选择模型", "未選擇模型"),
-                    management_locale_text(
-                        "Pick a model on the left to edit its settings.",
-                        "在左侧点选模型，这里会显示它的设置。",
-                        "在左側點選模型，這裡會顯示它的設定。",
-                    ),
-                    cx,
-                ),
-            },
-        };
-
-        // The settings scroll on their own beside the picker, and grow with the
-        // stacked layout, where the body already scrolls. The trailing padding
-        // keeps the last control clear of the panel's own edge instead of being
-        // cut by it.
-        let body = if bounded {
-            v_flex()
-                .debug_selector(|| "profile-settings-body".to_string())
-                .w_full()
-                .min_h_0()
-                .flex_1()
-                .overflow_y_scrollbar()
-                .scroll_gutter()
-                .child(body)
-                .into_any_element()
-        } else {
-            body
-        };
-
-        profile_pane_shell("provider-chosen-pane", bounded, header, body, None, cx)
-    }
-
-    /// Checks or unchecks every picker row the current search shows.
-    ///
-    /// "All" means the rows on screen: a filtered select-all leaves hidden
-    /// matches alone, and a filtered clear does not release Models the filter
-    /// is hiding.
-    fn set_visible_profile_candidates_selected(
-        &mut self,
-        selected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let filter = self
-            .profile_model_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let rows = self
-            .profile_candidate_rows()
-            .into_iter()
-            .filter(|row| profile_candidate_matches(row, &filter))
-            .collect::<Vec<_>>();
-        // A bulk answer can move the Model the settings pane is showing in or
-        // out of the draft, and the pane's fields are that Model's settings.
-        let selection_affected = self
-            .profile_model_selection
-            .as_deref()
-            .is_some_and(|selection| rows.iter().any(|row| row.id == selection));
-        let mut changed = false;
-        for row in rows {
-            changed |= if selected {
-                self.choose_profile_model(row.id.clone(), Some(row.as_configured_model()))
-            } else {
-                match self
-                    .profile_configured_models
-                    .iter()
-                    .position(|model| model.id == row.id)
-                {
-                    Some(index) => self.detach_profile_model_at(index),
-                    None => false,
-                }
-            };
-        }
-        if changed {
-            self.navigation.mark_dirty(ManagementSection::Agents, true);
-            if selection_affected {
-                self.sync_profile_model_editor(window, cx);
-            }
-            cx.notify();
-        }
-    }
-
-    fn set_visible_profile_models_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        // The picker is the only list, so "visible" means the rows it is
-        // showing that the Provider already offers.
-        let filter = self
-            .profile_model_search
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let ids = self
-            .profile_candidate_rows()
-            .into_iter()
-            .filter(|row| row.is_configured())
-            .filter(|row| profile_candidate_matches(row, &filter))
-            .map(|row| row.id)
-            .collect::<Vec<_>>();
-        let mut changed = false;
-        for model in self.profile_configured_models.iter_mut() {
-            if ids.contains(&model.id) && model.enabled != enabled {
-                model.enabled = enabled;
-                changed = true;
-            }
-        }
-        if changed {
-            self.navigation.mark_dirty(ManagementSection::Agents, true);
-            cx.notify();
-        }
-    }
-
-    fn render_projection_credential_control(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let surface = self.projection_editor.credential_surface();
-        // A local service authenticates nothing, so its Key field is not shown
-        // at all: an empty box labelled "API Key" on Ollama reads as a
-        // requirement the user has failed rather than one that does not exist.
-        if surface == ProjectionCredentialSurface::ApiKey
-            && self
-                .provider_preset_draft
-                .as_ref()
-                .is_some_and(|preset| preset.no_key)
-        {
-            return management_field_hint(
-                management_locale_text(
-                    "This service runs locally and needs no API key.",
-                    "本地服务，不需要 API Key。",
-                    "本機服務，不需要 API Key。",
-                ),
-                cx,
-            );
-        }
-        let auth_state = self
-            .projection_editor
-            .capability
-            .as_ref()
-            .map(|capability| capability.auth_state);
-        if surface == ProjectionCredentialSurface::ApiKey {
-            let configured = self.profile_secret_configured;
-            let clearing = self.profile_secret_clear;
-            // The stored-key state is a word beside the label, not a filled
-            // badge: two colored tags on one field spend the dialog's whole
-            // emphasis budget on the least important fact in it.
-            let state = if clearing {
-                Some((
-                    management_locale_text("Will be cleared", "保存后清除", "儲存後清除"),
-                    cx.theme().warning,
-                ))
-            } else if configured {
-                Some((
-                    management_locale_text("Saved", "已保存", "已儲存"),
-                    cx.theme().success,
-                ))
-            } else {
-                None
-            };
-            let mut header =
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("API Key"),
-                            )
-                            .children(state.map(|(label, color)| {
-                                div().text_xs().text_color(color).child(label)
-                            })),
-                    );
-            if let Some(state) =
-                auth_state.filter(|state| projection_auth_state_needs_attention(*state))
-            {
-                header = header.child(projection_auth_state_badge(state, cx));
-            }
-            // Clearing is a command about the stored key, so it lives with the
-            // field's own label instead of at the far end of its help text.
-            if configured {
-                header = header.child(
-                    Button::new("provider-secret-clear")
-                        .xsmall()
-                        .ghost()
-                        .compact()
-                        .label(if clearing {
-                            management_locale_text("Keep stored key", "保留密钥", "保留密鑰")
-                        } else {
-                            management_locale_text("Clear", "清除", "清除")
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.profile_secret_clear = !this.profile_secret_clear;
-                            // Clearing is an intent of its own; dropping it again
-                            // leaves the stored Secret exactly as it was. The
-                            // field follows the intent so it never shows a key
-                            // the save is about to delete.
-                            let clear = this.profile_secret_clear;
-                            let restored = (!clear)
-                                .then(|| this.profile_secret_loaded.clone())
-                                .flatten()
-                                .unwrap_or_default();
-                            this.profile_api_key.update(cx, |state, cx| {
-                                state.set_masked(true, window, cx);
-                                state.set_value(restored, window, cx);
-                            });
-                            this.projection_editor.set_secret_intent(clear, clear);
-                            this.navigation.mark_dirty(ManagementSection::Agents, true);
-                            cx.notify();
-                        })),
-                );
-            }
-            // A stored key the read brought back is shown masked, and the eye
-            // reveals it; a key the read could not bring back keeps the older
-            // answer, where blank is "keep it". Typing replaces either way, and
-            // clearing is a command.
-            let hint = if clearing {
-                management_locale_text(
-                    "Saving clears the stored key.",
-                    "保存后会清除已保存的密钥。",
-                    "儲存後會清除已儲存的密鑰。",
-                )
-            } else if configured && self.profile_secret_loaded.is_some() {
-                management_locale_text(
-                    "A key is stored, hidden behind asterisks. Use the eye to reveal it, or type a new value to replace it.",
-                    "已保存密钥，默认用星号隐藏显示，点击右侧眼睛可显示明文；输入新值即可替换。",
-                    "已儲存密鑰，預設以星號隱藏顯示，點擊右側眼睛可顯示明文；輸入新值即可取代。",
-                )
-            } else if configured {
-                management_locale_text(
-                    "A key is stored. Leave this empty to keep it, or type a new value to replace it.",
-                    "已保存密钥。留空保持不变，输入新值即可替换。",
-                    "已儲存密鑰。留空保持不變，輸入新值即可取代。",
-                )
-            } else {
-                management_locale_text(
-                    "No key is stored yet.",
-                    "还没有保存密钥。",
-                    "還沒有儲存密鑰。",
-                )
-            };
-            return v_flex()
-                .w_full()
-                .gap_1p5()
-                .child(header)
-                .child(
-                    Input::new(&self.profile_api_key)
-                        .small()
-                        .w_full()
-                        .mask_toggle(),
-                )
-                .child(management_field_hint(hint, cx))
-                .into_any_element();
-        }
-
-        let (title, detail, icon) = match surface {
-            ProjectionCredentialSurface::OAuth => (
-                "OAuth",
-                management_locale_text(
-                    "Agent or host authentication status",
-                    "Agent 或主机认证状态",
-                    "Agent 或主機驗證狀態",
-                ),
-                IconName::User,
-            ),
-            ProjectionCredentialSurface::Cloud => (
-                management_locale_text("Cloud credential", "云凭证", "雲端憑證"),
-                management_locale_text(
-                    "Cloud profile and credential references",
-                    "云端配置与凭证引用",
-                    "雲端設定與憑證引用",
-                ),
-                IconName::Globe,
-            ),
-            ProjectionCredentialSurface::AgentManaged => (
-                management_locale_text("Agent account", "Agent 账户", "Agent 帳戶"),
-                management_locale_text(
-                    "Authentication is managed by the Agent",
-                    "认证由 Agent 管理",
-                    "驗證由 Agent 管理",
-                ),
-                IconName::Bot,
-            ),
-            ProjectionCredentialSurface::Local => (
-                management_locale_text("Local runtime", "本地运行时", "本機執行階段"),
-                management_locale_text(
-                    "No remote credential is projected",
-                    "不会投影远程凭证",
-                    "不會投影遠端憑證",
-                ),
-                IconName::HardDrive,
-            ),
-            ProjectionCredentialSurface::ServiceMarketplace => (
-                management_locale_text("Service marketplace", "服务市场", "服務市集"),
-                management_locale_text(
-                    "Authentication is owned by the service",
-                    "认证由服务管理",
-                    "驗證由服務管理",
-                ),
-                IconName::Network,
-            ),
-            ProjectionCredentialSurface::Unsupported => (
-                management_locale_text("Automatic credential", "自动凭证", "自動憑證"),
-                management_locale_text(
-                    "Unsupported or unverified for this compatible runtime",
-                    "当前兼容运行时不支持或尚未验证",
-                    "目前相容執行階段不支援或尚未驗證",
-                ),
-                IconName::Info,
-            ),
-            ProjectionCredentialSurface::ApiKey => unreachable!(),
-        };
-        v_flex()
-            .w_full()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(22.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(cx.theme().muted.opacity(0.35))
-                                    .child(
-                                        Icon::new(icon)
-                                            .size_3()
-                                            .text_color(cx.theme().muted_foreground),
-                                    ),
-                            )
-                            .child(div().text_sm().font_medium().child(title)),
-                    )
-                    .children(auth_state.map(|state| projection_auth_state_badge(state, cx))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(detail),
-            )
-            .into_any_element()
-    }
-
-    fn render_profile_editor_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if !self.profile_editor_open {
-            return div().size_full().into_any_element();
-        }
-        let selected_agent_id = self.selected_agent_id.clone().unwrap_or_default();
-        let pending =
-            self.mutation.is_some() || self.agent_mutations.contains_key(&selected_agent_id);
-        let updating = self.editing_profile_id.is_some();
-        // Creating a Provider starts from "which existing one, or a new one?".
-        // The step owns the body because there is nothing to save yet: it binds
-        // an existing record or opens a form, so it has nothing of its own to
-        // commit.
-        if !updating && self.provider_preset_picker {
-            // The manual path is pinned under the list rather than scrolling
-            // with it: a long library used to bury "Custom provider" past the
-            // fold, so the one answer the library cannot offer was the hardest
-            // to reach. There is no Cancel row: the dialog's own close control
-            // and Escape already abandon the step, and a second way out under
-            // the list only competed with the choice itself.
-            let pending = self.mutation.is_some();
-            return v_flex()
-                .size_full()
-                .min_h_0()
-                .child(self.render_provider_picker_step(window, cx))
-                .child(self.render_provider_picker_custom_band(pending, cx))
-                .into_any_element();
-        }
-        let saving = matches!(
-            self.mutation,
-            Some(ManagementMutation::ProfileCreate) | Some(ManagementMutation::ProfileUpdate(_))
-        );
-        let testing = self.editing_profile_id.as_deref().is_some_and(|profile_id| {
-            matches!(&self.mutation, Some(ManagementMutation::ProviderProbe(action)) if action == profile_id)
-        });
-        let draft_testing = self.editing_profile_id.is_none()
-            && matches!(
-                &self.mutation,
-                Some(ManagementMutation::ProviderProbe(action))
-                    if action.starts_with("draft-test:")
-            );
-        let detecting_apis = self.editing_profile_id.is_none()
-            && matches!(
-                &self.mutation,
-                Some(ManagementMutation::ProviderProbe(action))
-                    if action.starts_with("detect:")
-            );
-        // A probe is not a reason to trap the user in the dialog: it can take a
-        // while, and closing only discards the draft.
-        let cancel_disabled =
-            pending && !matches!(self.mutation, Some(ManagementMutation::ProviderProbe(_)));
-        let shows_model = self
-            .projection_editor
-            .shows(vibex_core::AgentProjectionFormControl::Model);
-        let shared_profile_id = self.editing_profile_id.as_deref().and_then(|legacy| {
-            self.provider_bindings
-                .iter()
-                .find(|binding| {
-                    binding
-                        .legacy_provider_profile_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == legacy)
-                })
-                .and_then(|binding| binding.model_provider_profile_id.clone())
-                .or_else(|| {
-                    self.providers
-                        .iter()
-                        .find(|profile| {
-                            profile
-                                .legacy_provider_profile_id
-                                .as_ref()
-                                .is_some_and(|id| id.as_str() == legacy)
-                        })
-                        .map(|profile| profile.id.clone())
-                })
-        });
-        // Two panes need room for two readable columns; below that the picker
-        // and its settings stack instead of being squeezed side by side.
-        let wide = f32::from(window.viewport_size().width) >= MANAGEMENT_PROFILE_PANES_MIN_WIDTH;
-        // The identity and the connection are what make a catalogue reachable,
-        // so they stay one compact band above the picker rather than competing
-        // with it for the dialog's height.
-        let form_band = if wide {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_start()
-                .gap_4()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(self.render_profile_identity_section(cx)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(self.render_profile_connection_section(cx)),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(self.render_profile_identity_section(cx))
-                .child(self.render_profile_connection_section(cx))
-                .into_any_element()
-        };
-
-        let mut body = v_flex().w_full().min_h_0().flex_1();
-        if wide {
-            // The band is bounded so an expanded protocol override cannot eat
-            // the height the two panes need, and it scrolls on its own if it
-            // does. The overflow is the plain one: the scrollbar wrapper sizes
-            // itself to the parent, which would pin the band to its maximum and
-            // leave the panes short of room they should have.
-            body = body.child(
-                div()
-                    .id("provider-form-band")
-                    .debug_selector(|| "provider-form-band".to_string())
-                    .w_full()
-                    .flex_none()
-                    .min_h_0()
-                    .max_h(px(MANAGEMENT_PROFILE_FORM_BAND_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .pr_1()
-                    .child(form_band),
-            );
-            if shows_model {
-                // Choosing a Model and configuring it are one task, so the
-                // catalogue and the chosen settings share the remaining height
-                // and scroll independently. The padding keeps the two panels
-                // off the form above them and off the dialog's own action bar,
-                // so three rules never stack into one line.
-                body = body.child(
-                    h_flex()
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .items_stretch()
-                        .gap_3()
-                        .pt_4()
-                        .pb_4()
-                        .child(self.render_profile_candidates_pane(true, cx))
-                        .child(self.render_profile_settings_pane(true, window, cx)),
-                );
-            }
-        } else {
-            let mut stacked = v_flex().w_full().gap_3().pt_4().pb_4().child(form_band);
-            if shows_model {
-                stacked = stacked
-                    .child(self.render_profile_candidates_pane(false, cx))
-                    .child(self.render_profile_settings_pane(false, window, cx));
-            }
-            body = body.child(
-                div()
-                    .min_h_0()
-                    .flex_1()
-                    .overflow_y_scrollbar()
-                    .scroll_gutter()
-                    .child(stacked),
-            );
-        }
-
-        // A form reached through the chooser is one step of choosing a source,
-        // so its leading edge carries the way back rather than leaving the
-        // reader to Cancel the whole overlay to change their mind.
-        let back_to_picker = self.provider_form_from_picker.then(|| {
-            Button::new("provider-profile-back")
-                .small()
-                .ghost()
-                .icon(IconName::ArrowLeft)
-                .label(management_locale_text("Back", "返回", "返回"))
-                .disabled(saving)
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.return_to_provider_picker(window, cx)),
-                )
-                .into_any_element()
-        });
-
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(body)
-            .child(
-                h_flex()
-                    .w_full()
-                    .flex_none()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
-                    // Both leading-edge commands share one lane so the trailing
-                    // actions stay on the dialog's trailing spine.
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .justify_start()
-                            .gap_2()
-                            .children(back_to_picker)
-                            // A saved Provider is one shared record; its global
-                            // settings (Keys, proxy, kind, behaviour) live on the
-                            // Provider page, one press away.
-                            .when_some(shared_profile_id, |row, shared_id| {
-                                row.child(
-                                    Button::new("provider-profile-open-global")
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::default().path("icons/vibex/settings.svg"))
-                                        .label(management_locale_text(
-                                            "All Provider settings",
-                                            "全部供应商设置",
-                                            "全部供應商設定",
-                                        ))
-                                        .disabled(cancel_disabled)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.close_profile_editor(window, cx);
-                                            this.open_shared_provider_editor_by_id(
-                                                shared_id.clone(),
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            }),
-                    )
-                    // Every command that ends the dialog's work sits together on
-                    // the trailing edge: probe, abandon, commit.
-                    .when_some(self.editing_profile_id.clone(), |row, profile_id| {
-                        let agent_id = selected_agent_id.clone();
-                        row.child(
-                            Button::new("provider-profile-test")
-                                .small()
-                                .secondary()
-                                .icon(IconName::Network)
-                                .label(if testing {
-                                    management_locale_text("Testing...", "测试中...", "測試中...")
-                                } else {
-                                    management_locale_text(
-                                        "Test connection",
-                                        "测试连接",
-                                        "測試連線",
-                                    )
-                                })
-                                .loading(testing)
-                                .disabled(pending)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.test_provider_profile(
-                                        profile_id.clone(),
-                                        agent_id.clone(),
-                                        cx,
-                                    )
-                                })),
-                        )
-                    })
-                    .when(self.editing_profile_id.is_none(), |row| {
-                        row.child(
-                            Button::new("provider-profile-test-draft")
-                                .small()
-                                .secondary()
-                                .icon(IconName::Network)
-                                .label(if draft_testing {
-                                    management_locale_text("Testing...", "测试中...", "測試中...")
-                                } else {
-                                    management_locale_text(
-                                        "Test connection",
-                                        "测试连接",
-                                        "測試連線",
-                                    )
-                                })
-                                .loading(draft_testing)
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let agent_id =
-                                        this.selected_agent_id.clone().unwrap_or_default();
-                                    this.test_provider_draft(agent_id, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("provider-profile-detect-apis")
-                                .small()
-                                .ghost()
-                                .label(if detecting_apis {
-                                    management_locale_text("Detecting...", "检测中...", "偵測中...")
-                                } else {
-                                    management_locale_text("Detect APIs", "检测 API", "偵測 API")
-                                })
-                                .loading(detecting_apis)
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let agent_id =
-                                        this.selected_agent_id.clone().unwrap_or_default();
-                                    this.detect_provider_apis(agent_id, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("provider-profile-close")
-                            .small()
-                            .ghost()
-                            .label(management_locale_text("Cancel", "取消", "取消"))
-                            .disabled(cancel_disabled)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_profile_editor(window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("provider-profile-save")
-                            .small()
-                            .primary()
-                            .label(if updating {
-                                management_locale_text("Save changes", "保存修改", "儲存修改")
-                            } else {
-                                management_locale_text("Add and verify", "添加并验证", "新增並驗證")
-                            })
-                            .loading(saving)
-                            .disabled(pending)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_profile(window, cx)),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// The saved Providers the picker lists, in the order it draws them.
     fn provider_picker_existing_profiles(
         &self,
@@ -13951,18 +9347,6 @@ impl ManagementCenter {
             .or_else(|| vibex_core::provider_preset(preset_id))
     }
 
-    #[cfg(test)]
-    /// The saved Provider a user-defined template was built from.
-    fn user_defined_preset_source(
-        &self,
-        preset: &vibex_core::ProviderPreset,
-    ) -> Option<&vibex_core::ModelProviderProfile> {
-        let source_id = preset.source_provider_id.as_deref()?;
-        self.providers
-            .iter()
-            .find(|profile| profile.id.as_str() == source_id)
-    }
-
     /// The record kind a preset describes, before the library heading is
     /// decided.
     ///
@@ -13990,1936 +9374,6 @@ impl ManagementCenter {
         provider_preset_category(preset)
             .metadata_value()
             .to_string()
-    }
-
-    /// The preset library under its kind headings, in the order it draws them.
-    fn provider_picker_preset_sections(
-        &self,
-        query: &str,
-    ) -> Vec<(ProviderPresetCategory, Vec<vibex_core::ProviderPreset>)> {
-        let matching = provider_preset_tiles(self.provider_library_presets(), query);
-        ProviderPresetCategory::ALL
-            .into_iter()
-            .filter_map(|category| {
-                let listed = matching
-                    .iter()
-                    .filter(|preset| provider_preset_category(preset) == category)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (!listed.is_empty()).then_some((category, listed))
-            })
-            .collect()
-    }
-
-    fn provider_picker_agent(&self) -> Option<vibex_core::AgentId> {
-        self.selected_agent_id
-            .as_deref()
-            .and_then(|agent_id| vibex_core::AgentId::parse(agent_id.to_string()).ok())
-    }
-
-    fn provider_picker_provider_in_use(&self, profile: &vibex_core::ModelProviderProfile) -> bool {
-        self.provider_picker_agent().is_some_and(|agent_id| {
-            agent_uses_shared_provider(&agent_id, profile, &self.provider_bindings)
-        })
-    }
-
-    fn provider_picker_referenced_route_ids(&self) -> BTreeSet<vibex_core::ModelRouteId> {
-        self.agent_model_route_bindings
-            .iter()
-            .filter(|binding| binding.deleted_at_ms.is_none())
-            .filter(|binding| Some(binding.agent_id.as_str()) == self.selected_agent_id.as_deref())
-            .map(|binding| binding.model_route_id.clone())
-            .collect()
-    }
-
-    /// Every row the keyboard can land on, in visual order.
-    ///
-    /// A row that already answers the question — a Provider this Agent uses, a
-    /// group it references — is drawn but has no action, so it is not a stop
-    /// for the roving selection either.
-    fn provider_picker_choices(&self, query: &str) -> Vec<ProviderPickerChoice> {
-        match self.provider_picker_tab {
-            ProviderPickerTab::Providers => {
-                let mut choices = self
-                    .provider_picker_existing_profiles(query)
-                    .into_iter()
-                    .filter(|profile| !self.provider_picker_provider_in_use(profile))
-                    .map(|profile| ProviderPickerChoice::ExistingProvider(profile.id))
-                    .collect::<Vec<_>>();
-                for (_, presets) in self.provider_picker_preset_sections(query) {
-                    choices.extend(
-                        presets
-                            .into_iter()
-                            .map(|preset| ProviderPickerChoice::Preset(preset.id)),
-                    );
-                }
-                choices.push(ProviderPickerChoice::Custom);
-                choices
-            }
-            ProviderPickerTab::RouteGroups => {
-                let referenced = self.provider_picker_referenced_route_ids();
-                let mut choices = self
-                    .provider_picker_route_groups(query)
-                    .into_iter()
-                    .filter(|row| !referenced.contains(&row.route.id))
-                    .map(|row| ProviderPickerChoice::RouteGroup(row.route.id))
-                    .collect::<Vec<_>>();
-                choices.push(ProviderPickerChoice::Custom);
-                choices
-            }
-        }
-    }
-
-    /// Keeps the roving selection on a row that is still visible.
-    fn sync_provider_picker_choice(&mut self, query: &str) {
-        let choices = self.provider_picker_choices(query);
-        let Some(first) = choices.first().cloned() else {
-            self.provider_picker_choice = None;
-            return;
-        };
-        if !self
-            .provider_picker_choice
-            .as_ref()
-            .is_some_and(|choice| choices.contains(choice))
-        {
-            self.provider_picker_choice = Some(first);
-        }
-    }
-
-    fn move_provider_picker_choice(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mutation.is_some() {
-            return;
-        }
-        let query = self.provider_preset_query.read(cx).value().to_string();
-        let choices = self.provider_picker_choices(&query);
-        if choices.is_empty() {
-            return;
-        }
-        let current = self
-            .provider_picker_choice
-            .as_ref()
-            .and_then(|choice| choices.iter().position(|candidate| candidate == choice))
-            .unwrap_or(0);
-        let next = (current as isize + delta).clamp(0, choices.len() as isize - 1) as usize;
-        if self.provider_picker_choice.as_ref() == Some(&choices[next]) {
-            return;
-        }
-        self.provider_picker_choice = Some(choices[next].clone());
-        // The selection may sit below the fold, and a highlight the reader
-        // cannot see is not a selection. The row itself is anchored, so nested
-        // section headings do not have to become scroll items.
-        self.provider_picker_scroll_anchor.scroll_to(window, cx);
-        cx.notify();
-    }
-
-    fn switch_provider_picker_tab(
-        &mut self,
-        tab: ProviderPickerTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.provider_picker_tab == tab {
-            return;
-        }
-        self.provider_picker_tab = tab;
-        self.provider_picker_choice = None;
-        // The two halves have different lengths, so an offset from the list
-        // that was on screen could land past the end of the other one.
-        self.provider_picker_scroll
-            .set_offset(point(px(0.0), px(0.0)));
-        // Both halves now share the filter, so the switch only retargets it:
-        // the same field keeps the keyboard, and its placeholder names the
-        // records the new half is searching.
-        self.provider_preset_query.update(cx, |state, cx| {
-            state.set_placeholder(tab.search_placeholder(), window, cx);
-            state.set_value("", window, cx);
-        });
-        self.focus_provider_picker_search(window, cx);
-        cx.notify();
-    }
-
-    fn sync_provider_picker_search_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self.provider_picker_tab;
-        self.provider_preset_query.update(cx, |state, cx| {
-            state.set_placeholder(tab.search_placeholder(), window, cx);
-        });
-    }
-
-    fn move_provider_picker_tab(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(index) = ProviderPickerTab::ALL
-            .iter()
-            .position(|tab| *tab == self.provider_picker_tab)
-        else {
-            return;
-        };
-        let next = index as isize + delta;
-        if next < 0 || next >= ProviderPickerTab::ALL.len() as isize {
-            return;
-        }
-        self.switch_provider_picker_tab(ProviderPickerTab::ALL[next as usize], window, cx);
-    }
-
-    /// Runs the action the keyboard is on.
-    ///
-    /// The selected row is the same row a click would hit: a preset opens the
-    /// form, a saved Provider binds this Agent, and the custom row starts an
-    /// empty one. Enter is routed here by the search field's capture action
-    /// and by the dialog's confirm action, so it works whichever of them owns
-    /// the focus.
-    fn activate_provider_picker_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mutation.is_some() {
-            return;
-        }
-        let query = self.provider_preset_query.read(cx).value().to_string();
-        let choice = self
-            .provider_picker_choice
-            .clone()
-            .or_else(|| self.provider_picker_choices(&query).first().cloned());
-        let Some(choice) = choice else {
-            return;
-        };
-        match choice {
-            ProviderPickerChoice::ExistingProvider(id) => {
-                self.use_existing_provider(id, window, cx);
-            }
-            ProviderPickerChoice::RouteGroup(id) => {
-                self.use_existing_route_group(id, window, cx);
-            }
-            ProviderPickerChoice::Preset(id) => {
-                self.choose_provider_preset(&id, window, cx);
-            }
-            ProviderPickerChoice::Custom => {
-                if self.provider_picker_tab == ProviderPickerTab::Providers {
-                    self.choose_custom_provider(window, cx);
-                } else {
-                    self.create_route_group_from_picker(window, cx);
-                }
-            }
-        }
-    }
-
-    /// Puts the keyboard in the picker's filter without taking the list away.
-    ///
-    /// The filter is the picker's focus surface: typing narrows the list, and
-    /// the arrow keys still move the roving selection through it.
-    fn focus_provider_picker_search(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.provider_preset_query.clone();
-        cx.defer_in(window, move |_, window, cx| {
-            query.read(cx).focus_handle(cx).focus(window, cx);
-        });
-    }
-
-    /// Moves the keyboard from the chooser into the form it just opened.
-    ///
-    /// The search field unmounts with the chooser, so leaving it focused leaves
-    /// the window with a focus handle that is not on the frame: key events,
-    /// Escape included, then go nowhere until a field is clicked.
-    fn focus_profile_form(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.profile_name.clone();
-        cx.defer_in(window, move |_, window, cx| {
-            name.read(cx).focus_handle(cx).focus(window, cx);
-        });
-    }
-
-    /// What Enter means in this dialog: a choice on the picker step, a save on
-    /// the Provider form.
-    fn confirm_profile_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.provider_preset_picker {
-            self.activate_provider_picker_choice(window, cx);
-        } else {
-            self.save_profile(window, cx);
-        }
-    }
-
-    /// Identity: name, note, and website. Name gets the primary emphasis.
-    /// The first step of adding a Provider to an Agent.
-    ///
-    /// Two things belong on this step and neither can be inferred from the
-    /// other. A Provider the user already configured globally is the common
-    /// case — they want this Agent to use it, not a second copy of it — so the
-    /// list of existing records comes first and is searchable. Creating one is
-    /// the fallback, and it keeps the preset library behind it.
-    fn render_provider_picker_step(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pending = self.mutation.is_some();
-        let query = self.provider_preset_query.read(cx).value().to_string();
-        let normalized = query.trim().to_lowercase();
-        // The keyboard selection is kept on a row that still exists. Rendering
-        // is the point where the visible list is known, so this is also where a
-        // filter, a tab switch, or a refresh re-seats it on the first match.
-        self.sync_provider_picker_choice(&query);
-        let selected_choice = self.provider_picker_choice.clone();
-        // A shared Provider appears once here however many Agents bind it. A
-        // record this Agent already launches through stays listed but is not
-        // selectable, because choosing it again would be a no-op dressed up as
-        // an action.
-        let existing = self.provider_picker_existing_profiles(&query);
-
-        // A saved record and a route group are the same kind of choice, so the
-        // list is a grid of equal cards: two columns when the dialog is wide
-        // enough for two readable names, one column when it is not. A wrapping
-        // row would stretch whatever it happened to hold.
-        let two_columns = f32::from(window.viewport_size().width) >= 720.0;
-        let column = if two_columns { 2 } else { 1 };
-        let mut rows = v_flex().w_full().min_w_0().gap_1();
-        let mut line = h_flex().w_full().min_w_0().gap_1();
-        let mut filled = 0usize;
-        for profile in &existing {
-            let profile_id = profile.id.clone();
-            // A Provider this Agent already uses stays on the list with a check
-            // and no action: hiding it made a used record indistinguishable
-            // from one that was never there, and binding it again was a no-op
-            // dressed up as an action.
-            let in_use = self.provider_picker_provider_in_use(profile);
-            let selected = selected_choice.as_ref()
-                == Some(&ProviderPickerChoice::ExistingProvider(profile.id.clone()));
-            let scroll_anchor = selected.then(|| self.provider_picker_scroll_anchor.clone());
-            let model_count = profile
-                .configured_models
-                .iter()
-                .filter(|m| m.enabled)
-                .count();
-            let detail = format!(
-                "{} · {}",
-                profile
-                    .vendor_hint
-                    .clone()
-                    .or_else(|| {
-                        profile
-                            .endpoints
-                            .iter()
-                            .map(|endpoint| endpoint.url.clone())
-                            .next()
-                    })
-                    .unwrap_or_else(|| management_locale_text("Local", "本地", "本機").to_string()),
-                management_model_count(model_count)
-            );
-            line = line.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "management-provider-existing-{}",
-                        profile.id.as_str()
-                    )))
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_2()
-                    .rounded(cx.theme().radius)
-                    .when(selected, |this| this.bg(cx.theme().primary.opacity(0.10)))
-                    .anchor_scroll(scroll_anchor)
-                    .when(!pending && !in_use, |this| {
-                        this.cursor_pointer()
-                            .hover(|style| style.bg(cx.theme().muted.opacity(0.4)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.use_existing_provider(profile_id.clone(), window, cx)
-                            }))
-                    })
-                    .child(management_profile_glyph(
-                        vibex_core::ProviderKind::Acp,
-                        &profile.display_name,
-                        false,
-                        cx,
-                    ))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(profile.display_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(detail),
-                            ),
-                    )
-                    // A record in use reads as a fact, not a command: the same
-                    // check a referenced route group carries.
-                    .when(in_use, |this| {
-                        this.child(
-                            Icon::new(IconName::Check)
-                                .size(px(14.0))
-                                .text_color(cx.theme().primary),
-                        )
-                    })
-                    .when(!in_use, |this| {
-                        this.child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(14.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    }),
-            );
-            filled += 1;
-            if filled.is_multiple_of(column) {
-                rows = rows.child(line);
-                line = h_flex().w_full().min_w_0().gap_1();
-            }
-        }
-        if !filled.is_multiple_of(column) {
-            // Keep a short last line short instead of stretching one card.
-            for _ in filled.rem_euclid(column)..column {
-                line = line.child(div().flex_1().min_w_0());
-            }
-            rows = rows.child(line);
-        }
-        if existing.is_empty() {
-            rows = rows.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if normalized.is_empty() {
-                        management_locale_text(
-                            "No Provider is configured yet. Create one below.",
-                            "还没有配置任何供应商，可在下方创建。",
-                            "還沒有設定任何供應商，可在下方建立。",
-                        )
-                    } else {
-                        management_locale_text(
-                            "No configured Provider matches this search.",
-                            "没有已配置的供应商匹配这个搜索。",
-                            "沒有已設定的供應商符合這個搜尋。",
-                        )
-                    }),
-            );
-        }
-
-        // Route groups are the other half of "what model source will this Agent
-        // use", so they belong on the same chooser as Providers rather than
-        // behind a separate button: a reference to a global group and a new one
-        // are both answers to the same question.
-        let already_referenced = self.provider_picker_referenced_route_ids();
-        let available_groups = self.provider_picker_route_groups(&query);
-        // Groups this Agent already references stay on the list, marked as
-        // taken: a name that disappears once chosen reads as if it were gone,
-        // and the reader cannot tell it apart from a group that never existed.
-        let two_columns = f32::from(window.viewport_size().width) >= 720.0;
-        let column = if two_columns { 2 } else { 1 };
-        let mut group_rows = v_flex().w_full().min_w_0().gap_1();
-        if !available_groups.is_empty() {
-            let mut line = h_flex().w_full().min_w_0().gap_1();
-            let mut filled = 0usize;
-            // Borrowed: the group half still asks whether this list was empty
-            // when it decides between the heading and the empty state.
-            for row in &available_groups {
-                let route_id = row.route.id.clone();
-                let use_id = route_id.clone();
-                let summary = management_route_group_member_summary(&row.route, &self.providers);
-                let already = already_referenced.contains(&route_id);
-                let selected = selected_choice.as_ref()
-                    == Some(&ProviderPickerChoice::RouteGroup(route_id.clone()));
-                let scroll_anchor = selected.then(|| self.provider_picker_scroll_anchor.clone());
-                line = line.child(
-                    h_flex()
-                        .id(SharedString::from(format!(
-                            "management-provider-existing-group-{}",
-                            route_id.as_str()
-                        )))
-                        .flex_1()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_2()
-                        .rounded(cx.theme().radius)
-                        .when(selected, |this| this.bg(cx.theme().primary.opacity(0.10)))
-                        .anchor_scroll(scroll_anchor)
-                        .when(!pending && !already, |this| {
-                            this.cursor_pointer()
-                                .hover(|style| style.bg(cx.theme().muted.opacity(0.4)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.use_existing_route_group(use_id.clone(), window, cx)
-                                }))
-                        })
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/git-branch.svg")
-                                .size(px(22.0))
-                                .text_color(cx.theme().foreground),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_medium()
-                                        .child(row.route.display_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(summary),
-                                ),
-                        )
-                        // A reference is a fact, so it reads as a check rather
-                        // than as the command that made it.
-                        .when(already, |this| {
-                            this.child(
-                                Icon::new(IconName::Check)
-                                    .size(px(14.0))
-                                    .text_color(cx.theme().primary),
-                            )
-                        }),
-                );
-                filled += 1;
-                if filled.is_multiple_of(column) {
-                    group_rows = group_rows.child(line);
-                    line = h_flex().w_full().min_w_0().gap_1();
-                }
-            }
-            if !filled.is_multiple_of(column) {
-                for _ in filled.rem_euclid(column)..column {
-                    line = line.child(div().flex_1().min_w_0());
-                }
-                group_rows = group_rows.child(line);
-            }
-        }
-
-        let tab = self.provider_picker_tab;
-        // Copied so each row's listener owns the answer instead of borrowing
-        // the local across a `'static` closure.
-        let providers_tab = tab == ProviderPickerTab::Providers;
-
-        // Each half of the chooser is its own list with its own actions: the
-        // Provider tab searches the library and the saved records, and the
-        // route-group tab searches the saved groups. The two records are
-        // authored differently, so stacking them made the page read as one long
-        // list of unequal things; the filter itself is the same gesture on both.
-        let search = management_search_input(&self.provider_preset_query, cx);
-        // The body owns the leftover height: the tab bar, the hint and the
-        // search above it are fixed, and the list below must be the one region
-        // that scrolls. Without `flex_1` here the list resolves against a
-        // content height of zero and the chooser looks empty.
-        let mut body = v_flex().w_full().min_w_0().min_h_0().flex_1().gap_2();
-        if providers_tab {
-            let preset_sections = self.provider_picker_preset_sections(&query);
-            let selected_preset = match &selected_choice {
-                Some(ProviderPickerChoice::Preset(id)) => Some(id.as_str()),
-                _ => None,
-            };
-            // The library is read in kinds, not as one flat grid: a vendor's own
-            // API, a relay, and a server on this machine are different answers to
-            // the same question, and a name alone does not say which is which.
-            // Every block therefore leads with a mark and the sentence its rows
-            // share, and a kind the search emptied is left out entirely.
-            // A saved record and a preset are different kinds of answer, so the
-            // two lists are divided by a rule rather than by a heading alone.
-            // A vendor already added for this Agent is marked in the library,
-            // so a reader is not sent through the form to discover the
-            // duplicate. The catalogue id is what a record remembers; a preset
-            // with no catalogue entry falls back to its own id.
-            let added_presets = self
-                .providers
-                .iter()
-                .filter(|profile| self.provider_picker_provider_in_use(profile))
-                .flat_map(|profile| {
-                    // Three answers name the same saved record: the catalogue
-                    // entry a shipped preset shares, the vendor hint a preset id
-                    // matches, and the record's own id a user-defined template
-                    // is built from. A template's id is prefixed, so it is the
-                    // record id that marks it as already added.
-                    [
-                        profile.metadata.catalog_id.clone(),
-                        profile.vendor_hint.clone(),
-                        Some(profile.id.as_str().to_string()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                })
-                .collect::<BTreeSet<String>>();
-            let mut sections = v_flex().w_full().min_w_0().gap_1();
-            if !existing.is_empty() {
-                sections = sections.child(provider_source_section(
-                    SharedString::from("management-provider-sources-existing"),
-                    "icons/vibex/database.svg",
-                    management_locale_text(
-                        "Already configured",
-                        "已配置的供应商",
-                        "已設定的供應商",
-                    ),
-                    rows.into_any_element(),
-                    cx,
-                ));
-                sections = sections.child(Separator::horizontal());
-            }
-            // The library is read in kinds: a vendor's own API, a relay, and a
-            // server on this machine are different answers to the same question,
-            // and a name alone does not say which is which. A kind the search
-            // emptied is left out entirely.
-            for (category, listed) in &preset_sections {
-                sections = sections.child(provider_source_section(
-                    SharedString::from(format!(
-                        "management-provider-sources-{}",
-                        category.metadata_value()
-                    )),
-                    category.icon(),
-                    category.label(),
-                    provider_source_rows(
-                        listed,
-                        pending,
-                        &added_presets,
-                        selected_preset,
-                        selected_preset
-                            .is_some()
-                            .then(|| self.provider_picker_scroll_anchor.clone()),
-                        cx,
-                    ),
-                    cx,
-                ));
-            }
-            if preset_sections.is_empty() {
-                sections = sections.child(compact_empty_state(
-                    management_locale_text(
-                        "No matching sources",
-                        "没有匹配的来源",
-                        "沒有符合的來源",
-                    ),
-                    management_locale_text(
-                        "Try another name, host, or kind.",
-                        "换一个名称、地址或类别试试。",
-                        "換一個名稱、位址或類別試試。",
-                    ),
-                    cx,
-                ));
-            }
-            body = body.child(
-                div()
-                    .id("provider-picker-list")
-                    .debug_selector(|| "provider-picker-list".to_string())
-                    .w_full()
-                    .min_h_0()
-                    .flex_1()
-                    .track_scroll(&self.provider_picker_scroll)
-                    .overflow_y_scrollbar()
-                    .scroll_gutter()
-                    .pb_1()
-                    .child(sections),
-            );
-        } else {
-            // The group tab keeps its list and its own New command together, so
-            // the tab states what exists and how to add one without the Provider
-            // library underneath answering a different question. It names the
-            // block the same way the Provider half does, and a search that
-            // matches nothing says so instead of leaving an empty list.
-            let group_content = if available_groups.is_empty() {
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(if normalized.is_empty() {
-                        management_locale_text(
-                            "No route group is configured yet. Create one below.",
-                            "还没有配置任何路由组，可在下方创建。",
-                            "還沒有設定任何路由組，可在下方建立。",
-                        )
-                    } else {
-                        management_locale_text(
-                            "No configured route group matches this search.",
-                            "没有已配置的路由组匹配这个搜索。",
-                            "沒有已設定的路由組符合這個搜尋。",
-                        )
-                    })
-                    .into_any_element()
-            } else {
-                provider_source_section(
-                    SharedString::from("management-provider-sources-existing-groups"),
-                    "icons/vibex/git-branch.svg",
-                    management_locale_text(
-                        "Configured route groups",
-                        "已配置的路由组",
-                        "已設定的路由組",
-                    ),
-                    group_rows.into_any_element(),
-                    cx,
-                )
-            };
-            body = body.child(
-                div()
-                    .id("provider-picker-groups")
-                    .debug_selector(|| "provider-picker-groups".to_string())
-                    .w_full()
-                    .min_h_0()
-                    .flex_1()
-                    .track_scroll(&self.provider_picker_scroll)
-                    .overflow_y_scrollbar()
-                    .scroll_gutter()
-                    .pb_1()
-                    .child(group_content),
-            );
-        }
-
-        v_flex()
-            .w_full()
-            .min_h_0()
-            .flex_1()
-            .gap_2()
-            .track_focus(&self.provider_picker_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !this.provider_preset_picker || event.keystroke.modifiers.modified() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "up" => this.move_provider_picker_choice(-1, window, cx),
-                    "down" => this.move_provider_picker_choice(1, window, cx),
-                    "left" | "right" => {
-                        // A non-empty search field still owns the horizontal
-                        // arrows: they move its caret, not the tab selection.
-                        let search_focused = this
-                            .provider_preset_query
-                            .read(cx)
-                            .focus_handle(cx)
-                            .is_focused(window);
-                        let query_empty = this
-                            .provider_preset_query
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .is_empty();
-                        if search_focused && !query_empty {
-                            return;
-                        }
-                        let delta = if event.keystroke.key == "left" { -1 } else { 1 };
-                        this.move_provider_picker_tab(delta, window, cx);
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
-            .capture_action(cx.listener(|this, _: &InputMoveLeft, window, cx| {
-                if this
-                    .provider_preset_query
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .is_empty()
-                {
-                    this.move_provider_picker_tab(-1, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &InputMoveRight, window, cx| {
-                if this
-                    .provider_preset_query
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .is_empty()
-                {
-                    this.move_provider_picker_tab(1, window, cx);
-                    cx.stop_propagation();
-                }
-            }))
-            // Input's Enter action is bound in the field's own key context, so
-            // it never reaches the dialog's confirm binding while the filter
-            // owns the focus. Claim it here; Enter on any other focus still
-            // arrives through the dialog and lands in the same method.
-            .capture_action(cx.listener(|this, action: &InputEnter, window, cx| {
-                if action.shift || action.secondary {
-                    return;
-                }
-                this.activate_provider_picker_choice(window, cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .child(self.render_provider_picker_tabs(cx)),
-            )
-            // The tab, the search, and the block headings say what is here. The
-            // sentence that used to sit between them explained the tabs to
-            // someone already looking at them.
-            // Switching the list and filtering it are two different gestures,
-            // so the field sits apart from the switch instead of touching it.
-            .child(div().w_full().flex_none().pt_3().child(search))
-            .child(body)
-            .into_any_element()
-    }
-
-    /// The chooser's pinned footer: the manual path that starts a form instead
-    /// of choosing a row.
-    ///
-    /// A new source is the one answer neither tab's list can offer, so it is
-    /// not one more row in the library. It is drawn outside the list's scroll
-    /// region, under its own rule, so it stays reachable without scrolling to
-    /// the end of a long library.
-    fn render_provider_picker_custom_band(
-        &mut self,
-        pending: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let providers_tab = self.provider_picker_tab == ProviderPickerTab::Providers;
-        let custom_selected =
-            self.provider_picker_choice.as_ref() == Some(&ProviderPickerChoice::Custom);
-        v_flex()
-            .debug_selector(|| "management-provider-picker-custom-band".to_string())
-            .w_full()
-            .flex_none()
-            .child(
-                // The manual path is not one more row in the library: it is the
-                // answer for a source the library does not list, so it sits on
-                // its own band under the rule, trailing a chevron that says it
-                // opens a form rather than choosing a row. The wrapper carries
-                // the same clearance under the row that the chooser's gap gives
-                // it above, so the hover plate sits between the two rules.
-                div().w_full().pb_2().child(
-                    h_flex()
-                        .id("management-provider-preset-custom")
-                        .debug_selector(|| "management-provider-preset-custom".to_string())
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_2()
-                        .rounded(cx.theme().radius)
-                        .when(custom_selected, |this| {
-                            this.bg(cx.theme().primary.opacity(0.10))
-                        })
-                        .when(!pending, |this| {
-                            this.cursor_pointer()
-                                .hover(|style| style.bg(cx.theme().muted.opacity(0.4)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if providers_tab {
-                                        this.choose_custom_provider(window, cx)
-                                    } else {
-                                        this.create_route_group_from_picker(window, cx)
-                                    }
-                                }))
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(22.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(
-                                    Icon::new(IconName::Plus)
-                                        .size(px(12.0))
-                                        .text_color(cx.theme().muted_foreground),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .gap_0p5()
-                                .child(div().text_sm().font_medium().child(if providers_tab {
-                                    management_locale_text(
-                                        "Custom provider",
-                                        "自定义供应商",
-                                        "自訂供應商",
-                                    )
-                                } else {
-                                    management_locale_text(
-                                        "New route group",
-                                        "新建路由组",
-                                        "新增路由組",
-                                    )
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(if providers_tab {
-                                            management_locale_text(
-                                                "Any OpenAI- or Anthropic-compatible address",
-                                                "任意兼容 OpenAI 或 Anthropic 的地址",
-                                                "任意相容 OpenAI 或 Anthropic 的位址",
-                                            )
-                                        } else {
-                                            management_locale_text(
-                                                "Combine Providers into one model source",
-                                                "把多个供应商组合成一个模型来源",
-                                                "把多個供應商組合成一個模型來源",
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(14.0))
-                                .text_color(cx.theme().muted_foreground),
-                        ),
-                ),
-            )
-            .into_any_element()
-    }
-
-    /// The two halves of the chooser, as one bar.
-    ///
-    /// Both tabs carry a count so an empty half says so before it is opened,
-    /// and the selected tab is a real selection state rather than a hover.
-    fn render_provider_picker_tabs(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let active = self.provider_picker_tab;
-        let providers = self
-            .providers
-            .iter()
-            .filter(|profile| profile.status == vibex_core::ModelProviderProfileStatus::Enabled)
-            .count();
-        let groups = shared_route_group_rows(&self.model_routes, &self.agent_model_route_bindings)
-            .into_iter()
-            .filter(|row| row.route.status == vibex_core::RouteStatus::Enabled)
-            .count();
-        let selected_index = ProviderPickerTab::ALL
-            .iter()
-            .position(|tab| *tab == active)
-            .unwrap_or(0);
-        // The component's "Filling Space" recipe: segmented tabs, each one
-        // taking an equal share of the bar. The chooser is the first step of
-        // the flow, so the switch should read as one control rather than two
-        // pills floating in a track.
-        TabBar::new("management-provider-picker-tabs")
-            .w_full()
-            .segmented()
-            .selected_index(selected_index)
-            .children(ProviderPickerTab::ALL.into_iter().map(|tab| {
-                let count = match tab {
-                    ProviderPickerTab::Providers => providers,
-                    ProviderPickerTab::RouteGroups => groups,
-                };
-                // Keep the mark and the title one centred group. The kit's
-                // `prefix` slot is pinned to the tab's leading edge, which
-                // pushed the icon far away from the label it belongs to.
-                Tab::new().flex_1().aria_label(tab.label()).child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(Icon::default().path(tab.icon()))
-                        .child(tab.label())
-                        // The count belongs to the title, not to the tab's
-                        // trailing edge: it reads as part of the same name
-                        // and stays next to it while the group is centred.
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(count.to_string()),
-                        ),
-                )
-            }))
-            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                if let Some(tab) = ProviderPickerTab::ALL.get(*index) {
-                    this.provider_picker_tab = *tab;
-                    this.provider_picker_choice = None;
-                    this.provider_picker_scroll
-                        .set_offset(point(px(0.0), px(0.0)));
-                    // The term was typed against the list that was on screen,
-                    // so it does not carry into the other one.
-                    this.provider_preset_query.update(cx, |state, cx| {
-                        state.set_placeholder(tab.search_placeholder(), window, cx);
-                        state.set_value("", window, cx);
-                    });
-                    this.focus_provider_picker_search(window, cx);
-                    cx.notify();
-                }
-            }))
-            .into_any_element()
-    }
-
-    /// Gives this Agent an existing shared Provider.
-    ///
-    /// The write is a bind, not a copy: the Provider stays one record, and this
-    /// Agent becomes another of its users. That is what the global page means
-    /// by "use for this Agent", reached from the Agent instead.
-    fn use_existing_provider(
-        &mut self,
-        provider_id: vibex_core::ModelProviderProfileId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(agent_id) = self.selected_agent_id.clone() else {
-            return;
-        };
-        let Ok(agent_id) = vibex_core::AgentId::parse(agent_id) else {
-            return;
-        };
-        // The row is not clickable once taken, and this keeps a second path
-        // (a stale frame, a keyboard action) from re-binding the same record:
-        // the write would be a no-op the reader could not see.
-        let already_using = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == provider_id)
-            .is_some_and(|profile| {
-                agent_uses_shared_provider(&agent_id, profile, &self.provider_bindings)
-            });
-        if already_using {
-            return;
-        }
-        let profile_id = self
-            .providers
-            .iter()
-            .find(|profile| profile.id == provider_id)
-            .and_then(|profile| profile.legacy_provider_profile_id.clone())
-            .unwrap_or_else(vibex_core::ProviderProfileId::new);
-        self.provider_preset_picker = false;
-        self.profile_editor_open = false;
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
-        }
-        self.bind_provider_to_agent(agent_id, profile_id, Some(provider_id), cx);
-    }
-
-    /// Gives this Agent a reference to an existing global route group.
-    ///
-    /// Like a shared Provider, the group stays one record: this only adds a
-    /// binding. The picker closes because the chooser's question has been
-    /// answered, and the refresh redraws the card with the new reference.
-    fn use_existing_route_group(
-        &mut self,
-        route_id: vibex_core::ModelRouteId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(agent_id) = self
-            .selected_agent_id
-            .clone()
-            .and_then(|agent_id| vibex_core::AgentId::parse(agent_id).ok())
-        else {
-            return;
-        };
-        self.provider_preset_picker = false;
-        self.profile_editor_open = false;
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
-        }
-        self.bind_route_group(agent_id, route_id, cx);
-    }
-
-    /// Opens the route-group editor from an Agent's chooser.
-    ///
-    /// The Agent is remembered on the draft, so the save binds it as well as
-    /// storing the global record. The Provider dialog is closed and the group
-    /// dialog is opened on the next frame: closing the active dialog and
-    /// opening another in the same update leaves the window without an overlay
-    /// to show, because the close is what tears the first one down.
-    /// Opens the route-group author from the chooser's Route groups tab.
-    ///
-    /// Unlike the Agent card's own "new group" path, this one keeps the chooser
-    /// behind it: the group dialog's Back button returns here rather than
-    /// closing the overlay, because the reader is still choosing a source.
-    fn create_route_group_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_preset_picker = false;
-        self.provider_form_from_picker = false;
-        self.profile_editor_open = false;
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
-        }
-        self.navigation.active = ManagementSection::Providers;
-        self.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-        self.provider_create_page_open = false;
-        self.route_group_page_open = true;
-        self.nsh.bump_create_route_group();
-        cx.notify();
-    }
-
-    /// Enters the form with one preset applied.
-    fn choose_provider_preset(
-        &mut self,
-        preset_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_provider_preset(preset_id, window, cx);
-        self.provider_preset_picker = false;
-        // The form is one step past the chooser, so it offers the way back.
-        self.provider_form_from_picker = true;
-        self.focus_profile_form(window, cx);
-        cx.notify();
-    }
-
-    /// Enters the form with nothing applied.
-    ///
-    /// A preset the user looked at and left behind is discarded here, so
-    /// "start from an empty form" cannot inherit the addresses of the choice
-    /// that was just abandoned.
-    fn choose_custom_provider(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Only the step changes: the dialog is already on screen and its
-        // content is decided by these two flags. Re-entering the creator here
-        // would push a second dialog onto the stack, and closing the form would
-        // then uncover the chooser it came from.
-        self.provider_preset_picker = false;
-        self.provider_form_from_picker = true;
-        self.provider_preset_query
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.reset_profile_draft_fields(window, cx);
-        self.focus_profile_form(window, cx);
-        self.navigation.mark_dirty(ManagementSection::Agents, false);
-        cx.notify();
-    }
-
-    /// The protocol a preset should start on for the Agent this form is for.
-    ///
-    /// The preset's own order is only a fallback. An Agent can speak just the
-    /// interfaces its projection declares, and starting a Claude Provider on
-    /// Chat Completions is what made "Add and verify" fail with
-    /// `agent_model_interface_unsupported` after the whole form was filled in.
-    fn preset_start_wire_api(
-        &self,
-        preset: &vibex_core::ProviderPreset,
-    ) -> Option<vibex_core::ProviderModelWireApi> {
-        [
-            vibex_core::ProviderModelWireApi::OpenaiChatCompletions,
-            vibex_core::ProviderModelWireApi::OpenaiResponses,
-            vibex_core::ProviderModelWireApi::AnthropicMessages,
-            vibex_core::ProviderModelWireApi::GoogleGenerativeAi,
-        ]
-        .into_iter()
-        .find(|wire_api| {
-            preset.endpoint_for(*wire_api).is_some()
-                && self.projection_editor.accepts_wire_api(*wire_api)
-        })
-        .or_else(|| preset.default_wire_api())
-    }
-
-    /// Fills the draft from a preset.
-    ///
-    /// The protocol is written explicitly into `provider_options["wireApi"]`
-    /// rather than left to be inferred. The editor otherwise falls back to
-    /// "the first protocol that has a URL", which silently re-labels an
-    /// Anthropic preset as Chat Completions the next time the dialog opens.
-    ///
-    /// A user-defined template fills the same fields from the saved record it
-    /// was built from, models included, and never touches the Key: the
-    /// template is a starting point for a *new* account, and the saved record's
-    /// credential stays with the saved record.
-    fn apply_provider_preset(
-        &mut self,
-        preset_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(preset) = self.provider_preset_by_id(preset_id) else {
-            return;
-        };
-        self.provider_preset_draft = Some(preset.clone());
-        // A fresh preset starts at its own default addresses, not at whichever
-        // region the previous draft had selected.
-        self.provider_preset_region = None;
-        self.profile_name.update(cx, |state, cx| {
-            state.set_value(preset.display_name.clone(), window, cx)
-        });
-        if let Some(website) = preset.website.as_deref() {
-            self.profile_website_url.update(cx, |state, cx| {
-                state.set_value(website.to_string(), window, cx)
-            });
-        }
-        self.apply_preset_endpoints(&preset, window, cx);
-        self.apply_preset_headers(&preset, window, cx);
-        // The model list is the catalogue's answer for the entry a shipped
-        // preset names. A user-defined template carries its own ids, because no
-        // catalogue entry describes a hand-made relay. Either way the ids are
-        // declared entries, which is what a manual add produces too; the
-        // capabilities stay empty rather than being guessed from the id, and
-        // the catalogue offers them again when a row opens. The protocol
-        // follows the Agent, not the preset's own order, so the saved record
-        // and the binding agree.
-        let start_wire_api = self.preset_start_wire_api(&preset);
-        // The draft starts with no rows and the catalogue read below fills
-        // them, so the answer is the one the record is built from.
-        self.profile_configured_models.clear();
-        self.profile_available_models.clear();
-        self.profile_model_selection = None;
-        self.clear_profile_model_editor(window, cx);
-        if preset.models.is_empty() {
-            self.request_profile_preset_catalog_models(preset.clone(), start_wire_api, window, cx);
-        } else {
-            // A template's ids are already known, so the catalogue is not
-            // asked; the list it would answer with is a different vendor's.
-            self.provider_preset_models_target = None;
-            self.provider_preset_models_task = None;
-            self.profile_configured_models = preset
-                .models
-                .iter()
-                .map(|id| vibex_core::ProviderConfiguredModel {
-                    id: id.clone(),
-                    display_name: None,
-                    enabled: true,
-                    wire_api: start_wire_api,
-                    capabilities: Default::default(),
-                })
-                .collect();
-            self.profile_available_models = self.profile_configured_models.clone();
-            if let Some(first) = self.profile_configured_models.first() {
-                self.profile_model_selection = Some(first.id.clone());
-            }
-        }
-        if let Some(hint) = preset.key_hint.as_deref() {
-            // The hint is a placeholder, not a value: it tells the user what
-            // the vendor's keys look like without typing anything.
-            self.profile_api_key.update(cx, |state, cx| {
-                state.set_placeholder(SharedString::from(hint.to_string()), window, cx)
-            });
-        }
-        // The hint names the preset that filled the form. Its address, key
-        // shape and "no key needed" case are already visible as fields, so
-        // repeating `endpoint_hint` here would only say the same thing twice.
-        self.notice = Some(match locale::current_locale() {
-            ResolvedLocale::En => format!("Using the {} preset", preset.display_name),
-            ResolvedLocale::ZhCn => format!("已使用 {} 预设", preset.display_name),
-            ResolvedLocale::ZhTw => format!("已使用 {} 預設", preset.display_name),
-            _ => format!("Using the {} preset", preset.display_name),
-        });
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        // The preset itself never fetches; the debounce becomes relevant once
-        // the pair is complete — or immediately for a preset whose local
-        // service needs no Key. Dropping the pending timer keeps one scheduled
-        // against the previous preset's address from landing here, and
-        // scheduling again asks the new address when it is ready.
-        self.cancel_profile_auto_fetch();
-        self.schedule_profile_draft_auto_fetch(cx);
-        cx.notify();
-    }
-
-    /// Writes a preset's addresses into the draft, protocol by protocol.
-    ///
-    /// The default protocol's address also fills the single request-URL field,
-    /// because that is the one a user reads; the per-protocol options carry the
-    /// rest so the projection reads back exactly what the preset declares.
-    fn apply_preset_endpoints(
-        &mut self,
-        preset: &vibex_core::ProviderPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut options = self.profile_provider_options.clone();
-        // The catalogue id is what makes a capability suggestion possible: the
-        // lookup is keyed by the vendor slug, not by the display name. Writing
-        // it here is what a preset is for, and its absence was why a
-        // preset-created Provider got no suggestions at all.
-        if let Some(catalog_id) = preset.catalog_id.as_deref() {
-            options = with_provider_option(options, "catalogId", Some(catalog_id.to_string()));
-        }
-        let start_wire_api = self.preset_start_wire_api(preset);
-        if let Some(wire_api) = start_wire_api {
-            options = with_provider_option(
-                options,
-                "wireApi",
-                Some(wire_api.wire_protocol_id().to_string()),
-            );
-            self.model_editor.wire_api = Some(wire_api);
-        }
-        for (protocol, url) in &preset.endpoints {
-            if let Some(wire_api) =
-                vibex_core::ProviderModelWireApi::from_wire_protocol_id(protocol)
-            {
-                options = with_provider_option(
-                    options,
-                    &wire_api.protocol_base_url_option_key(),
-                    Some(url.clone()),
-                );
-            }
-        }
-        if let Some(url) = start_wire_api.and_then(|wire_api| preset.endpoint_for(wire_api)) {
-            self.profile_base_url
-                .update(cx, |state, cx| state.set_value(url.to_string(), window, cx));
-        }
-        self.profile_provider_options = options;
-        self.rebuild_profile_protocol_base_urls(window, cx);
-    }
-
-    /// Writes a preset's request headers into the editor's rows.
-    ///
-    /// A preset starts the header section from its own rows: a header left
-    /// over from the previous choice is not part of this Provider. A preset
-    /// that declares none leaves an empty section, and the address rule in
-    /// [`Self::sync_opencode_session_header`] can still offer the gateway's
-    /// header once the user types an address that names it.
-    fn apply_preset_headers(
-        &mut self,
-        preset: &vibex_core::ProviderPreset,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.clear_profile_headers(window, cx);
-        for header in &preset.headers {
-            let (literal, variable) = match &header.value {
-                vibex_core::ProviderPresetHeaderValue::Literal(value) => (value.clone(), None),
-                vibex_core::ProviderPresetHeaderValue::Variable(variable) => {
-                    (String::new(), Some(*variable))
-                }
-            };
-            self.push_profile_header(header.name.clone(), literal, variable, window, cx);
-        }
-        if !preset.headers.is_empty() {
-            // The rows are what the user came for, and the preset has already
-            // answered for the gateway the address names.
-            self.profile_headers_open = true;
-            self.profile_opencode_session_header_offered = true;
-        }
-    }
-
-    /// Switches the draft to one of the preset's regional endpoints.
-    ///
-    /// A region is only a different set of addresses for the same Provider, so
-    /// nothing outside the endpoint fields moves: the name, the models and the
-    /// key hint stay what the preset said.
-    fn apply_provider_preset_region(
-        &mut self,
-        region_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(preset) = self.provider_preset_draft.clone() else {
-            return;
-        };
-        // Resolve against the base preset, never against the already-regional
-        // one: otherwise switching A → B would keep A's addresses for every
-        // protocol B does not override.
-        let regional = preset.with_region(region_id.as_deref());
-        self.apply_preset_endpoints(&regional, window, cx);
-        self.provider_preset_region = region_id.clone();
-        let label = match region_id.as_deref() {
-            Some(region_id) => preset
-                .regions
-                .iter()
-                .find(|region| region.id == region_id)
-                .map(|region| region.display_name.clone())
-                .unwrap_or_else(|| region_id.to_string()),
-            None => management_locale_text("Default", "默认", "預設").to_string(),
-        };
-        self.notice = Some(format!("{}: {label}", preset.display_name));
-        self.navigation.mark_dirty(ManagementSection::Agents, true);
-        // A region is a different address, so a timer that was about to ask the
-        // previous one is stale; a Key already in the field makes the new
-        // address a question worth asking.
-        self.cancel_profile_auto_fetch();
-        self.schedule_profile_draft_auto_fetch(cx);
-        cx.notify();
-    }
-
-    fn render_profile_identity_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // A preset is a starting point, not a mode: it only appears while a new
-        // Provider is being created, and editing an existing one never rewrites
-        // what it already holds.
-        let preset_row = (self.editing_profile_id.is_none()).then(|| {
-            let pending = self.mutation.is_some();
-            // The chosen preset is named here, because this is the only place
-            // that says what the filled fields came from. The choice itself
-            // lives on the picker step, one press away.
-            let label = match self.provider_preset_draft.as_ref() {
-                Some(preset) => format!(
-                    "{} · {}",
-                    management_locale_text("Start from a preset", "从预设开始", "從預設開始"),
-                    preset.display_name
-                ),
-                None => management_locale_text(
-                    "No preset: every field is manual",
-                    "未使用预设：全部手动填写",
-                    "未使用預設：全部手動填寫",
-                )
-                .to_string(),
-            };
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label),
-                )
-                .child(
-                    Button::new("management-provider-preset-change")
-                        .xsmall()
-                        .ghost()
-                        .label(management_locale_text(
-                            "Change preset",
-                            "更换预设",
-                            "更換預設",
-                        ))
-                        .disabled(pending)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.provider_preset_picker = true;
-                            this.focus_provider_picker_search(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        });
-        let preset = self.provider_preset_draft.clone();
-        // "This came from the preset" is recomputed from the value on every
-        // frame rather than recorded when the preset was applied, so typing a
-        // different value removes the marker by itself and restoring the
-        // preset's value brings it back.
-        let name_filled = preset
-            .as_ref()
-            .is_some_and(|preset| preset.display_name == self.profile_name.read(cx).value().trim());
-        let website_filled = preset
-            .as_ref()
-            .and_then(|preset| preset.website.as_deref())
-            .is_some_and(|website| website == self.profile_website_url.read(cx).value().trim());
-        profile_editor_section(
-            management_locale_text("Basics", "基本信息", "基本資訊"),
-            None,
-            v_flex()
-                .w_full()
-                .gap_2p5()
-                .children(preset_row)
-                .child(management_input_field_marked(
-                    management_locale_text("Provider name", "供应商名称", "供應商名稱"),
-                    provider_preset_filled_marker(name_filled),
-                    &self.profile_name,
-                    false,
-                    self.profile_name_error.as_deref(),
-                    cx,
-                ))
-                .child(management_input_field(
-                    management_locale_text("Note", "备注", "備註"),
-                    &self.profile_note,
-                    false,
-                    cx,
-                ))
-                .child(management_input_field_marked(
-                    management_locale_text("Website URL", "官网链接", "官網連結"),
-                    provider_preset_filled_marker(website_filled),
-                    &self.profile_website_url,
-                    false,
-                    None,
-                    cx,
-                ))
-                .into_any_element(),
-            cx,
-        )
-    }
-
-    /// Connection: credential surface, base URL, and per-protocol overrides.
-    /// The overrides stay collapsed because most Providers only ever set one
-    /// address.
-    fn render_profile_connection_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let shows_endpoint = self
-            .projection_editor
-            .shows(vibex_core::AgentProjectionFormControl::Endpoint);
-        // An Agent-owned endpoint cannot be projected from the profile, so the
-        // field is locked to the value the Agent actually calls and the
-        // per-protocol overrides disappear with it.
-        let fixed_endpoint = self.projection_editor.fixed_endpoint().map(str::to_string);
-        let credential_control = self.render_projection_credential_control(cx);
-        let preset = self.provider_preset_draft.clone();
-        // A region only swaps addresses, so the preset with the chosen region
-        // already applied is what every endpoint comparison below reads.
-        let regional_preset = preset
-            .as_ref()
-            .map(|preset| preset.with_region(self.provider_preset_region.as_deref()));
-        let mut connection_content = v_flex().w_full().gap_2p5().child(credential_control);
-        // A preset that sends the user to a page to create a key says so beside
-        // the field. This is the one Link in the dialog: its target is an
-        // external page, while every actual command is a Button.
-        if let Some(preset) = preset.as_ref()
-            && let Some(url) = preset.keys_url.as_deref()
-        {
-            connection_content = connection_content.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(management_field_label(management_locale_text(
-                        "Get a key",
-                        "获取 Key",
-                        "取得 Key",
-                    )))
-                    .child(
-                        gpui_component::link::Link::new(SharedString::from(format!(
-                            "provider-preset-keys-{}",
-                            preset.id
-                        )))
-                        .href(url.to_string())
-                        .child(management_locale_text(
-                            "Open the vendor's key page",
-                            "打开厂商的 Key 页面",
-                            "開啟廠商的 Key 頁面",
-                        )),
-                    ),
-            );
-        }
-        // A vendor with several sites (a domestic and an international one, or
-        // two regions) is one preset with several endpoint sets, not several
-        // entries in the preset list: the difference is an address, and the
-        // picker shows that as a choice beside the address it changes.
-        if let Some(preset) = preset.as_ref()
-            && !preset.regions.is_empty()
-        {
-            let mut choices = vec![(
-                None,
-                management_locale_text("Default", "默认", "預設").to_string(),
-            )];
-            choices.extend(
-                preset
-                    .regions
-                    .iter()
-                    .map(|region| (Some(region.id.clone()), region.display_name.clone())),
-            );
-            let current_label = choices
-                .iter()
-                .find(|(id, _)| id == &self.provider_preset_region)
-                .map(|(_, label)| label.clone())
-                .unwrap_or_else(|| management_locale_text("Default", "默认", "預設").to_string());
-            let center = cx.weak_entity();
-            connection_content = connection_content.child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(management_field_label(management_locale_text(
-                        "Region", "区域", "區域",
-                    )))
-                    .child(
-                        Button::new("provider-preset-region")
-                            .xsmall()
-                            .secondary()
-                            .label(current_label)
-                            .dropdown_menu(move |menu, _, _| {
-                                let mut menu = menu;
-                                for (region_id, label) in &choices {
-                                    let region_id = region_id.clone();
-                                    let center = center.clone();
-                                    menu = menu.item(PopupMenuItem::new(label.clone()).on_click(
-                                        move |_, window, cx| {
-                                            let region_id = region_id.clone();
-                                            let _ = center.update(cx, |this, cx| {
-                                                this.apply_provider_preset_region(
-                                                    region_id, window, cx,
-                                                )
-                                            });
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    ),
-            );
-        }
-        if shows_endpoint {
-            let endpoint_label = management_locale_text(
-                "Default API request URL",
-                "默认 API 请求地址",
-                "預設 API 請求位址",
-            );
-            connection_content = connection_content.child(match &fixed_endpoint {
-                Some(endpoint) => management_locked_field(
-                    endpoint_label,
-                    endpoint.clone(),
-                    management_locale_text(
-                        "The Cline Agent cannot change its base URL yet: it always calls api.openai.com.",
-                        "Cline 这个 Agent 暂时无法修改 baseUrl",
-                        "Cline 這個 Agent 暫時無法修改 baseUrl",
-                    ),
-                    cx,
-                ),
-                None => {
-                    let filled = regional_preset.as_ref().is_some_and(|preset| {
-                        preset
-                            .default_wire_api()
-                            .and_then(|wire_api| preset.endpoint_for(wire_api))
-                            .is_some_and(|endpoint| {
-                                endpoint == self.profile_base_url.read(cx).value().trim()
-                            })
-                    });
-                    management_input_field_marked(
-                        endpoint_label,
-                        provider_preset_filled_marker(filled),
-                        &self.profile_base_url,
-                        false,
-                        None,
-                        cx,
-                    )
-                }
-            });
-        }
-        if shows_endpoint && fixed_endpoint.is_none() && !self.profile_protocol_base_urls.is_empty()
-        {
-            let open = self.profile_protocol_advanced_open;
-            let overrides = self.pending_protocol_overrides();
-            let mut fields = v_flex().w_full().gap_2p5();
-            for (wire_api, input) in &self.profile_protocol_base_urls {
-                fields = fields.child(management_input_field(
-                    provider_protocol_url_override_label(*wire_api),
-                    input,
-                    false,
-                    cx,
-                ));
-            }
-            connection_content = connection_content.child(
-                Collapsible::new()
-                    .w_full()
-                    .open(open)
-                    .child(profile_editor_disclosure(
-                        PROFILE_PROTOCOL_DISCLOSURE_ID,
-                        management_locale_text(
-                            "Set an address per protocol",
-                            "按协议分别设置地址",
-                            "按協定分別設定位址",
-                        )
-                        .into(),
-                        open,
-                        (overrides > 0).then(|| {
-                            management_status_badge(protocol_override_count(overrides), cx)
-                        }),
-                        cx,
-                    ))
-                    .content(fields),
-            );
-        }
-        // Only the Agents whose projected config owns a header map read the
-        // rows; every other Agent would store them without a request ever
-        // carrying one.
-        if self.projection_editor.supports_request_headers() {
-            connection_content = connection_content.child(self.render_profile_headers_section(cx));
-        }
-        profile_editor_section(
-            management_locale_text("Connection & credentials", "连接与凭证", "連線與憑證"),
-            None,
-            connection_content.into_any_element(),
-            cx,
-        )
-    }
-
-    /// Request headers: user-authored rows plus built-in dynamic variables.
-    ///
-    /// The rows stay behind a disclosure like the protocol overrides, because
-    /// most Providers never add one; the count badge makes an already
-    /// configured Profile visible at a glance.
-    fn render_profile_headers_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.profile_headers_open;
-        let count = self.profile_headers.len();
-        let common_center = cx.weak_entity();
-        let mut content = v_flex().w_full().min_w_0().gap_2().child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("provider-headers-add-common")
-                        .xsmall()
-                        .secondary()
-                        .icon(IconName::Plus)
-                        .label(management_locale_text(
-                            "Add common header",
-                            "添加常用请求头",
-                            "新增常用請求標頭",
-                        ))
-                        .dropdown_menu(move |menu, _, _| {
-                            let mut menu = menu;
-                            for (name, variable) in provider_common_headers() {
-                                let label = match variable {
-                                    Some(variable) => format!(
-                                        "{name} · {}",
-                                        provider_header_variable_label(variable)
-                                    ),
-                                    None => name.to_string(),
-                                };
-                                let center = common_center.clone();
-                                menu = menu.item(PopupMenuItem::new(label).on_click(
-                                    move |_, window, cx| {
-                                        let _ = center.update(cx, |this, cx| {
-                                            this.add_profile_header_row(
-                                                name.to_string(),
-                                                variable,
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    },
-                                ));
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    Button::new("provider-headers-import-toggle")
-                        .xsmall()
-                        .secondary()
-                        .label(if self.profile_headers_import_open {
-                            management_locale_text("Cancel import", "取消导入", "取消匯入")
-                        } else {
-                            management_locale_text("Import JSON", "导入 JSON", "匯入 JSON")
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.profile_headers_import_open = !this.profile_headers_import_open;
-                            this.profile_headers_error = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("provider-headers-copy")
-                        .xsmall()
-                        .secondary()
-                        .icon(IconName::Copy)
-                        .label(management_locale_text(
-                            "Copy headers JSON",
-                            "复制请求头 JSON",
-                            "複製請求標頭 JSON",
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let json = this
-                                .profile_header_entries(cx)
-                                .map(|entries| serialize_profile_header_override(&entries))
-                                .unwrap_or_else(|_| {
-                                    serialize_profile_header_override(
-                                        &this.draft_header_entries(cx),
-                                    )
-                                });
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(json));
-                        })),
-                ),
-        );
-        if !open {
-            return Collapsible::new()
-                .w_full()
-                .open(false)
-                .child(profile_editor_disclosure(
-                    PROFILE_HEADERS_DISCLOSURE_ID,
-                    management_locale_text("Request headers", "请求头", "請求標頭").into(),
-                    false,
-                    (count > 0).then(|| management_status_badge(format!("{count}"), cx)),
-                    cx,
-                ))
-                .into_any_element();
-        }
-        if self.profile_headers_import_open {
-            content = content.child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(
-                        Textarea::new(&self.profile_headers_import)
-                            .small()
-                            .w_full()
-                            .h(px(88.0)),
-                    )
-                    .child(
-                        Button::new("provider-headers-import-apply")
-                            .xsmall()
-                            .primary()
-                            .label(management_locale_text(
-                                "Apply JSON",
-                                "应用 JSON",
-                                "套用 JSON",
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_profile_headers_import(window, cx);
-                            })),
-                    ),
-            );
-        }
-        for index in 0..self.profile_headers.len() {
-            content = content.child(self.render_profile_header_row(index, cx));
-        }
-        content = content.child(
-            Button::new("provider-headers-add")
-                .xsmall()
-                .secondary()
-                .icon(IconName::Plus)
-                .label(management_locale_text(
-                    "Add header",
-                    "添加请求头",
-                    "新增請求標頭",
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.add_profile_header_row(String::new(), None, window, cx);
-                })),
-        );
-        content = content.children(
-            self.profile_headers_error
-                .clone()
-                .map(|message| management_field_error(message, cx)),
-        );
-        Collapsible::new()
-            .w_full()
-            .open(true)
-            .child(profile_editor_disclosure(
-                PROFILE_HEADERS_DISCLOSURE_ID,
-                management_locale_text("Request headers", "请求头", "請求標頭").into(),
-                true,
-                (count > 0).then(|| management_status_badge(format!("{count}"), cx)),
-                cx,
-            ))
-            .content(content)
-            .into_any_element()
-    }
-
-    /// One header row: name, value (literal or variable), variable picker, and
-    /// a remove action.
-    fn render_profile_header_row(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(draft) = self.profile_headers.get(index) else {
-            return div().into_any_element();
-        };
-        let name_input = draft.name.clone();
-        let value_input = draft.value.clone();
-        let variable = draft.variable;
-        let center = cx.weak_entity();
-        let mut row = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&name_input).small().w_full()),
-            )
-            .child(match variable {
-                Some(variable) => div()
-                    .min_w_0()
-                    .flex_1()
-                    .h(px(26.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .bg(cx.theme().muted.opacity(0.35))
-                    .px_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{{{{{}}}}}",
-                        provider_header_variable_label(variable)
-                    ))
-                    .into_any_element(),
-                None => div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&value_input).small().w_full())
-                    .into_any_element(),
-            });
-        let supports_session_variable = self.projection_editor.supports_session_header_variable();
-        row = row.child(
-            Button::new(SharedString::from(format!(
-                "provider-header-{index}-variable"
-            )))
-            .xsmall()
-            .secondary()
-            .label(match variable {
-                Some(variable) => provider_header_variable_label(variable),
-                None => management_locale_text("Value", "值", "值"),
-            })
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.item(
-                    PopupMenuItem::new(management_locale_text("Literal value", "固定值", "固定值"))
-                        .checked(variable.is_none())
-                        .on_click({
-                            let center = center.clone();
-                            move |_, _, cx| {
-                                let _ = center.update(cx, |this, cx| {
-                                    this.set_profile_header_variable(index, None, cx)
-                                });
-                            }
-                        }),
-                );
-                for candidate in vibex_core::ModelProviderHeaderVariable::ALL {
-                    if !supports_session_variable
-                        && candidate == vibex_core::ModelProviderHeaderVariable::SessionId
-                    {
-                        continue;
-                    }
-                    let center = center.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(provider_header_variable_label(candidate))
-                            .checked(variable == Some(candidate))
-                            .on_click(move |_, _, cx| {
-                                let _ = center.update(cx, |this, cx| {
-                                    this.set_profile_header_variable(index, Some(candidate), cx)
-                                });
-                            }),
-                    );
-                }
-                menu
-            }),
-        );
-        row = row.child(
-            Button::new(SharedString::from(format!(
-                "provider-header-{index}-remove"
-            )))
-            .xsmall()
-            .ghost()
-            .icon(IconName::Close)
-            .tooltip(management_locale_text(
-                "Remove header",
-                "删除请求头",
-                "刪除請求標頭",
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.remove_profile_header(index, cx);
-            })),
-        );
-        row.into_any_element()
-    }
-
-    /// The rows as the override would store them, ignoring validation, for the
-    /// copy-JSON action.
-    fn draft_header_entries(
-        &self,
-        cx: &Context<Self>,
-    ) -> Vec<(String, ProfileHeaderOverrideValue)> {
-        self.profile_headers
-            .iter()
-            .filter_map(|draft| {
-                let name = draft.name.read(cx).value().trim().to_string();
-                if name.is_empty() {
-                    return None;
-                }
-                let value = match draft.variable {
-                    Some(variable) => ProfileHeaderOverrideValue::Variable(variable),
-                    None => ProfileHeaderOverrideValue::Literal(
-                        draft.value.read(cx).value().trim().to_string(),
-                    ),
-                };
-                Some((name, value))
-            })
-            .collect()
     }
 
     fn open_agent_auth_link(&mut self, url: String, cx: &mut Context<Self>) {
@@ -16361,33 +9815,6 @@ impl ManagementCenter {
             .iter()
             .find(|profile| profile.id.as_str() == preferred_id)
             .cloned()
-    }
-}
-
-impl Render for ManagementProfileDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.center.read(cx).profile_editor_open {
-            cx.defer_in(window, |_, window, cx| {
-                if window.has_active_dialog(cx) {
-                    window.close_dialog(cx);
-                }
-            });
-            return div().size_full().into_any_element();
-        }
-        let content = self.center.update(cx, |center, cx| {
-            center.render_profile_editor_dialog(window, cx)
-        });
-        // A focused field may claim Escape for itself. Re-dispatch it as the
-        // dialog's Cancel from here — still on the dispatch path — so the key
-        // keeps one meaning whichever control holds the keyboard.
-        div()
-            .size_full()
-            .on_action(cx.listener(|_, _: &InputEscape, window, cx| {
-                cx.stop_propagation();
-                window.dispatch_action(Box::new(gpui_base::actions::Cancel), cx);
-            }))
-            .child(content)
-            .into_any_element()
     }
 }
 
@@ -16842,15 +10269,6 @@ fn management_locale_text(
     management_locale_text_for(locale::current_locale(), en, zh_cn, zh_tw)
 }
 
-/// A muted field label matching `management_input_field`'s own label styling.
-fn management_field_label(label: impl Into<SharedString>) -> AnyElement {
-    div()
-        .text_xs()
-        .font_medium()
-        .child(label.into())
-        .into_any_element()
-}
-
 /// Splits a textarea into non-empty trimmed lines.
 fn management_lines(value: &str) -> Vec<String> {
     value
@@ -17105,6 +10523,7 @@ fn updated_skill_agent_matrix_all(
 /// limit leaves the Agent's own default in place, while a zero window is not a
 /// value any Agent could use. A rejected field is named by the caller, so the
 /// error points at the input the user has to correct.
+#[cfg(test)]
 fn parse_declared_token_limit(value: &str) -> Result<Option<u32>, &'static str> {
     let value = value.trim();
     if value.is_empty() {
@@ -17120,6 +10539,7 @@ fn parse_declared_token_limit(value: &str) -> Result<Option<u32>, &'static str> 
     }
 }
 
+#[cfg(test)]
 /// Parses the editor's two declared limits together.
 ///
 /// Both fields are read before either is returned, so a rejected value leaves
@@ -17133,109 +10553,6 @@ fn declared_token_limits(
     let output = parse_declared_token_limit(max_output_tokens)
         .map_err(|reason| format!("agent_model_output_tokens_invalid: {reason}"))?;
     Ok((context, output))
-}
-
-/// Names the field a rejected level list belongs to.
-///
-/// The parser explains the problem in the endpoint's own vocabulary, which is
-/// the part a user can act on; the field name is what makes the message
-/// attributable while the editor writes as the user types.
-fn declared_reasoning_efforts_error(reason: &str) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("Thinking levels were not saved: {reason}"),
-        ResolvedLocale::ZhCn => format!("思考档位没有写入：{reason}"),
-        ResolvedLocale::ZhTw => format!("思考檔位沒有寫入：{reason}"),
-        _ => format!("Thinking levels were not saved: {reason}"),
-    }
-}
-
-/// Turns the declared-limit parser's code and reason into one field message.
-fn declared_token_limit_error(message: &str) -> String {
-    let (field, reason) = if message.starts_with("agent_model_context_tokens_invalid") {
-        (
-            management_locale_text("Context window", "上下文窗口", "上下文視窗"),
-            message.trim_start_matches("agent_model_context_tokens_invalid:"),
-        )
-    } else {
-        (
-            management_locale_text("Max output tokens", "最大输出 Token", "最大輸出 Token"),
-            message.trim_start_matches("agent_model_output_tokens_invalid:"),
-        )
-    };
-    let reason = match reason.trim() {
-        "must be greater than zero" => {
-            management_locale_text("must be greater than 0", "必须大于 0", "必須大於 0")
-        }
-        "is larger than a token limit can be" => management_locale_text(
-            "is larger than a token limit can be",
-            "超出了 Token 上限能表示的范围",
-            "超出了 Token 上限能表示的範圍",
-        ),
-        _ => management_locale_text(
-            "must be a whole number of tokens",
-            "必须是整数",
-            "必須是整數",
-        ),
-    };
-    format!("{field}: {reason}")
-}
-
-/// How many per-protocol addresses the Provider already overrides.
-fn protocol_override_count(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} set"),
-        ResolvedLocale::ZhCn => format!("已设置 {count} 项"),
-        ResolvedLocale::ZhTw => format!("已設定 {count} 項"),
-        _ => format!("{count} set"),
-    }
-}
-
-/// Whether a Model row survives the editor's search box.
-///
-/// Both the id and the display name are searched, because the list shows both
-/// and a user may remember either one.
-fn profile_candidate_matches(row: &ProfileCandidateRow, filter: &str) -> bool {
-    profile_identity_matches(&row.id, row.display_name.as_deref(), filter)
-}
-
-/// The one search rule both Model panes use: a case-insensitive substring over
-/// the id and the display name.
-fn profile_identity_matches(id: &str, display_name: Option<&str>, filter: &str) -> bool {
-    let filter = filter.trim().to_lowercase();
-    filter.is_empty()
-        || id.to_lowercase().contains(&filter)
-        || display_name.is_some_and(|name| name.to_lowercase().contains(&filter))
-}
-
-/// A Model's declared token limits in the picker's own words.
-///
-/// Limits live per Model, so the row states the exact numbers the user
-/// declared; a Model that declares none says nothing rather than "0".
-fn profile_model_limits_label(
-    capabilities: &vibex_core::ProviderModelCapabilities,
-) -> Option<String> {
-    match (capabilities.context_tokens, capabilities.output_tokens) {
-        (None, None) => None,
-        (context, output) => {
-            let mut parts = Vec::new();
-            if let Some(context) = context {
-                parts.push(match locale::current_locale() {
-                    ResolvedLocale::En => format!("{context} context"),
-                    ResolvedLocale::ZhCn | ResolvedLocale::ZhTw => format!("上下文 {context}"),
-                    _ => format!("{context} context"),
-                });
-            }
-            if let Some(output) = output {
-                parts.push(match locale::current_locale() {
-                    ResolvedLocale::En => format!("{output} output"),
-                    ResolvedLocale::ZhCn => format!("输出 {output}"),
-                    ResolvedLocale::ZhTw => format!("輸出 {output}"),
-                    _ => format!("{output} output"),
-                });
-            }
-            Some(parts.join(" · "))
-        }
-    }
 }
 
 fn normalized_provider_models(
@@ -17277,6 +10594,7 @@ fn normalized_provider_models(
 /// each speaks; it does not carry a thinking-depth table, so replacing the
 /// draft wholesale would silently drop the user's declaration for a Model the
 /// catalogue still advertises.
+#[cfg(test)]
 fn replace_provider_models_keeping_capabilities(
     current: &mut Vec<vibex_core::ProviderConfiguredModel>,
     incoming: Vec<vibex_core::ProviderConfiguredModel>,
@@ -17312,6 +10630,7 @@ fn merge_discovered_provider_models(
     merged
 }
 
+#[cfg(test)]
 fn merge_provider_models(
     current: &mut Vec<vibex_core::ProviderConfiguredModel>,
     incoming: Vec<vibex_core::ProviderConfiguredModel>,
@@ -17664,43 +10983,6 @@ fn native_import_empty_reason(
     }
 }
 
-fn management_profile_glyph(
-    kind: ProviderKind,
-    label: &str,
-    is_default: bool,
-    cx: &App,
-) -> AnyElement {
-    let identity = format!("{kind} {label}");
-    div()
-        .size(px(42.0))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if is_default {
-            cx.theme().primary.opacity(0.25)
-        } else {
-            cx.theme().border.opacity(0.70)
-        })
-        .bg(if is_default {
-            cx.theme().primary.opacity(0.08)
-        } else {
-            cx.theme().muted.opacity(0.35)
-        })
-        .child(agent_brand_icon(
-            &identity,
-            px(26.0),
-            Some(if is_default {
-                cx.theme().primary
-            } else {
-                cx.theme().foreground.opacity(0.78)
-            }),
-        ))
-        .into_any_element()
-}
-
 fn management_status_badge(label: String, _cx: &App) -> AnyElement {
     Tag::color(ColorName::Neutral)
         .xsmall()
@@ -17944,84 +11226,6 @@ enum ProviderSidebarTab {
     RouteGroups,
 }
 
-/// The two halves of the chooser that opens when a source is added.
-///
-/// A saved Provider and a route group are both model sources, but they are
-/// authored differently: one is an address plus a Key, the other is a
-/// composition of saved Providers. Two tabs keep each list's own actions beside
-/// it instead of stacking one list above the other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ProviderPickerTab {
-    #[default]
-    Providers,
-    RouteGroups,
-}
-
-/// One actionable row of the picker, in the order the chooser draws them.
-///
-/// The picker mixes three record kinds and one command, so a plain index is not
-/// stable enough to be the keyboard cursor: the same slot means a different
-/// source after a filter or a tab switch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ProviderPickerChoice {
-    ExistingProvider(vibex_core::ModelProviderProfileId),
-    RouteGroup(vibex_core::ModelRouteId),
-    Preset(String),
-    Custom,
-}
-
-impl ProviderPickerTab {
-    const ALL: [Self; 2] = [Self::Providers, Self::RouteGroups];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Providers => management_locale_text("Providers", "供应商", "供應商"),
-            Self::RouteGroups => management_locale_text("Route groups", "路由组", "路由組"),
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Providers => "icons/vibex/database.svg",
-            Self::RouteGroups => "icons/vibex/git-branch.svg",
-        }
-    }
-
-    /// What the chooser's filter promises on this half.
-    ///
-    /// Both halves now share one search field, so the placeholder names the
-    /// records the field is filtering rather than the library it started on.
-    fn search_placeholder(self) -> &'static str {
-        match self {
-            Self::Providers => {
-                management_locale_text("Search providers", "搜索供应商", "搜尋供應商")
-            }
-            Self::RouteGroups => {
-                management_locale_text("Search route groups", "搜索路由组", "搜尋路由組")
-            }
-        }
-    }
-}
-
-/// Where the chooser was opened from.
-///
-/// A form reached through the chooser returns to it; the same form opened by an
-/// Edit button has no step to return to and closes instead. The dialog lives in
-/// one window, so the origin has to be remembered rather than inferred from
-/// which button was pressed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ProviderPickerOrigin {
-    /// The Agent card's add button, or an empty list on that card.
-    #[default]
-    AgentCard,
-    /// The global Providers page's add button. It opens the page's own
-    /// authoring surface rather than this overlay, so nothing constructs it
-    /// today; it stays so the origin is stated rather than inferred when that
-    /// page grows a chooser too.
-    #[allow(dead_code)]
-    ProvidersPage,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ProviderPresetCategory {
     Vendor,
@@ -18048,6 +11252,7 @@ impl ProviderPresetCategory {
         }
     }
 
+    #[cfg(test)]
     fn label(self) -> &'static str {
         match self {
             Self::Vendor => management_locale_text("Vendors", "供应商", "供應商"),
@@ -18057,6 +11262,7 @@ impl ProviderPresetCategory {
         }
     }
 
+    #[cfg(test)]
     /// The mark a category's heading carries, beside its name.
     fn icon(self) -> &'static str {
         match self {
@@ -18074,6 +11280,7 @@ impl ProviderPresetCategory {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderSort {
     Name,
@@ -18083,6 +11290,7 @@ enum ProviderSort {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl ProviderSort {
     const ALL: [Self; 4] = [
         Self::Name,
@@ -18174,6 +11382,7 @@ enum ProviderDetailTab {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderListFilter {
     All,
@@ -18185,6 +11394,7 @@ enum ProviderListFilter {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 impl ProviderListFilter {
     const ALL: [Self; 6] = [
         Self::All,
@@ -18459,78 +11669,6 @@ fn provider_key_row_key(
 
 /// The credential state as interface language.
 ///
-/// The projection reports an enum, and an enum name is not a sentence: it is
-/// translated here so the badge never shows `NotApplicable` to a user.
-/// Whether an authentication state is worth a badge beside a credential field.
-///
-/// A state that says "this is working" is the expected one, so it stays quiet;
-/// only a state the user may have to act on earns the space and the color.
-fn projection_auth_state_needs_attention(state: vibex_core::ProjectionAuthState) -> bool {
-    use vibex_core::ProjectionAuthState as State;
-    matches!(state, State::Missing | State::Unsupported | State::Unknown)
-}
-
-fn projection_auth_state_badge(state: vibex_core::ProjectionAuthState, _cx: &App) -> AnyElement {
-    use vibex_core::ProjectionAuthState as State;
-    let (label, tag) = match state {
-        State::Ready => (
-            management_locale_text("Ready", "已就绪", "已就緒"),
-            Tag::color(ColorName::Green),
-        ),
-        State::Missing => (
-            management_locale_text("Not configured", "未配置", "未設定"),
-            Tag::color(ColorName::Amber),
-        ),
-        State::AgentManaged => (
-            management_locale_text("Managed by Agent", "由 Agent 管理", "由 Agent 管理"),
-            Tag::color(ColorName::Neutral),
-        ),
-        State::NotApplicable => (
-            management_locale_text("Not required", "无需配置", "無需設定"),
-            Tag::color(ColorName::Neutral),
-        ),
-        State::Unsupported => (
-            management_locale_text("Unsupported", "暂不支持", "暫不支援"),
-            Tag::color(ColorName::Amber),
-        ),
-        State::Unknown => (
-            management_locale_text("Unknown", "未知", "未知"),
-            Tag::color(ColorName::Neutral),
-        ),
-    };
-    tag.xsmall().child(label).into_any_element()
-}
-
-/// One red line under the control a message belongs to.
-fn management_field_error(message: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div()
-        .w_full()
-        .text_xs()
-        .text_color(cx.theme().danger)
-        .child(message.into())
-        .into_any_element()
-}
-
-/// A quiet one-line hint under a control.
-fn management_field_hint(message: impl Into<SharedString>, cx: &App) -> AnyElement {
-    div()
-        .w_full()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(message.into())
-        .into_any_element()
-}
-
-/// A wash that lifts a surface by a hair in either appearance.
-///
-/// Derived from the foreground instead of a fixed grey so it keeps the same
-/// relationship to the dialog on every palette in the catalog: it lightens a
-/// dark surface and darkens a light one, without assuming which of the two the
-/// user picked.
-fn management_surface_wash(cx: &App, strength: f32) -> Hsla {
-    cx.theme().foreground.opacity(strength)
-}
-
 #[cfg(test)]
 /// Whether releasing the suggestion drawer's seam should dismiss it.
 ///
@@ -18539,88 +11677,6 @@ fn management_surface_wash(cx: &App, strength: f32) -> Hsla {
 /// its header and one row visible.
 fn management_route_group_suggestions_should_close(height: f32) -> bool {
     height <= MANAGEMENT_ROUTE_GROUP_SUGGESTIONS_CLOSE_THRESHOLD
-}
-
-/// The caption strip that names a pane and holds the one command local to it.
-///
-/// The caption is the pane's own name and the value is what it is showing, so
-/// the two panes read as a matched pair rather than as two unrelated columns.
-fn profile_pane_header(
-    caption: &'static str,
-    value: Option<SharedString>,
-    trailing: Option<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .py_2()
-        .bg(management_surface_wash(cx, MANAGEMENT_PANEL_STRIP_WASH))
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().muted_foreground)
-                .child(caption),
-        )
-        .when_some(value, |header, value| {
-            header.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    // The caption names the pane and stays muted; the value is
-                    // what the pane is showing, so it carries full contrast.
-                    .text_color(cx.theme().foreground)
-                    .child(value),
-            )
-        })
-        .child(div().min_w_0().flex_1())
-        .children(trailing)
-        .into_any_element()
-}
-
-/// One pane of the Model editor: a named, bordered surface whose body is the
-/// only part that scrolls.
-///
-/// The two panes share the dialog's remaining height, so the picker keeps a
-/// bounded well under its rows instead of trailing off into the dialog's own
-/// background, and a long catalogue scrolls inside the panel rather than
-/// pushing the dialog's actions out of reach.
-fn profile_pane_shell(
-    id: &'static str,
-    bounded: bool,
-    header: AnyElement,
-    body: AnyElement,
-    footer: Option<AnyElement>,
-    cx: &App,
-) -> AnyElement {
-    let mut pane = v_flex()
-        .debug_selector(move || id.to_string())
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(header)
-        .child(body)
-        .children(footer);
-    if bounded {
-        // Side by side the two panes split the row and share its height.
-        pane = pane.flex_1();
-    } else {
-        // Stacked, each pane owns a full row and sizes to its own content.
-        pane = pane.w_full();
-    }
-    pane.into_any_element()
 }
 
 /// What a market grid can be narrowed to, in filter order.
@@ -18984,116 +12040,6 @@ fn management_market_error_text(code: &str, message: &str) -> String {
 }
 
 #[cfg(test)]
-/// The two shortcuts that answer a whole Agent audience at once.
-///
-/// The per-Agent capsules remain the precise control; these are the same answer
-/// for a reader who wants the resource on for every Agent, or off for every
-/// one, without clicking each logo. Every surface that lists an Agent audience
-/// draws this pair, so the wording and the position stay one contract instead
-/// of a copy per page.
-fn management_agent_scope_actions(
-    id_prefix: &str,
-    pending: bool,
-    on_set_all: impl Fn(&mut ManagementCenter, bool, &mut Window, &mut Context<ManagementCenter>)
-    + Clone
-    + 'static,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let enable_all = on_set_all.clone();
-    let disable_all = on_set_all;
-    h_flex()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .child(
-            Button::new(SharedString::from(format!("{id_prefix}-enable-all")))
-                .xsmall()
-                .ghost()
-                .label(management_locale_text("Enable all", "全部启用", "全部啟用"))
-                .disabled(pending)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| enable_all(this, true, window, cx)),
-                ),
-        )
-        .child(
-            Button::new(SharedString::from(format!("{id_prefix}-disable-all")))
-                .xsmall()
-                .ghost()
-                .label(management_locale_text(
-                    "Disable all",
-                    "全部取消",
-                    "全部取消",
-                ))
-                .disabled(pending)
-                .on_click(
-                    cx.listener(move |this, _, window, cx| disable_all(this, false, window, cx)),
-                ),
-        )
-        .into_any_element()
-}
-
-fn management_option_chip(
-    id: SharedString,
-    label: SharedString,
-    checked: bool,
-    disabled: bool,
-    tooltip: Option<SharedString>,
-    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let foreground = if checked {
-        cx.theme().foreground
-    } else {
-        cx.theme().muted_foreground
-    };
-    Toggle::new(id)
-        .xsmall()
-        .checked(checked)
-        .disabled(disabled)
-        .border_1()
-        // An unavailable chip keeps saying which answer is current and only
-        // steps back, so a disabled group is still readable as a group.
-        .border_color(match (checked, disabled) {
-            (true, _) => cx.theme().primary.opacity(0.55),
-            (false, true) => cx.theme().border.opacity(0.55),
-            (false, false) => cx.theme().border,
-        })
-        .bg(if checked {
-            cx.theme().primary.opacity(0.14)
-        } else {
-            cx.theme().transparent
-        })
-        .text_color(if disabled {
-            foreground.opacity(0.55)
-        } else {
-            foreground
-        })
-        .when(checked, |chip| chip.font_weight(FontWeight::MEDIUM))
-        .when_some(tooltip, |chip, tooltip| chip.tooltip(tooltip))
-        .label(label)
-        .on_click(on_click)
-        .into_any_element()
-}
-
-/// The caption over a row of choices inside the Model editor.
-///
-/// Smaller and quieter than a field label, because it names a group of controls
-/// rather than one value, and the chips under it carry their own labels.
-fn management_choice_group_label(label: &'static str, cx: &App) -> AnyElement {
-    div()
-        .w_full()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(cx.theme().muted_foreground)
-        .child(label)
-        .into_any_element()
-}
-
-/// The context-window sizes the Model editor offers as one click.
-const MANAGEMENT_CONTEXT_TOKEN_PRESETS: [u64; 5] = [128_000, 200_000, 256_000, 512_000, 1_000_000];
-/// The max-output sizes the Model editor offers as one click.
-const MANAGEMENT_OUTPUT_TOKEN_PRESETS: [u64; 6] = [4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
-
 /// The count a quick-value chip is labelled with: `128k`, `1M`, or the number.
 fn management_token_count_label(tokens: u64) -> String {
     if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
@@ -19105,106 +12051,12 @@ fn management_token_count_label(tokens: u64) -> String {
     }
 }
 
-/// The count a token field currently holds, when it holds one.
-fn current_token_field(state: &Entity<InputState>, cx: &App) -> Option<u64> {
-    state.read(cx).value().trim().parse::<u64>().ok()
-}
-
-/// A token-count field with the quick values the user can click instead.
-///
-/// The chips sit between the label and the input because they are shortcuts to
-/// the value the field holds rather than a second answer: the label names what is
-/// being chosen, the chips are the common counts, and the field stays the place
-/// any other count is typed.
-fn management_token_field(
-    label: impl Into<SharedString>,
-    state: &Entity<InputState>,
-    error: Option<&str>,
-    presets: &'static [u64],
-    id_prefix: String,
-    pending: bool,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let label: SharedString = label.into();
-    let mut input = Input::new(state).small().w_full();
-    if error.is_some() {
-        input = input.border_color(cx.theme().danger);
-    }
-    let current = current_token_field(state, cx);
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(
-            Form::new().child(
-                Field::new().label(label).child(
-                    v_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .child(management_token_preset_row(
-                            &id_prefix, presets, current, pending, state, cx,
-                        ))
-                        .child(input),
-                ),
-            ),
-        )
-        .children(error.map(|message| management_field_error(message.to_string(), cx)))
-        .into_any_element()
-}
-
-/// A row of quick counts for a token field.
-///
-/// Clicking a chip writes its count into the field below, which stays the place
-/// any other count is typed; clicking the chip that is already current clears
-/// the field again, so "not declared" is reachable without the keyboard. The
-/// field is the answer either way — the chip is a shortcut, not a second value.
-fn management_token_preset_row(
-    id_prefix: &str,
-    presets: &[u64],
-    current: Option<u64>,
-    pending: bool,
-    input: &Entity<InputState>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let mut row = h_flex().w_full().flex_wrap().gap_1p5();
-    for preset in presets {
-        let preset = *preset;
-        let selected = current == Some(preset);
-        let input = input.clone();
-        row = row.child(management_option_chip(
-            SharedString::from(format!("{id_prefix}-{preset}")),
-            SharedString::from(management_token_count_label(preset)),
-            selected,
-            pending,
-            // Only the current chip has something extra to say; the rest are
-            // named by the counts they write.
-            selected.then(|| {
-                SharedString::from(management_locale_text(
-                    "Click again to clear",
-                    "再次点击清除",
-                    "再次點擊清除",
-                ))
-            }),
-            cx.listener(move |this, _, window, cx| {
-                let value = if selected {
-                    String::new()
-                } else {
-                    preset.to_string()
-                };
-                input.update(cx, |state, cx| state.set_value(value, window, cx));
-                this.apply_profile_model_edit(cx);
-            }),
-            cx,
-        ));
-    }
-    row.into_any_element()
-}
-
 /// One entry of the declared-levels field.
 ///
 /// The chips read levels out of the field and write them back, so an entry the
 /// vocabulary does not name is kept as the text the user wrote rather than being
 /// dropped by the next click, and a level's wire spelling survives a toggle.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReasoningLevelEntry {
     Level {
@@ -19214,11 +12066,8 @@ enum ReasoningLevelEntry {
     Raw(String),
 }
 
+#[cfg(test)]
 impl ReasoningLevelEntry {
-    fn level(&self) -> Option<vibex_core::ProviderReasoningEffortLevel> {
-        self.level_and_wire().map(|(level, _)| level)
-    }
-
     fn level_and_wire(&self) -> Option<(vibex_core::ProviderReasoningEffortLevel, Option<String>)> {
         match self {
             Self::Level { level, wire } => Some((*level, wire.clone())),
@@ -19239,6 +12088,7 @@ impl ReasoningLevelEntry {
 }
 
 /// Splits the declared-levels field into the entries the chips read.
+#[cfg(test)]
 fn reasoning_level_entries(text: &str) -> Vec<ReasoningLevelEntry> {
     text.split(',')
         .map(str::trim)
@@ -19262,6 +12112,7 @@ fn reasoning_level_entries(text: &str) -> Vec<ReasoningLevelEntry> {
 /// and shown in, and each keeps the wire spelling it was written with. An entry
 /// the vocabulary does not name keeps its own text and its own place, and an
 /// emptied declaration is the "follow the Agent default" answer.
+#[cfg(test)]
 fn toggled_reasoning_levels(text: &str, level: vibex_core::ProviderReasoningEffortLevel) -> String {
     let entries = reasoning_level_entries(text);
     let mut levels = entries
@@ -19297,253 +12148,6 @@ fn toggled_reasoning_levels(text: &str, level: vibex_core::ProviderReasoningEffo
         .map(ReasoningLevelEntry::declaration)
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// A disclosure header: a quiet caption row that opens the content below it.
-///
-/// Collapsed by default so a rarely used group does not push the frequent
-/// fields off the dialog's first screen.
-fn profile_editor_disclosure(
-    id: &'static str,
-    label: SharedString,
-    open: bool,
-    trailing: Option<AnyElement>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let icon = if open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-    h_flex()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .items_center()
-        .gap_2()
-        .child(
-            Button::new(SharedString::from(format!("{id}-toggle")))
-                .xsmall()
-                .ghost()
-                .compact()
-                .icon(Icon::new(icon).size_3p5())
-                .label(label)
-                .on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.toggle_profile_editor_disclosure(id, cx)
-                    }),
-                ),
-        )
-        .children(trailing)
-        .into_any_element()
-}
-
-fn provider_wire_api_label(wire_api: vibex_core::ProviderModelWireApi) -> &'static str {
-    match wire_api {
-        vibex_core::ProviderModelWireApi::OpenaiResponses => "OpenAI Responses",
-        vibex_core::ProviderModelWireApi::OpenaiChatCompletions => "Chat Completions",
-        vibex_core::ProviderModelWireApi::AnthropicMessages => "Anthropic Messages",
-        vibex_core::ProviderModelWireApi::MistralConversations => "Mistral Conversations",
-        vibex_core::ProviderModelWireApi::GoogleGenerativeAi => "Google Generative AI",
-        vibex_core::ProviderModelWireApi::GoogleVertex => "Google Vertex AI",
-        vibex_core::ProviderModelWireApi::AwsBedrockConverse => "AWS Bedrock Converse",
-    }
-}
-
-fn provider_interface_integration_label(
-    kind: vibex_core::AgentModelInterfaceIntegrationKind,
-) -> &'static str {
-    match kind {
-        vibex_core::AgentModelInterfaceIntegrationKind::Direct => {
-            management_locale_text("Direct", "直接支持", "直接支援")
-        }
-        vibex_core::AgentModelInterfaceIntegrationKind::Bridged => {
-            management_locale_text("Bridged", "协议桥接", "協定橋接")
-        }
-    }
-}
-
-fn provider_protocol_url_override_label(wire_api: vibex_core::ProviderModelWireApi) -> String {
-    let protocol = provider_wire_api_label(wire_api);
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{protocol} URL override"),
-        ResolvedLocale::ZhCn => format!("{protocol} URL 覆盖"),
-        ResolvedLocale::ZhTw => format!("{protocol} URL 覆寫"),
-        _ => format!("{protocol} URL override"),
-    }
-}
-
-fn management_search_input(
-    state: &Entity<InputState>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    // `Input` owns its border, background and focus ring; the search field only
-    // adds the leading glyph and a clear affordance. It keeps the kit's medium
-    // size rather than the compact one: a search field is the primary control in
-    // these sidebars, and `Input::h` is a multi-line-only setter, so the size is
-    // the only honest way to make it taller than a toolbar strip.
-    Input::new(state)
-        .w_full()
-        .cleanable(true)
-        .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground))
-        .into_any_element()
-}
-
-fn management_input_field(
-    label: impl Into<SharedString>,
-    state: &Entity<InputState>,
-    masked: bool,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    management_input_field_with_error(label, state, masked, None, cx)
-}
-
-/// A labeled field that also reports its own problem.
-///
-/// The message sits directly under the control it belongs to, so a rejected
-/// value is visible without scrolling back to a status line at the end of the
-/// dialog.
-fn management_input_field_with_error(
-    label: impl Into<SharedString>,
-    state: &Entity<InputState>,
-    masked: bool,
-    error: Option<&str>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let label: SharedString = label.into();
-    let mut input = Input::new(state).small().w_full();
-    if masked {
-        input = input.mask_toggle();
-    }
-    if error.is_some() {
-        input = input.border_color(cx.theme().danger);
-    }
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(Form::new().child(Field::new().label(label).child(input)))
-        .children(error.map(|message| management_field_error(message.to_string(), cx)))
-        .into_any_element()
-}
-
-/// The badge a field wears while it still holds the value its preset supplied.
-///
-/// It is only ever a reading of the draft: the caller compares the current
-/// value with the preset's before asking for it, so the marker disappears the
-/// moment the user changes the field and comes back if the value is restored.
-fn provider_preset_filled_marker(filled: bool) -> Option<&'static str> {
-    filled.then(|| management_locale_text("✓ from preset", "✓ 预设已填", "✓ 預設已填"))
-}
-
-/// A labeled field that also carries its own problem and a preset marker.
-///
-/// The marker sits in the label row, where it reads as a property of the field
-/// rather than of the value underneath it.
-fn management_input_field_marked(
-    label: impl Into<SharedString>,
-    marker: Option<&'static str>,
-    state: &Entity<InputState>,
-    masked: bool,
-    error: Option<&str>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let label: SharedString = label.into();
-    let marker_color = cx.theme().success;
-    let mut input = Input::new(state).small().w_full();
-    if masked {
-        input = input.mask_toggle();
-    }
-    if error.is_some() {
-        input = input.border_color(cx.theme().danger);
-    }
-    let field = Form::new().child(match marker {
-        Some(marker) => Field::new()
-            .label_fn(move |_, _| {
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().child(label.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(marker_color)
-                            .child(SharedString::from(marker)),
-                    )
-            })
-            .child(input),
-        None => Field::new().label(label).child(input),
-    });
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(field)
-        .children(error.map(|message| management_field_error(message.to_string(), cx)))
-        .into_any_element()
-}
-
-/// The sentence a preset caveat shows, in the active locale.
-///
-/// The preset data carries the kind of caveat, not the sentence: the same
-/// limitation has to read in every locale the app serves.
-fn provider_preset_caveat_text(caveat: vibex_core::ProviderPresetCaveat) -> &'static str {
-    use vibex_core::ProviderPresetCaveat::{
-        FreeTierNeedsClient, ModelListExcludesPlan, ProtocolPerModel,
-    };
-    match caveat {
-        FreeTierNeedsClient => management_locale_text(
-            "Free models only work inside the vendor's own client; only paid models are listed here.",
-            "免费模型只能在厂商自己的客户端里使用，这里只列出付费模型。",
-            "免費模型只能在廠商自己的用戶端裡使用，這裡只列出付費模型。",
-        ),
-        ModelListExcludesPlan => management_locale_text(
-            "Plan models are not in the vendor's model list; these come from the plan description.",
-            "套餐内的模型不在厂商的模型列表里，以下来自套餐说明。",
-            "套餐內的模型不在廠商的模型清單裡，以下來自套餐說明。",
-        ),
-        ProtocolPerModel => management_locale_text(
-            "Claude models use the Anthropic API; other models use the OpenAI APIs.",
-            "Claude 模型使用 Anthropic 接口，其他模型使用 OpenAI 系接口。",
-            "Claude 模型使用 Anthropic 介面，其他模型使用 OpenAI 系介面。",
-        ),
-    }
-}
-
-/// Whether a preset answers to a filter term.
-///
-/// The term is matched against the three things a user remembers about a
-/// vendor — the id, the name, and where it answers — so "deepseek",
-/// "DeepSeek" and "deepseek.com" all find the same row.
-fn provider_preset_matches(preset: &vibex_core::ProviderPreset, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return true;
-    }
-    let mut haystacks = vec![preset.id.to_lowercase(), preset.display_name.to_lowercase()];
-    if let Some(website) = preset.website.as_deref() {
-        haystacks.push(website.to_lowercase());
-        haystacks.push(provider_preset_host(website));
-    }
-    if let Some(plan_note) = preset.plan_note.as_deref() {
-        haystacks.push(plan_note.to_lowercase());
-    }
-    // A template is remembered by the Provider it copies, so its own models are
-    // search terms: "gpt-5" should find the box that offers it.
-    haystacks.extend(preset.models.iter().map(|model| model.to_lowercase()));
-    haystacks.extend(preset.endpoints.values().map(|url| url.to_lowercase()));
-    haystacks.iter().any(|haystack| haystack.contains(&query))
-}
-
-/// The host of an address, for the picker's second line.
-fn provider_preset_host(url: &str) -> String {
-    url.split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or(url)
-        .to_string()
 }
 
 fn provider_preset_category(preset: &vibex_core::ProviderPreset) -> ProviderPresetCategory {
@@ -19591,268 +12195,6 @@ fn provider_preset_category(preset: &vibex_core::ProviderPreset) -> ProviderPres
     ProviderPresetCategory::Vendor
 }
 
-/// The presets a search leaves, in the order they ship.
-///
-/// The picker renders one block per kind, so the filter answers only *which*
-/// presets match; the kind is read again when the blocks are built.
-fn provider_preset_tiles(
-    presets: Vec<vibex_core::ProviderPreset>,
-    query: &str,
-) -> Vec<vibex_core::ProviderPreset> {
-    presets
-        .into_iter()
-        .filter(|preset| provider_preset_matches(preset, query))
-        .collect()
-}
-
-/// One titled block of the source chooser: a mark, a name, then the rows.
-///
-/// The library is long, so the chooser is read as kinds rather than as one
-/// undifferentiated grid. The heading is the same for an existing record, a
-/// route group, and a preset library, which is what makes the three read as
-/// answers to one question instead of three separate lists.
-fn provider_source_section(
-    id: SharedString,
-    icon: &'static str,
-    title: &'static str,
-    body: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    // A heading names its block; the rows below it say the rest. The hint that
-    // used to trail the title repeated what the rows already showed, and on a
-    // narrow dialog it was the part that got truncated.
-    v_flex()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        // A block starts a little below the one above it: the space keeps a
-        // heading from reading as part of the previous block's rows.
-        .pt_3()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_1p5()
-                .px_1()
-                .child(
-                    // The same slot a source row gives its mark, so the
-                    // block's name and its rows' names share one spine.
-                    div()
-                        .flex_none()
-                        .size(px(24.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(Icon::default().path(icon).size(px(13.0))),
-                )
-                .child(div().flex_none().text_base().font_semibold().child(title)),
-        )
-        .child(body)
-        .into_any_element()
-}
-
-/// One line of the preset library, filled to whole columns.
-///
-/// A wrapping row stretches whatever it has: the last line of a kind would end
-/// with one wide row and read as a different size. The library is therefore
-/// sliced into lines of a fixed column count, so every row is the same width and
-/// a short last line stays short instead of spreading out.
-fn provider_source_rows(
-    presets: &[vibex_core::ProviderPreset],
-    pending: bool,
-    added: &BTreeSet<String>,
-    selected_preset: Option<&str>,
-    scroll_anchor: Option<ScrollAnchor>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let mut rows = v_flex().w_full().min_w_0().gap_0p5();
-    for line in presets.chunks(PROVIDER_SOURCE_COLUMNS) {
-        let mut row = h_flex().w_full().min_w_0().gap_1();
-        for preset in line {
-            let selected = selected_preset == Some(preset.id.as_str());
-            row = row.child(provider_source_tile(
-                preset,
-                pending,
-                added.contains(&preset.id)
-                    || preset
-                        .source_provider_id
-                        .as_ref()
-                        .is_some_and(|source| added.contains(source)),
-                selected,
-                selected.then(|| scroll_anchor.clone()).flatten(),
-                cx,
-            ));
-        }
-        // A partially filled line keeps the empty column widths in place, so a
-        // kind's rows line up with the rows above them instead of centring.
-        for _ in line.len()..PROVIDER_SOURCE_COLUMNS {
-            row = row.child(div().flex_1().min_w_0());
-        }
-        rows = rows.child(row);
-    }
-    rows.into_any_element()
-}
-
-/// One preset as a quiet row: its mark, its name, and the line under it.
-///
-/// A row rather than a card: the picker lists dozens of sources, and framing
-/// each one turns the choice into a wall of boxes. The row keeps a fixed mark
-/// slot so names line up across kinds, and the whole row is the hit target.
-fn provider_source_tile(
-    preset: &vibex_core::ProviderPreset,
-    pending: bool,
-    added: bool,
-    selected: bool,
-    scroll_anchor: Option<ScrollAnchor>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let preset_id = preset.id.clone();
-    let removable = preset.is_user_defined().then(|| preset.clone());
-    // One source is one line: its mark, then its name. The row takes an equal
-    // share of a line that holds a fixed number of columns, so every line of the
-    // library is the same height and the same widths, and the name is the whole
-    // caption rather than a second line the reader was not choosing between.
-    h_flex()
-        .id(SharedString::from(format!(
-            "management-provider-preset-{}",
-            preset.id
-        )))
-        .min_w_0()
-        .flex_1()
-        .items_center()
-        .gap_2()
-        .px_1()
-        .py_1()
-        .rounded(cx.theme().radius)
-        .when(selected, |this| this.bg(cx.theme().primary.opacity(0.10)))
-        .anchor_scroll(scroll_anchor)
-        .when(!pending, |this| {
-            this.cursor_pointer()
-                .hover(|style| style.bg(cx.theme().muted.opacity(0.4)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.choose_provider_preset(&preset_id, window, cx)
-                }))
-        })
-        .child(provider_source_logo(preset, px(24.0), cx))
-        .child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .truncate()
-                .text_sm()
-                .font_medium()
-                .child(preset.display_name.clone()),
-        )
-        // A vendor already added is marked here too, so the state is visible
-        // before the form is opened rather than only after a record exists.
-        .when(added, |this| {
-            this.child(
-                Icon::new(IconName::Check)
-                    .size(px(12.0))
-                    .text_color(cx.theme().primary),
-            )
-        })
-        // A template is the reader's own row and can be removed here; a shipped
-        // preset is the build's table and offers no delete control at all.
-        .children(removable.map(|removable| {
-            Button::new(SharedString::from(format!(
-                "management-provider-preset-delete-{}",
-                removable.id
-            )))
-            .xsmall()
-            .ghost()
-            .compact()
-            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-            .tooltip(management_locale_text(
-                "Remove this template",
-                "移除该模板",
-                "移除該範本",
-            ))
-            .disabled(pending)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.confirm_dismiss_user_preset(removable.clone(), window, cx);
-            }))
-        }))
-        .into_any_element()
-}
-
-/// One preset's logo, drawn at its own colours and without a plate.
-///
-/// A branded mark is identifiable by its shape and colour; the rounded tile
-/// that used to sit behind it added a second outline around every row and made
-/// the marks read as buttons. A preset with no known mark shows its initial in
-/// the same slot, so the names still line up.
-fn provider_source_logo(preset: &vibex_core::ProviderPreset, size: Pixels, cx: &App) -> AnyElement {
-    let profile = vibex_core::ModelProviderProfile {
-        display_name: preset.display_name.clone(),
-        // A template's id is prefixed, so the vendor hint is the saved record's
-        // own vendor — otherwise the mark would look up `user:model_provider_…`
-        // and fall back to an initial the record already had a logo for.
-        vendor_hint: preset
-            .source_provider_id
-            .clone()
-            .or_else(|| Some(preset.id.clone())),
-        metadata: vibex_core::ModelProviderMetadata {
-            catalog_id: preset.catalog_id.clone(),
-            icon: preset.icon.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let logo = [
-        profile.metadata.catalog_id.as_deref(),
-        profile.metadata.icon.as_deref(),
-        profile.vendor_hint.as_deref(),
-        Some(profile.display_name.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|candidate| {
-        // A silhouette in the interface's own foreground: brand colours that
-        // are nearly black vanished on the dark theme, and the light ones
-        // vanished on the light theme.
-        model_brand_icon(
-            candidate,
-            size * 0.8,
-            Some(cx.theme().foreground.opacity(0.88)),
-        )
-    });
-    match logo {
-        Some(logo) => div()
-            .flex_none()
-            .size(size)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(logo)
-            .into_any_element(),
-        None => {
-            let initial = preset
-                .display_name
-                .trim()
-                .chars()
-                .next()
-                .map(|character| character.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string());
-            div()
-                .flex_none()
-                .size(size)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(size * 0.55)
-                .font_semibold()
-                .text_color(cx.theme().muted_foreground)
-                .child(initial)
-                .into_any_element()
-        }
-    }
-}
-
 /// The Model entries a preset wants out of a fetched id list.
 ///
 /// `offered_models` applies the preset's one filter — the `only` prefix a plan
@@ -19876,176 +12218,6 @@ fn configured_models_from_preset(
             capabilities: Default::default(),
         })
         .collect()
-}
-
-/// A labeled read-only field for a value the Agent owns. It mirrors
-/// `management_input_field`'s shape so the form keeps its rhythm, renders the
-/// value in a muted box instead of an editable input, and carries a Help
-/// affordance explaining why the value cannot be changed.
-fn management_locked_field(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-    help: impl Into<SharedString>,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    let label: SharedString = label.into();
-    let help_id: SharedString = format!("management-locked-field-help:{label}").into();
-    let value: SharedString = value.into();
-    let help: SharedString = help.into();
-    Form::new()
-        .child(
-            Field::new().label(label).child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_6()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .overflow_hidden()
-                            .rounded(cx.theme().radius)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().muted.opacity(0.3))
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(value),
-                    )
-                    .child(
-                        div()
-                            .id(help_id)
-                            .flex_none()
-                            .p_1()
-                            .cursor_default()
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Button)
-                            .aria_label(help.clone())
-                            .child(
-                                Icon::new(IconName::Info)
-                                    .size_3p5()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(help.clone()).build(window, cx)
-                            }),
-                    ),
-            ),
-        )
-        .into_any_element()
-}
-
-/// A labeled editor section: a muted section caption over a hairline rule,
-/// followed by the section content. Keeps long dialog forms scannable.
-fn profile_editor_section(
-    label: &'static str,
-    trailing: Option<AnyElement>,
-    content: AnyElement,
-    cx: &App,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2p5()
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        // Brighter than a hint but quieter than a field label:
-                        // the caption names a region, it does not label a value.
-                        .text_color(cx.theme().foreground.opacity(0.85))
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h(px(1.0))
-                        .rounded_full()
-                        .bg(cx.theme().border),
-                )
-                .children(trailing),
-        )
-        .child(content)
-        .into_any_element()
-}
-
-/// Icon, title, and description of the compact management empty state.
-fn compact_empty_state_header(
-    title: &'static str,
-    description: &'static str,
-    cx: &App,
-) -> EmptyHeader {
-    EmptyHeader::new()
-        .media(
-            EmptyMedia::new()
-                .with_variant(EmptyMediaVariant::Icon)
-                .mb_0()
-                .size(px(28.0))
-                .rounded(px(7.0))
-                .bg(cx.theme().muted.opacity(0.45))
-                .child(
-                    Icon::new(IconName::Inbox)
-                        .size(px(15.0))
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .title(EmptyTitle::new().child(title))
-        .description(
-            EmptyDescription::new()
-                .max_w(px(280.0))
-                .text_xs()
-                .child(description),
-        )
-}
-
-fn compact_empty_state(
-    title: &'static str,
-    description: &'static str,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    solid_empty_border(
-        EmptyState::new()
-            .flex_none()
-            .gap_1p5()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.70))
-            .bg(cx.theme().background.opacity(0.60))
-            .p_3(),
-    )
-    .header(compact_empty_state_header(title, description, cx))
-    .into_any_element()
-}
-
-/// The same empty state without its own box, for a region that already has a
-/// boundary — a pane, an inspector, or another card.
-///
-/// It grows into whatever room the region has, so an empty pane reads as
-/// deliberately empty rather than as content that failed to load.
-fn bare_empty_state(
-    title: &'static str,
-    description: &'static str,
-    cx: &mut Context<ManagementCenter>,
-) -> AnyElement {
-    EmptyState::new()
-        .min_h_0()
-        .gap_1p5()
-        .p_3()
-        .header(compact_empty_state_header(title, description, cx))
-        .into_any_element()
 }
 
 /// The model id a route group exposes to Agents.
@@ -20085,34 +12257,6 @@ fn management_route_group_provider_names(
         }
     }
     names
-}
-
-/// How many members back a route group.
-fn management_route_group_member_count(count: usize) -> String {
-    match locale::current_locale() {
-        ResolvedLocale::En => format!("{count} member{}", if count == 1 { "" } else { "s" }),
-        ResolvedLocale::ZhCn => format!("{count} 个成员"),
-        ResolvedLocale::ZhTw => format!("{count} 個成員"),
-        _ => format!("{count} member{}", if count == 1 { "" } else { "s" }),
-    }
-}
-
-/// The compact second line that describes a group's sources in a list.
-///
-/// A group names the model Agents ask for and how many `(Provider, model)`
-/// members can answer it; its upstream model ids belong in the detail view,
-/// where each member has a row.
-fn management_route_group_member_summary(
-    route: &vibex_core::ModelRoute,
-    _providers: &[vibex_core::ModelProviderProfile],
-) -> String {
-    let model = route
-        .agent_model()
-        .unwrap_or_else(|| management_locale_text("No model name", "没有模型名", "沒有模型名"));
-    format!(
-        "{model} · {}",
-        management_route_group_member_count(route.enabled_members().count())
-    )
 }
 
 fn management_agent_installation_pending(
@@ -20406,10 +12550,6 @@ fn management_user_cli_upgrade_command(agent: &AgentSnapshotEntry) -> Option<Str
     }
 }
 
-fn management_add_label() -> &'static str {
-    management_locale_text("Add", "添加", "新增")
-}
-
 fn management_unconfigured_label() -> String {
     management_locale_text("Not configured", "未配置", "未配置").to_string()
 }
@@ -20524,14 +12664,6 @@ fn management_model_count(count: usize) -> String {
         ResolvedLocale::ZhTw => format!("{count} 個模型"),
         _ => format!("{count} model(s)"),
     }
-}
-
-fn management_fetch_models_label() -> &'static str {
-    management_locale_text("Fetch models", "拉取模型", "擷取模型")
-}
-
-fn management_delete_profile_label() -> &'static str {
-    management_locale_text("Delete configuration", "删除配置", "刪除配置")
 }
 
 fn management_runtime_option_probe_message(
@@ -20782,7 +12914,6 @@ async fn load_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::ScrollDelta;
     use vibex_desktop_model::{AgentOrderEntry, ordered_agent_ids};
 
     #[test]
@@ -20875,18 +13006,12 @@ mod tests {
     fn focusing_management_input_does_not_create_unsaved_draft(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        let profile_name = center.read_with(cx, |center, _| center.profile_name.clone());
+        let prompt_name = center.read_with(cx, |center, _| center.prompt_name.clone());
 
-        profile_name.update(cx, |_, cx| cx.emit(InputEvent::Focus));
+        prompt_name.update(cx, |_, cx| cx.emit(InputEvent::Focus));
         cx.run_until_parked();
         assert!(!center.read_with(cx, |center, _| {
-            center.navigation.is_dirty(ManagementSection::Agents)
-        }));
-
-        profile_name.update(cx, |_, cx| cx.emit(InputEvent::Change));
-        cx.run_until_parked();
-        assert!(center.read_with(cx, |center, _| {
-            center.navigation.is_dirty(ManagementSection::Agents)
+            center.navigation.is_dirty(ManagementSection::PromptsHooks)
         }));
     }
 
@@ -20912,49 +13037,6 @@ mod tests {
             assert_eq!(center.provider_profiles.len(), 1);
             assert_eq!(center.snapshot.profiles.len(), 1);
         });
-    }
-
-    #[test]
-    fn provider_api_key_editor_reveals_the_stored_secret_only_on_request() {
-        let source = include_str!("management.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map(|(body, _)| body)
-            .expect("Management production source should remain inspectable");
-        let editor = source
-            .split_once("    fn open_profile_editor(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn close_profile_editor("))
-            .map(|(body, _)| body)
-            .expect("Provider editor should remain inspectable");
-        let loader = source
-            .split_once("    fn load_profile_secret(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn reset_profile_editor_state("))
-            .map(|(body, _)| body)
-            .expect("Provider secret loader should remain inspectable");
-        let credential_control = source
-            .split_once("    fn render_projection_credential_control(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn render_profile_editor_dialog("))
-            .map(|(body, _)| body)
-            .expect("Provider credential control should remain inspectable");
-        let save = source
-            .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
-            .map(|(body, _)| body)
-            .expect("profile save handler should remain inspectable");
-
-        // The stored Secret is read back so the field can show it, but only
-        // masked: the eye is what reveals it, and a field the user has not
-        // touched is never mistaken for a replacement on save.
-        assert!(editor.contains("self.profile_secret_configured = profile.secret_configured;"));
-        assert!(editor.contains("self.load_profile_secret(profile.id.clone(), window, cx);"));
-        assert!(loader.contains("get_agent_model_provider_profile_secret_value"));
-        assert!(loader.contains("state.set_masked(true, window, cx);"));
-        assert!(loader.contains("this.profile_secret_loaded = Some(secret.clone());"));
-        assert!(!production.contains("PROVIDER_API_KEY_CONFIGURED_PLACEHOLDER"));
-        assert!(credential_control.contains(".mask_toggle()"));
-        assert!(credential_control.contains("provider-secret-clear"));
-        assert!(save.contains("let replaces_secret = !api_key.is_empty() && secret_edited;"));
-        assert!(save.contains("clear: secret_clear,"));
     }
 
     #[test]
@@ -21019,306 +13101,6 @@ mod tests {
         ] {
             assert!(!request_url_names_opencode_zen(url), "{url}");
         }
-    }
-
-    /// One Provider capability whose projection owns a request-header map, which
-    /// is what puts the header section — and the OpenCode Zen rule with it — in
-    /// the editor at all.
-    fn projection_capability_with_request_headers() -> vibex_core::AgentProviderProjectionCapability
-    {
-        let mut capability = projection_capability_with_models();
-        capability.provider_control = vibex_core::AgentProviderControl::ManagedConfigOverlay {
-            strategy: vibex_core::ConfigOverlayStrategy::OpenCodeInlineProvider,
-        };
-        capability
-    }
-
-    /// Types one request address into the draft the Provider editor holds.
-    ///
-    /// The value is written through the field's own state and then announced as
-    /// a change — the pair a keystroke produces. `set_value` alone is silent by
-    /// design, so loading a saved Profile is never mistaken for typing. The
-    /// answer is left unpumped: a caller reads the draft, and the next frame is
-    /// what presents it.
-    fn type_profile_request_url(
-        center: &Entity<ManagementCenter>,
-        handle: gpui::AnyWindowHandle,
-        url: &str,
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center
-                    .profile_base_url
-                    .update(cx, |state, cx| state.set_value(url, window, cx));
-            });
-        });
-        center
-            .read_with(cx, |center, _| center.profile_base_url.clone())
-            .update(cx, |_, cx| cx.emit(InputEvent::Change));
-    }
-
-    /// Draws one frame of the management window and lets it settle.
-    ///
-    /// The editor's notice is taken by the center's next render and pushed onto
-    /// the hint layer from there, so the frame is what turns the message the
-    /// editor queued into the card the user reads.
-    fn present_management_frame(cx: &mut gpui::VisualTestContext) {
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        cx.run_until_parked();
-    }
-
-    /// An OpenCode Zen address is the only thing in the editor that says the
-    /// gateway's session header is mandatory, so the row is added, shown, and
-    /// announced — once, and never for an address that does not name that
-    /// gateway.
-    #[gpui::test]
-    fn opencode_zen_request_url_enables_the_session_header_once(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        cx.update(hint_layer::init);
-        // The center's window is a `Root`, because the announcement it presents
-        // is a hint on the layer that root owns — the same layer that keeps the
-        // message readable over the editor's own dialog.
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        center.update(cx, |center, _| {
-            center.selected_agent_id = Some("opencode".to_string());
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_request_headers());
-        });
-        let handle = cx.windows().pop().expect("test window");
-
-        // Another gateway's address leaves the header editor alone.
-        type_profile_request_url(&center, handle, "https://api.example.com/v1", cx);
-        center.read_with(cx, |center, _| {
-            assert!(center.profile_headers.is_empty());
-            assert!(center.notice.is_none());
-        });
-
-        // The Zen address adds the header the gateway requires, filled from the
-        // serving session, and opens the section that shows it.
-        type_profile_request_url(&center, handle, "https://opencode.ai/zen/go/v1", cx);
-        center.read_with(cx, |center, cx| {
-            assert_eq!(center.profile_headers.len(), 1);
-            assert_eq!(
-                center.profile_headers[0].name.read(cx).value().trim(),
-                OPENCODE_ZEN_SESSION_HEADER
-            );
-            assert_eq!(
-                center.profile_headers[0].variable,
-                Some(vibex_core::ModelProviderHeaderVariable::SessionId)
-            );
-            assert!(center.profile_headers_open);
-        });
-
-        // The prompt names the header it enabled, and reaches the user as one
-        // card on the layer above the editor's own dialog.
-        assert!(
-            opencode_zen_session_header_notice().contains(OPENCODE_ZEN_SESSION_HEADER),
-            "the message says which header was enabled"
-        );
-        present_management_frame(cx);
-        cx.update(|window, cx| {
-            let hints = hint_layer::list(window, cx).expect("the window carries a hint layer");
-            assert_eq!(hints.read(cx).hints().len(), 1);
-        });
-
-        // A row the user deletes is not restored by the next keystroke: the
-        // address still names Zen, so only the remembered answer prevents it —
-        // and the gateway is not announced a second time.
-        center.update(cx, |center, cx| center.remove_profile_header(0, cx));
-        type_profile_request_url(&center, handle, "https://opencode.ai/zen/go/v2", cx);
-        present_management_frame(cx);
-        center.read_with(cx, |center, _| assert!(center.profile_headers.is_empty()));
-        cx.update(|window, cx| {
-            let hints = hint_layer::list(window, cx).expect("the window carries a hint layer");
-            assert_eq!(
-                hints.read(cx).hints().len(),
-                1,
-                "a gateway already answered for is not announced twice"
-            );
-        });
-    }
-
-    /// A preset's protocol follows the Agent, so a Claude Provider does not
-    /// start on the Chat address the preset happens to list first.
-    #[gpui::test]
-    fn preset_protocol_follows_the_agents_interfaces(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        cx.update(hint_layer::init);
-        // The preset announces itself through the hint layer, which reads the
-        // window's Base Root; a bare view has none.
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        let handle = cx.windows().pop().expect("test window");
-        center.update(cx, |center, _| {
-            center.selected_agent_id = Some("claude".to_string());
-            let mut capability = projection_capability_with_models();
-            capability.agent_id = AgentId::parse("claude").unwrap();
-            capability.provider_control = vibex_core::AgentProviderControl::Environment {
-                base_url_key: Some("ANTHROPIC_BASE_URL".to_string()),
-            };
-            capability.model_interfaces = vec![vibex_core::AgentModelInterfaceDescriptor {
-                wire_protocol_id: vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES.to_string(),
-                sdk_adapter_id: None,
-                transport: "https".to_string(),
-                integration_kind: vibex_core::AgentModelInterfaceIntegrationKind::Direct,
-                user_selectable: false,
-                process_scoped: false,
-            }];
-            center.projection_editor.replace_capability(capability);
-        });
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.apply_provider_preset(vibex_core::PROVIDER_PRESET_OPENCODE_GO, window, cx);
-            });
-        });
-
-        center.read_with(cx, |center, cx| {
-            assert_eq!(
-                center.profile_base_url.read(cx).value().trim(),
-                "https://opencode.ai/zen/go"
-            );
-            let wire_api = center
-                .profile_provider_options
-                .entries
-                .iter()
-                .find(|entry| entry.key == "wireApi")
-                .map(|entry| entry.value.as_str());
-            assert_eq!(wire_api, Some(vibex_core::WIRE_PROTOCOL_ANTHROPIC_MESSAGES));
-        });
-    }
-
-    #[test]
-    fn provider_dialog_answers_enter_with_save_instead_of_closing() {
-        let source = include_str!("management.rs");
-        let dialog = source
-            .split_once("    fn present_profile_editor_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn add_profile_model("))
-            .map(|(body, _)| body)
-            .expect("Provider dialog presenter should remain inspectable");
-        let model_draft = source
-            .split_once("                &profile_model_draft,")
-            .and_then(|(_, tail)| tail.split_once("InputEvent::Focus | InputEvent::Blur => {}"))
-            .map(|(body, _)| body)
-            .expect("Model-id field subscription should remain inspectable");
-
-        // The Dialog's own Enter binding confirms by closing the overlay, so
-        // the editor must claim the key: the picker runs its highlighted row,
-        // the form saves, and the Model-id field adds its row instead of saving
-        // the whole dialog.
-        assert!(dialog.contains(".on_ok(move |_, window, cx| {"));
-        assert!(dialog.contains("center.confirm_profile_dialog(window, cx)"));
-        assert!(dialog.contains("false"));
-        assert!(model_draft.contains("InputEvent::PressEnter"));
-        assert!(model_draft.contains("cx.stop_propagation();"));
-    }
-
-    #[test]
-    fn provider_model_editor_writes_through_without_an_apply_step() {
-        let source = include_str!("management.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map(|(body, _)| body)
-            .expect("Management production source should remain inspectable");
-        let apply = source
-            .split_once("    fn apply_profile_model_edit(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn duplicate_provider_profile("))
-            .map(|(body, _)| body)
-            .expect("Model write-through should remain inspectable");
-
-        assert!(!production.contains("save_profile_model_editor"));
-        assert!(!production.contains("Apply model changes"));
-        // The pane delegates to the shared editor's one write-through entry.
-        assert!(apply.contains("apply_model_editor(cx)"));
-        let editor = include_str!("management/provider_workspace/model_editor.rs");
-        let read = editor
-            .split_once("    pub(in crate::management) fn read(")
-            .and_then(|(_, tail)| tail.split_once("    /// Whether a field still equals"))
-            .map(|(body, _)| body)
-            .expect("the editor's read rules should remain inspectable");
-        assert!(read.contains("ModelEditError::Id"));
-        assert!(read.contains("ModelEditError::Reasoning"));
-        assert!(read.contains("ModelEditError::Limits"));
-        // A field that does not parse keeps the Model's previous value.
-        assert!(read.contains("declared_token_limits(&context_text, &output_text)"));
-        assert!(read.contains("if id.is_empty()"));
-    }
-
-    /// A typed Model id reaches the dialog's draft without waiting for another
-    /// control to write through: the Agent dialog has no Apply step, so the
-    /// dialog's own Save must see the new id.
-    #[gpui::test]
-    fn typing_a_model_id_writes_it_through_to_the_agent_draft(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_configured_models = vec![test_provider_model("old-id", None)];
-                center.profile_model_selection = Some("old-id".to_string());
-                center.load_profile_model_editor(0, window, cx);
-                // The Agent dialog's pane is the host that writes through; the
-                // Models tab keeps this false and waits for its Save button.
-                center.model_editor.write_through = true;
-                center.model_editor.id.update(cx, |state, cx| {
-                    state.set_value("renamed-id", window, cx);
-                    cx.emit(InputEvent::Change);
-                });
-            });
-        });
-        center.read_with(cx, |center, _| {
-            assert_eq!(center.profile_configured_models[0].id, "renamed-id");
-            assert_eq!(
-                center.profile_model_selection.as_deref(),
-                Some("renamed-id")
-            );
-        });
-    }
-
-    #[test]
-    fn provider_model_search_matches_ids_and_display_names() {
-        let row = |id: &str, display_name: Option<&str>| ProfileCandidateRow {
-            id: id.into(),
-            display_name: display_name.map(str::to_string),
-            wire_api: None,
-            capabilities: Default::default(),
-            configured_index: None,
-            released: false,
-        };
-
-        assert!(profile_candidate_matches(&row("gpt-5-codex", None), ""));
-        assert!(profile_candidate_matches(
-            &row("gpt-5-codex", None),
-            "codex"
-        ));
-        assert!(profile_candidate_matches(
-            &row("gpt-5-codex", None),
-            "GPT-5"
-        ));
-        assert!(profile_candidate_matches(
-            &row("deepseek-chat", Some("DeepSeek Chat")),
-            "chat"
-        ));
-        assert!(!profile_candidate_matches(
-            &row("gpt-5-codex", None),
-            "claude"
-        ));
     }
 
     #[test]
@@ -21578,7 +13360,7 @@ mod tests {
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
         let slot = shared
             .split_once("pub fn resource_mark_slot(")
-            .and_then(|(_, tail)| tail.split_once("\n/// Compact row of enabled Agent"))
+            .and_then(|(_, tail)| tail.split_once("\n/// Maximum number of Agent brand logos"))
             .map(|(body, _)| body)
             .expect("the shared NSH mark slot should remain inspectable");
         assert!(
@@ -21788,13 +13570,16 @@ fn save(cx: &mut Context<Self>) {
             "format_compact_number(entry.installs)",
             ".icon_url",
             "market_summaries",
-            "entry.official",
         ] {
             assert!(
                 market.contains(element),
                 "the Skill market view lost {element}"
             );
         }
+        assert!(
+            market.contains("entry.official") || market.contains("entry\n        .official"),
+            "the Skill market view lost entry.official"
+        );
     }
 
     /// Pressing the card and pressing its button are one gesture, and pressing
@@ -21921,6 +13706,22 @@ fn save(cx: &mut Context<Self>) {
     /// The card's own contract, asserted against its NSH source.
     #[test]
     fn market_card_stays_a_chooser_rather_than_a_container() {
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let card_frame = shared
+            .split_once("pub fn catalog_card_frame(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Standard 2-line clamped description"))
+            .map(|(body, _)| body)
+            .expect("shared catalog_card_frame should remain inspectable");
+        assert!(
+            card_frame.contains("workbench_card(theme)")
+                && card_frame.contains(".on_press(on_open)"),
+            "catalog_card_frame must build a pressable workbench_card chooser"
+        );
+        assert!(
+            card_frame.contains("FontWeight::SEMIBOLD") && card_frame.contains(".truncate()"),
+            "catalog_card_frame title should outrank body text and truncate cleanly"
+        );
+
         for (name, source) in [
             (
                 "MCP",
@@ -21932,20 +13733,12 @@ fn save(cx: &mut Context<Self>) {
             ),
         ] {
             assert!(
-                source.contains("workbench_card("),
-                "{name} catalog card must use the precision workbench_card primitive"
-            );
-            assert!(
-                source.contains("button()") && source.contains(".on_press("),
-                "{name} whole card body must be a pressable button"
+                source.contains("catalog_card_frame("),
+                "{name} catalog card must use the shared catalog_card_frame chooser primitive"
             );
             assert!(
                 source.contains("card_grid("),
                 "{name} catalog must lay out cards inside the adaptive 1–3 column card_grid"
-            );
-            assert!(
-                source.contains("FontWeight::SEMIBOLD") && source.contains(".truncate()"),
-                "{name} entry name should outrank body text and truncate cleanly"
             );
             assert!(
                 source.contains("clamp_card_summary("),
@@ -22417,7 +14210,7 @@ fn save(cx: &mut Context<Self>) {
         let prompts_ui = include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
         let body_editor = prompts_ui
             .split_once("let body_editor = view()")
-            .and_then(|(_, tail)| tail.split_once("\n    let b_cancel = bridge.clone();"))
+            .and_then(|(_, tail)| tail.split_once("\n    // Scoped Cmd/Ctrl+S save shortcut"))
             .map(|(body, _)| body)
             .expect("the NSH prompt body editor should remain inspectable");
         assert!(body_editor.contains(".flex_1()"));
@@ -22565,22 +14358,14 @@ fn save(cx: &mut Context<Self>) {
     /// through the one write its resource owns rather than writing per capsule.
     #[test]
     fn every_agent_audience_offers_enable_all_and_disable_all() {
-        let source = include_str!("management.rs");
-        let actions = source
-            .split_once("fn management_agent_scope_actions(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_option_chip("))
+        let source = include_str!("management.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
             .map(|(body, _)| body)
-            .expect("the shared GPUI Agent scope actions should remain inspectable");
-        for label in [
-            "management_locale_text(\"Enable all\", \"全部启用\", \"全部啟用\")",
-            "\"Disable all\"",
-            "\"全部取消\"",
-        ] {
-            assert!(
-                actions.contains(label),
-                "the GPUI shortcuts must keep {label}"
-            );
-        }
+            .expect("management.rs production source should remain inspectable");
+        assert!(
+            !source.contains("fn management_agent_scope_actions("),
+            "legacy GPUI management_agent_scope_actions was retired by the NSH migration"
+        );
         assert!(source.contains("fn set_mcp_agent_matrix_all("));
         assert!(source.contains("fn set_skill_agent_matrix_all("));
         assert!(source.contains("updated_mcp_agent_matrix_all("));
@@ -22989,54 +14774,6 @@ fn save(cx: &mut Context<Self>) {
         assert_eq!(models[1].id, "claude-sonnet");
     }
 
-    fn suggestion_field(field: &str, value: &str) -> vibex_core::GatewayCapabilityField {
-        vibex_core::GatewayCapabilityField {
-            field: field.to_string(),
-            value: value.to_string(),
-        }
-    }
-
-    fn test_provider_model(
-        id: &str,
-        display_name: Option<&str>,
-    ) -> vibex_core::ProviderConfiguredModel {
-        vibex_core::ProviderConfiguredModel {
-            id: id.into(),
-            display_name: display_name.map(str::to_string),
-            enabled: true,
-            wire_api: None,
-            capabilities: Default::default(),
-        }
-    }
-
-    /// One installed Agent as the snapshot lists it, enough for the page's
-    /// "which Agent answers this fetch" lookup.
-    fn test_agent_entry(id: &str) -> vibex_core::AgentSnapshotEntry {
-        serde_json::from_value(serde_json::json!({
-            "id": id,
-            "label": id,
-            "runtimeKind": "acp",
-            "sourceKind": "builtin",
-            "added": true,
-            "enabled": true,
-            "orderIndex": 0,
-            "installed": true,
-            "configured": true,
-            "installStatus": "installed",
-            "managedInstall": {"managed": true, "status": "installed"},
-            "configStatus": "configured",
-            "runtimeStatus": "ready",
-            "models": [],
-            "modes": [],
-            "capabilityHints": [],
-            "env": {},
-            "params": {},
-            "diagnostics": [],
-            "nativeConfigPaths": []
-        }))
-        .expect("agent fixture")
-    }
-
     /// A projection that exposes the credential, endpoint, and Model controls,
     /// which is what makes the Provider editor render its whole form.
     fn projection_capability_with_models() -> vibex_core::AgentProviderProjectionCapability {
@@ -23097,73 +14834,6 @@ fn save(cx: &mut Context<Self>) {
         capability
     }
 
-    /// The Agent card's chooser must stay on the Agent that opened it.
-    ///
-    /// A stale runtime profile can leave the selected Agent's projection with
-    /// no Key or Model controls. The creator used to borrow the first
-    /// configurable Agent in that case, which moved the page from Gemini CLI to
-    /// Claude Code the moment the reader clicked New route group or Add model
-    /// provider.
-    #[gpui::test]
-    fn the_agent_card_creator_keeps_the_agent_that_opened_it(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        center.update(cx, |center, _| {
-            center.selected_agent_id = Some("gemini".to_string());
-            center.projection_states = vec![
-                AgentProviderProjectionState {
-                    agent_id: "gemini".to_string(),
-                    legacy_profile_id: None,
-                    capability: conservative_projection_capability("gemini"),
-                    preview: None,
-                },
-                // The Agent the old fallback picked: the first configurable
-                // projection that could author a Provider.
-                AgentProviderProjectionState {
-                    agent_id: "claude".to_string(),
-                    legacy_profile_id: None,
-                    capability: projection_capability_with_models_for("claude"),
-                    preview: None,
-                },
-            ];
-            center.sync_projection_editor();
-        });
-        center.read_with(cx, |center, _| {
-            assert!(
-                !center
-                    .projection_editor
-                    .shows(vibex_core::AgentProjectionFormControl::ApiKey),
-                "the fixture must reproduce a stale Agent projection"
-            );
-        });
-
-        let handle = cx.windows().pop().expect("test window");
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_profile_creator_from(
-                    window,
-                    ProviderPickerOrigin::AgentCard,
-                    ProviderPickerTab::Providers,
-                    cx,
-                );
-            });
-        });
-        center.read_with(cx, |center, _| {
-            assert_eq!(
-                center.selected_agent_id.as_deref(),
-                Some("gemini"),
-                "opening the chooser from an Agent card must not select another Agent"
-            );
-        });
-    }
-
     /// A stale runtime profile must not shadow the Agent's authoring projection.
     ///
     /// The snapshot lists runtime profiles newest-first, so an entry whose
@@ -23201,289 +14871,6 @@ fn save(cx: &mut Context<Self>) {
                         .shows(vibex_core::AgentProjectionFormControl::Model),
                 "the installed projection must outrank the stale conservative one"
             );
-        });
-    }
-
-    /// A preset names a catalogue entry; its rows are that entry's models.
-    ///
-    /// This is the contract the preset table gives up when it stops carrying
-    /// ids: the draft's rows come from the catalogue answer, stamped with the
-    /// protocol the save will write, so the two never disagree.
-    #[gpui::test]
-    fn a_preset_draft_is_built_from_the_catalogue_answer(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        center.update(cx, |center, _| {
-            let preset =
-                vibex_core::provider_preset(vibex_core::PROVIDER_PRESET_XIAOMI_TOKEN_PLAN_AMS)
-                    .expect("the preset ships");
-            assert!(
-                preset.catalog_id.is_some(),
-                "the preset must name the entry its models come from"
-            );
-            let wire_api = preset.default_wire_api();
-            let models = vec![
-                vibex_core::CatalogOfferedModel {
-                    id: "mimo-v2.6-pro".to_string(),
-                    display_name: Some("MiMo-V2.6-Pro".to_string()),
-                    context_tokens: Some(1_048_576),
-                    output_tokens: Some(131_072),
-                    reasoning: Some(true),
-                    image_input: Some(true),
-                    pdf_input: Some(false),
-                    temperature: Some(true),
-                },
-                vibex_core::CatalogOfferedModel {
-                    id: "mimo-v2.6-flash".to_string(),
-                    display_name: None,
-                    context_tokens: Some(1_048_576),
-                    output_tokens: Some(131_072),
-                    reasoning: None,
-                    image_input: None,
-                    pdf_input: None,
-                    temperature: None,
-                },
-            ];
-            center.provider_preset_models_target = Some(preset.id.clone());
-            center.profile_configured_models = models
-                .into_iter()
-                .map(|model| vibex_core::ProviderConfiguredModel {
-                    id: model.id,
-                    display_name: model.display_name,
-                    enabled: true,
-                    wire_api,
-                    capabilities: Default::default(),
-                })
-                .collect();
-            center.profile_available_models = center.profile_configured_models.clone();
-
-            assert_eq!(center.profile_configured_models.len(), 2);
-            assert_eq!(center.profile_configured_models[0].id, "mimo-v2.6-pro");
-            assert_eq!(
-                center.profile_configured_models[0].display_name.as_deref(),
-                Some("MiMo-V2.6-Pro")
-            );
-            // The catalogue's capabilities are not written into the draft: a
-            // row opens, asks, and the user adopts a field deliberately.
-            assert!(center.profile_configured_models[0].capabilities.is_empty());
-            assert!(
-                center
-                    .profile_configured_models
-                    .iter()
-                    .all(|model| model.wire_api == wire_api)
-            );
-        });
-    }
-
-    #[gpui::test]
-    fn picker_rows_union_the_catalogue_with_the_configured_models(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        center.update(cx, |center, _| {
-            center.profile_available_models = vec![test_provider_model("gpt-5", Some("GPT-5"))];
-            center.profile_configured_models = vec![
-                test_provider_model("gpt-5", None),
-                test_provider_model("hand-typed", None),
-            ];
-
-            let rows = center.profile_candidate_rows();
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].id, "gpt-5");
-            assert!(rows[0].is_configured());
-            // The catalogue's own name survives when the draft declares none.
-            assert_eq!(rows[0].display_name.as_deref(), Some("GPT-5"));
-            // A configured Model the last fetch did not mention still shows, so
-            // nothing already saved can silently disappear from the picker.
-            assert_eq!(rows[1].id, "hand-typed");
-            assert!(rows[1].is_configured());
-        });
-    }
-
-    #[gpui::test]
-    fn unchecking_a_picker_row_releases_and_restores_its_declaration(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_available_models = vec![test_provider_model("gpt-5", Some("GPT-5"))];
-                let mut configured = test_provider_model("gpt-5", None);
-                configured.capabilities.context_tokens = Some(128_000);
-                center.profile_configured_models = vec![configured];
-
-                let rows = center.profile_candidate_rows();
-                center.select_profile_candidate(&rows[0], false, window, cx);
-                assert!(center.profile_configured_models.is_empty());
-                assert_eq!(center.profile_detached_models.len(), 1);
-                let rows = center.profile_candidate_rows();
-                assert!(!rows[0].is_configured());
-                // The row stays on screen while its declaration waits for a
-                // re-check, and the trash beside it is what drops the declaration.
-                assert!(rows[0].is_declared());
-
-                center.select_profile_candidate(&rows[0], true, window, cx);
-                assert_eq!(center.profile_configured_models.len(), 1);
-                assert_eq!(
-                    center.profile_configured_models[0]
-                        .capabilities
-                        .context_tokens,
-                    Some(128_000),
-                    "re-checking a row must restore what the Model declared"
-                );
-            });
-        });
-    }
-
-    /// The settings pane edits the Model its header names. Opening a row can
-    /// name a Model the draft does not hold yet — the pane offers to add it —
-    /// and the checkbox can put it into the draft afterwards, so the fields must
-    /// be emptied on the first and filled on the second instead of keeping the
-    /// previous Model's values.
-    #[gpui::test]
-    fn checking_the_model_the_pane_shows_fills_its_settings(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_available_models = vec![
-                    test_provider_model("gemini-3.8-flash", None),
-                    test_provider_model("glm-5.1", None),
-                ];
-                center.profile_configured_models =
-                    vec![test_provider_model("gemini-3.8-flash", None)];
-
-                // Opening a configured Model loads its settings.
-                center.select_profile_model("gemini-3.8-flash".to_string(), window, cx);
-                assert_eq!(center.model_editor.id.read(cx).value(), "gemini-3.8-flash");
-
-                // Opening a row the draft does not hold shows the command that
-                // adds it, never the previous Model's id under the new header.
-                center.select_profile_model("glm-5.1".to_string(), window, cx);
-                assert!(center.selected_profile_model_index().is_none());
-                assert!(center.model_editor.id.read(cx).value().is_empty());
-
-                // Checking the row the pane is showing opens its settings, with
-                // the id that row names.
-                let rows = center.profile_candidate_rows();
-                let glm = rows
-                    .iter()
-                    .find(|row| row.id == "glm-5.1")
-                    .expect("the catalogue row must be listed")
-                    .clone();
-                center.select_profile_candidate(&glm, true, window, cx);
-                assert_eq!(center.model_editor.id.read(cx).value(), "glm-5.1");
-                assert_eq!(center.profile_model_selection.as_deref(), Some("glm-5.1"));
-
-                // Releasing it leaves the pane with nothing to edit, so no field
-                // may keep claiming to be this Model's settings.
-                let rows = center.profile_candidate_rows();
-                let glm = rows
-                    .iter()
-                    .find(|row| row.id == "glm-5.1")
-                    .expect("the released row must stay listed")
-                    .clone();
-                center.select_profile_candidate(&glm, false, window, cx);
-                assert!(center.selected_profile_model_index().is_none());
-                assert!(center.model_editor.id.read(cx).value().is_empty());
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn releasing_a_hand_typed_model_keeps_its_row(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_configured_models = vec![test_provider_model("hand-typed", None)];
-
-                let rows = center.profile_candidate_rows();
-                center.select_profile_candidate(&rows[0], false, window, cx);
-                assert!(center.profile_configured_models.is_empty());
-
-                // The catalogue never advertised it, so the released declaration is
-                // the only thing keeping the row in the list.
-                let rows = center.profile_candidate_rows();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].id, "hand-typed");
-                assert!(!rows[0].is_configured());
-                assert!(rows[0].is_declared());
-
-                center.select_profile_candidate(&rows[0], true, window, cx);
-                assert_eq!(center.profile_configured_models.len(), 1);
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn deleting_a_model_drops_its_declaration_and_closes_its_settings(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_available_models = vec![test_provider_model("gpt-5", None)];
-                center.profile_configured_models = vec![
-                    test_provider_model("gpt-5", None),
-                    test_provider_model("hand-typed", None),
-                ];
-                center.select_profile_model("gpt-5".to_string(), window, cx);
-
-                center.delete_profile_model("gpt-5".to_string(), window, cx);
-                assert!(center.profile_model_selection.is_none());
-                assert!(center.model_editor.id.read(cx).value().is_empty());
-                // The catalogue still advertises it, so the row survives as the
-                // plain, unconfigured row a fetch would have produced.
-                let rows = center.profile_candidate_rows();
-                assert_eq!(rows.len(), 2);
-                assert!(!rows[0].is_configured());
-                assert!(!rows[0].is_declared());
-
-                // A hand-typed Model has no catalogue row to fall back to, so
-                // deleting it takes its row with it.
-                center.delete_profile_model("hand-typed".to_string(), window, cx);
-                let rows = center.profile_candidate_rows();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].id, "gpt-5");
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn deleting_a_released_model_forgets_the_declaration_a_recheck_would_restore(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_available_models = vec![test_provider_model("gpt-5", None)];
-                let mut configured = test_provider_model("gpt-5", None);
-                configured.capabilities.context_tokens = Some(128_000);
-                center.profile_configured_models = vec![configured];
-
-                let rows = center.profile_candidate_rows();
-                center.select_profile_candidate(&rows[0], false, window, cx);
-                assert_eq!(center.profile_detached_models.len(), 1);
-
-                center.delete_profile_model("gpt-5".to_string(), window, cx);
-                assert!(center.profile_detached_models.is_empty());
-                let rows = center.profile_candidate_rows();
-                assert_eq!(rows.len(), 1);
-                assert!(!rows[0].is_declared());
-
-                let rows = center.profile_candidate_rows();
-                center.select_profile_candidate(&rows[0], true, window, cx);
-                assert_eq!(
-                    center.profile_configured_models[0]
-                        .capabilities
-                        .context_tokens,
-                    None,
-                    "a deleted declaration is not restored by re-checking"
-                );
-            });
         });
     }
 
@@ -23545,756 +14932,24 @@ fn save(cx: &mut Context<Self>) {
         assert_eq!(management_token_count_label(1_500), "1500");
     }
 
-    #[test]
-    fn model_discovery_fills_the_picker_without_configuring_anything() {
-        let source = include_str!("management.rs");
-        let apply = source
-            .split_once("    fn apply_fetched_models(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn fetch_provider_models("))
-            .map(|(body, _)| body)
-            .expect("The catalogue applier should remain inspectable");
-        let profile_fetch = source
-            .split_once("    fn fetch_provider_models(")
-            .and_then(|(_, tail)| {
-                tail.split_once(
-                    "\n    /// Fetches the catalogue of the endpoint the editor is drafting.",
-                )
-            })
-            .map(|(body, _)| body)
-            .expect("Saved-Profile discovery should remain inspectable");
-        let draft_fetch = source
-            .split_once("    fn fetch_provider_draft_models(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The Provider options a draft fetch honors")
-            })
-            .map(|(body, _)| body)
-            .expect("Draft discovery should remain inspectable");
-
-        // Discovery writes the catalogue the picker reads, and never the Models
-        // the user has chosen.
-        assert!(apply.contains("&mut self.profile_available_models,"));
-        assert!(
-            !apply.contains("profile_configured_models"),
-            "a fetch must not configure Models the user has not chosen"
-        );
-        for fetch in [profile_fetch, draft_fetch] {
-            assert!(
-                !fetch.contains("profile_configured_models ="),
-                "a fetch must not configure Models the user has not chosen"
-            );
-        }
-    }
-
-    /// The automatic fetch hangs off the same two fields the button reads, and
-    /// it is wired into both surfaces: forgetting one of these leaves a form
-    /// where the models never load on their own.
-    #[test]
-    fn the_auto_fetch_is_wired_to_both_draft_surfaces() {
-        let source = include_str!("management.rs");
-        let dialog = source
-            .split_once("    fn profile_draft_auto_fetch_ready(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The Provider options a draft fetch honors")
-            })
-            .map(|(body, _)| body)
-            .expect("the dialog's automatic fetch should remain inspectable");
-        assert!(dialog.contains("cx.background_executor()"));
-        assert!(dialog.contains("PROVIDER_AUTO_FETCH_DEBOUNCE"));
-        assert!(dialog.contains("this.fetch_provider_draft_models("));
-        // A saved Provider fetches nothing by itself: its stored catalogue
-        // answers until the reader asks again.
-        assert!(dialog.contains("self.editing_profile_id.is_some()"));
-
-        let controller = include_str!("management/controller_providers.rs");
-        let form_ui =
-            include_str!("../../../crates/vibex-management-ui/src/providers/provider_form.rs");
-        let page_fetch = controller
-            .split_once("    fn nsh_fetch_draft_provider_models(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn nsh_save_provider_form("))
-            .map(|(body, _)| body)
-            .expect("the NSH create-provider draft fetch should remain inspectable");
-        assert!(page_fetch.contains("workspace_configurable_agents()"));
-        assert!(page_fetch.contains("base_url"));
-        assert!(page_fetch.contains("api_key"));
-        assert!(page_fetch.contains("management_off_thread("));
-        assert!(form_ui.contains("ManagementCommand::FetchDraftProviderModels"));
-
-        // Both fields a fetch reads schedule it in the Agent provider dialog.
-        assert!(
-            source
-                .matches("this.schedule_profile_draft_auto_fetch(cx);")
-                .count()
-                >= 2,
-            "schedule_profile_draft_auto_fetch must be wired to more than one field"
-        );
-
-        // An automatic attempt stays silent on failure; the button's own fetch
-        // still reports through the dialog's failure lane.
-        assert!(source.contains("fn apply_fetched_models("));
-        assert!(source.contains("if !quiet {"));
-    }
-
-    #[test]
-    fn provider_editor_pairs_a_model_picker_with_its_settings() {
-        let source = include_str!("management.rs");
-        let dialog = source
-            .split_once("    fn render_profile_editor_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Identity: name, note, and website."))
-            .map(|(body, _)| body)
-            .expect("Provider dialog renderer should remain inspectable");
-        let picker = source
-            .split_once("    fn render_profile_candidates_pane(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_profile_candidate_row("))
-            .map(|(body, _)| body)
-            .expect("Model picker should remain inspectable");
-        let settings = source
-            .split_once("    fn render_profile_settings_pane(")
-            .and_then(|(_, tail)| tail.split_once("    fn render_profile_model_capabilities("))
-            .map(|(body, _)| body)
-            .expect("Model settings pane should remain inspectable");
-        // The editor body itself moved into the Provider workspace module so
-        // the Agent dialog and a saved record draw the very same one.
-        let editor_src = include_str!("management/provider_workspace/model_editor.rs");
-        let editor = editor_src
-            .split_once("    pub(in crate::management) fn render_model_editor(")
-            .map(|(_, tail)| tail)
-            .expect("Model editor should remain inspectable");
-
-        assert!(dialog.contains("self.render_profile_candidates_pane("));
-        assert!(dialog.contains("self.render_profile_settings_pane("));
-        assert!(dialog.contains("MANAGEMENT_PROFILE_PANES_MIN_WIDTH"));
-        // The catalogue is a checked list, and the custom id field adds to it.
-        assert!(picker.contains("Checkbox::new("));
-        assert!(picker.contains("provider-candidates-select-all"));
-        assert!(picker.contains("set_visible_profile_candidates_selected"));
-        assert!(picker.contains("provider-model-add"));
-        // Both panes are panels: a named header over a body that scrolls, not
-        // two columns of loose text sharing the dialog's own background.
-        assert!(picker.contains("profile_pane_header("));
-        assert!(picker.contains("profile_pane_shell("));
-        assert!(settings.contains("profile_pane_header("));
-        assert!(settings.contains("profile_pane_shell("));
-        // The settings pane edits the selected Model, and offers to add it when
-        // the Provider does not offer it yet.
-        assert!(settings.contains("self.render_model_editor("));
-        assert!(settings.contains("provider-model-add-selected"));
-        assert!(settings.contains("selected_profile_model_index()"));
-        // Every group of mutually exclusive choices draws its options as chips,
-        // so a choice never renders as a run of body text.
-        assert!(editor.contains("management_option_chip("));
-        // The prefix is the caller's: the Agent dialog passes `profile`, a
-        // saved record passes `shared`, and the fields carry no prefix at all.
-        for group in [
-            "-model-catalog-",
-            "-model-wire-",
-            "-model-reasoning-",
-            "-model-efforts-",
-            "model-capability-",
-        ] {
-            assert!(
-                editor.contains(group),
-                "the editor must keep its {group} choices"
-            );
-        }
-        assert_eq!(
-            editor.matches("management_option_chip(").count(),
-            5,
-            "each choice group draws its options through the shared chip"
-        );
-        // The token limits are quick values over a field, not a choice group, so
-        // they draw through the same chip from their own helper.
-        assert!(editor.contains("management_token_field("));
-        assert!(editor.contains("MANAGEMENT_CONTEXT_TOKEN_PRESETS"));
-        assert!(editor.contains("MANAGEMENT_OUTPUT_TOKEN_PRESETS"));
-    }
-
-    #[gpui::test]
-    fn selecting_a_picker_row_loads_that_models_settings(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_available_models = vec![
-                    test_provider_model("gpt-5", Some("GPT-5")),
-                    test_provider_model("gpt-5-mini", None),
-                ];
-                let mut chosen = test_provider_model("gpt-5", None);
-                chosen.capabilities.context_tokens = Some(128_000);
-                center.profile_configured_models = vec![chosen];
-
-                // A configured Model opens its own settings.
-                center.select_profile_model("gpt-5".to_string(), window, cx);
-                assert_eq!(center.selected_profile_model_index(), Some(0));
-                assert_eq!(center.model_editor.id.read(cx).value(), "gpt-5");
-                assert_eq!(
-                    center.model_editor.context_tokens.read(cx).value(),
-                    "128000"
-                );
-
-                // One the Provider does not offer yet has no settings to load.
-                center.select_profile_model("gpt-5-mini".to_string(), window, cx);
-                assert_eq!(center.selected_profile_model_index(), None);
-                assert_eq!(
-                    center.profile_model_selection.as_deref(),
-                    Some("gpt-5-mini")
-                );
-
-                // Adding it from the settings pane opens its editor.
-                center.add_selected_profile_model(window, cx);
-                assert_eq!(center.profile_configured_models.len(), 2);
-                assert_eq!(center.selected_profile_model_index(), Some(1));
-            });
-        });
-    }
-
-    /// A catalogue answer fills the settings pane where nothing is declared.
-    ///
-    /// The declared limit is the one thing that must not move: auto-fill is a
-    /// convenience for the empty editor, not a way to overwrite a decision the
-    /// user already made.
-    #[gpui::test]
-    fn a_catalogue_answer_fills_the_settings_pane(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                let mut declared = test_provider_model("declared-model", None);
-                declared.capabilities.context_tokens = Some(64_000);
-                center.profile_configured_models = vec![declared];
-                center.profile_model_selection = Some("declared-model".to_string());
-                center
-                    .model_editor
-                    .context_tokens
-                    .update(cx, |state, cx| state.set_value("64000", window, cx));
-                center.model_capability_suggestion =
-                    Some(vibex_core::GatewayCapabilitySuggestion {
-                        approximate: false,
-                        fields: vec![
-                            suggestion_field("contextTokens", "1000000"),
-                            suggestion_field("outputTokens", "128000"),
-                            suggestion_field("imageInput", "true"),
-                            suggestion_field("temperature", "false"),
-                        ],
-                    });
-
-                center.auto_fill_profile_model_capabilities(window, cx);
-
-                let model = &center.profile_configured_models[0];
-                assert_eq!(
-                    model.capabilities.context_tokens,
-                    Some(64_000),
-                    "a declared limit must survive the automatic fill"
-                );
-                assert_eq!(model.capabilities.output_tokens, Some(128_000));
-                assert_eq!(model.capabilities.image_input, Some(true));
-                assert_eq!(model.capabilities.temperature, Some(false));
-                assert_eq!(center.model_editor.output_tokens.read(cx).value(), "128000");
-                assert_eq!(center.model_editor.context_tokens.read(cx).value(), "64000");
-                assert!(
-                    model
-                        .capabilities
-                        .adopted_from_catalog()
-                        .any(|field| field == "outputTokens"),
-                    "a filled field records where it came from"
-                );
-            });
-        });
-    }
-
-    /// The Models tab's inline editor fills its own fields from the catalogue.
-    ///
-    /// Nothing is written to the saved record here: the numbers are only in
-    /// the editor's boxes until "Save model", and a declared capability stays
-    /// where the user put it.
-    #[gpui::test]
-    fn a_catalogue_answer_fills_the_models_tab_editor(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_model_edit_id = Some("claude-haiku-5-5".to_string());
-                center.model_editor.temperature = Some(false);
-                center.apply_provider_model_capability_suggestion(
-                    Some(vibex_core::GatewayCapabilitySuggestion {
-                        approximate: false,
-                        fields: vec![
-                            suggestion_field("contextTokens", "1000000"),
-                            suggestion_field("outputTokens", "128000"),
-                            suggestion_field("imageInput", "true"),
-                            suggestion_field("temperature", "true"),
-                        ],
-                    }),
-                    window,
-                    cx,
-                );
-
-                assert_eq!(
-                    center.model_editor.context_tokens.read(cx).value(),
-                    "1000000"
-                );
-                assert_eq!(center.model_editor.output_tokens.read(cx).value(), "128000");
-                assert_eq!(center.model_editor.image_input, Some(true));
-                assert_eq!(
-                    center.model_editor.temperature,
-                    Some(false),
-                    "a declared capability must survive the automatic fill"
-                );
-                assert_eq!(center.model_editor.suggestion_auto_filled, 3);
-                assert!(center.model_editor.suggestion.is_some());
-            });
-        });
-    }
-
-    /// Both model settings ask the catalogue, and both show its adopt controls.
-    ///
-    /// The Models tab had no lookup at all, and the Agent dialog only asked on
-    /// the hand-typed-id path, so a row click landed on a pane that never
-    /// looked anything up. This pins the two call sites the fix hangs on.
+    /// NSH model settings ask the catalogue and expose adopt controls, while
+    /// the Agent provider modal renders its own borderless NSH model editor.
     #[test]
     fn both_model_settings_ask_the_catalogue_and_offer_its_values() {
-        let source = include_str!("management.rs");
         let detail_ui =
             include_str!("../../../crates/vibex-management-ui/src/providers/provider_detail.rs");
         let nsh_editor =
             include_str!("../../../crates/vibex-management-ui/src/providers/model_editor.rs");
+        let agent_modal =
+            include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
         let controller = include_str!("management/controller_providers.rs");
         assert!(detail_ui.contains("ManagementCommand::RequestProviderModelSuggestion"));
         assert!(detail_ui.contains("render_inline_model_editor("));
         assert!(nsh_editor.contains("ManagementCommand::AdoptProviderModelSuggestion"));
         assert!(controller.contains("nsh_request_provider_model_capability_suggestion("));
         assert!(controller.contains("nsh_adopt_provider_model_suggestion("));
-        let editor = include_str!("management/provider_workspace/model_editor.rs");
-        assert!(editor.contains("render_model_capability_suggestions("));
-        assert!(editor.contains("model-capability-{field}-"));
-        let load = source
-            .split_once("    fn load_profile_model_editor(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Writes the open Model editor's fields")
-            })
-            .map(|(body, _)| body)
-            .expect("Agent model loader should remain inspectable");
-        assert!(
-            load.contains("request_model_capability_suggestion(window, cx)"),
-            "every path that opens the pane must ask, not only the custom-id one"
-        );
-        let request = source
-            .split_once("    fn request_model_capability_suggestion(")
-            .and_then(|(_, tail)| {
-                tail.split_once("    /// Fills the fields the Model does not declare yet")
-            })
-            .map(|(body, _)| body)
-            .expect("suggestion request should remain inspectable");
-        assert!(request.contains("auto_fill_profile_model_capabilities(window, cx)"));
-        // A preset's rows are the catalogue's answer, so applying one has to
-        // ask for them and open the first: naming a model without loading it is
-        // what left the pane without the catalogue's capabilities.
-        let preset = source
-            .split_once("    fn apply_provider_preset(")
-            .and_then(|(_, tail)| tail.split_once("    fn apply_provider_preset_region("))
-            .map(|(body, _)| body)
-            .expect("preset application should remain inspectable");
-        assert!(preset.contains("self.request_profile_preset_catalog_models("));
-        let answer = source
-            .split_once("    fn request_profile_preset_catalog_models(\n")
-            .and_then(|(_, tail)| {
-                tail.split_once("    /// The same catalogue read for the standalone create page.")
-            })
-            .map(|(body, _)| body)
-            .expect("the preset catalogue read should remain inspectable");
-        assert!(answer.contains("load_profile_model_editor(0, window, cx)"));
-    }
-
-    /// The panes are built from live state, so drawing them is the only check
-    /// that the picker and the settings survive a frame together.
-    struct ProfileDialogHarness {
-        dialog: Entity<ManagementProfileDialog>,
-    }
-
-    impl Render for ProfileDialogHarness {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.dialog.clone()
-        }
-    }
-
-    #[gpui::test]
-    fn provider_editor_draws_its_model_panes(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        center.update(cx, |center, _| {
-            center.profile_editor_open = true;
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_models());
-            center.profile_available_models = vec![
-                test_provider_model("gpt-5", Some("GPT-5")),
-                test_provider_model("gpt-5-mini", None),
-            ];
-            let mut chosen = test_provider_model("gpt-5", None);
-            chosen.capabilities.context_tokens = Some(128_000);
-            center.profile_configured_models = vec![chosen];
-            // The settings pane always shows one Model, which is the tallest
-            // the right column ever gets.
-            center.profile_model_selection = Some("gpt-5".to_string());
-        });
-
-        let dialog = cx.new(|cx| ManagementProfileDialog::new(center.clone(), cx));
-        let (_, cx) = cx.add_window_view(move |_, _| ProfileDialogHarness {
-            dialog: dialog.clone(),
-        });
-
-        // Wide: the picker and the settings split the width.
-        let handle = cx.windows().pop().expect("test window");
-        cx.simulate_window_resize(handle, gpui::size(px(1080.0), px(720.0)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let band = cx
-            .debug_bounds("provider-form-band")
-            .expect("the wide layout must draw the identity and connection band");
-        let picker = cx
-            .debug_bounds("provider-candidates-pane")
-            .expect("the wide layout must draw the picker");
-        let settings = cx
-            .debug_bounds("provider-chosen-pane")
-            .expect("the wide layout must draw the settings");
-        // The band's height is its content's, not its maximum: a scroll wrapper
-        // that sizes to the parent would pin it to the cap and leave the panes
-        // short of room they should have.
-        assert!(band.size.height > px(0.0));
-        assert!(
-            band.size.height < px(MANAGEMENT_PROFILE_FORM_BAND_MAX_HEIGHT),
-            "the band must not stretch to its maximum"
-        );
-        assert!(
-            picker.origin.y >= band.bottom(),
-            "the panes begin after the band ends"
-        );
-        assert!(
-            picker.origin.y < band.bottom() + px(32.0),
-            "the panes stay in the band's own reading order instead of drifting"
-        );
-        assert!(picker.size.width > px(0.0) && picker.size.height > px(0.0));
-        assert!(settings.size.width > px(0.0) && settings.size.height > px(0.0));
-        assert!(
-            picker.origin.x < settings.origin.x,
-            "the picker reads first"
-        );
-        assert_eq!(
-            picker.origin.y, settings.origin.y,
-            "the two panes share a row"
-        );
-        // The two panels are peers: one row, one height, one trailing edge.
-        assert_eq!(
-            picker.size.height, settings.size.height,
-            "the two panes share a height"
-        );
-        assert_eq!(
-            picker.bottom(),
-            settings.bottom(),
-            "the two panes share a baseline"
-        );
-        // A row keeps its own geometry inside the picker's bounded well.
-        let row = cx
-            .debug_bounds("provider-candidate-row-gpt-5")
-            .expect("the wide layout must lay the picker rows out");
-        assert!(
-            row.origin.x > picker.origin.x && row.right() < picker.right(),
-            "the row is inset inside the pane it belongs to"
-        );
-        assert!(
-            row.origin.y > picker.origin.y,
-            "the row sits below the pane's own header"
-        );
-
-        // Narrow: they stack, and the picker still lays its rows out.
-        cx.simulate_window_resize(handle, gpui::size(px(720.0), px(720.0)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let picker = cx
-            .debug_bounds("provider-candidates-pane")
-            .expect("the stacked layout must draw the picker");
-        let settings = cx
-            .debug_bounds("provider-chosen-pane")
-            .expect("the stacked layout must draw the settings");
-        assert!(
-            picker.origin.y < settings.origin.y,
-            "the settings follow the picker"
-        );
-        let row = cx
-            .debug_bounds("provider-candidate-row-gpt-5")
-            .expect("the picker must lay its rows out");
-        assert!(row.size.width > px(0.0) && row.size.height > px(0.0));
-    }
-
-    /// The Agent dialog's two panes scroll inside themselves, the way the
-    /// Provider's fetch picker does: a wheel over the catalogue moves its rows
-    /// and leaves the panes, the form band, and the dialog page where they are.
-    #[gpui::test]
-    fn the_agent_model_panes_scroll_inside_themselves(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        // Enough Models that the picker's well overflows at this size.
-        let catalogue = (0..40)
-            .map(|index| {
-                test_provider_model(
-                    &format!("model-{index:02}"),
-                    Some(&format!("Model {index:02}")),
-                )
-            })
-            .collect::<Vec<_>>();
-        center.update(cx, |center, _| {
-            center.profile_editor_open = true;
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_models());
-            center.profile_available_models = catalogue;
-            let mut chosen = test_provider_model("model-00", Some("Model 00"));
-            chosen.capabilities.context_tokens = Some(128_000);
-            center.profile_configured_models = vec![chosen];
-            center.profile_model_selection = Some("model-00".to_string());
-        });
-        let dialog = cx.new(|cx| ManagementProfileDialog::new(center.clone(), cx));
-        let (_, cx) = cx.add_window_view(move |_, _| ProfileDialogHarness {
-            dialog: dialog.clone(),
-        });
-        let handle = cx.windows().pop().expect("test window");
-        cx.simulate_window_resize(handle, gpui::size(px(1080.0), px(720.0)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-
-        let picker = cx
-            .debug_bounds("provider-candidates-pane")
-            .expect("the picker is drawn");
-        let settings = cx
-            .debug_bounds("provider-chosen-pane")
-            .expect("the settings are drawn");
-        let band = cx
-            .debug_bounds("provider-form-band")
-            .expect("the form band is drawn");
-        let first_row = cx
-            .debug_bounds("provider-candidate-row-model-00")
-            .expect("the first row is drawn");
-
-        cx.simulate_event(gpui::ScrollEvent {
-            position: picker.center(),
-            delta: ScrollDelta::Lines(point(0.0, -12.0)),
-            modifiers: Default::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-            ..Default::default()
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let picker_after = cx
-            .debug_bounds("provider-candidates-pane")
-            .expect("the picker is still drawn");
-        let settings_after = cx
-            .debug_bounds("provider-chosen-pane")
-            .expect("the settings are still drawn");
-        let band_after = cx
-            .debug_bounds("provider-form-band")
-            .expect("the form band is still drawn");
-        let first_row_after = cx
-            .debug_bounds("provider-candidate-row-model-00")
-            .expect("the first row is still drawn");
-        assert!(
-            first_row_after.top() < first_row.top(),
-            "the wheel moved the picker's own rows: before={first_row:?} after={first_row_after:?}"
-        );
-        assert_eq!(picker, picker_after, "the picker pane does not move");
-        assert_eq!(settings, settings_after, "the settings pane does not move");
-        assert_eq!(band, band_after, "the form band above them does not move");
-    }
-
-    /// A row click offers the Model and opens its settings, while the checkbox
-    /// stays the only control that can release an offered Model.
-    #[gpui::test]
-    fn clicking_the_edge_of_a_picker_row_offers_that_model(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        center.update(cx, |center, _| {
-            center.profile_editor_open = true;
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_models());
-            center.profile_available_models = vec![
-                test_provider_model("gpt-5", Some("GPT-5")),
-                test_provider_model("gpt-5-mini", None),
-            ];
-            center.profile_configured_models = vec![test_provider_model("gpt-5", None)];
-            center.profile_model_selection = Some("gpt-5".to_string());
-        });
-
-        let dialog = cx.new(|cx| ManagementProfileDialog::new(center.clone(), cx));
-        let (_, cx) = cx.add_window_view(move |_, _| ProfileDialogHarness {
-            dialog: dialog.clone(),
-        });
-        let handle = cx.windows().pop().expect("test window");
-        cx.simulate_window_resize(handle, gpui::size(px(1080.0), px(720.0)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-
-        // The leading edge is padding, not the checkbox: a click there has to
-        // reach the row it belongs to instead of falling between the two
-        // controls.
-        let row = cx
-            .debug_bounds("provider-candidate-row-gpt-5-mini")
-            .expect("the picker must lay its rows out");
-        cx.simulate_click(
-            gpui::point(row.origin.x + px(2.0), row.center().y),
-            gpui::Modifiers::none(),
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            center.read_with(cx, |center, _| center.profile_configured_models.len()),
-            2,
-            "a click on the row is a click on its checkbox"
-        );
-        assert!(
-            center.read_with(cx, |center, _| center
-                .profile_configured_models
-                .iter()
-                .any(|model| model.id == "gpt-5-mini")),
-            "the row the click names is the Model it offers"
-        );
-        // The pane follows the click, so the settings it shows are the ones the
-        // declaration just created, never the previous Model's.
-        assert_eq!(
-            center.read_with(cx, |center, _| center.profile_model_selection.clone()),
-            Some("gpt-5-mini".to_string())
-        );
-        assert_eq!(
-            center.read_with(cx, |center, cx| center
-                .model_editor
-                .id
-                .read(cx)
-                .value()
-                .to_string()),
-            "gpt-5-mini"
-        );
-
-        // Clicking the row again only re-opens it: an offered Model keeps its
-        // declaration, because releasing one is the checkbox's own command
-        // rather than something a click on the strip can do by accident.
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let row = cx
-            .debug_bounds("provider-candidate-row-gpt-5-mini")
-            .expect("the offered row must stay listed");
-        cx.simulate_click(
-            gpui::point(row.origin.x + px(2.0), row.center().y),
-            gpui::Modifiers::none(),
-        );
-        cx.run_until_parked();
-        assert_eq!(
-            center.read_with(cx, |center, _| center.profile_configured_models.len()),
-            2,
-            "a second click on the row must not release the Model it offered"
-        );
-        assert_eq!(
-            center.read_with(cx, |center, _| center.profile_model_selection.clone()),
-            Some("gpt-5-mini".to_string()),
-            "the row the click names stays the one the settings pane shows"
-        );
-
-        // The checkbox is the control that unchecks, so clicking the indicator
-        // itself still releases the Model.
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let check = cx
-            .debug_bounds("provider-candidate-check-gpt-5-mini")
-            .expect("the picker must lay the checkbox out");
-        cx.simulate_click(check.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
-        assert_eq!(
-            center.read_with(cx, |center, _| center.profile_configured_models.len()),
-            1,
-            "a click on the checkbox releases the Model it offered"
-        );
-        assert!(
-            center.read_with(cx, |center, _| !center
-                .profile_configured_models
-                .iter()
-                .any(|model| model.id == "gpt-5-mini")),
-            "the released Model leaves the draft"
-        );
-    }
-
-    /// The fetch command exists for an unsaved Provider as soon as the editor
-    /// holds the two things a fetch reads — a request URL and a key — instead of
-    /// waiting for the Provider to be saved first.
-    #[gpui::test]
-    fn provider_draft_fetch_waits_for_a_request_url_and_a_key(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        center.update(cx, |center, _| {
-            center.profile_editor_open = true;
-            // A draft fetch belongs to an Agent: the protocol an endpoint is
-            // asked in comes from the Agent's own interfaces.
-            center.selected_agent_id = Some("codex".to_string());
-            center
-                .projection_editor
-                .replace_capability(projection_capability_with_models());
-        });
-
-        let dialog = cx.new(|cx| ManagementProfileDialog::new(center.clone(), cx));
-        let (_, cx) = cx.add_window_view(move |_, _| ProfileDialogHarness {
-            dialog: dialog.clone(),
-        });
-        let handle = cx.windows().pop().expect("test window");
-        cx.simulate_window_resize(handle, gpui::size(px(1080.0), px(720.0)));
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            cx.debug_bounds("provider-candidates-fetch").is_none(),
-            "an empty draft has nothing to fetch from"
-        );
-
-        // The address alone is not enough: an endpoint without a credential
-        // cannot list anything either.
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center.profile_base_url.update(cx, |state, cx| {
-                    state.set_value("https://api.example.com", window, cx)
-                });
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            cx.debug_bounds("provider-candidates-fetch").is_none(),
-            "a request URL without a key is not a fetchable draft"
-        );
-
-        let _ = cx.update_window(handle, |_, window, cx| {
-            center.update(cx, |center, cx| {
-                center
-                    .profile_api_key
-                    .update(cx, |state, cx| state.set_value("sk-draft-key", window, cx));
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        assert!(
-            cx.debug_bounds("provider-candidates-fetch").is_some(),
-            "a typed address and key make the draft fetchable"
-        );
+        assert!(agent_modal.contains("render_models_list_pane("));
+        assert!(agent_modal.contains("render_model_settings_pane("));
     }
 
     #[test]
@@ -24469,24 +15124,6 @@ fn save(cx: &mut Context<Self>) {
     }
 
     #[test]
-    fn provider_profile_saves_do_not_probe_agent_runtime_options() {
-        let source = include_str!("management.rs");
-        let duplicate = source
-            .split_once("    fn duplicate_provider_profile(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn save_profile("))
-            .map(|(body, _)| body)
-            .expect("duplicate profile handler should remain inspectable");
-        let save = source
-            .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
-            .map(|(body, _)| body)
-            .expect("profile save handler should remain inspectable");
-
-        assert!(!duplicate.contains(".probe_agent("));
-        assert!(!save.contains(".probe_agent("));
-    }
-
-    #[test]
     fn agent_setup_and_managed_install_probe_options_but_ordinary_toggle_does_not() {
         let source = include_str!("management.rs");
         let toggle = source
@@ -24597,13 +15234,11 @@ fn save(cx: &mut Context<Self>) {
                 "missing visible provider action command: {command}"
             );
         }
-        let source = include_str!("management.rs");
-        let glyph = source
-            .split_once("fn management_profile_glyph(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_status_badge("))
-            .map(|(body, _)| body)
-            .expect("Provider glyph should remain inspectable");
-        assert!(glyph.contains("agent_brand_icon("));
+        assert!(
+            sources_ui.contains("brand_mark_slot(")
+                && sources_ui.contains("&profile.brand_identity"),
+            "Provider rows should render their brand glyph via brand_mark_slot"
+        );
     }
 
     #[test]
@@ -24637,91 +15272,12 @@ fn save(cx: &mut Context<Self>) {
 
         assert!(sources_ui.contains("ManagementCommand::OpenAgentNativeImport"));
         assert!(sources_ui.contains("ManagementCommand::OpenAgentProfileCreator"));
-        assert!(controller.contains("self.open_profile_creator_from("));
+        assert!(controller.contains("self.open_nsh_agent_profile_creator("));
         assert!(controller.contains("self.import_shared_providers("));
         assert!(controller.contains("self.open_native_import_modal(cx)"));
         assert!(sources_ui.contains("Add a Provider configuration"));
         assert!(sources_ui.contains("route_groups_tab: false"));
         assert!(sources_ui.contains("route_groups_tab: true"));
-    }
-
-    /// A new Provider is one shared record, then a bind for the Agent card.
-    ///
-    /// The old scope switch asked the reader to choose between a private record
-    /// and a shared one, but both paths wrote a shared v2 record. The only
-    /// decision the dialog actually made was whether the current Agent got a
-    /// binding. That is now the only behaviour: create shared, then bind when
-    /// the dialog was opened from an Agent.
-    #[test]
-    fn a_new_provider_is_shared_and_enabled_for_the_opening_agent() {
-        let source = include_str!("management.rs");
-        let creator = source
-            .split_once("    fn open_profile_creator_from(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn open_profile_editor("))
-            .map(|(body, _)| body)
-            .expect("the Agent create entry should remain inspectable");
-        assert!(creator.contains("self.provider_editor_bind_agent = true;"));
-        // The global Providers page owns a separate NSH create view that never
-        // borrows an Agent binding.
-        let controller = include_str!("management/controller_providers.rs");
-        assert!(controller.contains("ManagementCommand::OpenCreateProvider"));
-        assert!(!controller.contains("provider_editor_bind_agent"));
-        let save = source
-            .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| {
-                tail.split_once("        let Some(agent) = self.snapshot.agents.iter().find")
-            })
-            .map(|(body, _)| body)
-            .expect("the new-Provider route should remain inspectable");
-        assert!(save.contains("if self.editing_profile_id.is_none()"));
-        assert!(save.contains("self.save_shared_provider(window, cx)"));
-        let shared = source
-            .split_once("    fn save_shared_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn save_profile("))
-            .map(|(body, _)| body)
-            .expect("the shared create path should remain inspectable");
-        assert!(shared.contains("provider_editor_bind_agent"));
-        assert!(shared.contains(".then("));
-        assert!(shared.contains("bind_agent_model_provider("));
-        assert!(shared.contains("make_default"));
-        // Concatenated so this assertion does not match its own source text.
-        assert!(!source.contains(&["provider_editor", "shared"].concat()));
-        assert!(!source.contains(&["management-provider-source", "scope-"].concat()));
-        assert!(!source.contains(&["Only this ", "Agent"].concat()));
-    }
-
-    /// A saved Provider must not leave the Agent page looking unsaved.
-    ///
-    /// Every field of the Agent-card dialog marks the Agents section dirty, and
-    /// the create path used to retire the Providers flag instead — a flag this
-    /// dialog never sets. A successful save therefore kept asking whether to
-    /// discard a draft that no longer existed as soon as the reader switched
-    /// sections. A debounce left over from the draft could re-dirty the section
-    /// the same way, so the save retires that too.
-    #[test]
-    fn a_saved_provider_retires_the_agent_page_draft_flag() {
-        let source = include_str!("management.rs");
-        let shared = source
-            .split_once("    fn save_shared_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn save_profile("))
-            .map(|(body, _)| body)
-            .expect("the shared create path should remain inspectable");
-        let success = shared
-            .split_once("Ok((profile, verification)) => {")
-            .map(|(_, tail)| tail)
-            .expect("the shared create success branch should remain inspectable");
-        assert!(
-            success.contains("mark_dirty(ManagementSection::Agents, false)"),
-            "a saved Provider must retire the Agent page's draft flag"
-        );
-        assert!(
-            !success.contains("mark_dirty(ManagementSection::Providers, false)"),
-            "the dialog never marks Providers dirty, so saving must not clear it"
-        );
-        assert!(
-            success.contains("cancel_profile_auto_fetch()"),
-            "a closed dialog must not keep an automatic fetch armed"
-        );
     }
 
     /// A Provider created from a preset records the protocol the preset names.
@@ -24780,11 +15336,13 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_update_version_stays_with_local_version_and_uses_success_color() {
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
         let install_ui = include_str!("../../../crates/vibex-management-ui/src/agents/install.rs");
 
-        assert!(install_ui.contains("install.current_version"));
-        assert!(install_ui.contains("install.latest_version"));
-        assert!(install_ui.contains("theme.success"));
+        assert!(agents_ui.contains("detail.install.current_version"));
+        assert!(agents_ui.contains("latest_version"));
+        assert!(agents_ui.contains("status_badge(label, theme.success)"));
+        assert!(install_ui.contains("latest_version"));
     }
 
     /// Provider rows reorder by dragging.
@@ -25474,28 +16032,29 @@ fn save(cx: &mut Context<Self>) {
         assert!(resource.contains(".flex_row()"));
         assert!(resource.contains("resource_mark_slot(icon_uri, fallback_icon, 36.0, theme)"));
         assert!(resource.contains(".hover("));
-        assert!(!resource.contains(".border"));
+        assert!(resource.contains("card_border"));
 
         let provider = include_str!("../../../crates/vibex-management-ui/src/providers/sidebar.rs");
         assert!(provider.contains("pub fn render_sidebar("));
         assert!(provider.contains(".hover("));
-        assert!(!provider.contains(".border"));
+        assert!(provider.contains("card_border"));
     }
 
     /// MCP and Skill cards name the Agents that enabled them the same way the
-    /// Provider cards do: a trailing row of logos, capped at five with a
+    /// Provider cards do: a trailing row of logos, capped at eight with a
     /// remainder count, instead of a sentence that grows with the audience.
     #[test]
     fn resource_cards_show_enabled_agents_as_logos() {
         let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        assert!(shared.contains("pub const CARD_AGENT_CLUSTER_MAX_VISIBLE: usize = 8;"));
         let cluster = shared
             .split_once("pub fn agent_logo_cluster(")
-            .and_then(|(_, tail)| tail.split_once("\n/// Borderless tonal sidebar card row"))
+            .and_then(|(_, tail)| tail.split_once("\n/// Precision hairline sidebar card row"))
             .map(|(body, _)| body)
             .expect("the NSH agent logo cluster should remain inspectable");
-        assert!(cluster.contains("let max_visible = 5usize;"));
+        assert!(cluster.contains("ordered.len().min(CARD_AGENT_CLUSTER_MAX_VISIBLE)"));
         assert!(cluster.contains("icons::agent_brand_logo("));
-        assert!(cluster.contains("format!(\"+{extra}\")"));
+        assert!(cluster.contains("format!(\"{extra}+\")"));
 
         let resource = shared
             .split_once("pub fn resource_sidebar_row(")
@@ -25602,10 +16161,12 @@ fn save(cx: &mut Context<Self>) {
     fn agent_sidebar_dot_only_marks_available_acp_updates() {
         let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
 
-        assert!(agents_ui.contains(
-            "let update_available = item.managed_status == AgentManagedInstallStatus::UpdateAvailable;"
-        ));
-        assert!(agents_ui.contains("if update_available {"));
+        assert!(agents_ui.contains("pub fn has_agent_update(item: &AgentSidebarItem) -> bool"));
+        assert!(
+            agents_ui.contains("item.managed_status == AgentManagedInstallStatus::UpdateAvailable")
+        );
+        assert!(agents_ui.contains("let update_available = has_agent_update(item);"));
+        assert!(agents_ui.contains("update_available.then(||"));
         assert!(agents_ui.contains("theme.success"));
         assert!(!agents_ui.contains("runtime_status"));
     }
@@ -25764,59 +16325,6 @@ fn save(cx: &mut Context<Self>) {
 mod gateway_surface_tests {
     use super::*;
 
-    /// Creating a group from an Agent's chooser must survive the dialog swap.
-    ///
-    /// The chooser lives in the Provider dialog, so the path closes that dialog
-    /// and opens the group dialog on the next frame. `defer_in` already leases
-    /// the entity for its callback; an `update` on the same entity inside it
-    /// nests a second lease and panics with "cannot update ManagementCenter while
-    /// it is already being updated". This drives the deferred callback so that
-    /// regression fails here instead of crashing the app on a click.
-    #[gpui::test]
-    fn creating_a_group_from_an_agent_swaps_the_dialog_without_nesting_a_lease(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_preset_picker = true;
-                center.profile_editor_open = true;
-                center.create_route_group_from_picker(window, cx);
-            });
-        });
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        center.read_with(cx, |center, _| {
-            assert_eq!(
-                center.active_section(),
-                ManagementSection::Providers,
-                "creating a route group from the Agent picker switches to the NSH Providers workspace"
-            );
-            assert_eq!(
-                center.providers_sidebar_tab,
-                ProviderSidebarTab::RouteGroups,
-                "switching focuses the Route Groups tab"
-            );
-            assert!(
-                center.route_group_page_open,
-                "the NSH route group creation draft is open"
-            );
-            assert!(
-                !center.profile_editor_open,
-                "the Provider dialog is closed, not left underneath"
-            );
-        });
-    }
-
     /// The NSH native import modal projects grouped, sorted candidate rows and
     /// opens/closes cleanly without mounting a legacy GPUI dialog.
     #[gpui::test]
@@ -25896,272 +16404,6 @@ mod gateway_surface_tests {
             ProviderSidebarTab::RouteGroups,
             "the tab survives a draw, so the column and the pane agree on it"
         );
-    }
-
-    /// Both halves of the chooser draw, and choosing the custom form keeps one
-    /// overlay instead of stacking a second.
-    ///
-    /// The step is drawn through the dialog host, so a layout that resolves the
-    /// list against a content height of zero shows an empty overlay even though
-    /// the records and presets are there. Only a real frame catches that; a
-    /// source scan cannot.
-    #[gpui::test]
-    fn both_chooser_tabs_draw_and_the_custom_form_keeps_one_overlay(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_preset_picker = true;
-                center.profile_editor_open = true;
-                center.present_profile_editor_dialog(window, cx);
-            });
-        });
-        for tab in ProviderPickerTab::ALL {
-            cx.update(|window, cx| {
-                center.update(cx, |center, cx| {
-                    center.provider_picker_tab = tab;
-                    cx.notify();
-                });
-                let _ = window.draw(cx);
-            });
-            let list_id = match tab {
-                ProviderPickerTab::Providers => "provider-picker-list",
-                ProviderPickerTab::RouteGroups => "provider-picker-groups",
-            };
-            // The list is drawn *and* has height. A scroll region that resolves
-            // to zero renders nothing while every record is present, which is
-            // exactly how the chooser looked empty with both counts nonzero.
-            let bounds = cx
-                .debug_bounds(list_id)
-                .unwrap_or_else(|| panic!("{} draws its list", tab.label()));
-            assert!(
-                f32::from(bounds.size.height) > 120.0,
-                "{} gave its list {} px",
-                tab.label(),
-                f32::from(bounds.size.height)
-            );
-            assert!(
-                f32::from(bounds.size.width) > 200.0,
-                "{} gave its list {} px wide",
-                tab.label(),
-                f32::from(bounds.size.width)
-            );
-            assert!(
-                cx.update(|window, cx| window.has_active_dialog(cx)),
-                "{} keeps its overlay",
-                tab.label()
-            );
-        }
-        // "Custom provider" changes the step: the overlay stays, the chooser's
-        // body is replaced by the form, and the form remembers how it got there.
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.choose_custom_provider(window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        center.read_with(cx, |center, _| {
-            assert!(!center.provider_preset_picker);
-            assert!(center.provider_form_from_picker);
-            assert!(center.profile_editor_open);
-        });
-        assert!(
-            cx.update(|window, cx| window.has_active_dialog(cx)),
-            "the custom form is the same overlay, not a second one"
-        );
-    }
-
-    /// Escape on the Provider form is the Back button: it returns to the
-    /// chooser inside the same overlay instead of closing the flow.
-    #[gpui::test]
-    fn escape_returns_to_the_chooser_from_the_provider_form(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_preset_picker = true;
-                center.profile_editor_open = true;
-                center.present_profile_editor_dialog(window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| center.choose_custom_provider(window, cx));
-            let _ = window.draw(cx);
-        });
-        center.read_with(cx, |center, _| {
-            assert!(!center.provider_preset_picker);
-            assert!(center.provider_form_from_picker);
-        });
-
-        // The reported case: the keyboard is in a text field, which binds
-        // Escape to its own action and used to shadow the dialog's cancel.
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center
-                    .profile_name
-                    .read(cx)
-                    .focus_handle(cx)
-                    .focus(window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        assert!(
-            cx.update(|window, cx| {
-                center.read_with(cx, |center, cx| {
-                    center
-                        .profile_name
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
-                })
-            }),
-            "the test must reproduce a focused text field"
-        );
-
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-
-        center.read_with(cx, |center, _| {
-            assert!(
-                center.provider_preset_picker,
-                "escape must step back to the chooser"
-            );
-            assert!(!center.provider_form_from_picker);
-            assert!(center.profile_editor_open, "the overlay stays open");
-        });
-        assert!(
-            cx.update(|window, cx| window.has_active_dialog(cx)),
-            "the chooser keeps the same overlay"
-        );
-        cx.update(|window, cx| {
-            let _ = window.draw(cx);
-        });
-        let list = cx
-            .debug_bounds("provider-picker-list")
-            .expect("the chooser is back on screen, not only in the state");
-        assert!(f32::from(list.size.height) > 120.0);
-    }
-
-    /// The same step-back through the real entry point: the Agent card's
-    /// "Add configuration" opens the chooser, a preset opens the form, and
-    /// Escape returns to the chooser.
-    #[gpui::test]
-    fn escape_returns_from_a_preset_form_opened_by_the_agent_card(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        cx.update(crate::hint_layer::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.open_profile_creator_from(
-                    window,
-                    ProviderPickerOrigin::AgentCard,
-                    ProviderPickerTab::Providers,
-                    cx,
-                );
-            });
-            let _ = window.draw(cx);
-        });
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.choose_provider_preset("deepseek", window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        center.read_with(cx, |center, _| {
-            assert!(!center.provider_preset_picker);
-            assert!(center.provider_form_from_picker);
-        });
-
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
-        center.read_with(cx, |center, _| {
-            assert!(
-                center.provider_preset_picker,
-                "escape must step back to the chooser"
-            );
-            assert!(!center.provider_form_from_picker);
-        });
-        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-    }
-
-    /// Stepping through the flow does not replay a drop-in.
-    ///
-    /// The chooser, the Provider form, and the route-group form swap bodies
-    /// inside one overlay. Each swap mounts a fresh dialog, and the kit's
-    /// default entrance would animate the whole surface down again — a visible
-    /// jump for what is only the next step of one form.
-    #[test]
-    fn the_authoring_dialogs_enter_without_animation() {
-        let source = include_str!("management.rs");
-        let entry = "    fn present_profile_editor_dialog(";
-        let body = source
-            .split_once(entry)
-            .map(|(_, tail)| tail)
-            .expect("the profile presenter should remain inspectable");
-        let dialog = body
-            .split_once(".child(dialog_content.clone())")
-            .map(|(before, _)| before)
-            .unwrap_or(body);
-        assert!(
-            dialog.contains(".entrance(DialogEntrance::None)"),
-            "{entry} must not animate a step it is replacing"
-        );
-    }
-
-    /// The chooser's saved records lay out in two columns on a wide dialog.
-    ///
-    /// The list was one full-width row per record, so a dialog that fits three
-    /// source columns showed saved records one under another. The grid is
-    /// drawn rather than asserted from source: a column count that never
-    /// reaches the frame would look exactly like the old layout.
-    #[gpui::test]
-    fn saved_records_take_two_columns_on_a_wide_chooser(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_preset_picker = true;
-                center.profile_editor_open = true;
-                center.present_profile_editor_dialog(window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        // The chooser decides its column count from the window width, so a
-        // window that is wide enough must have taken the two-column branch.
-        let wide = cx.update(|window, _| f32::from(window.viewport_size().width) >= 720.0);
-        if wide {
-            let rows = cx.debug_bounds("provider-picker-list");
-            assert!(rows.is_some(), "the saved-record list is drawn");
-        }
     }
 
     /// The Provider controls toolbar draws, and its menus keep the list's
@@ -26802,20 +17044,6 @@ mod gateway_surface_tests {
     }
 
     #[test]
-    fn provider_creation_can_test_before_save() {
-        let source = include_str!("management.rs");
-        for marker in [
-            "provider-profile-test-draft",
-            "fn test_provider_draft(",
-            "draft-test:",
-            "fetch_agent_model_provider_draft_models(",
-            "Connection passed",
-        ] {
-            assert!(source.contains(marker), "draft test must keep {marker}");
-        }
-    }
-
-    #[test]
     fn advanced_overrides_round_trip_through_metadata() {
         let controller = include_str!("management/controller_providers.rs");
         let detail_ui =
@@ -27399,27 +17627,6 @@ mod gateway_surface_tests {
         );
     }
 
-    /// Every caveat the preset table can declare has a sentence to show.
-    #[test]
-    fn every_declared_preset_caveat_has_copy() {
-        for caveat in [
-            vibex_core::ProviderPresetCaveat::FreeTierNeedsClient,
-            vibex_core::ProviderPresetCaveat::ModelListExcludesPlan,
-            vibex_core::ProviderPresetCaveat::ProtocolPerModel,
-        ] {
-            assert!(!provider_preset_caveat_text(caveat).trim().is_empty());
-        }
-        for preset in vibex_core::provider_presets() {
-            for caveat in preset.caveats {
-                assert!(
-                    !provider_preset_caveat_text(caveat).trim().is_empty(),
-                    "{} declares a caveat the panel cannot name",
-                    preset.id
-                );
-            }
-        }
-    }
-
     /// The Agent page lists the Providers its bindings name, not every legacy
     /// Profile that happens to carry its `agent_id`.
     ///
@@ -27555,188 +17762,9 @@ mod gateway_surface_tests {
                 "{preset_id} must name the catalogue entry its models come from"
             );
         }
-        // The writer must put it where the reader looks for it.
-        let picker = include_str!("management.rs");
-        assert!(picker.contains(
-            "with_provider_option(options, \"catalogId\", Some(catalog_id.to_string()))"
-        ));
-    }
-
-    /// The "from preset" marker reads the value, so it cannot outlive an edit.
-    #[test]
-    fn a_preset_marker_is_a_reading_not_a_record() {
-        assert!(provider_preset_filled_marker(false).is_none());
-        assert!(provider_preset_filled_marker(true).is_some());
-    }
-
-    /// A created Provider is verified by a real request, and the verification
-    /// cannot take the Provider away again.
-    ///
-    /// "It was written" and "it works" are different answers; the second one is
-    /// what the button promises. It is also the one that must stay honest when
-    /// a proxy or a rate limit says no, which is why a failed check reports
-    /// itself instead of rolling the row back.
-    #[test]
-    fn creating_a_provider_verifies_it_without_being_able_to_undo_it() {
-        let source = include_str!("management.rs");
-        let save = source
-            .split_once("    fn save_profile(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Checks a Provider the create just wrote")
-            })
-            .map(|(body, _)| body)
-            .expect("the save handler should remain inspectable");
-        assert!(
-            save.contains("if !updating {") && save.contains("this.verify_new_provider("),
-            "only a create is verified: an update already has a working Provider"
-        );
-
-        let verify = source
-            .split_once("    fn verify_new_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn test_provider_draft("))
-            .map(|(body, _)| body)
-            .expect("the verification should remain inspectable");
-        assert!(verify.contains("test_agent_model_provider_profile"));
-        assert!(
-            verify.contains("Provider saved, but its key did not answer"),
-            "a failed check must be reported, not swallowed"
-        );
-        // The row is never rewritten or removed by the check.
-        assert!(!verify.contains("delete_agent_model_provider_profile"));
-        assert!(!verify.contains("update_agent_model_provider_profile"));
-
-        // The create action says what it does now.
-        let footer = source
-            .split_once("                    .child(\n                        Button::new(\"provider-profile-save\")")
-            .map(|(_, tail)| tail)
-            .expect("the dialog footer should remain inspectable");
-        assert!(footer.contains("\"Add and verify\""));
-    }
-
-    /// Creating from the global page must borrow a real projection descriptor,
-    /// or the form loses both the Key field and the Model panes.
-    #[test]
-    fn creating_a_provider_from_the_global_page_borrows_a_configurable_agent() {
-        let source = include_str!("management.rs");
-        let opening = source
-            .split_once("    fn open_profile_creator_from(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn open_profile_editor("))
-            .map(|(body, _)| body)
-            .expect("the creator should remain inspectable");
-        assert!(opening.contains("self.selected_provider_profile_id = None;"));
-        assert!(opening.contains("AgentProjectionFormControl::ApiKey"));
-        assert!(opening.contains("self.sync_projection_editor();"));
-        assert!(
-            opening.contains("origin == ProviderPickerOrigin::ProvidersPage"),
-            "only a surface without an Agent of its own may borrow one"
-        );
-    }
-
-    #[test]
-    fn the_preset_and_ledger_paths_are_wired_to_their_surfaces() {
-        let source = include_str!("management.rs");
-        let fetch = source
-            .split_once("    fn apply_fetched_models(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn "))
-            .map(|(body, _)| body)
-            .expect("the fetched-model handler should remain inspectable");
-        assert!(fetch.contains("configured_models_from_preset("));
-        assert!(fetch.contains("Some(preset) =>"));
-        // A failed vendor list keeps the catalogue's rows instead of falling
-        // back to a list the binary would have had to carry.
-        assert!(fetch.contains("model(s) from the catalogue"));
-
-        let routes_ui =
-            include_str!("../../../crates/vibex-management-ui/src/providers/routes_table.rs");
-        let overlays = include_str!("../../../crates/vibex-management-ui/src/overlays.rs");
-        let controller = include_str!("management/controller_providers.rs");
-        assert!(routes_ui.contains("ConfirmModalState::ClearGatewayRequests"));
-        assert!(overlays.contains("ManagementCommand::ClearGatewayRequests"));
-        assert!(controller.contains("ManagementCommand::ClearGatewayRequests"));
-        assert!(controller.contains("clear_gateway_requests"));
-
-        let editor = source
-            .split_once("    fn render_profile_connection_section(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn "))
-            .map(|(body, _)| body)
-            .expect("the connection section should remain inspectable");
-        // The region picker resolves against the preset as shipped, so a second
-        // choice replaces the first one's addresses instead of keeping them.
-        assert!(editor.contains("provider-preset-region"));
-        assert!(editor.contains("with_region(self.provider_preset_region.as_deref())"));
-        assert!(editor.contains("provider-preset-keys-"));
-    }
-
-    /// Every preset lands in exactly one group, and the grouping says what the
-    /// rows have in common: a vendor, a relay, or a local server.
-    #[test]
-    fn the_source_step_has_four_categories_and_logo_tiles() {
-        let source = include_str!("management.rs");
-        assert_eq!(
-            ProviderPresetCategory::ALL.map(|category| category.label()),
-            ["Vendors", "Relays", "Local", "User-defined"]
-        );
-        // The user-defined kind sits last and is not a record kind the library
-        // can file a shipped preset under.
-        assert_eq!(
-            ProviderPresetCategory::ALL.last(),
-            Some(&ProviderPresetCategory::UserDefined)
-        );
-        assert_eq!(ProviderPresetCategory::UserDefined.metadata_value(), "user");
-        let presets = vibex_core::provider_presets();
-        let anthropic = presets
-            .iter()
-            .find(|preset| preset.id == "anthropic")
-            .unwrap();
-        let openrouter = presets
-            .iter()
-            .find(|preset| preset.id == "openrouter")
-            .unwrap();
-        let ollama = presets.iter().find(|preset| preset.id == "ollama").unwrap();
-        assert_eq!(
-            provider_preset_category(anthropic),
-            ProviderPresetCategory::Vendor
-        );
-        assert_eq!(
-            provider_preset_category(openrouter),
-            ProviderPresetCategory::Relay
-        );
-        assert_eq!(
-            provider_preset_category(ollama),
-            ProviderPresetCategory::Local
-        );
-        // A plan that resells other vendors' models is a relay; one limited to
-        // its own vendor's models stays a vendor.
-        let coding_plan = vibex_core::provider_preset("tencent-coding-plan").expect("ships");
-        assert_eq!(
-            provider_preset_category(&coding_plan),
-            ProviderPresetCategory::Relay
-        );
-        let zhipu_plan = vibex_core::provider_preset("zhipu-coding-plan").expect("ships");
-        assert_eq!(
-            provider_preset_category(&zhipu_plan),
-            ProviderPresetCategory::Vendor
-        );
-        assert!(
-            provider_preset_tiles(presets, "ollama")
-                .iter()
-                .any(|preset| preset.id == "ollama")
-        );
-        assert!(source.contains("provider_preset_logo("));
-        // The import moved to the Providers list header; the picker step must
-        // not offer a second path to it.
-        assert!(source.contains("management-provider-page-import"));
-        let picker = source
-            .split_once("    fn render_provider_picker_step(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Gives this Agent an existing shared Provider.")
-            })
-            .map(|(body, _)| body)
-            .expect("the picker step should remain inspectable");
-        assert!(
-            !picker.contains("preview_native_import("),
-            "the picker offers presets and existing records, not a second import"
-        );
+        // The NSH create paths persist `catalog_id` onto the shared profile metadata.
+        let agent_ctrl = include_str!("management/controller_agents.rs");
+        assert!(agent_ctrl.contains("profile.metadata.catalog_id = Some(catalog_id)"));
     }
 
     /// Every preset lands in exactly one kind, and every kind says in words
@@ -27760,10 +17788,6 @@ mod gateway_surface_tests {
         );
         assert!(counts.len() >= 3, "all three shipped kinds carry presets");
 
-        // Each kind is named and given a mark: the heading is what keeps a long
-        // library readable, so none of them may be blank. The user-defined kind
-        // is the one a fresh install does not draw, because it has no saved
-        // Provider to build a template from yet.
         let mut icons = BTreeSet::new();
         for category in ProviderPresetCategory::ALL {
             assert!(!category.label().trim().is_empty());
@@ -27782,59 +17806,10 @@ mod gateway_surface_tests {
             );
         }
 
-        let tile = include_str!("management.rs");
-        assert!(tile.contains("provider_source_section("));
-        assert!(tile.contains("provider_source_tile("));
-        // A line of the library holds a fixed number of columns, so its last
-        // line stays short instead of stretching a row across the dialog.
-        assert!(tile.contains("PROVIDER_SOURCE_COLUMNS"));
-        assert!(tile.contains("presets.chunks(PROVIDER_SOURCE_COLUMNS)"));
-        // A row is its mark and its name: the Plan and Region tags that used to
-        // trail the name were a property of the record, and only a third of the
-        // rows had one, which is what made the columns look uneven.
-        let row = tile
-            .split_once("fn provider_source_tile(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n/// One preset's logo, drawn at its own colours")
-            })
-            .map(|(body, _)| body)
-            .expect("the source row should remain inspectable");
-        assert!(!row.contains("Tag::color"));
-        assert!(!row.contains("\"Plan\", \"套餐\""));
-        assert!(!row.contains("\"Region\", \"地区\""));
-    }
-
-    /// The filter matches what a user remembers: the id, the name, or the
-    /// address they were given.
-    #[test]
-    fn the_preset_picker_filter_matches_id_name_and_address() {
-        let presets = vibex_core::provider_presets();
-        let deepseek = vibex_core::provider_preset("deepseek").expect("the preset ships");
-        assert!(provider_preset_matches(&deepseek, ""));
-        assert!(provider_preset_matches(&deepseek, "DEEPSEEK"));
-        assert!(provider_preset_matches(&deepseek, "deepseek.com"));
-        assert!(provider_preset_matches(&deepseek, "api.deepseek.com"));
-        assert!(!provider_preset_matches(&deepseek, "gemini"));
-
-        let filtered = provider_preset_tiles(presets.clone(), "cline");
-        let ids = filtered
-            .iter()
-            .map(|preset| preset.id.clone())
-            .collect::<Vec<_>>();
-        assert!(
-            ids.contains(&"clinepass".to_string()),
-            "a plan is reachable by its own name: {ids:?}"
-        );
-        assert!(
-            !ids.contains(&"deepseek".to_string()),
-            "a filter must actually filter: {ids:?}"
-        );
-
-        let nothing = provider_preset_tiles(presets, "not-a-vendor-anywhere");
-        assert!(
-            nothing.is_empty(),
-            "an unmatched term leaves no source to show"
-        );
+        let modal_ui =
+            include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
+        assert!(modal_ui.contains("two_column_rows("));
+        assert!(modal_ui.contains("preset_matches_search("));
     }
 
     /// A saved Provider is offered as a user-defined template: it sits under
@@ -27932,454 +17907,24 @@ mod gateway_surface_tests {
         );
     }
 
-    /// The chooser is two tabs, and each half owns the list and the command
-    /// that belongs to it.
-    ///
-    /// A saved Provider and a route group are both model sources, but they are
-    /// authored differently: an address plus a Key, and a composition of saved
-    /// Providers. One stacked list made the page read as unequal things; two
-    /// tabs let each list carry its own search and its own New command.
-    #[test]
-    fn the_chooser_splits_providers_and_route_groups_into_tabs() {
-        let source = include_str!("management.rs");
-        let picker = source
-            .split_once("    fn render_provider_picker_step(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Gives this Agent an existing shared Provider.")
-            })
-            .map(|(body, _)| body)
-            .expect("the picker step should remain inspectable");
-        assert!(picker.contains("render_provider_picker_tabs(cx)"));
-        assert!(picker.contains("ProviderPickerTab::Providers"));
-        // Both halves are filtered by the same field: the Provider half searches
-        // the library and the saved records, the group half searches the saved
-        // groups, and the placeholder names whichever list is on screen.
-        assert!(
-            picker
-                .contains("let search = management_search_input(&self.provider_preset_query, cx);")
-        );
-        assert!(picker.contains("tab.search_placeholder()"));
-        // The group half is titled the way the Provider half is, so the list
-        // below the search says what it contains.
-        assert!(picker.contains("\"Configured route groups\""));
-        assert!(picker.contains("\"已配置的路由组\""));
-        assert_eq!(
-            ProviderPickerTab::ALL.map(|tab| tab.label()),
-            ["Providers", "Route groups"]
-        );
-        assert_ne!(
-            ProviderPickerTab::Providers.icon(),
-            ProviderPickerTab::RouteGroups.icon(),
-            "each tab carries its own mark"
-        );
-
-        let tabs = source
-            .split_once("    fn render_provider_picker_tabs(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Gives this Agent an existing shared Provider.")
-            })
-            .map(|(body, _)| body)
-            .expect("the tab bar should remain inspectable");
-        assert!(tabs.contains("TabBar::new(\"management-provider-picker-tabs\")"));
-        // The component's Filling Space recipe is a segmented bar whose tabs
-        // each take an equal share of the width.
-        assert!(tabs.contains(".segmented()"));
-        assert!(tabs.contains(".flex_1()"));
-        // The kit's `prefix` slot pins the mark to the leading edge, away from
-        // the title it belongs to; the tab's own child keeps them one group.
-        assert!(tabs.contains(".gap_1p5()"));
-        assert!(tabs.contains(".child(tab.label())"));
-        assert!(!tabs.contains(".prefix("));
-        // The count is the title's neighbour, not the tab's trailing edge.
-        assert!(tabs.contains("count.to_string()"));
-        assert!(!tabs.contains(".suffix("));
-        // A saved selection, not a hover: the tab bar owns the active state.
-        assert!(tabs.contains(".selected_index(selected_index)"));
-        assert!(tabs.contains("this.provider_picker_tab = *tab;"));
-        // The term was typed against the list on screen, so it is cleared when
-        // the other list takes over.
-        assert!(tabs.contains("state.set_value(\"\", window, cx)"));
-    }
-
-    /// Both authoring dialogs open at one size, so stepping from choosing a
-    /// source to composing one does not resize the window under the reader.
-    #[test]
-    fn both_authoring_dialogs_share_one_window_size() {
-        let source = include_str!("management.rs");
-        let size = source
-            .split_once("fn management_authoring_dialog_size(window: &Window) -> (f32, f32) {")
-            .map(|(_, tail)| tail)
-            .expect("the shared dialog size should remain inspectable");
-        assert!(size.contains("clamp(360.0, 1040.0)"));
-        assert!(size.contains("clamp(360.0, 760.0)"));
-
-        let entry = "    fn present_profile_editor_dialog(";
-        let body = source
-            .split_once(entry)
-            .map(|(_, tail)| tail)
-            .expect("the profile presenter should remain inspectable");
-        let presenter = body
-            .split_once("window.open_dialog(")
-            .map(|(before, _)| before)
-            .unwrap_or(body);
-        assert!(
-            presenter.contains("management_authoring_dialog_size(window)"),
-            "{entry} must use the shared size"
-        );
-    }
-
-    /// A form reached through the chooser returns to it; the same form opened
-    /// by an edit closes instead, because there is no step behind it.
-    #[test]
-    fn the_authoring_forms_carry_a_way_back_to_the_chooser() {
-        let source = include_str!("management.rs");
-
-        let back = source
-            .split_once("    fn return_to_provider_picker(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn reset_profile_editor_state("))
-            .map(|(body, _)| body)
-            .expect("the Provider form's way back should remain inspectable");
-        assert!(back.contains("self.provider_form_from_picker = false;"));
-        assert!(back.contains("self.provider_preset_picker = true;"));
-        // The draft is abandoned on the way back, so a later choice cannot
-        // inherit addresses the reader had already walked away from.
-        assert!(back.contains("self.profile_api_key.update("));
-        assert!(back.contains("self.profile_configured_models.clear();"));
-
-        assert!(source.contains("this.return_to_provider_picker(window, cx)"));
-        assert!(source.contains("Button::new(\"provider-profile-back\")"));
-    }
-
     /// Escape takes the same step back as the Back button, and only closes when
     /// there is no step behind the surface.
     #[test]
     fn escape_steps_back_before_it_closes_the_overlay() {
-        let source = include_str!("management.rs");
-        let provider = source
-            .split_once("    fn escape_profile_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn add_profile_model("))
-            .map(|(body, _)| body)
-            .expect("the Provider escape answer should remain inspectable");
-        assert!(provider.contains("self.mutation.is_some()"));
-        assert!(provider.contains("self.provider_form_from_picker"));
-        assert!(provider.contains("self.return_to_provider_picker(window, cx);"));
-        assert!(provider.contains("        true\n    }"));
+        let modal =
+            include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
+        assert!(modal.contains("self.from_picker.set(true);"));
+        assert!(modal.contains("self.step.set(AgentModalStep::ProviderForm);"));
 
-        assert!(source.contains("center.escape_profile_dialog(window, cx)"));
-    }
-
-    /// Choosing a source replaces the chooser's own title, which names the
-    /// whole step rather than one kind of record.
-    #[test]
-    fn the_chooser_is_titled_add_configuration() {
-        let source = include_str!("management.rs");
-        let presenter = source
-            .split_once("    fn present_profile_editor_dialog(")
-            .and_then(|(_, tail)| tail.split_once("window.open_dialog("))
+        let footer = modal
+            .split_once("fn render_form_footer(")
+            .and_then(|(_, tail)| tail.split_once("\n    let b_test = bridge.clone();"))
             .map(|(body, _)| body)
-            .expect("the dialog presenter should remain inspectable");
-        assert!(presenter.contains("self.provider_preset_picker"));
-        assert!(presenter.contains("\"Add configuration\", \"添加配置\", \"新增配置\""));
-    }
-
-    /// The chooser's list region must own the leftover height.
-    ///
-    /// The tab bar, the hint, and the search are fixed chrome. When the list was
-    /// wrapped in a column without `flex_1`, it resolved against a content height
-    /// of zero and both halves looked empty even though the records were there.
-    #[test]
-    fn the_chooser_body_takes_the_leftover_height() {
-        let source = include_str!("management.rs");
-        let picker = source
-            .split_once("    fn render_provider_picker_step(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Gives this Agent an existing shared Provider.")
-            })
-            .map(|(body, _)| body)
-            .expect("the picker step should remain inspectable");
-        assert!(
-            picker.contains("let mut body = v_flex().w_full().min_w_0().min_h_0().flex_1()"),
-            "the list body must claim the height the chrome leaves"
-        );
-        // The chrome above it must not compete for that height.
-        assert!(picker.contains("self.render_provider_picker_tabs(cx)"));
-        assert!(picker.contains(".flex_none()"));
-        assert!(picker.contains(".child(div().w_full().flex_none().pt_3().child(search))"));
-        // Each half's scroll region is the only thing that scrolls.
-        assert!(picker.contains(".id(\"provider-picker-list\")"));
-        assert!(picker.contains(".id(\"provider-picker-groups\")"));
-    }
-
-    /// "Custom provider" and "New route group" are pinned under the list.
-    ///
-    /// A long library used to push the one answer it cannot offer past the
-    /// fold, so reaching it meant scrolling to the end. The band now sits
-    /// outside the scroll region, above the dialog's own edge, and the step has
-    /// no Cancel row of its own.
-    #[gpui::test]
-    fn the_custom_band_stays_visible_under_a_long_library(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let mut built = None;
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let center = cx.new(|cx| ManagementCenter::new(window, cx));
-            let root = gpui_base::Root::new(center.clone(), window, cx);
-            built = Some(center);
-            root
-        });
-        let center = built.expect("the management window builds its center");
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                // A library longer than the chooser's list can show at once.
-                center.providers = (0..24)
-                    .map(|index| vibex_core::ModelProviderProfile {
-                        display_name: format!("Vendor {index:02}"),
-                        ..Default::default()
-                    })
-                    .collect();
-                center.provider_preset_picker = true;
-                center.profile_editor_open = true;
-                center.present_profile_editor_dialog(window, cx);
-            });
-        });
-        cx.simulate_resize(gpui::size(px(1280.0), px(720.0)));
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                let _ = window.draw(cx);
-            });
-            cx.run_until_parked();
-        }
-        let dialog = cx
-            .debug_bounds("dialog-0")
-            .expect("the chooser's overlay is drawn");
-        let list = cx
-            .debug_bounds("provider-picker-list")
-            .expect("the library list is drawn");
-        let band = cx
-            .debug_bounds("management-provider-picker-custom-band")
-            .expect("the manual path's band is drawn");
-        let custom = cx
-            .debug_bounds("management-provider-preset-custom")
-            .expect("the manual path's row is drawn");
-        // The library overflows its viewport, which is the state that used to
-        // bury the band.
-        assert!(
-            list.size.height > dialog.size.height,
-            "the fixture library must be longer than the dialog: list={list:?} dialog={dialog:?}"
-        );
-        // The band is inside the dialog and below the list's first row.
-        assert!(
-            band.top() > list.top(),
-            "the band follows the list: band={band:?} list={list:?}"
-        );
-        assert!(
-            custom.bottom() <= dialog.bottom() + px(1.0),
-            "the band stays inside the dialog: custom={custom:?} dialog={dialog:?}"
-        );
-        // Scrolling the library to its end must not move the band: it is
-        // outside the scroll region, not the last row of it.
-        cx.simulate_event(gpui::ScrollEvent {
-            position: list.center(),
-            delta: gpui::ScrollDelta::Lines(point(0.0, -40.0)),
-            modifiers: Default::default(),
-            touch_phase: gpui::TouchPhase::Moved,
-            ..Default::default()
-        });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-        });
-        let band_after = cx
-            .debug_bounds("management-provider-picker-custom-band")
-            .expect("the band is still drawn");
-        assert_eq!(
-            band, band_after,
-            "the band stays put while the library scrolls"
-        );
-        // The step has no Cancel row of its own any more.
-        assert!(
-            cx.debug_bounds("provider-picker-close").is_none(),
-            "the chooser must not carry a second way out under the list"
-        );
-    }
-
-    /// "Custom provider" changes the step, it does not open a second dialog.
-    ///
-    /// The chooser already owns the overlay; re-entering the creator pushed
-    /// another dialog onto the stack, and the form's close then uncovered the
-    /// chooser underneath, which read as the window closing on a click.
-    #[test]
-    fn choosing_the_custom_form_swaps_the_step_in_place() {
-        let source = include_str!("management.rs");
-        let custom = source
-            .split_once("    fn choose_custom_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Fills the draft from a preset."))
-            .map(|(body, _)| body)
-            .expect("the custom chooser should remain inspectable");
-        assert!(
-            !custom.contains("open_profile_creator"),
-            "the chooser must not open a second dialog over itself"
-        );
-        assert!(custom.contains("self.provider_preset_picker = false;"));
-        assert!(custom.contains("self.provider_form_from_picker = true;"));
-        // The abandoned preset's addresses go with the step.
-        assert!(custom.contains("self.reset_profile_draft_fields(window, cx);"));
-
-        let reset = source
-            .split_once("    fn reset_profile_draft_fields(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn reset_profile_editor_state("))
-            .map(|(body, _)| body)
-            .expect("the draft reset should remain inspectable");
-        assert!(reset.contains("self.profile_base_url"));
-        assert!(reset.contains("self.profile_api_key.update("));
-        assert!(reset.contains("self.profile_configured_models.clear();"));
-    }
-
-    /// Creating a Provider starts on the picker, and the manual path leaves it.
-    ///
-    /// The step is the feature: an empty form used to be what "add a provider"
-    /// meant, which hid both that an existing Provider could be reused and that
-    /// the fields a preset fills are known already.
-    #[test]
-    fn a_new_provider_starts_on_the_provider_picker() {
-        let source = include_str!("management.rs");
-        let opening = source
-            .split_once("    fn open_profile_creator_from(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The first step of adding a Provider to an Agent.")
-            })
-            .map(|(body, _)| body)
-            .expect("the creator should remain inspectable");
-        assert!(opening.contains("self.provider_preset_picker = true;"));
-        assert!(opening.contains("self.provider_preset_query"));
-
-        let dialog = source
-            .split_once("    fn render_profile_editor_dialog(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// The first step of adding a Provider to an Agent.")
-            })
-            .map(|(body, _)| body)
-            .expect("the dialog should remain inspectable");
-        assert!(dialog.contains("!updating && self.provider_preset_picker"));
-        assert!(dialog.contains("render_provider_picker_step(window, cx)"));
-        // The picker step creates nothing: the save action belongs to the form
-        // that follows it.
-        let (_, after_picker) = dialog
-            .split_once("render_provider_picker_step(window, cx)")
-            .expect("the picker step is rendered");
-        let picker_step = after_picker
-            .split_once("let saving")
-            .expect("the form follows the picker")
-            .0;
-        assert!(!picker_step.contains("save_profile(window, cx)"));
-
-        // Existing Providers are the first list on the step, and choosing one
-        // is a bind rather than a second copy.
-        let picker = source
-            .split_once("    fn render_provider_picker_step(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Gives this Agent an existing shared Provider.")
-            })
-            .map(|(body, _)| body)
-            .expect("the picker step should remain inspectable");
-        assert!(picker.contains("management-provider-existing-"));
-        assert!(picker.contains("use_existing_provider(profile_id.clone(), window, cx)"));
-        assert!(picker.contains("Already configured"));
-        assert!(picker.contains("provider_picker_preset_sections("));
-        // Each source is one row in a kind's block, so the row's own mark and
-        // the block's heading live in the helpers the step calls, not inline.
-        assert!(picker.contains("provider_source_rows("));
-        assert!(picker.contains("provider_source_section("));
-        let preset_sections = source
-            .split_once("    fn provider_picker_preset_sections(")
-            .and_then(|(_, tail)| tail.split_once("    fn provider_picker_agent("))
-            .map(|(body, _)| body)
-            .expect("the preset sections should remain inspectable");
-        assert!(preset_sections.contains("ProviderPresetCategory::ALL"));
-        assert!(preset_sections.contains("provider_preset_tiles"));
-        // The chooser no longer offers a "recently used" strip: the library is
-        // read by kind, so a second ordering of the same presets competed with
-        // the blocks and pushed them down.
-        assert!(!picker.contains("management-provider-recent-"));
-        // The line under the tabs is gone too; the tab and the block headings
-        // say what is here.
-        assert!(!picker.contains("Reuse a saved Provider, choose a source below"));
-        let tile = source
-            .split_once("fn provider_source_tile(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n/// The Model entries a preset wants out of a fetched id list.")
-            })
-            .map(|(body, _)| body)
-            .expect("the source row should remain inspectable");
-        // A source is one line: its mark, its name, and at most the plan or
-        // region note. The catalogue id under the name was a second caption for
-        // a choice that is made by the name.
-        assert!(tile.contains("provider_source_logo("));
-        assert!(tile.contains("choose_provider_preset("));
-        assert!(!tile.contains("text_xs()"));
-        assert!(!picker.contains("management-provider-source-scope-"));
-        // The chooser splits into two tabs, because a saved Provider and a route
-        // group are different records with different authors. The group half owns
-        // its own list and its own New command.
-        assert!(picker.contains("render_provider_picker_tabs(cx)"));
-        assert!(picker.contains("ProviderPickerTab::Providers"));
-        assert!(picker.contains("ProviderPickerTab::RouteGroups"));
-        assert!(picker.contains("management-provider-existing-group-"));
-        assert!(picker.contains("use_existing_route_group(use_id.clone(), window, cx)"));
-        // A group this Agent already references stays on the list with a check
-        // rather than disappearing, so the two states are distinguishable.
-        assert!(picker.contains("already_referenced.contains(&route_id)"));
-        assert!(picker.contains("IconName::Check"));
-        // The trailing "Use" caption is gone: the row is the action.
-        assert!(!picker.contains("management_locale_text(\"Use\", \"使用\", \"使用\")"));
-        // The list is a grid: two columns when the dialog is wide enough.
-        assert!(
-            picker.contains("let two_columns = f32::from(window.viewport_size().width) >= 720.0;")
-        );
-        // A saved Provider this Agent already uses is drawn with a check and no
-        // click, rather than being filtered out of the list and offered again.
-        assert!(picker.contains("provider_picker_provider_in_use("));
-        assert!(source.contains("agent_uses_shared_provider("));
-        assert!(
-            !picker.contains(".legacy_provider_profile_id\n                    .as_ref()\n                    .is_none_or"),
-            "a used Provider must stay listed, marked as taken"
-        );
-        assert!(picker.contains("management-provider-preset-custom"));
-        assert!(picker.contains("create_route_group_from_picker(window, cx)"));
-
-        let reusing = source
-            .split_once("    fn use_existing_provider(")
-            .and_then(|(_, tail)| {
-                tail.split_once("\n    /// Enters the form with one preset applied.")
-            })
-            .map(|(body, _)| body)
-            .expect("the existing-Provider path should remain inspectable");
-        assert!(reusing.contains("bind_provider_to_agent("));
-        assert!(reusing.contains("Some(provider_id)"));
-
-        let picking = source
-            .split_once("    fn choose_provider_preset(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Fills the draft from a preset."))
-            .map(|(body, _)| body)
-            .expect("the preset chooser should remain inspectable");
-        assert!(picking.contains("apply_provider_preset(preset_id"));
-        assert!(picking.contains("self.provider_preset_picker = false;"));
-
-        let custom = source
-            .split_once("    fn choose_custom_provider(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// Fills the draft from a preset."))
-            .map(|(body, _)| body)
-            .expect("the custom chooser should remain inspectable");
-        assert!(
-            custom.contains("self.reset_profile_draft_fields(window, cx);"),
-            "an abandoned preset must not leave its addresses in the empty form"
-        );
-        assert!(custom.contains("self.provider_preset_picker = false;"));
-        // The form is one step past the chooser, so it carries the way back.
-        assert!(custom.contains("self.provider_form_from_picker = true;"));
-
-        assert!(picker.contains("management-provider-preset-custom"));
-        assert!(picker.contains("management_search_input"));
-        assert!(picker.contains("provider_picker_preset_sections("));
+            .expect("the NSH Provider modal footer should remain inspectable");
+        assert!(footer.contains("if local.from_picker.get() && !updating"));
+        assert!(footer.contains("local.from_picker.set(false);"));
+        assert!(footer.contains("local.step.set(AgentModalStep::Picker);"));
+        assert!(modal.contains("ManagementCommand::CloseAgentProviderModal"));
     }
 
     #[test]
@@ -28703,12 +18248,6 @@ mod gateway_surface_tests {
             vec!["First".to_string(), "Second".to_string()],
             "a Provider named twice is listed once"
         );
-        let summary = management_route_group_member_summary(&model_group, &providers);
-        assert!(summary.contains("agent-facing"), "{summary}");
-        assert!(
-            summary.contains(&management_route_group_member_count(3)),
-            "the row names how many members can answer: {summary}"
-        );
     }
 
     #[test]
@@ -28766,43 +18305,6 @@ mod gateway_surface_tests {
             "imageInput",
             "false"
         ));
-    }
-
-    /// The picker's roving selection follows the direction keys, and the
-    /// horizontal pair moves the tab when the search field is empty.
-    #[gpui::test]
-    fn the_source_chooser_moves_its_keyboard_selection(cx: &mut gpui::TestAppContext) {
-        cx.update(gpui_component::init);
-        let (center, cx) = cx.add_window_view(ManagementCenter::new);
-        cx.update(|window, cx| {
-            center.update(cx, |center, cx| {
-                center.provider_preset_picker = true;
-                center.provider_preset_query.update(cx, |state, cx| {
-                    state.set_value("", window, cx);
-                });
-                center.provider_picker_choice = None;
-                center.sync_provider_picker_choice("");
-                let first = center
-                    .provider_picker_choice
-                    .clone()
-                    .expect("the library offers a first row");
-                center.move_provider_picker_choice(1, window, cx);
-                assert_ne!(
-                    center.provider_picker_choice.as_ref(),
-                    Some(&first),
-                    "down moves to the next source"
-                );
-
-                center.move_provider_picker_tab(1, window, cx);
-                assert_eq!(center.provider_picker_tab, ProviderPickerTab::RouteGroups);
-                center.sync_provider_picker_choice("");
-                assert_eq!(
-                    center.provider_picker_choice,
-                    Some(ProviderPickerChoice::Custom),
-                    "an empty group list still offers the new-group command"
-                );
-            });
-        });
     }
 
     /// The NSH Members tab draws the Provider-grouped model palette with search
@@ -28875,11 +18377,9 @@ mod gateway_surface_tests {
             "Route Group Overview must scroll its body under the pinned header"
         );
         assert!(
-            !route_group_ui
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .any(|l| l.contains(".border")),
-            "NSH Route Group UI must remain borderless tonal"
+            route_group_ui.contains("PROVIDERS_STAGE_MAX_WIDTH")
+                && route_group_ui.contains("centered_stage("),
+            "Route Group detail must constrain and center its stage within 1160px"
         );
     }
 
@@ -28908,20 +18408,19 @@ mod gateway_surface_tests {
             "NSH gateway detail must scroll its tab body including the Routing surface"
         );
         assert!(
+            gateway_ui.contains("PROVIDERS_STAGE_MAX_WIDTH"),
+            "NSH gateway detail must constrain its content stage within 1160px"
+        );
+        assert!(
             canvas_ui.contains("canvas(move || {"),
             "NSH route stage must render through a single GPU canvas"
         );
-        for (name, src) in [
-            ("routes_table.rs", routes_ui),
-            ("route_stage_canvas.rs", canvas_ui),
-        ] {
-            assert!(
-                !src.lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .any(|l| l.contains(".border")),
-                "NSH gateway routing surface ({name}) must remain borderless tonal"
-            );
-        }
+        assert!(
+            canvas_ui.contains("compute_route_stage_geometry(")
+                && canvas_ui.contains("ROUTE_STAGE_MAX_WIDTH")
+                && canvas_ui.contains("tile_border"),
+            "NSH route stage must protect aspect ratio and frame nodes with 1px hairlines"
+        );
     }
 
     /// The NSH Models tab renders the inline model editor directly in natural
@@ -29167,5 +18666,143 @@ mod auto_include_tests {
             version: Some("2.1.0".to_string()),
         });
         assert_eq!(management_user_cli_upgrade_command(&entry), None);
+    }
+
+    #[test]
+    fn nsh_agent_provider_modal_replaces_legacy_gpui_kit_dialogs() {
+        let management_src = include_str!("management.rs");
+        let runtime_section = management_src
+            .split_once("#[cfg(test)]\nmod tests")
+            .map(|(head, _)| head)
+            .expect("mod tests delimiter");
+        assert!(
+            !runtime_section.contains("window.open_dialog("),
+            "ManagementCenter must no longer open GPUI Kit profile dialogs"
+        );
+        assert!(
+            !runtime_section.contains("window.open_alert_dialog("),
+            "ManagementCenter must no longer open GPUI Kit alert dialogs"
+        );
+        assert!(
+            !runtime_section.contains("struct ManagementProfileDialog"),
+            "legacy GPUI Kit ManagementProfileDialog must be removed"
+        );
+
+        let modal_ui =
+            include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
+        for marker in [
+            "modal_dialog_custom(",
+            "Add Configuration",
+            "Edit Model Provider",
+            "Add Model Provider",
+            "Configured providers",
+            "Custom provider",
+            "New route group",
+            "Basic info",
+            "Connection & credentials",
+            "secret_field(",
+            "Available models",
+            "Model settings",
+            "All Provider settings",
+            "Test connection",
+            "Detect APIs",
+            "Save changes",
+            "Add and verify",
+            "ManagementCommand::BindAgentExistingProvider",
+            "ManagementCommand::BindAgentExistingRouteGroup",
+            "ManagementCommand::SaveAgentProfileModal",
+            "ws_bare_provider_mark",
+        ] {
+            assert!(
+                modal_ui.contains(marker),
+                "NSH Agent provider modal must include {marker}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn nsh_agent_provider_modal_projects_picker_and_editor_snapshots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            center.open_nsh_agent_profile_creator("claude".to_string(), false, cx);
+            let snap = center.build_management_nsh_snapshot(1, false, cx);
+            let modal = snap
+                .agent_provider_modal
+                .as_ref()
+                .expect("picker modal should project into NSH snapshot");
+            assert_eq!(modal.agent_id, "claude");
+            assert_eq!(
+                modal.initial_mode,
+                vibex_management_ui::AgentProviderModalMode::Picker
+            );
+            assert_eq!(
+                modal.initial_tab,
+                vibex_management_ui::AgentProviderModalTab::Providers
+            );
+            assert!(!modal.presets.is_empty());
+
+            center.open_nsh_agent_profile_creator("claude".to_string(), true, cx);
+            let snap = center.build_management_nsh_snapshot(2, false, cx);
+            let modal = snap
+                .agent_provider_modal
+                .as_ref()
+                .expect("route group picker modal should project");
+            assert_eq!(
+                modal.initial_tab,
+                vibex_management_ui::AgentProviderModalTab::RouteGroups
+            );
+
+            let profile = vibex_desktop_model::ProviderProfileProjection {
+                id: "profile-1".to_string(),
+                agent_id: "claude".to_string(),
+                kind: ProviderKind::Claude,
+                display_name: "Demo Vendor".to_string(),
+                account_alias: Some("work".to_string()),
+                base_url: Some("https://api.example.com/v1".to_string()),
+                default_model: Some("claude-sonnet".to_string()),
+                configured_model_count: 1,
+                secret_configured: true,
+                status: vibex_core::ProviderProfileStatus::Enabled,
+                updated_at_ms: 0,
+            };
+            center.open_nsh_agent_profile_editor(profile, cx);
+            let snap = center.build_management_nsh_snapshot(3, false, cx);
+            let modal = snap
+                .agent_provider_modal
+                .as_ref()
+                .expect("editor modal should project into NSH snapshot");
+            assert_eq!(
+                modal.initial_mode,
+                vibex_management_ui::AgentProviderModalMode::Form
+            );
+            assert_eq!(modal.editing_profile_id.as_deref(), Some("profile-1"));
+            assert_eq!(modal.display_name, "Demo Vendor");
+            assert_eq!(modal.note, "work");
+            assert_eq!(modal.base_url, "https://api.example.com/v1");
+            assert!(modal.secret_configured);
+        });
+    }
+
+    #[gpui::test]
+    fn reset_for_instance_switch_does_not_deadlock_following_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            center.details_ready = true;
+            center.reset_for_instance_switch(cx);
+            assert!(
+                !center.loading,
+                "reset_for_instance_switch must leave loading=false so the immediate refresh(cx) call actually starts loading instead of returning early"
+            );
+            assert!(!center.details_ready);
+            assert!(center.refresh_task.is_none());
+        });
     }
 }

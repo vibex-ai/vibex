@@ -62,6 +62,7 @@ const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
 
 const GEMINI_HOME_ENV_VAR: &str = "GEMINI_HOME";
 const DEFAULT_GEMINI_HOME_DIR_NAME: &str = ".gemini";
+const ANTIGRAVITY_CLI_DIR_NAME: &str = "antigravity-cli";
 const ANTIGRAVITY_ACP_DIR_NAME: &str = "antigravity-acp";
 const ANTIGRAVITY_CONVERSATIONS_DIR_NAME: &str = "conversations";
 /// Antigravity `steps` rows can retain full before/after file snapshots on large
@@ -1320,9 +1321,24 @@ fn antigravity_home_candidates(
 }
 
 fn antigravity_conversations_dir(gemini_home: &Path) -> PathBuf {
+    let cli_dir = gemini_home.join(ANTIGRAVITY_CLI_DIR_NAME);
+    if cli_dir.is_dir() {
+        return cli_dir.join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME);
+    }
     gemini_home
         .join(ANTIGRAVITY_ACP_DIR_NAME)
         .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME)
+}
+
+fn antigravity_source_conversations_dirs(gemini_home: &Path) -> [PathBuf; 2] {
+    [
+        gemini_home
+            .join(ANTIGRAVITY_CLI_DIR_NAME)
+            .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME),
+        gemini_home
+            .join(ANTIGRAVITY_ACP_DIR_NAME)
+            .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME),
+    ]
 }
 
 fn open_antigravity_source_connection(db_path: &Path) -> Option<Connection> {
@@ -1369,11 +1385,16 @@ fn export_antigravity_conversation_from_home(
     gemini_home: &Path,
     native_session_id: &str,
 ) -> NativeArtifactExport {
-    let conversations_dir = antigravity_conversations_dir(gemini_home);
-    let source_db_path = conversations_dir.join(format!("{native_session_id}.db"));
-    if !source_db_path.is_file() {
+    let Some((conversations_dir, source_db_path)) =
+        antigravity_source_conversations_dirs(gemini_home)
+            .into_iter()
+            .find_map(|dir| {
+                let db_path = dir.join(format!("{native_session_id}.db"));
+                db_path.is_file().then_some((dir, db_path))
+            })
+    else {
         return NativeArtifactExport::Missing;
-    }
+    };
 
     let Some(src_conn) = open_antigravity_source_connection(&source_db_path) else {
         return NativeArtifactExport::Missing;

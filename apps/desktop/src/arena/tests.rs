@@ -598,3 +598,66 @@ fn a_replay_keeps_the_faster_record_and_a_faster_run_replaces_it(cx: &mut TestAp
     assert_eq!(faster.record_ms(), Some(9_500));
     assert!(faster.improved(), "a faster win becomes the new record");
 }
+
+/// Opening a modal dialog (such as Device Pairing) keeps the home guardian
+/// roaming smoothly behind the backdrop while still blocking battle entry, and
+/// closing it continues the loop without resetting its phase.
+#[gpui::test]
+fn an_open_dialog_keeps_the_home_guardian_roaming_while_blocking_battle_entry(
+    cx: &mut TestAppContext,
+) {
+    let (home, cx) = open_home(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let state = home.read_with(cx, |h, _| h.arena.clone());
+    let before_dialog = state.read_with(cx, |s, _| s.preview.get().time);
+
+    cx.update(|window, cx| {
+        window.open_dialog(cx, |dialog, _, _| {
+            dialog
+                .centered()
+                .overlay(true)
+                .overlay_closable(true)
+                .child(div().child("Device pairing"))
+        });
+    });
+    draw(cx);
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    draw(cx);
+    let during_dialog_first = state.read_with(cx, |s, _| s.preview.get().time);
+    assert!(
+        during_dialog_first > before_dialog,
+        "guardian should keep roaming while a dialog is open ({before_dialog} -> {during_dialog_first})"
+    );
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    draw(cx);
+    let during_dialog_second = state.read_with(cx, |s, _| s.preview.get().time);
+    assert!(
+        during_dialog_second > during_dialog_first,
+        "guardian should keep advancing across frames while a dialog is open ({during_dialog_first} -> {during_dialog_second})"
+    );
+
+    // An open dialog still blocks launching a duel behind it.
+    cx.update(|window, cx| {
+        state.update(cx, |arena, cx| arena.open(window, cx));
+    });
+    draw(cx);
+    assert!(state.read_with(cx, |arena, _| arena.battle.is_none()));
+
+    // Closing the dialog keeps the animation continuous instead of restarting at phase 0.
+    cx.update(|window, cx| window.close_dialog(cx));
+    cx.background_executor
+        .advance_clock(Duration::from_millis(400));
+    draw(cx);
+    draw(cx);
+    let after_dialog = state.read_with(cx, |s, _| s.preview.get().time);
+    assert!(
+        after_dialog > during_dialog_second,
+        "closing a dialog must not reset the roaming loop ({during_dialog_second} -> {after_dialog})"
+    );
+}

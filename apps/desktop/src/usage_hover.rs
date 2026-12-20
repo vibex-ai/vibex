@@ -9,6 +9,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::tab::{Tab, TabBar};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -83,10 +84,8 @@ pub fn render_composer_usage_hover_card(
     let border = theme.border;
     let muted_fg = theme.muted_foreground;
 
-    let on_tab_session = Rc::new(callbacks.on_select_tab);
-    let on_tab_context_map = on_tab_session.clone();
-    let on_tab_quota = on_tab_session.clone();
-    let on_tab_session_body = on_tab_session.clone();
+    let on_tab_select = Rc::new(callbacks.on_select_tab);
+    let on_tab_session_body = on_tab_select.clone();
     let on_refresh = Rc::new(callbacks.on_refresh_quota);
     let on_open_usage = Rc::new(callbacks.on_open_usage);
     let on_redraw = Rc::new(callbacks.on_redraw);
@@ -98,6 +97,12 @@ pub fn render_composer_usage_hover_card(
         .filter(|map| map.has_visual_data())
         .map(|map| context_health_color(map.used_fraction(), cx));
 
+    let active_tab_index = match model.active_tab {
+        ComposerUsageHoverTab::Session => 0,
+        ComposerUsageHoverTab::ContextMap => 1,
+        ComposerUsageHoverTab::AccountQuota => 2,
+    };
+
     let header = h_flex()
         .w_full()
         .items_center()
@@ -107,44 +112,33 @@ pub fn render_composer_usage_hover_card(
         .border_b_1()
         .border_color(border.opacity(0.65))
         .child(
-            h_flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(theme.muted.opacity(0.65))
-                .child(render_tab_pill(
+            TabBar::new("usage-hover-tabs")
+                .segmented()
+                .small()
+                .selected_index(active_tab_index)
+                .on_click(move |index, window, cx| {
+                    let tab = match *index {
+                        0 => ComposerUsageHoverTab::Session,
+                        1 => ComposerUsageHoverTab::ContextMap,
+                        2 => ComposerUsageHoverTab::AccountQuota,
+                        _ => return,
+                    };
+                    on_tab_select(tab, window, cx);
+                })
+                .child(render_usage_hover_tab(
                     "usage-hover-tab-session",
                     locale::text_for(locale, "Session", "当前会话", "目前會話"),
-                    model.active_tab == ComposerUsageHoverTab::Session,
                     None,
-                    {
-                        let cb = on_tab_session.clone();
-                        move |window, cx| cb(ComposerUsageHoverTab::Session, window, cx)
-                    },
-                    cx,
                 ))
-                .child(render_tab_pill(
+                .child(render_usage_hover_tab(
                     "usage-hover-tab-context-map",
                     locale::text_for(locale, "Context map", "上下文地图", "上下文地圖"),
-                    model.active_tab == ComposerUsageHoverTab::ContextMap,
                     context_dot_color,
-                    {
-                        let cb = on_tab_context_map.clone();
-                        move |window, cx| cb(ComposerUsageHoverTab::ContextMap, window, cx)
-                    },
-                    cx,
                 ))
-                .child(render_tab_pill(
+                .child(render_usage_hover_tab(
                     "usage-hover-tab-quota",
                     locale::text_for(locale, "Quota", "订阅额度", "訂閱額度"),
-                    model.active_tab == ComposerUsageHoverTab::AccountQuota,
                     quota_dot_color,
-                    {
-                        let cb = on_tab_quota.clone();
-                        move |window, cx| cb(ComposerUsageHoverTab::AccountQuota, window, cx)
-                    },
-                    cx,
                 )),
         )
         .child(
@@ -225,48 +219,17 @@ pub fn render_composer_usage_hover_card(
         .into_any_element()
 }
 
-fn render_tab_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    status_dot: Option<Hsla>,
-    on_click: impl Fn(&mut gpui::Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let bg = if active {
-        theme.background
-    } else {
-        gpui::transparent_black()
-    };
-    let fg = if active {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-
-    let mut pill = h_flex()
-        .id(id)
-        .cursor_pointer()
-        .items_center()
-        .gap(px(5.0))
-        .px_2()
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(bg)
-        .text_size(px(11.5))
-        .text_color(fg)
-        .on_click(move |_, window, cx| on_click(window, cx));
-    if active {
-        pill = pill
-            .font_medium()
-            .border_1()
-            .border_color(theme.border.opacity(0.6));
-    }
+fn render_usage_hover_tab(id: &'static str, label: &'static str, status_dot: Option<Hsla>) -> Tab {
+    let mut content = h_flex().items_center().gap(px(5.0));
     if let Some(dot) = status_dot {
-        pill = pill.child(div().size(px(6.0)).rounded_full().bg(dot));
+        content = content.child(div().size(px(6.0)).rounded_full().bg(dot));
     }
-    pill.child(label).into_any_element()
+    content = content.child(div().text_size(px(11.5)).child(label));
+
+    Tab::new()
+        .aria_label(label)
+        .debug_selector(move || id.to_string())
+        .child(content)
 }
 
 fn render_session_tab(
@@ -1270,41 +1233,37 @@ fn render_context_map_tab(
         );
     }
 
-    let look_switch = h_flex()
+    let look_switch = TabBar::new("ctx-look-switch")
         .flex_none()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(6.0))
-        .bg(theme.muted.opacity(0.65))
-        .child(render_look_switch_pill(
-            "ctx-look-treemap",
-            locale::text_for(locale, "Map", "地图", "地圖"),
-            look == ContextMapLook::Treemap,
-            {
-                let ui_handle = ui_state.clone();
-                let redraw = on_redraw.clone();
-                move |window, cx| {
-                    ui_handle.update(cx, |s, _| s.look = ContextMapLook::Treemap);
-                    redraw(window, cx);
-                }
-            },
-            cx,
-        ))
-        .child(render_look_switch_pill(
-            "ctx-look-grid",
-            locale::text_for(locale, "Grid", "网格", "網格"),
-            look == ContextMapLook::Grid,
-            {
-                let ui_handle = ui_state.clone();
-                let redraw = on_redraw.clone();
-                move |window, cx| {
-                    ui_handle.update(cx, |s, _| s.look = ContextMapLook::Grid);
-                    redraw(window, cx);
-                }
-            },
-            cx,
-        ));
+        .segmented()
+        .xsmall()
+        .selected_index(match look {
+            ContextMapLook::Treemap => 0,
+            ContextMapLook::Grid => 1,
+        })
+        .on_click({
+            let ui_handle = ui_state.clone();
+            let redraw = on_redraw.clone();
+            move |index, window, cx| {
+                let next_look = match *index {
+                    0 => ContextMapLook::Treemap,
+                    1 => ContextMapLook::Grid,
+                    _ => return,
+                };
+                ui_handle.update(cx, |s, _| s.look = next_look);
+                redraw(window, cx);
+            }
+        })
+        .child(
+            Tab::new()
+                .label(locale::text_for(locale, "Map", "地图", "地圖"))
+                .debug_selector(|| "ctx-look-treemap".to_string()),
+        )
+        .child(
+            Tab::new()
+                .label(locale::text_for(locale, "Grid", "网格", "網格"))
+                .debug_selector(|| "ctx-look-grid".to_string()),
+        );
 
     let map_card = v_flex()
         .w_full()
@@ -1920,37 +1879,6 @@ fn render_context_item_row(
                 .child(name_el),
         )
         .child(right)
-        .into_any_element()
-}
-
-fn render_look_switch_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(4.5))
-        .text_size(px(10.0))
-        .when(active, |s| {
-            s.bg(theme.background)
-                .font_medium()
-                .text_color(theme.foreground)
-                .border_1()
-                .border_color(theme.border.opacity(0.55))
-        })
-        .when(!active, |s| {
-            s.text_color(theme.muted_foreground)
-                .hover(|h| h.text_color(theme.foreground))
-        })
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(label)
         .into_any_element()
 }
 

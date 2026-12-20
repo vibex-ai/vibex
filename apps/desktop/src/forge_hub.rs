@@ -179,6 +179,8 @@ pub(crate) struct ForgeHubView {
     repo: Option<ForgeRepoRef>,
     conventions: ForgeRepoConventions,
 
+    default_tab: RepoHubTab,
+    tab_explicitly_chosen: bool,
     active_tab: RepoHubTab,
     state_filter: String,
     quick_filter: Option<PrQuickFilter>,
@@ -260,6 +262,7 @@ pub(crate) struct ForgeHubView {
 
     nsh_host: Option<ForgeNshHostState>,
 
+    enter_seq: u64,
     load_seq: u64,
     detail_seq: u64,
     diff_seq: u64,
@@ -297,6 +300,8 @@ impl ForgeHubView {
             capabilities: ForgeCapabilities::github(),
             repo: None,
             conventions: ForgeRepoConventions::default(),
+            default_tab: RepoHubTab::ChangeRequests,
+            tab_explicitly_chosen: false,
             active_tab: RepoHubTab::ChangeRequests,
             state_filter: "open".to_string(),
             quick_filter: None,
@@ -367,6 +372,7 @@ impl ForgeHubView {
             release_detail_cache: HashMap::new(),
             active_list_key: None,
             nsh_host: None,
+            enter_seq: 0,
             load_seq: 0,
             detail_seq: 0,
             diff_seq: 0,
@@ -389,6 +395,16 @@ impl ForgeHubView {
     pub(crate) fn set_backend(&mut self, backend: Arc<BackendFacade>, cx: &mut Context<Self>) {
         self.backend = backend;
         self.clear_all_caches();
+        self.clear_displayed_workspace_state();
+        self.loading = self.workspace_id.is_some();
+        self.refreshing = false;
+        self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.error_message = None;
+        self.notice_message = None;
+        self.load_seq = self.load_seq.saturating_add(1);
+        self._load_task = None;
+        cx.notify();
         if let Some(ws) = self.workspace_id.clone() {
             self.activate(Some(ws), None, false, cx);
         }
@@ -701,6 +717,26 @@ impl ForgeHubView {
         }
     }
 
+    pub(crate) fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.enter_seq = self.enter_seq.saturating_add(1);
+        cx.notify();
+    }
+
+    pub(crate) fn set_default_tab(&mut self, tab: RepoHubTab, cx: &mut Context<Self>) {
+        if self.default_tab == tab {
+            return;
+        }
+        self.default_tab = tab;
+        self.tab_explicitly_chosen = false;
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            self.create_mode = CreateComposerMode::None;
+            self.pending_merge = None;
+            self.pending_fork_preview = None;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn is_loading(&self) -> bool {
         self.loading || self.refreshing
     }
@@ -759,6 +795,8 @@ impl ForgeHubView {
             self.create_mode = CreateComposerMode::None;
             self.active_tab = RepoHubTab::ChangeRequests;
             self.selected_pr_number = focus_pr_number;
+        } else if !self.tab_explicitly_chosen {
+            self.active_tab = self.default_tab;
         }
 
         self.load_active_tab(focus_pr_number, false, cx);
@@ -1546,6 +1584,7 @@ impl ForgeHubView {
 
         ForgeHubSnapshot {
             revision: 0,
+            enter_seq: self.enter_seq,
             locale: ForgeHubLocale::from_shared(locale::shared_locale()),
             dark_mode: is_dark,
             theme_palette: Some(build_forge_theme_palette(cx)),
@@ -2451,6 +2490,7 @@ impl ForgeHubView {
     }
 
     fn select_tab(&mut self, tab: RepoHubTab, cx: &mut Context<Self>) {
+        self.tab_explicitly_chosen = true;
         if self.active_tab == tab {
             return;
         }
@@ -5158,7 +5198,7 @@ impl Render for ForgeHubView {
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .child(nsh_view)
+            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full()))
     }
 }
 

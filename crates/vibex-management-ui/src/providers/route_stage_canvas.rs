@@ -54,6 +54,76 @@ pub const AMBIENT_TICK_MS: u64 = 66;
 const MAX_STAGE_AGENTS: usize = 4;
 const MAX_STAGE_LANES: usize = 10;
 
+/// Maximum active diagram span inside the Live Route Stage so ultra-wide
+/// viewports keep balanced Bezier curves and legible column spacing.
+pub const ROUTE_STAGE_MAX_WIDTH: f32 = 960.0;
+
+/// Minimum height of the Live Route Stage so sparse graphs keep a crisp,
+/// balanced aspect ratio instead of collapsing into a thin horizontal strip.
+pub const ROUTE_STAGE_MIN_HEIGHT: f32 = 196.0;
+
+/// Pure 3-column geometry computed for the Live Route Stage canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteStageGeometry {
+    pub canvas_w: f32,
+    pub canvas_h: f32,
+    pub stage_w: f32,
+    pub origin_x: f32,
+    pub pad_x: f32,
+    pub side_w: f32,
+    pub hub_w: f32,
+    pub agent_x: f32,
+    pub hub_x: f32,
+    pub lane_x: f32,
+    pub wire_span: f32,
+}
+
+/// Compute aspect-ratio-protected, horizontally centered 3-column geometry for
+/// the Live Route Stage canvas.
+///
+/// Caps the active graph span at [`ROUTE_STAGE_MAX_WIDTH`] and centers it
+/// within wider containers so Bezier wires stay crisp and never stretch into
+/// ultra-long horizontal lines.
+pub fn compute_route_stage_geometry(
+    container_width: f32,
+    agent_rows: usize,
+    lane_rows: usize,
+) -> RouteStageGeometry {
+    let canvas_w = container_width.max(360.0);
+    let stage_w = canvas_w.min(ROUTE_STAGE_MAX_WIDTH);
+    let origin_x = ((canvas_w - stage_w) * 0.5).max(0.0);
+    let pad_x = if stage_w < 460.0 { 12.0 } else { 20.0 };
+    let hub_w = (stage_w * 0.21).clamp(96.0, 168.0);
+    let target_gap = (stage_w * 0.11).clamp(32.0, 108.0);
+    let side_w = ((stage_w - pad_x * 2.0 - hub_w - target_gap * 2.0) * 0.5).clamp(84.0, 248.0);
+
+    let agent_x = origin_x + pad_x;
+    let hub_x = origin_x + (stage_w - hub_w) * 0.5;
+    let lane_x = origin_x + stage_w - pad_x - side_w;
+    let wire_span = (hub_x - (agent_x + side_w)).max(0.0);
+
+    let rows = lane_rows.max(agent_rows).max(1);
+    let rows_h = rows as f32 * 54.0 + 44.0;
+    let aspect_floor_h = (stage_w / 4.2).clamp(ROUTE_STAGE_MIN_HEIGHT, 228.0);
+    let canvas_h = rows_h
+        .max(aspect_floor_h)
+        .clamp(ROUTE_STAGE_MIN_HEIGHT, 360.0);
+
+    RouteStageGeometry {
+        canvas_w,
+        canvas_h,
+        stage_w,
+        origin_x,
+        pad_x,
+        side_w,
+        hub_w,
+        agent_x,
+        hub_x,
+        lane_x,
+        wire_span,
+    }
+}
+
 /// 2D point used by pure canvas geometry helpers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StagePoint {
@@ -354,7 +424,9 @@ pub fn render_route_stage_canvas(
 
     let lane_rows = lanes.len().max(1);
     let agent_rows = agents.len().max(1);
-    let canvas_h = (lane_rows.max(agent_rows) as f32 * 52.0 + 36.0).clamp(156.0, 360.0);
+    let initial_geo =
+        compute_route_stage_geometry(width_sig.get().max(360.0), agent_rows, lane_rows);
+    let canvas_h = initial_geo.canvas_h;
 
     let hub_accent = match gateway_tone {
         ProviderHealthTone::Pass => theme.success,
@@ -366,7 +438,8 @@ pub fn render_route_stage_canvas(
 
     let stage_canvas = canvas(move || {
         let _tick = anim_tick.get();
-        let w = width_sig.get().max(360.0);
+        let geo = compute_route_stage_geometry(width_sig.get().max(360.0), agent_rows, lane_rows);
+        let w = geo.canvas_w;
         let h = canvas_h;
         let now = vibex_core::unix_timestamp_ms() as f64;
         let replay_elapsed = (now - replay_start_ms.get_untracked() as f64).max(0.0);
@@ -378,9 +451,9 @@ pub fn render_route_stage_canvas(
 
         let mut p = Painter::new();
 
-        // Subtle recessed canvas stage background
+        // Recessed Tier 2 stage fill inside the hairline-framed container
         p = p
-            .fill_color(theme.surface_elevated)
+            .fill_color(theme.tile_surface)
             .begin_path()
             .round_rect(
                 bounds(point(px(0.0), px(0.0)), size(px(w), px(h))),
@@ -388,17 +461,14 @@ pub fn render_route_stage_canvas(
             )
             .fill();
 
-        // Column geometry
-        let pad_x = 16.0_f32;
-        let col_gap = (w * 0.08).clamp(28.0, 72.0);
-        let hub_w = (w * 0.20).clamp(112.0, 152.0);
-        let side_w = ((w - pad_x * 2.0 - hub_w - col_gap * 2.0) * 0.5).clamp(110.0, 230.0);
+        // Aspect-ratio-protected, centered 3-column geometry
+        let hub_w = geo.hub_w;
+        let side_w = geo.side_w;
+        let agent_x = geo.agent_x;
+        let hub_x = geo.hub_x;
+        let lane_x = geo.lane_x;
 
-        let agent_x = pad_x;
-        let hub_x = (w - hub_w) * 0.5;
-        let lane_x = w - pad_x - side_w;
-
-        let hub_h = 62.0_f32;
+        let hub_h = 64.0_f32;
         let hub_y = (h - hub_h) * 0.5;
         let hub_left = StagePoint {
             x: hub_x,
@@ -444,7 +514,7 @@ pub fn render_route_stage_canvas(
             let wire_color = if is_lit {
                 with_alpha(agent.hue, 0.85)
             } else {
-                with_alpha(theme.fg_muted, 0.25)
+                with_alpha(theme.fg_muted, 0.28)
             };
 
             p = paint_bezier_wire(
@@ -487,7 +557,7 @@ pub fn render_route_stage_canvas(
             {
                 with_alpha(active_hue, 0.85)
             } else {
-                with_alpha(theme.fg_muted, 0.25)
+                with_alpha(theme.fg_muted, 0.28)
             };
 
             let is_flowing = !still
@@ -523,9 +593,14 @@ pub fn render_route_stage_canvas(
         for (idx, agent) in agents.iter().enumerate() {
             let y = agent_pts[idx];
             let card_bg = if agent.active {
-                theme.surface_active
+                theme.tinted_surface(agent.hue)
             } else {
-                theme.surface_card
+                theme.card_surface
+            };
+            let card_stroke = if agent.active {
+                with_alpha(agent.hue, if theme.dark { 0.52 } else { 0.42 })
+            } else {
+                theme.card_border
             };
             p = p
                 .fill_color(card_bg)
@@ -534,7 +609,15 @@ pub fn render_route_stage_canvas(
                     bounds(point(px(agent_x), px(y)), size(px(side_w), px(agent_h))),
                     px(8.0),
                 )
-                .fill();
+                .fill()
+                .stroke_color(card_stroke)
+                .line_width(px(1.0))
+                .begin_path()
+                .round_rect(
+                    bounds(point(px(agent_x), px(y)), size(px(side_w), px(agent_h))),
+                    px(8.0),
+                )
+                .stroke();
 
             // Colored status dot
             p = p
@@ -585,20 +668,33 @@ pub fn render_route_stage_canvas(
                 .stroke();
         }
 
+        let hub_stroke = if hub_busy {
+            with_alpha(hub_accent, if theme.dark { 0.62 } else { 0.48 })
+        } else {
+            theme.card_border
+        };
         p = p
-            .fill_color(theme.surface_card)
+            .fill_color(theme.card_surface)
             .begin_path()
             .round_rect(
                 bounds(point(px(hub_x), px(hub_y)), size(px(hub_w), px(hub_h))),
                 px(10.0),
             )
-            .fill();
+            .fill()
+            .stroke_color(hub_stroke)
+            .line_width(px(1.0))
+            .begin_path()
+            .round_rect(
+                bounds(point(px(hub_x), px(hub_y)), size(px(hub_w), px(hub_h))),
+                px(10.0),
+            )
+            .stroke();
 
         // Hub status dot + label
         p = p
             .fill_color(hub_accent)
             .begin_path()
-            .arc(hub_x + hub_w * 0.5, hub_y + 14.0, 4.0, 0.0, TAU)
+            .arc(hub_x + hub_w * 0.5, hub_y + 15.0, 4.0, 0.0, TAU)
             .fill()
             .font("12px sans-serif")
             .text_align(CanvasTextAlign::Center)
@@ -607,14 +703,14 @@ pub fn render_route_stage_canvas(
             .fill_text(
                 &truncate_canvas_text(&gateway_name, 16),
                 hub_x + hub_w * 0.5,
-                hub_y + 24.0,
+                hub_y + 25.0,
             )
             .font("10px sans-serif")
             .fill_color(theme.fg_muted)
             .fill_text(
                 &truncate_canvas_text(&gateway_state_label, 18),
                 hub_x + hub_w * 0.5,
-                hub_y + 41.0,
+                hub_y + 42.0,
             );
 
         // ── 5. Member Lane Cards (Right) ─────────────────────────────────
@@ -640,14 +736,23 @@ pub fn render_route_stage_canvas(
             }
 
             let lx = lane_x + x_off;
-            let lane_bg = if lane.waiting {
-                theme.tinted_surface(active_hue)
+            let (lane_bg, lane_stroke) = if lane.waiting {
+                (
+                    theme.tinted_surface(active_hue),
+                    with_alpha(active_hue, if theme.dark { 0.52 } else { 0.42 }),
+                )
             } else if lane.verdict_ok == Some(true) {
-                theme.tinted_surface(theme.success)
+                (
+                    theme.tinted_surface(theme.success),
+                    with_alpha(theme.success, if theme.dark { 0.48 } else { 0.38 }),
+                )
             } else if lane.verdict_ok == Some(false) {
-                theme.tinted_surface(theme.danger)
+                (
+                    theme.tinted_surface(theme.danger),
+                    with_alpha(theme.danger, if theme.dark { 0.48 } else { 0.38 }),
+                )
             } else {
-                theme.surface_card
+                (theme.card_surface, theme.card_border)
             };
 
             p = p
@@ -657,7 +762,15 @@ pub fn render_route_stage_canvas(
                     bounds(point(px(lx), px(y)), size(px(side_w), px(lane_h))),
                     px(8.0),
                 )
-                .fill();
+                .fill()
+                .stroke_color(lane_stroke)
+                .line_width(px(1.0))
+                .begin_path()
+                .round_rect(
+                    bounds(point(px(lx), px(y)), size(px(side_w), px(lane_h))),
+                    px(8.0),
+                )
+                .stroke();
 
             let dot_color = match lane.verdict_ok {
                 Some(true) => theme.success,
@@ -767,6 +880,11 @@ pub fn render_route_stage_canvas(
     view()
         .w_full()
         .h(px(canvas_h))
+        .rounded(px(10.0))
+        .bg(theme.tile_surface)
+        .border_1()
+        .border_color(theme.tile_border)
+        .overflow_hidden()
         .on_layout(move |b: &Bounds<Points>| {
             let w = b.size.width.0;
             if w > 0.0 && (width_layout.get_untracked() - w).abs() > 0.5 {

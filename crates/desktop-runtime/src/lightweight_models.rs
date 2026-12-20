@@ -158,6 +158,82 @@ pub fn discover_lightweight_models_with_env(
                 push_model_id(&mut ids, model);
             }
         }
+        "qwen-code" => {
+            let dir = env_dir("QWEN_CODE_HOME")
+                .or_else(|| env_dir("QWEN_HOME"))
+                .unwrap_or_else(|| home_dir.join(".qwen"));
+            if let Ok(raw) = fs::read_to_string(dir.join("settings.json"))
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "goose" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
+            let path = env_dir("GOOSE_HOME")
+                .unwrap_or_else(|| xdg_config.join("goose"))
+                .join("config.yaml");
+            if let Ok(raw) = fs::read_to_string(&path) {
+                extract_simple_yaml_models(&raw, &mut ids);
+            }
+        }
+        "qoder" | "qoder-cn" => {
+            let dir = if agent_id.as_str() == "qoder-cn" {
+                env_dir("QODERCN_CONFIG_DIR").unwrap_or_else(|| home_dir.join(".qoder-cn"))
+            } else {
+                env_dir("QODER_CONFIG_DIR").unwrap_or_else(|| home_dir.join(".qoder"))
+            };
+            if let Ok(raw) = fs::read_to_string(dir.join("settings.json"))
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "omp" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
+            let dir = env_dir("OMP_CONFIG_DIR").unwrap_or_else(|| xdg_config.join("omp"));
+            for name in ["settings.json", "models.json"] {
+                if let Ok(raw) = fs::read_to_string(dir.join(name))
+                    && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                {
+                    extract_generic_json_models(&value, &mut ids);
+                }
+            }
+        }
+        "kimchi" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
+            let dir = env_dir("KIMCHI_CODING_AGENT_DIR")
+                .unwrap_or_else(|| xdg_config.join("kimchi").join("harness"));
+            for name in ["settings.json", "models.json"] {
+                if let Ok(raw) = fs::read_to_string(dir.join(name))
+                    && let Ok(value) = serde_json::from_str::<Value>(&raw)
+                {
+                    extract_generic_json_models(&value, &mut ids);
+                }
+            }
+        }
+        "openclaw" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
+            let dir = env_dir("OPENCLAW_HOME").unwrap_or_else(|| xdg_config.join("openclaw"));
+            if let Ok(raw) = fs::read_to_string(dir.join("openclaw.json"))
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "crush" => {
+            let xdg_config = env_dir("XDG_CONFIG_HOME").unwrap_or_else(|| home_dir.join(".config"));
+            if let Ok(raw) = fs::read_to_string(xdg_config.join("crush").join("crush.json"))
+                && let Ok(value) = serde_json::from_str::<Value>(&raw)
+            {
+                extract_generic_json_models(&value, &mut ids);
+            }
+        }
+        "aider" => {
+            if let Ok(raw) = fs::read_to_string(home_dir.join(".aider.conf.yml")) {
+                extract_simple_yaml_models(&raw, &mut ids);
+            }
+        }
         _ => {}
     }
 

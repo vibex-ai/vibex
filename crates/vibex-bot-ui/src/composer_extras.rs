@@ -5,24 +5,30 @@
 //! - Interactive `@` mention picker (Bots + Project Sessions) & `/` slash command picker
 //! - Input history navigation (`Up`/`Down`)
 
-use std::{collections::HashSet, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io::Read as _,
+    ops::Range,
+    sync::{Arc, Mutex, OnceLock},
+};
 
-use nsh_base::button;
+use nsh_base::{button, tooltip};
 use nsh_core::prelude::*;
 use vibex_core::{BotAvatar, BotExpressionState, BotId, MessageAttachment, VibexSessionId};
-use vibex_ui::inline_token::attachment_is_image;
+use vibex_ui::inline_token::{InlineTokenKind, attachment_is_image, classify_attachment};
 
 use crate::{
     avatar::bot_avatar_circle,
     bridge::{
         BotComposerQueueItem, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
     },
-    controls::icon_btn,
     icons,
     inline_token::{
         UserMessageInlineSegment, adapt_bot_color_for_surface, attachment_preview_image_src,
-        render_queue_item_inline_content, trim_message_preserving_inline_offsets,
-        user_message_inline_segments, utf16_offset_to_byte_index,
+        attachment_preview_local_path, render_queue_item_inline_content, semantic_token_color,
+        trim_message_preserving_inline_offsets, user_message_inline_segments,
+        utf16_offset_to_byte_index,
     },
     theme::{SpaceTheme, mix_hsla, with_alpha},
 };
@@ -507,8 +513,29 @@ pub fn render_composer_action_buttons(
     row
 }
 
-/// Binding between a staged [`MessageAttachment`] and its inline placeholder
-/// token inside the Bot composer text buffer (e.g., `[粘贴的图片.png]`).
+/// Prefix shared by non-breaking ASCII inline attachment markers inside the
+/// Bot composer text buffer (`vbx_<hex6>_<dots>_`).
+const INLINE_ATTACHMENT_MARKER_PREFIX: &str = "vbx_";
+/// Minimum painted width (pt) of an inline attachment chip.
+pub const INLINE_ATTACHMENT_MIN_PILL_WIDTH: f32 = 72.0;
+/// Maximum painted width (pt) of an inline attachment chip before truncating its label.
+pub const INLINE_ATTACHMENT_MAX_PILL_WIDTH: f32 = 260.0;
+/// Non-label horizontal chrome inside an inline attachment chip:
+/// `px(7.0) * 2 + border(2.0) + icon(13.0) + gap(5.5) + breathing(4.0)`.
+const INLINE_ATTACHMENT_PILL_CHROME_WIDTH: f32 = 38.5;
+/// Horizontal bleed (pt) kept around the inline attachment overlay viewport so
+/// column-0 / right-edge 1px chip borders are never clipped by `overflow_hidden`.
+pub const INLINE_ATTACHMENT_OVERLAY_BLEED_X: f32 = 2.0;
+/// Hover preview card maximum dimensions matching project-session composer tooltips.
+const COMPOSER_IMAGE_HOVER_PREVIEW_MAX_WIDTH: f32 = 384.0;
+const COMPOSER_IMAGE_HOVER_PREVIEW_MAX_HEIGHT: f32 = 288.0;
+const COMPOSER_IMAGE_HOVER_PREVIEW_PADDING: f32 = 6.0;
+const COMPOSER_IMAGE_HOVER_FALLBACK_WIDTH: f32 = 240.0;
+const COMPOSER_IMAGE_HOVER_FALLBACK_HEIGHT: f32 = 160.0;
+const IMAGE_DIM_CACHE_LIMIT: usize = 64;
+
+/// Binding between a staged [`MessageAttachment`] and its non-breaking inline
+/// marker token inside the Bot composer text buffer (e.g. `vbx_3a9f1c_......._`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposerInlineBinding {
     pub attachment_key: String,
@@ -521,6 +548,7 @@ pub struct ComposerInlineBinding {
 pub struct ComposerInlineSyncResult {
     pub next_text: String,
     pub next_caret_utf16: u32,
+    pub inserted_new: bool,
 }
 
 /// Result of inspecting a user edit inside the composer text buffer.
@@ -528,6 +556,20 @@ pub struct ComposerInlineSyncResult {
 pub struct ComposerTextEditSync {
     pub next_text: String,
     pub removed_attachment_keys: Vec<String>,
+    pub next_caret_utf16: Option<u32>,
+}
+
+/// Laid-out inline attachment pill positioned over the composer `input()` content box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineAttachmentOverlayItem {
+    pub binding_index: usize,
+    pub attachment_key: String,
+    pub attachment: MessageAttachment,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub selected: bool,
 }
 
 /// Stable identity key for a [`MessageAttachment`] within a composer scope.
@@ -544,7 +586,119 @@ pub fn composer_attachment_key(attachment: &MessageAttachment) -> String {
     }
 }
 
-fn sanitize_placeholder_base(attachment: &MessageAttachment) -> String {
+fn fnv1a_32(input: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn marker_key_tag(key: &str, collision: usize) -> String {
+    let h = if collision == 0 {
+        fnv1a_32(key)
+    } else {
+        fnv1a_32(&format!("{key}#{collision}"))
+    };
+    format!("{:06x}", h & 0x00ff_ffff)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x2E80..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// Mirrors `nsh-platform-gpui/src/text_input/layout.rs::may_break_after` so
+/// overlay wrap computation matches `input()` line breaks identically.
+fn input_may_break_after(a: char, b: Option<char>) -> bool {
+    let Some(b) = b else {
+        return false;
+    };
+    if a.is_whitespace() {
+        return !b.is_whitespace();
+    }
+    if b.is_whitespace() {
+        return false;
+    }
+    if is_cjk_char(a) || is_cjk_char(b) {
+        return true;
+    }
+    matches!(a, '-' | '/' | '\u{2010}' | '\u{2013}') && b.is_alphanumeric()
+}
+
+fn composer_attachment_display_label(
+    attachment: &MessageAttachment,
+    locale: Option<BotSpaceLocale>,
+) -> String {
+    if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment)
+        && !quote.title.trim().is_empty()
+    {
+        return quote.title;
+    }
+    let cleaned: String = attachment
+        .label
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\r' => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        match locale {
+            Some(loc) => {
+                if attachment_is_image(attachment) {
+                    loc.tr("Image", "图片", "圖片").to_string()
+                } else {
+                    loc.tr("Attachment", "附件", "附件").to_string()
+                }
+            }
+            None => {
+                if attachment_is_image(attachment) {
+                    "Image".to_string()
+                } else {
+                    "Attachment".to_string()
+                }
+            }
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn estimate_input_text_width(text: &str) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            '.' => 3.6,
+            '_' => 6.8,
+            ' ' => 4.0,
+            ch if is_cjk_char(ch) => 13.5,
+            _ => 7.4,
+        })
+        .sum()
+}
+
+fn estimate_label_text_width(text: &str) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            '.' | 'i' | 'l' | '1' => 4.2,
+            ' ' => 4.0,
+            ch if is_cjk_char(ch) => 13.8,
+            _ => 7.8,
+        })
+        .sum()
+}
+
+fn legacy_placeholder_base(attachment: &MessageAttachment) -> String {
     let cleaned: String = attachment
         .label
         .trim()
@@ -568,12 +722,26 @@ fn sanitize_placeholder_base(attachment: &MessageAttachment) -> String {
     }
 }
 
-fn candidate_placeholder(base: &str, suffix: usize) -> String {
-    if suffix <= 1 {
-        format!("[{base}]")
-    } else {
-        format!("[{base} #{suffix}]")
+fn find_vbx_marker_with_prefix<'a>(
+    text: &'a str,
+    prefix: &str,
+    used: &HashSet<&str>,
+) -> Option<&'a str> {
+    for (start, _) in text.match_indices(prefix) {
+        let rest = &text[start + prefix.len()..];
+        let dot_count = rest.bytes().take_while(|&b| b == b'.').count();
+        if dot_count == 0 {
+            continue;
+        }
+        if rest.as_bytes().get(dot_count) == Some(&b'_') {
+            let end = start + prefix.len() + dot_count + 1;
+            let candidate = &text[start..end];
+            if !used.contains(candidate) {
+                return Some(candidate);
+            }
+        }
     }
+    None
 }
 
 fn padded_placeholder_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -591,9 +759,12 @@ fn padded_placeholder_range(text: &str, range: Range<usize>) -> Range<usize> {
     start..end
 }
 
-fn remove_byte_range_collapsing_space(text: &str, range: Range<usize>) -> String {
+fn remove_byte_range_collapsing_space_with_caret(
+    text: &str,
+    range: Range<usize>,
+) -> (String, usize) {
     if range.start >= range.end || range.end > text.len() {
-        return text.to_string();
+        return (text.to_string(), range.start.min(text.len()));
     }
     let padded = padded_placeholder_range(text, range);
     let before = &text[..padded.start];
@@ -608,8 +779,13 @@ fn remove_byte_range_collapsing_space(text: &str, range: Range<usize>) -> String
     if prev_non_ws && next_non_ws {
         out.push(' ');
     }
+    let caret_byte = out.len();
     out.push_str(after);
-    out
+    (out, caret_byte)
+}
+
+fn remove_byte_range_collapsing_space(text: &str, range: Range<usize>) -> String {
+    remove_byte_range_collapsing_space_with_caret(text, range).0
 }
 
 fn insert_placeholder_at_byte(text: &str, byte_idx: usize, placeholder: &str) -> (String, usize) {
@@ -700,7 +876,7 @@ fn damaged_placeholder_remnant_range(
     }
 }
 
-/// Pure two-way synchronization state between inline attachment placeholders in
+/// Pure two-way synchronization state between inline attachment markers in
 /// the Bot composer text input (`composer_text`) and the host's staged
 /// `composer_attachments` list.
 #[derive(Debug, Clone, Default)]
@@ -708,6 +884,7 @@ pub struct BotComposerInlineAttachmentState {
     scope_key: Option<String>,
     bindings: Vec<ComposerInlineBinding>,
     pending_removed_keys: HashSet<String>,
+    revision: u64,
 }
 
 impl BotComposerInlineAttachmentState {
@@ -715,36 +892,108 @@ impl BotComposerInlineAttachmentState {
         &self.bindings
     }
 
-    pub fn clear(&mut self) {
-        self.bindings.clear();
-        self.pending_removed_keys.clear();
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
-    fn allocate_placeholder(&self, attachment: &MessageAttachment, current_text: &str) -> String {
-        let base = sanitize_placeholder_base(attachment);
-        let mut suffix = 1usize;
-        loop {
-            let cand = candidate_placeholder(&base, suffix);
-            let used_by_binding = self.bindings.iter().any(|b| b.placeholder == cand);
-            if !used_by_binding && !current_text.contains(&cand) {
-                return cand;
-            }
-            suffix += 1;
+    pub fn clear(&mut self) {
+        if !self.bindings.is_empty() || !self.pending_removed_keys.is_empty() {
+            self.bindings.clear();
+            self.pending_removed_keys.clear();
+            self.revision = self.revision.saturating_add(1);
         }
+    }
+
+    fn allocate_marker_with(
+        &self,
+        key: &str,
+        attachment: &MessageAttachment,
+        current_text: &str,
+        max_pill_width: f32,
+        measure_input: &impl Fn(&str) -> f32,
+        measure_label: &impl Fn(&str) -> f32,
+    ) -> String {
+        let label = composer_attachment_display_label(attachment, None);
+        let max_w = max_pill_width.clamp(
+            INLINE_ATTACHMENT_MIN_PILL_WIDTH,
+            INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+        );
+        let desired_pill_w = (INLINE_ATTACHMENT_PILL_CHROME_WIDTH + measure_label(&label))
+            .clamp(INLINE_ATTACHMENT_MIN_PILL_WIDTH, max_w);
+        // The painted chip extends 1px past each side of the underlying marker.
+        let target_marker_w = (desired_pill_w - 2.0).max(24.0);
+        let max_marker_w = (max_w - 2.0).max(24.0);
+
+        let mut collision = 0usize;
+        let prefix = loop {
+            let tag = marker_key_tag(key, collision);
+            let candidate_prefix = format!("{INLINE_ATTACHMENT_MARKER_PREFIX}{tag}_");
+            let used_by_binding = self
+                .bindings
+                .iter()
+                .any(|b| b.placeholder.starts_with(&candidate_prefix));
+            if !used_by_binding && !current_text.contains(&candidate_prefix) {
+                break candidate_prefix;
+            }
+            collision += 1;
+        };
+
+        let make = |dots: usize| {
+            let mut s = String::with_capacity(prefix.len() + dots + 1);
+            s.push_str(&prefix);
+            for _ in 0..dots {
+                s.push('.');
+            }
+            s.push('_');
+            s
+        };
+
+        // Binary-search dot count so the marker reserves the pill's exact visual width.
+        let mut lo = 1usize;
+        let mut hi = 96usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand = make(mid);
+            if measure_input(&cand) >= target_marker_w {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let mut dots = lo;
+        while dots > 1 && measure_input(&make(dots)) > max_marker_w + 0.5 {
+            dots -= 1;
+        }
+        make(dots)
     }
 
     fn find_existing_placeholder_for(
         &self,
+        key: &str,
         attachment: &MessageAttachment,
         current_text: &str,
     ) -> Option<String> {
-        let base = sanitize_placeholder_base(attachment);
-        for suffix in 1..=32 {
-            let cand = candidate_placeholder(&base, suffix);
-            if self.bindings.iter().any(|b| b.placeholder == cand) {
-                continue;
+        let used: HashSet<&str> = self
+            .bindings
+            .iter()
+            .map(|b| b.placeholder.as_str())
+            .collect();
+        for collision in 0..8 {
+            let tag = marker_key_tag(key, collision);
+            let prefix = format!("{INLINE_ATTACHMENT_MARKER_PREFIX}{tag}_");
+            if let Some(found) = find_vbx_marker_with_prefix(current_text, &prefix, &used) {
+                return Some(found.to_string());
             }
-            if current_text.contains(&cand) {
+        }
+        // Fallback for any in-flight legacy `[label]` placeholder from a draft.
+        let base = legacy_placeholder_base(attachment);
+        for suffix in 1..=32 {
+            let cand = if suffix <= 1 {
+                format!("[{base}]")
+            } else {
+                format!("[{base} #{suffix}]")
+            };
+            if !used.contains(cand.as_str()) && current_text.contains(&cand) {
                 return Some(cand);
             }
         }
@@ -752,15 +1001,8 @@ impl BotComposerInlineAttachmentState {
     }
 
     /// Reconciles the host's staged `host_attachments` for `scope_key` against
-    /// `current_text` and the current caret position (`caret_utf16`).
-    ///
-    /// - On scope switch: re-attaches bindings to any placeholders already saved
-    ///   inside the scope's draft without duplicating them.
-    /// - Removes placeholders whose staged attachment was cleared by the host.
-    /// - Inserts inline placeholders at `caret_utf16` (or `inline_text_offset`)
-    ///   for newly staged attachments (paste, drag-and-drop, file picker).
-    /// - Suppresses keys in `pending_removed_keys` until the host confirms their
-    ///   removal so streaming snapshots cannot resurrect deleted placeholders.
+    /// `current_text` and the current caret position (`caret_utf16`) using
+    /// estimated character widths (useful in pure unit tests).
     pub fn sync_from_host_attachments(
         &mut self,
         scope_key: &str,
@@ -768,9 +1010,46 @@ impl BotComposerInlineAttachmentState {
         caret_utf16: u32,
         host_attachments: &[MessageAttachment],
     ) -> Option<ComposerInlineSyncResult> {
+        self.sync_from_host_attachments_with(
+            scope_key,
+            current_text,
+            caret_utf16,
+            host_attachments,
+            INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+            estimate_input_text_width,
+            estimate_label_text_width,
+        )
+    }
+
+    /// Reconciles the host's staged `host_attachments` for `scope_key` against
+    /// `current_text` and the current caret position (`caret_utf16`), sizing
+    /// newly inserted non-breaking markers against the live text measurer.
+    ///
+    /// - On scope switch: re-attaches bindings to any markers already saved
+    ///   inside the scope's draft without duplicating them.
+    /// - Removes markers whose staged attachment was cleared by the host.
+    /// - Inserts non-breaking inline markers at `caret_utf16` (or
+    ///   `inline_text_offset`) for newly staged attachments.
+    /// - Suppresses keys in `pending_removed_keys` until the host confirms their
+    ///   removal so streaming snapshots cannot resurrect deleted markers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_from_host_attachments_with(
+        &mut self,
+        scope_key: &str,
+        current_text: &str,
+        caret_utf16: u32,
+        host_attachments: &[MessageAttachment],
+        max_pill_width: f32,
+        measure_input: impl Fn(&str) -> f32,
+        measure_label: impl Fn(&str) -> f32,
+    ) -> Option<ComposerInlineSyncResult> {
+        let mut bindings_changed = false;
         let scope_changed = self.scope_key.as_deref() != Some(scope_key);
         if scope_changed {
             self.scope_key = Some(scope_key.to_string());
+            if !self.bindings.is_empty() {
+                bindings_changed = true;
+            }
             self.bindings.clear();
             self.pending_removed_keys.clear();
         }
@@ -784,6 +1063,7 @@ impl BotComposerInlineAttachmentState {
 
         let mut text = current_text.to_string();
         let mut mutated = false;
+        let mut inserted_new = false;
 
         // 1. Remove bindings whose host attachment no longer exists.
         let mut stale_placeholders = Vec::new();
@@ -792,6 +1072,7 @@ impl BotComposerInlineAttachmentState {
                 true
             } else {
                 stale_placeholders.push(binding.placeholder.clone());
+                bindings_changed = true;
                 false
             }
         });
@@ -810,14 +1091,20 @@ impl BotComposerInlineAttachmentState {
                 continue;
             }
             if let Some(existing) = self.bindings.iter_mut().find(|b| b.attachment_key == key) {
-                existing.attachment = att.clone();
-            } else if let Some(found_placeholder) = self.find_existing_placeholder_for(att, &text) {
-                // Re-bind to placeholder already present in restored/switched draft.
+                if existing.attachment != *att {
+                    existing.attachment = att.clone();
+                    bindings_changed = true;
+                }
+            } else if let Some(found_placeholder) =
+                self.find_existing_placeholder_for(&key, att, &text)
+            {
+                // Re-bind to marker already present in restored/switched draft.
                 self.bindings.push(ComposerInlineBinding {
                     attachment_key: key,
                     placeholder: found_placeholder,
                     attachment: att.clone(),
                 });
+                bindings_changed = true;
             } else {
                 new_attachments.push((key, att.clone()));
             }
@@ -825,9 +1112,16 @@ impl BotComposerInlineAttachmentState {
 
         let mut caret_byte = utf16_offset_to_byte_index(&text, caret_utf16 as usize);
 
-        // 3. Insert inline placeholders for newly staged attachments.
+        // 3. Insert inline markers for newly staged attachments.
         for (key, att) in new_attachments {
-            let placeholder = self.allocate_placeholder(&att, &text);
+            let placeholder = self.allocate_marker_with(
+                &key,
+                &att,
+                &text,
+                max_pill_width,
+                &measure_input,
+                &measure_label,
+            );
             let insert_byte = if let Some(offset) = att.inline_text_offset {
                 utf16_offset_to_byte_index(&text, offset as usize)
             } else {
@@ -838,11 +1132,17 @@ impl BotComposerInlineAttachmentState {
             text = next_text;
             caret_byte = next_caret_byte;
             mutated = true;
+            inserted_new = true;
+            bindings_changed = true;
             self.bindings.push(ComposerInlineBinding {
                 attachment_key: key,
                 placeholder,
                 attachment: att,
             });
+        }
+
+        if bindings_changed {
+            self.revision = self.revision.saturating_add(1);
         }
 
         if mutated {
@@ -852,6 +1152,7 @@ impl BotComposerInlineAttachmentState {
             Some(ComposerInlineSyncResult {
                 next_text: text,
                 next_caret_utf16,
+                inserted_new,
             })
         } else {
             None
@@ -859,14 +1160,16 @@ impl BotComposerInlineAttachmentState {
     }
 
     /// Reconciles a live user text edit (`prev_text -> next_text`). If any bound
-    /// placeholder token was partially deleted or modified, atomically strips its
-    /// damaged remnant and returns the removed attachment key(s) so the caller can
-    /// dispatch [`BotSpaceCommand::RemoveComposerAttachment`].
+    /// inline marker was partially deleted or modified, atomically strips its
+    /// damaged remnant, restores the caret to the deletion site, and returns
+    /// the removed attachment key(s) so the caller can dispatch
+    /// [`BotSpaceCommand::RemoveComposerAttachment`].
     pub fn on_user_text_edit(&mut self, prev_text: &str, next_text: &str) -> ComposerTextEditSync {
         if self.bindings.is_empty() || prev_text == next_text {
             return ComposerTextEditSync {
                 next_text: next_text.to_string(),
                 removed_attachment_keys: Vec::new(),
+                next_caret_utf16: None,
             };
         }
 
@@ -894,20 +1197,109 @@ impl BotComposerInlineAttachmentState {
 
         // Remove damaged remnants from back to front so earlier byte ranges remain valid.
         damaged_remnants.sort_by_key(|a| std::cmp::Reverse(a.start));
+        let mut caret_byte: Option<usize> = None;
         for range in damaged_remnants {
             if range.end <= cleaned_text.len() {
-                cleaned_text = remove_byte_range_collapsing_space(&cleaned_text, range);
+                let (next, pos) =
+                    remove_byte_range_collapsing_space_with_caret(&cleaned_text, range);
+                cleaned_text = next;
+                caret_byte = Some(pos);
             }
         }
+
+        if !removed_keys.is_empty() {
+            self.revision = self.revision.saturating_add(1);
+        }
+
+        let next_caret_utf16 = caret_byte.map(|b| {
+            u32::try_from(
+                cleaned_text[..b.min(cleaned_text.len())]
+                    .encode_utf16()
+                    .count(),
+            )
+            .unwrap_or(u32::MAX)
+        });
 
         ComposerTextEditSync {
             next_text: cleaned_text,
             removed_attachment_keys: removed_keys,
+            next_caret_utf16,
         }
     }
 
-    /// Removes the staged attachment at `index` (from clicking `×` in the staged
-    /// attachment strip), stripping its inline placeholder from `current_text`.
+    /// Snaps a collapsed caret out of any inline attachment marker (so `Left`
+    /// and `Right` jump atomically across the pill) and expands partial range
+    /// selections to cover any overlapped marker whole.
+    pub fn snap_selection_around_placeholders(
+        &self,
+        text: &str,
+        prev: (u32, u32),
+        next: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        if self.bindings.is_empty() || text.is_empty() {
+            return None;
+        }
+        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(self.bindings.len());
+        for binding in &self.bindings {
+            if let Some(start) = text.find(&binding.placeholder) {
+                let end = start + binding.placeholder.len();
+                let u_start =
+                    u32::try_from(text[..start].encode_utf16().count()).unwrap_or(u32::MAX);
+                let u_end = u32::try_from(text[..end].encode_utf16().count()).unwrap_or(u32::MAX);
+                if u_start < u_end {
+                    ranges.push((u_start, u_end));
+                }
+            }
+        }
+        if ranges.is_empty() {
+            return None;
+        }
+
+        if next.0 == next.1 {
+            let caret = next.1;
+            for &(start, end) in &ranges {
+                if caret > start && caret < end {
+                    let target = if prev.0 == prev.1 && prev.1 >= end {
+                        start
+                    } else if prev.0 == prev.1 && prev.1 <= start {
+                        end
+                    } else if prev.0 == prev.1 && caret < prev.1 {
+                        start
+                    } else if prev.0 == prev.1 && caret > prev.1 {
+                        end
+                    } else if caret - start <= end - caret {
+                        start
+                    } else {
+                        end
+                    };
+                    return Some((target, target));
+                }
+            }
+            return None;
+        }
+
+        let orig_lo = next.0.min(next.1);
+        let orig_hi = next.0.max(next.1);
+        let (mut lo, mut hi) = (orig_lo, orig_hi);
+        for &(start, end) in &ranges {
+            if lo < end && hi > start {
+                lo = lo.min(start);
+                hi = hi.max(end);
+            }
+        }
+        if lo != orig_lo || hi != orig_hi {
+            if next.0 <= next.1 {
+                Some((lo, hi))
+            } else {
+                Some((hi, lo))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Removes the staged attachment at `index`, stripping its inline marker
+    /// from `current_text`.
     pub fn remove_attachment_by_index(
         &mut self,
         current_text: &str,
@@ -919,6 +1311,7 @@ impl BotComposerInlineAttachmentState {
         self.pending_removed_keys.insert(key.clone());
         let pos = self.bindings.iter().position(|b| b.attachment_key == key)?;
         let removed = self.bindings.remove(pos);
+        self.revision = self.revision.saturating_add(1);
         if let Some(start) = current_text.find(&removed.placeholder) {
             Some(remove_byte_range_collapsing_space(
                 current_text,
@@ -929,7 +1322,7 @@ impl BotComposerInlineAttachmentState {
         }
     }
 
-    /// Strips all inline placeholders from `raw_text` and stamps exact UTF-16
+    /// Strips all inline markers from `raw_text` and stamps exact UTF-16
     /// `inline_text_offset` positions onto each [`MessageAttachment`], matching
     /// project-session `composer_submission_payload`.
     pub fn resolve_submission(
@@ -999,31 +1392,52 @@ impl BotComposerInlineAttachmentState {
         }
 
         let trimmed = trim_message_preserving_inline_offsets(&text, &mut attachments);
-        self.bindings.clear();
-        self.pending_removed_keys.clear();
+        self.clear();
         (trimmed, attachments)
     }
 
-    /// Rehydrates a queued message back into composer draft text with inline
-    /// placeholders restored at their exact `inline_text_offset` positions and
-    /// pre-populates `bindings` so the async host `RestoreComposerAttachments`
-    /// round-trip will not duplicate placeholders.
+    /// Rehydrates a queued or rejected message back into composer draft text
+    /// with inline markers restored at their exact `inline_text_offset`
+    /// positions and pre-populates `bindings` so the async host
+    /// `RestoreComposerAttachments` round-trip will not duplicate markers.
     pub fn rehydrate_from_queued_message(
         &mut self,
         scope_key: &str,
         text: &str,
         attachments: &[MessageAttachment],
     ) -> String {
+        self.rehydrate_from_queued_message_with(
+            scope_key,
+            text,
+            attachments,
+            INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+            estimate_input_text_width,
+            estimate_label_text_width,
+        )
+    }
+
+    /// Rehydrates a queued message using live text measurement for exact
+    /// marker widths.
+    pub fn rehydrate_from_queued_message_with(
+        &mut self,
+        scope_key: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        max_pill_width: f32,
+        measure_input: impl Fn(&str) -> f32,
+        measure_label: impl Fn(&str) -> f32,
+    ) -> String {
         self.scope_key = Some(scope_key.to_string());
         self.bindings.clear();
         self.pending_removed_keys.clear();
+        self.revision = self.revision.saturating_add(1);
 
         if attachments.is_empty() {
             return text.to_string();
         }
 
         let segments = user_message_inline_segments(text, attachments);
-        let mut out = String::with_capacity(text.len() + attachments.len() * 20);
+        let mut out = String::with_capacity(text.len() + attachments.len() * 28);
         for (seg_idx, segment) in segments.iter().enumerate() {
             match segment {
                 UserMessageInlineSegment::Text(value) => {
@@ -1037,10 +1451,18 @@ impl BotComposerInlineAttachmentState {
                     {
                         out.push(' ');
                     }
-                    let placeholder = self.allocate_placeholder(att, &out);
+                    let key = composer_attachment_key(att);
+                    let placeholder = self.allocate_marker_with(
+                        &key,
+                        att,
+                        &out,
+                        max_pill_width,
+                        &measure_input,
+                        &measure_label,
+                    );
                     out.push_str(&placeholder);
                     self.bindings.push(ComposerInlineBinding {
-                        attachment_key: composer_attachment_key(att),
+                        attachment_key: key,
                         placeholder,
                         attachment: att.clone(),
                     });
@@ -1061,126 +1483,421 @@ impl BotComposerInlineAttachmentState {
     }
 }
 
-/// Renders staged attachment chips inside the composer pill (with rounded image
-/// thumbnail previews, click-to-preview lightbox, and `×` remove synchronized
-/// with inline composer placeholders).
-pub fn render_staged_attachments_strip(
-    scope_key: &str,
-    attachments: &[MessageAttachment],
-    theme: SpaceTheme,
-    bridge: Arc<BotSpaceBridge>,
-    on_remove: impl Fn(usize) + Clone + 'static,
-) -> impl IntoElement {
-    let mut row = view()
-        .w_full()
-        .min_w(px(0.0))
-        .pb(px(4.0))
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0));
+/// Computes the byte start offset of each wrapped visual line in `para` at
+/// `wrap_width`, matching `nsh-platform-gpui/src/text_input/layout.rs::wrap`.
+fn wrap_paragraph_byte_starts(
+    para: &str,
+    wrap_width: f32,
+    measure: &impl Fn(&str) -> f32,
+) -> Vec<usize> {
+    if para.is_empty() || wrap_width <= 1.0 {
+        return vec![0];
+    }
+    let visible_all = para.trim_end_matches(|c: char| c.is_whitespace());
+    if visible_all.is_empty() || measure(visible_all) <= wrap_width + 0.01 {
+        return vec![0];
+    }
 
-    for (idx, att) in attachments.iter().enumerate() {
-        let is_img = attachment_is_image(att);
-        let thumb_src = attachment_preview_image_src(att);
-        let accent: Hsla = if is_img {
-            if theme.dark {
-                rgb(0x4ADE80).into()
-            } else {
-                rgb(0x15803D).into()
+    // Partition into indivisible break runs between consecutive `input_may_break_after` boundaries.
+    let mut run_bounds: Vec<(usize, usize)> = Vec::new();
+    let mut run_start = 0usize;
+    let mut iter = para.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let next_ch = iter.peek().map(|&(_, c)| c);
+        let char_end = idx + ch.len_utf8();
+        if input_may_break_after(ch, next_ch) {
+            run_bounds.push((run_start, char_end));
+            run_start = char_end;
+        }
+    }
+    if run_start < para.len() {
+        run_bounds.push((run_start, para.len()));
+    }
+
+    let mut starts = vec![0usize];
+    let mut line_start = 0usize;
+    let mut line_start_x = 0.0_f32;
+
+    for (r_start, r_end) in run_bounds {
+        let run_slice = &para[r_start..r_end];
+        let trimmed = run_slice.trim_end_matches(|c: char| c.is_whitespace());
+        let visible_end = r_start + trimmed.len();
+        if visible_end == r_start {
+            // Pure whitespace hangs past the right edge without triggering a wrap.
+            continue;
+        }
+        let vis_x = measure(&para[..visible_end]);
+        if r_start > line_start && vis_x - line_start_x > wrap_width + 0.01 {
+            starts.push(r_start);
+            line_start = r_start;
+            line_start_x = measure(&para[..r_start]);
+        }
+        // Only if a single indivisible run still overflows `wrap_width` do we break mid-run.
+        if vis_x - line_start_x > wrap_width + 0.01 {
+            for (rel_idx, ch) in para[r_start..visible_end].char_indices() {
+                let abs_start = r_start + rel_idx;
+                let abs_end = abs_start + ch.len_utf8();
+                if abs_start > line_start
+                    && measure(&para[..abs_end]) - line_start_x > wrap_width + 0.01
+                {
+                    starts.push(abs_start);
+                    line_start = abs_start;
+                    line_start_x = measure(&para[..abs_start]);
+                }
             }
-        } else if theme.dark {
-            rgb(0x22D3EE).into()
-        } else {
-            rgb(0x0891B2).into()
-        };
-        let b_prev = bridge.clone();
-        let sk_prev = scope_key.to_string();
-        let att_prev = att.clone();
-        let remove_cb = on_remove.clone();
+        }
+    }
 
-        let mut preview_btn = button()
+    starts
+}
+
+/// Computes the exact pixel rects of visible inline attachment pills inside
+/// the Bot composer `input()` content box, accounting for multiline wrapping,
+/// active IME composition, vertical scroll offset, and selection highlights.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_inline_composer_attachments(
+    raw_text: &str,
+    composing_text: &str,
+    caret_utf16: u32,
+    selection_utf16: (u32, u32),
+    bindings: &[ComposerInlineBinding],
+    content_width: f32,
+    content_height: f32,
+    scroll_y: f32,
+    line_height: f32,
+    measure: impl Fn(&str) -> f32,
+) -> Vec<InlineAttachmentOverlayItem> {
+    if bindings.is_empty() || content_width <= 1.0 || line_height <= 1.0 {
+        return Vec::new();
+    }
+
+    let sel_lo = selection_utf16.0.min(selection_utf16.1);
+    let sel_hi = selection_utf16.0.max(selection_utf16.1);
+    let has_selection = sel_lo < sel_hi;
+
+    struct MarkerEntry<'a> {
+        binding_index: usize,
+        binding: &'a ComposerInlineBinding,
+        disp_start: usize,
+        disp_end: usize,
+        selected: bool,
+    }
+
+    let caret_byte = if composing_text.is_empty() {
+        0
+    } else {
+        utf16_offset_to_byte_index(raw_text, caret_utf16 as usize)
+    };
+    let display_text: Cow<'_, str> = if composing_text.is_empty() {
+        Cow::Borrowed(raw_text)
+    } else {
+        let mut s = String::with_capacity(raw_text.len() + composing_text.len());
+        s.push_str(&raw_text[..caret_byte]);
+        s.push_str(composing_text);
+        s.push_str(&raw_text[caret_byte..]);
+        Cow::Owned(s)
+    };
+
+    let mut markers: Vec<MarkerEntry<'_>> = Vec::with_capacity(bindings.len());
+    for (binding_index, binding) in bindings.iter().enumerate() {
+        let Some(raw_start) = raw_text.find(&binding.placeholder) else {
+            continue;
+        };
+        let raw_end = raw_start + binding.placeholder.len();
+        let selected = if has_selection {
+            let u_start =
+                u32::try_from(raw_text[..raw_start].encode_utf16().count()).unwrap_or(u32::MAX);
+            let u_end =
+                u32::try_from(raw_text[..raw_end].encode_utf16().count()).unwrap_or(u32::MAX);
+            sel_lo < u_end && sel_hi > u_start
+        } else {
+            false
+        };
+        let shift = if !composing_text.is_empty() && raw_start >= caret_byte {
+            composing_text.len()
+        } else {
+            0
+        };
+        markers.push(MarkerEntry {
+            binding_index,
+            binding,
+            disp_start: raw_start + shift,
+            disp_end: raw_end + shift,
+            selected,
+        });
+    }
+    if markers.is_empty() {
+        return Vec::new();
+    }
+    markers.sort_by_key(|m| m.disp_start);
+
+    let mut items = Vec::with_capacity(markers.len());
+    let mut para_byte_start = 0usize;
+    let mut y = 0.0_f32;
+
+    for para in display_text.split('\n') {
+        let para_byte_end = para_byte_start + para.len();
+        let line_starts = wrap_paragraph_byte_starts(para, content_width, &measure);
+        let para_markers = markers
+            .iter()
+            .filter(|m| m.disp_start >= para_byte_start && m.disp_end <= para_byte_end);
+
+        for m in para_markers {
+            let local_start = m.disp_start - para_byte_start;
+            let local_end = m.disp_end - para_byte_start;
+            let line_idx = line_starts
+                .partition_point(|&s| s <= local_start)
+                .saturating_sub(1);
+            let line_start_byte = line_starts[line_idx];
+            let line_start_x = if line_start_byte == 0 {
+                0.0
+            } else {
+                measure(&para[..line_start_byte])
+            };
+            let x0 = (measure(&para[..local_start]) - line_start_x).max(0.0);
+            let x1 = (measure(&para[..local_end]) - line_start_x).max(x0);
+            let chip_y = y + (line_idx as f32) * line_height - scroll_y;
+            let visible =
+                content_height <= 1.0 || (chip_y + line_height > 0.0 && chip_y < content_height);
+            if visible {
+                let width = (x1 - x0).max(24.0).min((content_width - x0).max(24.0));
+                items.push(InlineAttachmentOverlayItem {
+                    binding_index: m.binding_index,
+                    attachment_key: m.binding.attachment_key.clone(),
+                    attachment: m.binding.attachment.clone(),
+                    x: x0,
+                    y: chip_y,
+                    width,
+                    height: line_height,
+                    selected: m.selected,
+                });
+            }
+        }
+
+        y += (line_starts.len() as f32) * line_height;
+        para_byte_start = para_byte_end + 1;
+    }
+
+    items
+}
+
+fn opaque_composer_chip_color(base_bg: Hsla, accent: Hsla, tint: f32) -> Hsla {
+    let base = with_alpha(base_bg, 1.0);
+    let accent = with_alpha(accent, 1.0);
+    with_alpha(mix_hsla(base, accent, tint), 1.0)
+}
+
+type ImageDimensionCache = HashMap<String, Option<(u32, u32)>>;
+
+fn cached_local_image_dimensions(path: &str) -> Option<(u32, u32)> {
+    static CACHE: OnceLock<Mutex<ImageDimensionCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(path)
+    {
+        return cached;
+    }
+    let dims = std::fs::File::open(path).ok().and_then(|file| {
+        let mut buf = Vec::with_capacity(4096);
+        let _ = file.take(65_536).read_to_end(&mut buf);
+        nsh_core::picker::image_size(&buf).and_then(|sz| {
+            let w = sz.width.0.max(0) as u32;
+            let h = sz.height.0.max(0) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        })
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= IMAGE_DIM_CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(path.to_string(), dims);
+    }
+    dims
+}
+
+fn hover_preview_image_box_size(attachment: &MessageAttachment) -> (f32, f32) {
+    let max_w = COMPOSER_IMAGE_HOVER_PREVIEW_MAX_WIDTH - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0;
+    let max_h =
+        COMPOSER_IMAGE_HOVER_PREVIEW_MAX_HEIGHT - COMPOSER_IMAGE_HOVER_PREVIEW_PADDING * 2.0;
+    let Some(local_path) = attachment_preview_local_path(attachment) else {
+        return (
+            COMPOSER_IMAGE_HOVER_FALLBACK_WIDTH,
+            COMPOSER_IMAGE_HOVER_FALLBACK_HEIGHT,
+        );
+    };
+    let Some((nw, nh)) = cached_local_image_dimensions(&local_path) else {
+        return (
+            COMPOSER_IMAGE_HOVER_FALLBACK_WIDTH,
+            COMPOSER_IMAGE_HOVER_FALLBACK_HEIGHT,
+        );
+    };
+    let nw = nw as f32;
+    let nh = nh as f32;
+    let scale = (max_w / nw).min(max_h / nh).min(1.0);
+    (
+        (nw * scale).round().max(32.0),
+        (nh * scale).round().max(32.0),
+    )
+}
+
+/// Renders opaque inline attachment pills positioned directly over their
+/// non-breaking markers inside the Bot composer `input()`, aligned 1:1 with the
+/// desktop project-session composer (opaque tinted pill, semantic icon + clean
+/// label, hover image preview tooltip, and click-to-preview lightbox/file open).
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_composer_attachments_overlay(
+    scope_key: &str,
+    items: &[InlineAttachmentOverlayItem],
+    host_attachments: &[MessageAttachment],
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    font_size_px: f32,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let mut layer = view()
+        .w_full()
+        .h_full()
+        .relative()
+        .pointer_events(PointerEvents::BoxNone);
+
+    for item in items {
+        let kind = classify_attachment(&item.attachment);
+        let is_img = kind == InlineTokenKind::Image;
+        let accent = semantic_token_color(kind, theme.dark);
+        let label = composer_attachment_display_label(&item.attachment, Some(locale));
+        let (chip_bg, chip_border, chip_hover_bg, chip_hover_border, fg) = if item.selected {
+            (
+                opaque_composer_chip_color(theme.input_bg, theme.primary, 0.28),
+                opaque_composer_chip_color(theme.input_bg, theme.primary, 0.72),
+                opaque_composer_chip_color(theme.input_bg, theme.primary, 0.34),
+                opaque_composer_chip_color(theme.input_bg, theme.primary, 0.84),
+                theme.fg,
+            )
+        } else {
+            (
+                opaque_composer_chip_color(theme.input_bg, accent, 0.14),
+                opaque_composer_chip_color(theme.input_bg, accent, 0.34),
+                opaque_composer_chip_color(theme.input_bg, accent, 0.22),
+                opaque_composer_chip_color(theme.input_bg, accent, 0.55),
+                accent,
+            )
+        };
+
+        let host_idx = host_attachments
+            .iter()
+            .position(|a| composer_attachment_key(a) == item.attachment_key);
+        let b_click = bridge.clone();
+        let sk_click = scope_key.to_string();
+        let att_click = item.attachment.clone();
+
+        let icon_src = match kind {
+            InlineTokenKind::Image => icons::image_frame(),
+            InlineTokenKind::UiSurface => icons::layers(),
+            _ => icons::file_text(),
+        };
+
+        let mut pill = button()
             .on_press(move || {
-                if is_img {
-                    b_prev.send(BotSpaceCommand::PreviewAttachment(att_prev.clone()));
-                } else {
-                    b_prev.send(BotSpaceCommand::PreviewComposerAttachment {
-                        scope_key: sk_prev.clone(),
+                if let Some(idx) = host_idx {
+                    b_click.send(BotSpaceCommand::PreviewComposerAttachment {
+                        scope_key: sk_click.clone(),
                         index: idx,
                     });
+                } else {
+                    b_click.send(BotSpaceCommand::PreviewAttachment(att_click.clone()));
                 }
             })
-            .flex_1()
+            .absolute()
+            .left(px(INLINE_ATTACHMENT_OVERLAY_BLEED_X + item.x - 1.0))
+            .top(px(item.y + 0.5))
+            .w(px(item.width + 2.0))
+            .h(px((item.height - 1.0).max(16.0)))
             .min_w(px(0.0))
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .cursor_pointer();
-
-        if let Some(src) = thumb_src {
-            preview_btn = preview_btn.child(
-                view()
-                    .size(px(28.0))
-                    .flex_shrink_0()
-                    .rounded(px(6.0))
-                    .overflow_hidden()
-                    .border_1()
-                    .border_color(with_alpha(accent, 0.30))
-                    .bg(theme.surface_subtle)
-                    .child(image(src).size(px(28.0)).object_fit(ResizeMode::Cover)),
-            );
-        }
-
-        preview_btn = preview_btn
+            .gap(px(5.5))
+            .px(px(7.0))
+            .overflow_hidden()
+            .rounded(px(6.0))
+            .border_1()
+            .bg(chip_bg)
+            .border_color(chip_border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(chip_hover_bg).border_color(chip_hover_border))
+            .child(svg(icon_src).size(px(13.0)).flex_shrink_0().text_color(fg))
             .child(
-                svg(if is_img {
-                    icons::image_frame()
-                } else {
-                    icons::file_text()
-                })
-                .size(px(12.5))
-                .flex_shrink_0()
-                .text_color(accent),
-            )
-            .child(
-                text(att.label.clone())
+                text(label.clone())
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(11.5))
+                    .text_size(px(font_size_px))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(accent)
+                    .text_color(fg)
                     .truncate(),
             );
 
-        row = row.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .pl(if is_img { px(4.0) } else { px(8.0) })
-                .pr(px(4.0))
-                .py(px(3.0))
-                .max_w(px(250.0))
-                .rounded(px(9.0))
-                .bg(with_alpha(accent, 0.12))
-                .border_1()
-                .border_color(with_alpha(accent, 0.24))
-                .child(preview_btn)
-                .child(icon_btn(
-                    icons::x_mark(),
-                    18.0,
-                    10.5,
-                    with_alpha(accent, 0.8),
-                    with_alpha(accent, 0.16),
-                    None,
-                    move || {
-                        remove_cb(idx);
-                    },
-                )),
-        );
+        if is_img && let Some(src) = attachment_preview_image_src(&item.attachment) {
+            let (preview_w, preview_h) = hover_preview_image_box_size(&item.attachment);
+            pill = pill.tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .align(Align::Start)
+                    .delay(180.0)
+                    .offset(Points(8.0))
+                    .margin(Points(12.0))
+                    .p(px(COMPOSER_IMAGE_HOVER_PREVIEW_PADDING))
+                    .rounded(px(12.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_xl()
+                    .child(
+                        view()
+                            .rounded(px(9.0))
+                            .overflow_hidden()
+                            .bg(theme.surface_subtle)
+                            .child(
+                                image(src)
+                                    .w(px(preview_w))
+                                    .h(px(preview_h))
+                                    .object_fit(ResizeMode::Contain),
+                            ),
+                    ),
+            );
+        } else {
+            let hint_text = format!(
+                "{}: {label}",
+                if is_img {
+                    locale.tr("Preview image", "预览图片", "預覽圖片")
+                } else {
+                    locale.tr("Open attachment", "打开附件", "開啟附件")
+                }
+            );
+            pill = pill.tooltip(
+                tooltip()
+                    .placement(Placement::Top)
+                    .align(Align::Start)
+                    .delay(250.0)
+                    .offset(Points(6.0))
+                    .margin(Points(12.0))
+                    .px(px(8.0))
+                    .py(px(4.5))
+                    .rounded(px(8.0))
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .child(
+                        text(hint_text)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        layer = layer.child(pill);
     }
 
-    row
+    layer
 }
 
 /// Renders the docked pre-send queue tray above the composer pill with inline
@@ -1825,6 +2542,22 @@ mod tests {
         }
     }
 
+    fn assert_non_breaking_vbx_marker(marker: &str) {
+        assert!(
+            marker.starts_with(INLINE_ATTACHMENT_MARKER_PREFIX) && marker.ends_with('_'),
+            "expected vbx marker, got `{marker}`"
+        );
+        let chars: Vec<char> = marker.chars().collect();
+        for pair in chars.windows(2) {
+            assert!(
+                !input_may_break_after(pair[0], Some(pair[1])),
+                "marker `{marker}` must not contain any line-break opportunity between {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
     #[test]
     fn inline_attachments_stage_deduplicate_and_insert_at_utf16_caret() {
         let mut state = BotComposerInlineAttachmentState::default();
@@ -1835,10 +2568,13 @@ mod tests {
         let initial = "看图🎨这里";
         let res1 = state
             .sync_from_host_attachments("direct:s1", initial, 4, std::slice::from_ref(&img1))
-            .expect("first image should insert placeholder");
-        assert_eq!(res1.next_text, "看图🎨 [粘贴的图片.png] 这里");
+            .expect("first image should insert non-breaking marker");
+        assert!(res1.inserted_new);
+        let m1 = state.bindings()[0].placeholder.clone();
+        assert_non_breaking_vbx_marker(&m1);
+        assert_eq!(res1.next_text, format!("看图🎨 {m1} 这里"));
 
-        // Staging a second image with the same filename allocates `#2`.
+        // Staging a second image with the same filename allocates a distinct non-breaking marker.
         let res2 = state
             .sync_from_host_attachments(
                 "direct:s1",
@@ -1846,41 +2582,41 @@ mod tests {
                 res1.next_caret_utf16,
                 &[img1.clone(), img2.clone()],
             )
-            .expect("second image should insert deduplicated placeholder");
-        assert_eq!(
-            res2.next_text,
-            "看图🎨 [粘贴的图片.png] [粘贴的图片.png #2] 这里"
-        );
+            .expect("second image should insert distinct marker");
+        assert!(res2.inserted_new);
+        let m2 = state.bindings()[1].placeholder.clone();
+        assert_non_breaking_vbx_marker(&m2);
+        assert_ne!(m1, m2);
+        assert_eq!(res2.next_text, format!("看图🎨 {m1} {m2} 这里"));
 
-        // Resolving submission strips both placeholders and records exact UTF-16 offsets.
+        // Resolving submission strips both markers and records exact UTF-16 offsets.
         let (clean, submitted) = state.resolve_submission(&res2.next_text, &[img1, img2]);
         assert_eq!(clean, "看图🎨 这里");
         assert_eq!(submitted.len(), 2);
         assert_eq!(submitted[0].inline_text_offset, Some(4));
-        // Second image follows the single space inserted between "看图🎨" and "这里"
-        // or sits immediately after the first image when adjacent; both remain valid
-        // inline positions within `clean`.
         let second_off = submitted[1].inline_text_offset.unwrap();
         assert!(second_off >= 4 && second_off <= clean.encode_utf16().count() as u32);
     }
 
     #[test]
-    fn inline_attachment_backspace_removes_remnant_and_suppresses_stale_resurrection() {
+    fn inline_attachment_backspace_removes_remnant_restores_caret_and_suppresses_resurrection() {
         let mut state = BotComposerInlineAttachmentState::default();
         let img = sample_image_attachment("粘贴的图片.png", "file:///tmp/pasted-1.png");
         let res = state
             .sync_from_host_attachments("direct:s1", "hello world", 5, std::slice::from_ref(&img))
             .unwrap();
-        assert_eq!(res.next_text, "hello [粘贴的图片.png] world");
+        let marker = state.bindings()[0].placeholder.clone();
+        assert_eq!(res.next_text, format!("hello {marker} world"));
 
-        // Simulate user hitting Backspace on the closing `]` of the placeholder.
-        let damaged = "hello [粘贴的图片.png world";
-        let edit = state.on_user_text_edit(&res.next_text, damaged);
+        // Simulate user hitting Backspace on the closing `_` of the marker.
+        let damaged = format!("hello {} world", &marker[..marker.len() - 1]);
+        let edit = state.on_user_text_edit(&res.next_text, &damaged);
         assert_eq!(edit.next_text, "hello world");
         assert_eq!(
             edit.removed_attachment_keys,
             vec!["file:///tmp/pasted-1.png"]
         );
+        assert_eq!(edit.next_caret_utf16, Some(6));
 
         // Stale host snapshot that still contains `img` must NOT resurrect it.
         assert!(
@@ -1888,7 +2624,7 @@ mod tests {
                 .sync_from_host_attachments(
                     "direct:s1",
                     &edit.next_text,
-                    5,
+                    6,
                     std::slice::from_ref(&img)
                 )
                 .is_none()
@@ -1897,29 +2633,30 @@ mod tests {
         // Once host confirms removal (empty list), re-staging the same URI later works again.
         assert!(
             state
-                .sync_from_host_attachments("direct:s1", &edit.next_text, 5, &[])
+                .sync_from_host_attachments("direct:s1", &edit.next_text, 6, &[])
                 .is_none()
         );
         let re_added = state
-            .sync_from_host_attachments("direct:s1", &edit.next_text, 5, std::slice::from_ref(&img))
+            .sync_from_host_attachments("direct:s1", &edit.next_text, 6, std::slice::from_ref(&img))
             .expect("re-staging after host confirms removal should insert again");
-        assert_eq!(re_added.next_text, "hello [粘贴的图片.png] world");
+        let m_new = state.bindings()[0].placeholder.clone();
+        assert_eq!(re_added.next_text, format!("hello {m_new} world"));
     }
 
     #[test]
-    fn inline_attachment_strip_remove_button_strips_placeholder() {
+    fn inline_attachment_remove_by_index_strips_marker() {
         let mut state = BotComposerInlineAttachmentState::default();
         let img = sample_image_attachment("screen.png", "file:///tmp/screen.png");
         let res = state
             .sync_from_host_attachments("room:r1", "before after", 6, std::slice::from_ref(&img))
             .unwrap();
-        assert_eq!(res.next_text, "before [screen.png] after");
+        let marker = state.bindings()[0].placeholder.clone();
+        assert_eq!(res.next_text, format!("before {marker} after"));
 
         let updated = state
             .remove_attachment_by_index(&res.next_text, std::slice::from_ref(&img), 0)
-            .expect("removing attachment should strip placeholder");
+            .expect("removing attachment should strip marker");
         assert_eq!(updated, "before after");
-        // Stale snapshot before host removes it should not re-insert it.
         assert!(
             state
                 .sync_from_host_attachments("room:r1", &updated, 6, std::slice::from_ref(&img))
@@ -1938,7 +2675,9 @@ mod tests {
             "请看看这里",
             std::slice::from_ref(&img),
         );
-        assert_eq!(restored, "请看看 [粘贴的图片.png] 这里");
+        let marker = state.bindings()[0].placeholder.clone();
+        assert_non_breaking_vbx_marker(&marker);
+        assert_eq!(restored, format!("请看看 {marker} 这里"));
 
         // When host completes RestoreComposerAttachments, sync must not duplicate.
         assert!(
@@ -1955,22 +2694,195 @@ mod tests {
     }
 
     #[test]
-    fn inline_attachment_scope_switch_rebinds_existing_placeholder_without_duplicating() {
+    fn inline_attachment_scope_switch_rebinds_existing_marker_without_duplicating() {
         let mut state = BotComposerInlineAttachmentState::default();
         let img = sample_image_attachment("shot.png", "file:///tmp/shot.png");
 
-        // Scope A already has the saved placeholder in its draft text.
+        let seeded = state
+            .sync_from_host_attachments("direct:a", "check please", 5, std::slice::from_ref(&img))
+            .unwrap();
+        let saved_marker = state.bindings()[0].placeholder.clone();
+
+        // Switch away to scope B and back to scope A with the saved draft.
+        assert!(
+            state
+                .sync_from_host_attachments("direct:b", "", 0, &[])
+                .is_none()
+        );
+        assert!(state.bindings().is_empty());
+
+        let rev_before = state.revision();
         assert!(
             state
                 .sync_from_host_attachments(
                     "direct:a",
-                    "check [shot.png] please",
-                    23,
+                    &seeded.next_text,
+                    0,
                     std::slice::from_ref(&img),
                 )
                 .is_none()
         );
         assert_eq!(state.bindings().len(), 1);
-        assert_eq!(state.bindings()[0].placeholder, "[shot.png]");
+        assert_eq!(state.bindings()[0].placeholder, saved_marker);
+        assert!(
+            state.revision() > rev_before,
+            "rebinding on scope switch must bump revision so overlay repaints"
+        );
+    }
+
+    #[test]
+    fn inline_attachment_snaps_atomic_caret_and_expands_partial_selection() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img = sample_image_attachment("粘贴的图片.png", "file:///tmp/snap.png");
+        let res = state
+            .sync_from_host_attachments("direct:s1", "ab cd", 2, std::slice::from_ref(&img))
+            .unwrap();
+        let marker = state.bindings()[0].placeholder.clone();
+        // Text: "ab {marker} cd" -> marker UTF-16 range is 3..(3 + marker.len())
+        let m_start = 3u32;
+        let m_end = m_start + marker.len() as u32;
+
+        // Pressing Left from right edge jumps atomically to left edge.
+        assert_eq!(
+            state.snap_selection_around_placeholders(
+                &res.next_text,
+                (m_end, m_end),
+                (m_end - 1, m_end - 1)
+            ),
+            Some((m_start, m_start))
+        );
+        // Pressing Right from left edge jumps atomically to right edge.
+        assert_eq!(
+            state.snap_selection_around_placeholders(
+                &res.next_text,
+                (m_start, m_start),
+                (m_start + 1, m_start + 1)
+            ),
+            Some((m_end, m_end))
+        );
+        // Partial selection overlapping the marker expands to cover the whole marker (forward & reverse).
+        assert_eq!(
+            state.snap_selection_around_placeholders(&res.next_text, (1, 1), (1, m_start + 2)),
+            Some((1, m_end))
+        );
+        assert_eq!(
+            state.snap_selection_around_placeholders(
+                &res.next_text,
+                (m_end + 2, m_end + 2),
+                (m_end + 2, m_end - 2)
+            ),
+            Some((m_end + 2, m_start))
+        );
+        // Outside the marker: no snap.
+        assert_eq!(
+            state.snap_selection_around_placeholders(&res.next_text, (0, 0), (1, 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn inline_attachment_overlay_layout_tracks_wrapping_scroll_ime_and_selection() {
+        let mut state = BotComposerInlineAttachmentState::default();
+        let img = sample_image_attachment("粘贴的图片.png", "file:///tmp/layout.png");
+        // Fixed 10pt per char measurer for deterministic geometry assertions.
+        let mono = |s: &str| s.chars().count() as f32 * 10.0;
+        let res = state
+            .sync_from_host_attachments_with(
+                "direct:s1",
+                "这是图片",
+                0,
+                std::slice::from_ref(&img),
+                240.0,
+                mono,
+                mono,
+            )
+            .unwrap();
+        let marker = state.bindings()[0].placeholder.clone();
+        let expected_w = mono(&marker);
+        assert!(
+            (100.0..=240.0).contains(&expected_w),
+            "marker width {expected_w} should reserve pill width"
+        );
+
+        // 1. Flush at column 0 on line 0 (`{marker} 这是图片`).
+        let items = layout_inline_composer_attachments(
+            &res.next_text,
+            "",
+            0,
+            (0, 0),
+            state.bindings(),
+            400.0,
+            80.0,
+            0.0,
+            21.6,
+            mono,
+        );
+        assert_eq!(items.len(), 1);
+        assert!((items[0].x - 0.0).abs() < 0.01);
+        assert!((items[0].y - 0.0).abs() < 0.01);
+        assert!((items[0].width - expected_w).abs() < 0.01);
+        assert!((items[0].height - 21.6).abs() < 0.01);
+        assert!(!items[0].selected);
+
+        // 2. When preceded by text that leaves too little room, the marker wraps intact onto line 1 at x = 0.
+        let wrapped_text = format!("hello world {marker} tail");
+        let wrap_w = expected_w + 40.0;
+        let wrapped_items = layout_inline_composer_attachments(
+            &wrapped_text,
+            "",
+            0,
+            (0, wrapped_text.encode_utf16().count() as u32),
+            state.bindings(),
+            wrap_w,
+            80.0,
+            0.0,
+            21.6,
+            mono,
+        );
+        assert_eq!(wrapped_items.len(), 1);
+        assert!(
+            (wrapped_items[0].x - 0.0).abs() < 0.01,
+            "wrapped marker must start at x=0 on the next line, got {}",
+            wrapped_items[0].x
+        );
+        assert!((wrapped_items[0].y - 21.6).abs() < 0.01);
+        assert!(
+            wrapped_items[0].selected,
+            "Select All must mark inline pill selected"
+        );
+
+        // 3. IME composition before the marker shifts it right by the composition width.
+        let ime_items = layout_inline_composer_attachments(
+            &res.next_text,
+            "abc",
+            0,
+            (0, 0),
+            state.bindings(),
+            400.0,
+            80.0,
+            0.0,
+            21.6,
+            mono,
+        );
+        assert_eq!(ime_items.len(), 1);
+        assert!((ime_items[0].x - 30.0).abs() < 0.01);
+
+        // 4. Vertical scroll shifts y upward and clips pills scrolled above the viewport.
+        let scrolled_out = layout_inline_composer_attachments(
+            &res.next_text,
+            "",
+            0,
+            (0, 0),
+            state.bindings(),
+            400.0,
+            80.0,
+            30.0,
+            21.6,
+            mono,
+        );
+        assert!(
+            scrolled_out.is_empty(),
+            "chip scrolled completely above viewport must hide"
+        );
     }
 }

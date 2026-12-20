@@ -181,6 +181,55 @@ impl AgentEventEnricher for PassthroughEventEnricher {
     }
 }
 
+/// Conservative canonical enricher for standard ACP coding agents.
+///
+/// Promotes only unambiguous structured file, shell, web-search, todo, and
+/// subagent tool calls into rich Vibex timeline cards; leaves MCP tools and
+/// unrecognized payloads untouched on [`PassthroughEventEnricher`].
+#[derive(Debug, Default)]
+pub struct StandardCodingEventEnricher;
+
+impl AgentEventEnricher for StandardCodingEventEnricher {
+    fn enrich(&self, input: &AgentEventInput) -> Vec<CanonicalAgentEvent> {
+        let kind = normalized_kind(&input.tool_name);
+        if kind.starts_with("mcp__") {
+            return PassthroughEventEnricher.enrich(input);
+        }
+        if let Some(files) = file_events(input) {
+            return files;
+        }
+        if (is_command_kind(&kind)
+            || matches!(
+                kind.as_str(),
+                "bash" | "run_shell_command" | "run_command" | "developer__shell"
+            ))
+            && command_text(input.raw_input.as_ref()).is_some()
+        {
+            return vec![command_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "web_search" | "search_web" | "internet_search"
+        ) {
+            return vec![web_search_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "todo" | "todo_list" | "todo_update" | "write_todos" | "todowrite"
+        ) && todo_items(input.raw_input.as_ref()).is_some()
+        {
+            return vec![todo_event(input)];
+        }
+        if matches!(
+            kind.as_str(),
+            "collaboration" | "collab" | "spawn_agent" | "subagent" | "send_agent_message"
+        ) {
+            return vec![collaboration_event(input)];
+        }
+        PassthroughEventEnricher.enrich(input)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ClaudeEventEnricher;
 
@@ -475,12 +524,21 @@ impl AgentEventEnricher for AntigravityEventEnricher {
             normalized.raw_input = Some(parsed);
         }
 
-        // Antigravity tags MCP calls with `_meta.mcp.{server,tool}` and puts a
-        // redundant `"arguments"` wrapper alongside the flattened tool args in
-        // `rawInput`. Normalize to `mcp__<server>__<tool>` and unwrap the
-        // duplicate envelope so the timeline classifies and displays it as MCP.
+        // Antigravity tags MCP calls with `_meta.mcp.{server,tool}` (<= 1.5.2),
+        // or emits `call_mcp_tool` (`{ServerName, ToolName, Arguments}`) and
+        // eager `mcp_<server>_<tool>` calls in unified CLI 1.5.x without
+        // `_meta.mcp`. Normalize all of them to `mcp__<server>__<tool>` and
+        // unwrap any argument envelope so the timeline classifies them as MCP
+        // instead of generic tools or shell commands.
         if let Some(mcp_name) = antigravity_mcp_tool_name(&normalized) {
             normalized.tool_name = mcp_name;
+            if let Some(unwrapped) = normalized
+                .raw_input
+                .as_ref()
+                .and_then(antigravity_unwrap_mcp_raw_input)
+            {
+                normalized.raw_input = Some(unwrapped);
+            }
             if let Some(prompt) = normalized
                 .meta
                 .get("prompt")
@@ -488,17 +546,17 @@ impl AgentEventEnricher for AntigravityEventEnricher {
                 .map(String::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    normalized
+                        .raw_input
+                        .as_ref()
+                        .and_then(|value| string_value(value, &["toolSummary", "tool_summary"]))
+                })
             {
-                normalized.title = prompt.to_string();
+                normalized.title = prompt;
             } else {
                 normalized.title = normalized.tool_name.clone();
-            }
-            if let Some(unwrapped) = normalized
-                .raw_input
-                .as_ref()
-                .and_then(antigravity_unwrap_mcp_raw_input)
-            {
-                normalized.raw_input = Some(unwrapped);
             }
             return PassthroughEventEnricher.enrich(&normalized);
         }
@@ -567,11 +625,37 @@ impl AgentEventEnricher for AntigravityEventEnricher {
             "todo" | "todo_list" | "todo_update" | "todo_write" | "update_steps"
         ) && todo_items(normalized.raw_input.as_ref()).is_some()
         {
+            if matches!(
+                normalized.title.trim().to_ascii_lowercase().as_str(),
+                "" | "update_steps" | "run update_steps" | "running update_steps"
+            ) {
+                normalized.title = "Plan".to_string();
+            }
             return vec![todo_event(&normalized)];
         }
 
         PassthroughEventEnricher.enrich(&normalized)
     }
+}
+
+fn antigravity_explicit_tool_name(input: &AgentEventInput) -> Option<&str> {
+    input
+        .meta
+        .get("tool_name")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_whitespace)
+        })
+}
+
+fn antigravity_normalize_mcp_prefixed_name(name: &str) -> Option<String> {
+    if name.starts_with("mcp__") {
+        return Some(name.to_string());
+    }
+    let rest = name.strip_prefix("mcp_")?;
+    let (server, tool) = rest.split_once('_')?;
+    (!server.is_empty() && !tool.is_empty()).then(|| format!("mcp__{server}__{tool}"))
 }
 
 fn antigravity_mcp_tool_name(input: &AgentEventInput) -> Option<String> {
@@ -587,28 +671,90 @@ fn antigravity_mcp_tool_name(input: &AgentEventInput) -> Option<String> {
         .map(String::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    match (server, tool) {
-        (Some(server), Some(tool)) => Some(format!("mcp__{server}__{tool}")),
-        (None, Some(tool)) => Some(format!("mcp__mcp__{tool}")),
-        _ => None,
+    if let Some(tool) = tool {
+        return Some(match server {
+            Some(server) => format!("mcp__{server}__{tool}"),
+            None => format!("mcp__mcp__{tool}"),
+        });
     }
+
+    let explicit_name = antigravity_explicit_tool_name(input);
+    let title_candidate = input
+        .title
+        .trim()
+        .strip_prefix("Running ")
+        .or_else(|| input.title.trim().strip_prefix("Run "))
+        .map(str::trim);
+
+    // Antigravity 1.5.x lazy MCP invocation: `name = "call_mcp_tool"`,
+    // `kind = "execute"`, `rawInput = { ServerName, ToolName, Arguments }`.
+    let is_call_mcp_tool = explicit_name.is_some_and(|name| name == "call_mcp_tool")
+        || title_candidate.is_some_and(|name| name == "call_mcp_tool")
+        || input.title.trim().starts_with("MCP Tool ")
+        || normalized_kind(&input.tool_name) == "call_mcp_tool";
+    if is_call_mcp_tool
+        && let Some(raw_input) = input.raw_input.as_ref()
+        && let Some(tool) = string_value(raw_input, &["ToolName", "tool_name", "toolName"])
+    {
+        let server = string_value(raw_input, &["ServerName", "server_name", "serverName"]);
+        return Some(match server {
+            Some(server) => format!("mcp__{server}__{tool}"),
+            None => format!("mcp__mcp__{tool}"),
+        });
+    }
+
+    // Antigravity 1.5.x eager MCP invocation: `name = "mcp_<server>_<tool>"`
+    // (or `title = "Run mcp_<server>_<tool>"`).
+    if let Some(name) = explicit_name.or(title_candidate)
+        && let Some(normalized) = antigravity_normalize_mcp_prefixed_name(name)
+    {
+        return Some(normalized);
+    }
+
+    None
 }
 
 fn antigravity_unwrap_mcp_raw_input(raw_input: &Value) -> Option<Value> {
     let object = raw_input.as_object()?;
-    let arguments = object.get("arguments")?.as_object()?;
-    // `agy_acp_server`'s `unwrap_mcp_tool_call` copies every key from
-    // `arguments` to the top level as well as keeping `"arguments"`. Strip the
-    // duplicate wrapper only when all other top-level keys already come from
-    // `arguments`.
-    let redundant_wrapper = object
-        .iter()
-        .all(|(key, value)| key == "arguments" || arguments.get(key) == Some(value));
-    redundant_wrapper.then(|| Value::Object(arguments.clone()))
+    if let Some(arguments) = object
+        .get("Arguments")
+        .or_else(|| object.get("arguments"))
+        .and_then(Value::as_object)
+    {
+        // `call_mcp_tool` wraps arguments alongside `ServerName` / `ToolName`.
+        if object.contains_key("ToolName")
+            || object.contains_key("tool_name")
+            || object.contains_key("toolName")
+        {
+            return Some(Value::Object(arguments.clone()));
+        }
+        // `agy_acp_server`'s `unwrap_mcp_tool_call` copies every key from
+        // `arguments` to the top level as well as keeping `"arguments"`. Strip
+        // the duplicate wrapper only when all other top-level keys already come
+        // from `arguments`.
+        let redundant_wrapper = object
+            .iter()
+            .all(|(key, value)| key == "arguments" || arguments.get(key) == Some(value));
+        if redundant_wrapper {
+            return Some(Value::Object(arguments.clone()));
+        }
+    }
+    None
 }
 
 fn antigravity_recovered_tool_name(input: &AgentEventInput, original_kind: &str) -> Option<String> {
+    if let Some(explicit) = antigravity_explicit_tool_name(input) {
+        return Some(explicit.to_string());
+    }
     if let Some(rest) = input.title.trim().strip_prefix("Running ") {
+        let candidate = rest.trim();
+        if is_antigravity_tool_identifier(candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    if matches!(original_kind, "" | "tool" | "other")
+        && let Some(rest) = input.title.trim().strip_prefix("Run ")
+    {
         let candidate = rest.trim();
         if is_antigravity_tool_identifier(candidate) {
             return Some(candidate.to_string());
@@ -632,7 +778,14 @@ fn antigravity_recovered_tool_name(input: &AgentEventInput, original_kind: &str)
             .and_then(|value| {
                 string_value(
                     value,
-                    &["absolute_path", "AbsolutePath", "file_path", "FilePath"],
+                    &[
+                        "absolute_path",
+                        "AbsolutePath",
+                        "file_path",
+                        "FilePath",
+                        "Path",
+                        "path",
+                    ],
                 )
             })
             .is_some()
@@ -644,12 +797,12 @@ fn antigravity_recovered_tool_name(input: &AgentEventInput, original_kind: &str)
 
 fn is_antigravity_tool_identifier(value: &str) -> bool {
     !value.is_empty()
-        && value.len() <= 64
+        && value.len() <= 128
         && value.contains('_')
         && !value.contains(char::is_whitespace)
         && value
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }
 
 fn antigravity_exec_output_summary(input: &AgentEventInput) -> Option<String> {
@@ -698,6 +851,7 @@ fn antigravity_file_events(input: &AgentEventInput) -> Option<Vec<CanonicalAgent
             "FilePath",
             "absolute_path",
             "AbsolutePath",
+            "Path",
             "path",
             "file",
         ],
@@ -717,17 +871,34 @@ fn antigravity_file_events(input: &AgentEventInput) -> Option<Vec<CanonicalAgent
     let (old_text, new_text) = if let Some(chunks) = raw_input
         .get("ReplacementChunks")
         .or_else(|| raw_input.get("replacement_chunks"))
+        .or_else(|| raw_input.get("Edits"))
+        .or_else(|| raw_input.get("edits"))
         .and_then(Value::as_array)
         .filter(|chunks| !chunks.is_empty())
     {
         let old = chunks
             .iter()
-            .filter_map(|chunk| text_value(chunk, &["TargetContent", "target_content"]))
+            .filter_map(|chunk| {
+                text_value(
+                    chunk,
+                    &["TargetContent", "target_content", "Target", "target"],
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let new = chunks
             .iter()
-            .filter_map(|chunk| text_value(chunk, &["ReplacementContent", "replacement_content"]))
+            .filter_map(|chunk| {
+                text_value(
+                    chunk,
+                    &[
+                        "ReplacementContent",
+                        "replacement_content",
+                        "Replacement",
+                        "replacement",
+                    ],
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (Some(old), Some(new))
@@ -740,6 +911,8 @@ fn antigravity_file_events(input: &AgentEventInput) -> Option<Vec<CanonicalAgent
                 "old_content",
                 "TargetContent",
                 "target_content",
+                "Target",
+                "target",
                 "before",
             ],
         );
@@ -752,6 +925,9 @@ fn antigravity_file_events(input: &AgentEventInput) -> Option<Vec<CanonicalAgent
                 "CodeContent",
                 "ReplacementContent",
                 "replacement_content",
+                "Replacement",
+                "replacement",
+                "Content",
                 "contents",
                 "content",
                 "text",
@@ -949,6 +1125,7 @@ pub fn normalize_agent_event(
         AgentEventEnricherKind::Grok => GrokEventEnricher.enrich(input),
         AgentEventEnricherKind::CodeBuddy => CodeBuddyEventEnricher.enrich(input),
         AgentEventEnricherKind::Antigravity => AntigravityEventEnricher.enrich(input),
+        AgentEventEnricherKind::StandardCoding => StandardCodingEventEnricher.enrich(input),
         AgentEventEnricherKind::Passthrough => PassthroughEventEnricher.enrich(input),
     };
     events
@@ -1484,7 +1661,7 @@ fn todo_items(value: Option<&Value>) -> Option<Vec<PlanStepPayload>> {
                 let status = string_value(item, &["status"])
                     .map(|status| normalized_kind(&status))
                     .map(|status| match status.as_str() {
-                        "completed" | "complete" | "done" => PlanStepStatus::Completed,
+                        "completed" | "complete" | "done" | "skipped" => PlanStepStatus::Completed,
                         "running" | "in_progress" | "inprogress" | "active" => {
                             PlanStepStatus::Running
                         }
@@ -2583,5 +2760,180 @@ mod tests {
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn antigravity_1_5_32_normalizes_update_steps_run_prefix_mcp_and_file_edits() {
+        // 1. `update_steps` with 1.5.32 `title = "Run update_steps"` and top-level
+        //    `name` (forwarded via `meta["tool_name"]`) produces a Plan TodoUpdate.
+        let mut steps = input(
+            "other",
+            json!({
+                "steps": [
+                    {"title": "Inspect protocol", "status": "done"},
+                    {"title": "Fix enricher", "status": "in_progress"},
+                    {"title": "Skip legacy", "status": "skipped"},
+                    {"title": "Verify build", "status": "pending"},
+                    {"title": "Broken step", "status": "failed"}
+                ]
+            }),
+        );
+        steps.title = "Run update_steps".to_string();
+        steps
+            .meta
+            .insert("tool_name".to_string(), "update_steps".to_string());
+        let step_events = normalize_agent_event(AgentEventEnricherKind::Antigravity, &steps);
+        match &step_events[0].event {
+            CanonicalAgentEvent::TodoUpdate(todo) => {
+                assert_eq!(todo.title, "Plan");
+                assert_eq!(todo.items.len(), 5);
+                assert_eq!(todo.items[0].status, PlanStepStatus::Completed);
+                assert_eq!(todo.items[1].status, PlanStepStatus::Running);
+                assert_eq!(todo.items[2].status, PlanStepStatus::Completed);
+                assert_eq!(todo.items[3].status, PlanStepStatus::Pending);
+                assert_eq!(todo.items[4].status, PlanStepStatus::Failed);
+            }
+            other => panic!("expected TodoUpdate for 1.5.32 update_steps, got {other:?}"),
+        }
+
+        // Also recovers from `"Run update_steps"` even without `meta["tool_name"]`.
+        steps.meta.clear();
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::Antigravity, &steps)[0].event,
+            CanonicalAgentEvent::TodoUpdate(todo) if todo.title == "Plan" && todo.items.len() == 5
+        ));
+
+        // 2. `Run invoke_subagent` and `Run search_web` recover their specialized cards.
+        let mut subagent = input(
+            "other",
+            json!({"Role": "Codebase Researcher", "Prompt": "Audit plan rendering"}),
+        );
+        subagent.title = "Run invoke_subagent".to_string();
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::Antigravity, &subagent)[0].event,
+            CanonicalAgentEvent::Collaboration(collab)
+                if collab.agent_label.as_deref() == Some("Codebase Researcher")
+                    && collab.summary == "Audit plan rendering"
+        ));
+
+        let mut search = input("other", json!({"query": "acp sessionUpdate plan"}));
+        search.title = "Run search_web".to_string();
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::Antigravity, &search)[0].event,
+            CanonicalAgentEvent::WebSearch(web) if web.query == "acp sessionUpdate plan"
+        ));
+
+        // 3. 1.5.32 lazy `call_mcp_tool` arrives with `kind = "execute"` and no
+        //    `_meta.mcp`; it must normalize to an MCP ToolCall, never a shell command.
+        let mut lazy_mcp = input(
+            "execute",
+            json!({
+                "ServerName": "Agent-delegation",
+                "ToolName": "vibex_react",
+                "Arguments": {"emoji": "🔍"}
+            }),
+        );
+        lazy_mcp.title = "MCP Tool vibex_react".to_string();
+        lazy_mcp
+            .meta
+            .insert("tool_name".to_string(), "call_mcp_tool".to_string());
+        match &normalize_agent_event(AgentEventEnricherKind::Antigravity, &lazy_mcp)[0].event {
+            CanonicalAgentEvent::ToolCall(call) => {
+                assert_eq!(call.tool_name, "mcp__Agent-delegation__vibex_react");
+                assert_eq!(call.input_summary.as_deref(), Some(r#"{"emoji":"🔍"}"#));
+            }
+            other => panic!("expected MCP ToolCall for call_mcp_tool, got {other:?}"),
+        }
+
+        // 4. 1.5.32 eager `mcp_<server>_<tool>` normalizes to `mcp__<server>__<tool>`
+        //    and picks up `toolSummary` as its display summary.
+        let mut eager_mcp = input(
+            "other",
+            json!({
+                "emoji": "🔍",
+                "toolSummary": "Acknowledge user question"
+            }),
+        );
+        eager_mcp.title = "Run mcp_Agent-delegation_vibex_react".to_string();
+        eager_mcp.meta.insert(
+            "tool_name".to_string(),
+            "mcp_Agent-delegation_vibex_react".to_string(),
+        );
+        match &normalize_agent_event(AgentEventEnricherKind::Antigravity, &eager_mcp)[0].event {
+            CanonicalAgentEvent::ToolCall(call) => {
+                assert_eq!(call.tool_name, "mcp__Agent-delegation__vibex_react");
+                assert_eq!(call.summary, "Acknowledge user question");
+            }
+            other => panic!("expected MCP ToolCall for eager mcp_ tool, got {other:?}"),
+        }
+
+        // 5. 1.5.32 `edit_file` (`Path` + `Edits`) and `write_file` (`Path` + `Content`)
+        //    produce FileOperation patches even without ACP diff content blocks.
+        let mut edit = input(
+            "edit",
+            json!({
+                "Path": "/work/src/lib.rs",
+                "Edits": [{"Target": "old_line", "Replacement": "new_line"}]
+            }),
+        );
+        edit.title = "File src/lib.rs".to_string();
+        edit.meta
+            .insert("tool_name".to_string(), "edit_file".to_string());
+        match &normalize_agent_event(AgentEventEnricherKind::Antigravity, &edit)[0].event {
+            CanonicalAgentEvent::FileOperation(file) => {
+                assert_eq!(file.operation, FileOperationKind::Edit);
+                assert_eq!(file.path, "/work/src/lib.rs");
+                let patch = file.patch.as_ref().expect("patch generated");
+                assert!(patch.text.contains("-old_line"));
+                assert!(patch.text.contains("+new_line"));
+            }
+            other => panic!("expected FileOperation for 1.5.32 edit_file, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn standard_coding_enricher_normalizes_structured_tools_and_fails_closed() {
+        let cmd = input("bash", json!({"command": "cargo check"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &cmd)[0].event,
+            CanonicalAgentEvent::CommandExecution(payload) if payload.command == "cargo check"
+        ));
+
+        let edit = input(
+            "edit_file",
+            json!({"path": "src/main.rs", "old_text": "old", "new_text": "new"}),
+        );
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &edit)[0].event,
+            CanonicalAgentEvent::FileOperation(file)
+                if file.operation == FileOperationKind::Edit && file.path == "src/main.rs"
+        ));
+
+        let search = input("web_search", json!({"query": "acp steering protocol"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &search)[0].event,
+            CanonicalAgentEvent::WebSearch(_)
+        ));
+
+        let todo = input(
+            "write_todos",
+            json!({"todos": [{"content": "Ship L3", "status": "in_progress"}]}),
+        );
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &todo)[0].event,
+            CanonicalAgentEvent::TodoUpdate(_)
+        ));
+
+        let mcp = input("mcp__browser__open", json!({"command": "ignored"}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &mcp)[0].event,
+            CanonicalAgentEvent::ToolCall(_)
+        ));
+
+        let ambiguous = input("execute", json!({"unrelated": 42}));
+        assert!(matches!(
+            &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &ambiguous)[0].event,
+            CanonicalAgentEvent::ToolCall(_)
+        ));
     }
 }

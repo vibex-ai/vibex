@@ -1916,6 +1916,34 @@ pub fn render_workbench_page(
         theme,
     );
 
+    let top_nav_customized = snap.sidebar_top_nav_customized;
+    let b_reset_nav = bridge.clone();
+    let top_nav_title = locale.tr("Top navigation order", "顶部功能区排序", "頂部功能區排序");
+    let top_nav_row = setting_row(
+        top_nav_title,
+        Some(
+            locale
+                .tr(
+                    "Drag rows below the instance switcher or right-click them to reorder.",
+                    "可在左侧栏按住拖动实例切换行下方的入口，或右键调整顺序。",
+                    "可在左側邊欄按住拖曳執行個體切換列下方的入口，或右鍵調整順序。",
+                )
+                .to_string(),
+        ),
+        secondary_btn(
+            locale.tr("Reset order", "恢复默认", "還原預設"),
+            Some(icons::rotate_ccw()),
+            !top_nav_customized,
+            true,
+            30.0,
+            theme,
+            move || b_reset_nav.send(SettingsCommand::ResetSidebarTopNavOrder),
+        ),
+        stacked,
+        is_highlighted(signals, top_nav_title),
+        theme,
+    );
+
     let sidebar_card = settings_card(
         Some(locale.tr(
             "Sidebar & sessions",
@@ -1924,7 +1952,7 @@ pub fn render_workbench_page(
         )),
         None,
         None,
-        vec![hier_row, git_row, loc_row, ov_row],
+        vec![hier_row, top_nav_row, git_row, loc_row, ov_row],
         theme,
     );
 

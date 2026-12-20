@@ -24,7 +24,9 @@ use vibex_db::{
 };
 
 use crate::adapter::ProviderEvent;
-use crate::runtime_lifecycle::STALE_AUTH_SOURCE_REVISION_CODE;
+use crate::runtime_lifecycle::{
+    STALE_AUTH_SOURCE_REVISION_CODE, is_unrestorable_current_binding_error,
+};
 use crate::runtime_switch::{
     RuntimeSwitchCoordinator, RuntimeSwitchReconcileReport, RuntimeSwitchRequest,
 };
@@ -399,6 +401,7 @@ impl RuntimeSelectionService {
             && state.runtime_selection_status
                 == Some(SessionRuntimeSelectionStatus::FailedUsingPrevious)
         {
+            let before_binding_id = state.current_binding_id.clone();
             match self
                 .inner
                 .resolver
@@ -409,6 +412,21 @@ impl RuntimeSelectionService {
                 Err(error) if error.code == STALE_AUTH_SOURCE_REVISION_CODE => {
                     if !self
                         .refresh_stale_auth_source_revision(&request.session_id)
+                        .await?
+                    {
+                        self.inner
+                            .resolver
+                            .materialize_current_runtime(&request.session_id)
+                            .await?;
+                    }
+                    true
+                }
+                Err(error) if is_unrestorable_current_binding_error(&error) => {
+                    if !self
+                        .recover_unrestorable_current_binding(
+                            &request.session_id,
+                            before_binding_id.as_ref(),
+                        )
                         .await?
                     {
                         self.inner
@@ -524,21 +542,119 @@ impl RuntimeSelectionService {
         Ok(true)
     }
 
+    /// Replaces a durable current binding whose native session can no longer be
+    /// restored in place (for example after an adapter upgrade or native
+    /// session eviction).
+    ///
+    /// Driving a durable `ForceFreshSession` switch preserves the logical
+    /// session's conversation through a context bridge while committing a fresh
+    /// binding on the current adapter/process. Returns `true` when a switch was
+    /// driven, `false` when no current binding existed or another caller
+    /// already replaced `expected_binding_id`.
+    pub(crate) async fn recover_unrestorable_current_binding(
+        &self,
+        session_id: &VibexSessionId,
+        expected_binding_id: Option<&RuntimeBindingId>,
+    ) -> VibexResult<bool> {
+        let state = self.required_runtime_state(session_id)?;
+        let (Some(selection), Some(binding_id)) = (
+            state.effective_runtime_selection.clone(),
+            state.current_binding_id.clone(),
+        ) else {
+            return Ok(false);
+        };
+        if expected_binding_id.is_some_and(|expected| expected != &binding_id) {
+            return Ok(false);
+        }
+        let binding = {
+            let conn = open_database(self.inner.coordinator.database_path())?;
+            RuntimeBindingRepository::get(&conn, &binding_id)?
+        };
+        let Some(binding) = binding else {
+            return Ok(false);
+        };
+        let resolved = self
+            .inner
+            .resolver
+            .resolve(session_id, &selection, None)
+            .await?;
+        let idempotency_key = self.next_bounded_switch_idempotency_key(
+            session_id,
+            &format!(
+                "runtime-recover:{}:{}",
+                binding_id.as_str(),
+                binding.activation_generation
+            ),
+            "runtime_restore_recovery_retry_limit_exceeded",
+            "runtime restore recovery exceeded its bounded retry attempts",
+        )?;
+        let outcome = match self
+            .inner
+            .coordinator
+            .request_switch(RuntimeSwitchRequest {
+                session_id: session_id.clone(),
+                idempotency_key,
+                expected_revision: state.revision,
+                expected_current_binding_id: Some(binding_id),
+                desired_selection_revision: state.selection_revision,
+                target_adapter_id: resolved.adapter_id,
+                target_auth_source_revision: resolved.auth_source_revision,
+                target_selection: resolved.selection,
+                requested_policy: RuntimeSwitchPolicy::ForceFreshSession,
+                active_work_policy: self.seamless_active_work_policy(),
+                requested_session_config: resolved.session_config,
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let _ = self.emit_authoritative(session_id);
+                return Err(error);
+            }
+        };
+        if outcome.status != RuntimeSwitchStatus::Committed {
+            let _ = self.emit_authoritative(session_id);
+            return Err(VibexError::process(
+                "runtime_restore_recovery_failed",
+                "runtime could not be recovered with a fresh session after native restore failed",
+            )
+            .with_diagnostic("switchId", outcome.switch_id.as_str())
+            .with_diagnostic("status", format!("{:?}", outcome.status))
+            .with_diagnostic("causeCode", outcome.error_code.unwrap_or_default()));
+        }
+        self.emit_authoritative(session_id)?;
+        Ok(true)
+    }
+
     fn next_refresh_idempotency_key(
         &self,
         session_id: &VibexSessionId,
         binding_id: &RuntimeBindingId,
         auth_source_revision: i64,
     ) -> VibexResult<String> {
-        let base = format!(
-            "runtime-refresh:{}:{}",
-            binding_id.as_str(),
-            auth_source_revision
-        );
+        self.next_bounded_switch_idempotency_key(
+            session_id,
+            &format!(
+                "runtime-refresh:{}:{}",
+                binding_id.as_str(),
+                auth_source_revision
+            ),
+            "runtime_auth_source_refresh_retry_limit_exceeded",
+            "runtime authentication source refresh exceeded its bounded retry attempts",
+        )
+    }
+
+    fn next_bounded_switch_idempotency_key(
+        &self,
+        session_id: &VibexSessionId,
+        base: &str,
+        retry_limit_code: &str,
+        retry_limit_message: &str,
+    ) -> VibexResult<String> {
         let conn = open_database(self.inner.coordinator.database_path())?;
         for attempt in 1..=MAX_AUTH_SOURCE_REFRESH_ATTEMPTS {
             let candidate = if attempt == 1 {
-                base.clone()
+                base.to_string()
             } else {
                 format!("{base}:retry-{attempt}")
             };
@@ -553,16 +669,14 @@ impl RuntimeSelectionService {
                     | RuntimeSwitchStatus::Cancelled
                     | RuntimeSwitchStatus::Superseded
             ) {
-                // Keep in-flight refreshes deduplicated on the same durable
-                // switch, replay Committed if already done, and fail closed on
-                // AmbiguousExternalEffect instead of automatically retrying.
+                // Keep in-flight refreshes/recoveries deduplicated on the same
+                // durable switch, replay Committed if already done, and fail
+                // closed on AmbiguousExternalEffect instead of automatically
+                // retrying.
                 return Ok(candidate);
             }
         }
-        Err(VibexError::conflict(
-            "runtime_auth_source_refresh_retry_limit_exceeded",
-            "runtime authentication source refresh exceeded its bounded retry attempts",
-        ))
+        Err(VibexError::conflict(retry_limit_code, retry_limit_message))
     }
 
     pub async fn switch_runtime(
@@ -2446,6 +2560,89 @@ mod tests {
         assert_eq!(
             env.switch_by_key(&retry_key).status,
             RuntimeSwitchStatus::Committed
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_unrestorable_current_binding_replaces_binding_with_fresh_switch() {
+        let env = TestEnvironment::new("recover-unrestorable-binding", 500);
+        let original_binding_id = env.source_binding.binding_id.clone();
+
+        // When another caller already replaced the binding, recovery is a no-op.
+        let other_binding_id = RuntimeBindingId::new();
+        assert!(
+            !env.service
+                .recover_unrestorable_current_binding(&env.session_id, Some(&other_binding_id))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            env.service
+                .get_selection_state(&env.session_id)
+                .unwrap()
+                .current_binding_id
+                .as_ref(),
+            Some(&original_binding_id)
+        );
+
+        // Recovering the current binding drives a ForceFreshSession switch and
+        // commits a fresh binding on the same runtime selection.
+        assert!(
+            env.service
+                .recover_unrestorable_current_binding(&env.session_id, Some(&original_binding_id))
+                .await
+                .unwrap()
+        );
+        let ready = env.service.get_selection_state(&env.session_id).unwrap();
+        assert_eq!(ready.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(ready.actionable_error.is_none());
+        assert_ne!(
+            ready.current_binding_id.as_ref(),
+            Some(&original_binding_id)
+        );
+        let recover_key = format!(
+            "runtime-recover:{}:{}",
+            original_binding_id.as_str(),
+            env.source_binding.activation_generation
+        );
+        assert_eq!(
+            env.switch_by_key(&recover_key).status,
+            RuntimeSwitchStatus::Committed
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_unchanged_selection_retry_recovers_unrestorable_current_binding() {
+        let env = TestEnvironment::new("retry-current-unrestorable", 500);
+        let original_binding_id = env.source_binding.binding_id.clone();
+        let conn = open_database(&env.db_path).unwrap();
+        conn.execute(
+            "UPDATE agent_sessions
+             SET runtime_selection_status = 'failed_using_previous',
+                 runtime_selection_error_code = 'acp_restore_fresh_allowed'
+             WHERE session_id = ?1",
+            [env.session_id.as_str()],
+        )
+        .unwrap();
+        drop(conn);
+
+        env.resolver
+            .set_materialize_error(Some(VibexError::capability(
+                "acp_restore_fresh_allowed",
+                "native session could not be restored",
+            )));
+
+        let recovered = env
+            .service
+            .set_desired_runtime(env.request("retry-unrestorable", 0, "model-source"))
+            .await
+            .unwrap();
+        assert_eq!(env.resolver.materialize_call_count(), 1);
+        assert_eq!(recovered.status, SessionRuntimeSelectionStatus::Ready);
+        assert!(recovered.actionable_error.is_none());
+        assert_ne!(
+            recovered.current_binding_id.as_ref(),
+            Some(&original_binding_id)
         );
     }
 

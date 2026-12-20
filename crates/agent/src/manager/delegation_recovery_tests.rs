@@ -1519,3 +1519,333 @@ async fn cancelling_task_reconciles_to_cancelled_when_execution_submission_finis
     assert!(restart_exec.is_settled());
     assert_eq!(restart_exec.outcome, ExecutionOutcome::Cancelled);
 }
+
+/// Provider whose turn stays in flight until interrupted or released, recording
+/// the exact ordering of `interrupt` vs `resolve_permission` callbacks and
+/// optionally granting `interrupt` only through `capabilities_for_auth_source`
+/// (mirroring route-group / agent-account sessions with no `provider_profile_id`).
+struct PendingSwitchDelegationProvider {
+    auth_source_only_capabilities: bool,
+    turn_started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    interrupts: AtomicUsize,
+    permission_resolutions: Mutex<Vec<PermissionResponseKind>>,
+    callback_order: Mutex<Vec<&'static str>>,
+}
+
+impl PendingSwitchDelegationProvider {
+    fn new(auth_source_only_capabilities: bool) -> Self {
+        Self {
+            auth_source_only_capabilities,
+            turn_started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            interrupts: AtomicUsize::new(0),
+            permission_resolutions: Mutex::new(Vec::new()),
+            callback_order: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentProvider for PendingSwitchDelegationProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Acp
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        let mut capabilities = CompletingTurnProvider.capabilities();
+        if !self.auth_source_only_capabilities {
+            capabilities.interrupt = true;
+            capabilities.permission_requests = true;
+        }
+        capabilities
+    }
+
+    fn capabilities_for_profile(
+        &self,
+        provider_profile_id: Option<&ProviderProfileId>,
+    ) -> ProviderCapabilities {
+        let mut capabilities = CompletingTurnProvider.capabilities();
+        if !self.auth_source_only_capabilities || provider_profile_id.is_some() {
+            capabilities.interrupt = true;
+            capabilities.permission_requests = true;
+        }
+        capabilities
+    }
+
+    fn capabilities_for_auth_source(
+        &self,
+        agent_id: Option<&AgentId>,
+        _auth_source: &vibex_core::RuntimeAuthSource,
+    ) -> ProviderCapabilities {
+        assert!(
+            agent_id.is_some(),
+            "interrupt path must forward agent_id when resolving auth-source capabilities"
+        );
+        let mut capabilities = CompletingTurnProvider.capabilities();
+        capabilities.interrupt = true;
+        capabilities.permission_requests = true;
+        capabilities
+    }
+
+    async fn create_session(
+        &self,
+        _request: ProviderCreateRequest,
+    ) -> VibexResult<ProviderSessionHandle> {
+        unreachable!("the test harness owns runtime materialization")
+    }
+
+    async fn resume_session(&self, binding: ProviderBinding) -> VibexResult<ProviderSessionHandle> {
+        Ok(ProviderSessionHandle {
+            binding,
+            capabilities: self.capabilities(),
+        })
+    }
+
+    async fn prepare_turn_execution(
+        &self,
+        _handle: &ProviderSessionHandle,
+        request: &ProviderTurnRequest,
+    ) -> VibexResult<Option<ProviderTurnExecutionIdentity>> {
+        Ok(request.execution_identity.clone())
+    }
+
+    async fn send_turn(
+        &self,
+        handle: ProviderSessionHandle,
+        request: ProviderTurnRequest,
+    ) -> VibexResult<ProviderTurnResult> {
+        self.turn_started.notify_one();
+        self.release.notified().await;
+        CompletingTurnProvider.send_turn(handle, request).await
+    }
+
+    async fn interrupt(&self, _handle: ProviderSessionHandle) -> VibexResult<()> {
+        self.interrupts.fetch_add(1, Ordering::SeqCst);
+        self.callback_order.lock().unwrap().push("interrupt");
+        self.release.notify_one();
+        Ok(())
+    }
+
+    async fn resolve_permission(&self, request: ProviderPermissionResolution) -> VibexResult<()> {
+        self.permission_resolutions
+            .lock()
+            .unwrap()
+            .push(request.resolution.response);
+        self.callback_order
+            .lock()
+            .unwrap()
+            .push("resolve_permission");
+        Ok(())
+    }
+}
+
+fn seed_pending_mode_switch_waiting_for_idle(
+    manager: &AgentManager,
+    session_id: &VibexSessionId,
+    new_mode: &str,
+) {
+    let mut conn = manager.open_migrated().unwrap();
+    let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)
+        .unwrap()
+        .expect("child session has durable runtime state");
+    let effective = state
+        .effective_runtime_selection
+        .clone()
+        .expect("child session has effective runtime selection");
+    let mut desired = effective.clone();
+    desired.mode_id = Some(new_mode.to_string());
+    assert_ne!(
+        desired, effective,
+        "pending switch must move desired selection away from effective selection"
+    );
+    let target_adapter_id = crate::runtime_route::default_adapter_for_agent(&desired.agent_id);
+    let DesiredRuntimeSwitchEnqueueResult::Enqueued(switch_record) =
+        AgentSessionRuntimeRepository::enqueue_desired_switch(
+            &mut conn,
+            RuntimeSwitchId::new(),
+            &DesiredRuntimeSwitchEnqueueRequest {
+                session_id: session_id.clone(),
+                idempotency_key: format!("pending-mode-switch-{new_mode}"),
+                expected_revision: state.revision,
+                expected_selection_revision: state.selection_revision,
+                target_binding_id: RuntimeBindingId::new(),
+                target_adapter_id,
+                target_auth_source_revision: 1,
+                desired: desired.clone(),
+                requested_policy: RuntimeSwitchPolicy::Automatic,
+                active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
+                requested_session_config: RuntimeSwitchCoordinator::encode_requested_config(
+                    &desired, None,
+                )
+                .unwrap(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("mode change while turn is running must enqueue a pending switch");
+    };
+    assert_eq!(
+        RuntimeSwitchRepository::claim_requested(&mut conn, &switch_record.switch_id).unwrap(),
+        RequestedSwitchClaimOutcome::Claimed
+    );
+    RuntimeSwitchRepository::advance_status(
+        &conn,
+        &switch_record.switch_id,
+        RuntimeSwitchStatus::Reserved,
+        RuntimeSwitchStatus::WaitingForIdle,
+    )
+    .unwrap();
+    let updated = AgentSessionRuntimeRepository::get_runtime_state(&conn, session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.desired_runtime_selection.as_ref(), Some(&desired));
+    assert_eq!(
+        updated.effective_runtime_selection.as_ref(),
+        Some(&effective)
+    );
+    assert_eq!(
+        updated.runtime_selection_status,
+        Some(SessionRuntimeSelectionStatus::WaitingForCurrentWork)
+    );
+    assert_eq!(updated.pending_switch_id, Some(switch_record.switch_id));
+}
+
+/// Cancelling a delegated task whose child has a pending mode switch (waiting
+/// for idle) and an open permission card must still send `provider.interrupt()`
+/// against the committed running binding before draining the abandoned card,
+/// instead of failing with `session_runtime_not_ready`.
+#[tokio::test]
+async fn cancelling_delegated_execution_with_pending_runtime_switch_invokes_provider_interrupt() {
+    let provider = Arc::new(PendingSwitchDelegationProvider::new(false));
+    let fixture = DelegationFixture::with_provider(provider.clone()).await;
+    let manager = fixture.harness.manager();
+
+    let mut request = fixture.request("cancel-during-pending-switch");
+    request.mode_id = Some("auto_edit".into());
+    let created = manager.create_task_delegation(request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), provider.turn_started.notified())
+        .await
+        .expect("delegated turn should reach send_turn");
+
+    let child_id = created.child_session_id.clone();
+    let card = PermissionRequest {
+        id: vibex_core::RequestId::new(),
+        session_id: child_id.clone(),
+        project_id: None,
+        workspace_id: None,
+        provider_request_id: Some("acp-card-pending-switch".to_string()),
+        risk_category: PermissionRiskCategory::Command,
+        title: "Agent wants to run a command".to_string(),
+        details: Vec::new(),
+        allowed_responses: vec![
+            PermissionResponseKind::Approve,
+            PermissionResponseKind::Deny,
+        ],
+        response_options: Vec::new(),
+        status: PermissionRequestStatus::Pending,
+        requested_at_ms: unix_timestamp_ms(),
+        expires_at_ms: None,
+    };
+    manager
+        .record_permission_request(card.clone())
+        .await
+        .unwrap();
+
+    // Simulate the user switching the child's mode (auto_edit -> yolo) while
+    // the delegated turn is running and parked on the approval card.
+    seed_pending_mode_switch_waiting_for_idle(&manager, &child_id, "yolo");
+    {
+        let conn = manager.open_migrated().unwrap();
+        let child_session = SessionRepository::get(&conn, &child_id).unwrap().unwrap();
+        let gate_error = manager
+            .durable_session_execution(&conn, &child_session)
+            .expect_err("prompt-admission gate must still reject while switch is pending");
+        assert_eq!(gate_error.code, "session_runtime_not_ready");
+    }
+
+    let cancelled = manager
+        .cancel_agent_delegation(CancelAgentDelegationRequest {
+            parent_session_id: fixture.parent.id.clone(),
+            delegation_id: created.delegation.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled.phase(), DelegationTaskPhase::Cancelled);
+    assert_ne!(
+        cancelled.error_code.as_deref(),
+        Some("session_runtime_not_ready"),
+        "cancellation must not trip the prompt-admission gate on a pending switch"
+    );
+    assert_eq!(
+        provider.interrupts.load(Ordering::SeqCst),
+        1,
+        "provider.interrupt() must be invoked even when a runtime switch is pending"
+    );
+    assert_eq!(
+        provider.permission_resolutions.lock().unwrap().as_slice(),
+        &[PermissionResponseKind::Deny],
+        "the parked permission card must still be drained with Deny"
+    );
+    assert_eq!(
+        provider.callback_order.lock().unwrap().as_slice(),
+        &["interrupt", "resolve_permission"],
+        "provider.interrupt() must precede draining the abandoned permission card"
+    );
+
+    let conn = manager.open_migrated().unwrap();
+    assert_eq!(
+        PermissionRepository::get_request(&conn, &card.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PermissionRequestStatus::Denied
+    );
+}
+
+/// Interrupting a running delegated execution via `interrupt_execution` must
+/// succeed while a runtime switch is pending AND resolve interrupt capabilities
+/// via `capabilities_for_auth_source` when the selection has no
+/// `provider_profile_id` (such as `AgentAccount` or route-group sessions).
+#[tokio::test]
+async fn interrupting_delegated_execution_with_pending_switch_and_auth_source_invokes_interrupt() {
+    let provider = Arc::new(PendingSwitchDelegationProvider::new(true));
+    let fixture = DelegationFixture::with_provider(provider.clone()).await;
+    let manager = fixture.harness.manager();
+
+    let auth_context = vibex_db::AgentAuthContextRepository::ensure_default(
+        &manager.open_migrated().unwrap(),
+        &fixture.parent.agent_id,
+    )
+    .unwrap();
+    let mut child_selection = fixture.selection.clone();
+    child_selection.auth_source = vibex_core::RuntimeAuthSource::agent_account(auth_context.id);
+    child_selection.mode_id = Some("auto_edit".into());
+    assert!(
+        child_selection.provider_profile_id().is_none(),
+        "test must exercise an auth source without a provider_profile_id"
+    );
+
+    let mut request = fixture.request("interrupt-during-pending-switch");
+    request.runtime_selection = Some(child_selection);
+    let created = manager.create_task_delegation(request).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), provider.turn_started.notified())
+        .await
+        .expect("delegated turn should reach send_turn");
+
+    seed_pending_mode_switch_waiting_for_idle(&manager, &created.child_session_id, "yolo");
+
+    manager
+        .interrupt_execution(&created.execution_id)
+        .await
+        .expect(
+            "interrupt_execution must resolve the committed binding and auth-source capabilities",
+        );
+    assert_eq!(
+        provider.interrupts.load(Ordering::SeqCst),
+        1,
+        "provider.interrupt() must be invoked for the captured execution"
+    );
+    let settled = fixture.wait_for_execution(&created.execution_id).await;
+    assert_eq!(settled.outcome, ExecutionOutcome::Cancelled);
+}

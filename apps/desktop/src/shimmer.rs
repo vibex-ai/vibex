@@ -536,12 +536,11 @@ impl Element for ShimmerGlyphs {
 }
 
 pub(crate) fn loading_animation(duration: Duration, once: bool) -> Animation {
-    let animation = if once {
-        Animation::new(duration)
+    if once {
+        Animation::new(duration).with_max_fps(SHIMMER_MAX_FPS)
     } else {
-        Animation::new(duration).repeat_synced()
-    };
-    animation.with_max_fps(SHIMMER_MAX_FPS)
+        motion::synced_repeating_animation(duration, SHIMMER_MAX_FPS)
+    }
 }
 
 fn shimmer_highlight_color(

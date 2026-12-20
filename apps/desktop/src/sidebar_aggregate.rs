@@ -480,6 +480,8 @@ mod tests {
             organization: None,
             attention_session_ids,
             running_session_count: usize::from(is_running),
+            bot_managed_sessions: BTreeMap::new(),
+            bot_created_session_ids: BTreeSet::new(),
         }
     }
 

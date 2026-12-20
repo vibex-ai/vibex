@@ -11,7 +11,7 @@ use vibex_db::{
 };
 
 enum Observed {
-    Message(HumanAgentMessageRequest),
+    Message(Box<HumanAgentMessageRequest>),
     Permission(ResolvePermissionRequest),
     Timeline(VibexSessionId),
     Delegation(MutationRequest<HumanDelegationRequest>),
@@ -93,7 +93,9 @@ impl vibex_backend::AgentBackend for TeamAgent {
         request: MutationRequest<HumanAgentMessageRequest>,
     ) -> BackendFuture<'_, Vec<TimelineItem>> {
         self.received.lock().unwrap().push(request.payload.clone());
-        let _ = self.observed.send(Observed::Message(request.payload));
+        let _ = self
+            .observed
+            .send(Observed::Message(Box::new(request.payload)));
         Box::pin(async { Ok(Vec::new()) })
     }
     fn resolve_permission(
@@ -1674,12 +1676,16 @@ fn team_tree_collapse_and_keyboard_order_follow_grouped_and_compact_rows(cx: &mu
     draw(cx);
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
-            window.focus(&workbench.delegated_row_focus[session(0).id.as_str()], cx);
+            let focus = workbench.delegated_row_focus.borrow()[session(0).id.as_str()].clone();
+            window.focus(&focus, cx);
         });
     });
     cx.simulate_keystrokes("down");
     cx.update(|window, cx| {
-        assert!(workbench.read(cx).delegated_row_focus[session(1).id.as_str()].is_focused(window))
+        assert!(
+            workbench.read(cx).delegated_row_focus.borrow()[session(1).id.as_str()]
+                .is_focused(window)
+        )
     });
     for hierarchy in [
         SidebarHierarchyMode::Compact,
@@ -3431,6 +3437,40 @@ fn team_root_page_never_files_a_navigation_root_as_a_delegated_child(cx: &mut Te
         assert!(
             !workbench.delegated_roots_dirty,
             "a row a mutation took off the sidebar is not a stale list"
+        );
+
+        // A side-chat session is deliberately routed into
+        // `side_chat_sessions_by_id` rather than `self.sessions`, so seeing it
+        // as an ownership root on the delegated tree page must update its
+        // cached snapshot without marking `delegated_roots_dirty` (otherwise
+        // local runtimes enter an infinite delegated-tree -> overview reload
+        // loop).
+        let side_chat = session(9);
+        workbench.ui_state.session.side_chat_sessions.insert(
+            session(0).id.to_string(),
+            side_chat.id.to_string(),
+        );
+        workbench.delegated_roots_dirty = false;
+        workbench.apply_delegated_page(
+            None,
+            false,
+            SessionTreePage {
+                nodes: vec![node(9, None, 0)],
+                registry: vec![side_chat.clone()],
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(
+            !workbench.delegated_roots_dirty,
+            "a side-chat root must not mark delegated_roots_dirty or trigger an overview reload spin loop"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_chat.id.as_str()),
+            Some(&side_chat),
+            "side-chat snapshot metadata should still be refreshed in side_chat_sessions_by_id"
         );
     });
 }

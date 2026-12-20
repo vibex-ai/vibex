@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, multiline_field, primary_btn, secondary_btn, section_card, text_field,
+    NshLocale, NshTheme, accent_cta_btn, multiline_field, secondary_btn, section_card, text_field,
 };
 
 use crate::{
@@ -166,7 +166,7 @@ pub fn render_custom_agent_editor(
                 b_cancel.send(ManagementCommand::CloseCustomAgentEditor);
             },
         ))
-        .child(primary_btn(
+        .child(accent_cta_btn(
             locale.tr("Add Agent", "添加 Agent", "新增 Agent"),
             None,
             busy,

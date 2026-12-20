@@ -60,6 +60,7 @@ Authoritative backend, protocol, storage, and host-integration contracts:
 
 ### Platform, Packaging & Quality
 - [App Update](runtime/app-update.md) — signed release manifests, channel identity, update verification
+- [Managed Agent Updates](runtime/agent-update.md) — desktop-only managed Agent update checks, aggregated notifications, idle-safe auto-update policy
 - [Error Handling](runtime/error-handling.md) — typed error taxonomy, wire codes, user-facing diagnostics
 - [Logging](runtime/logging.md) — structured tracing, secret redaction, spill logs
 - [Rust Dependencies](runtime/rust-dependencies.md) — dependency sources, license policy, workspace pinning

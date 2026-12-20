@@ -1856,6 +1856,7 @@ async fn project_session_cannot_mention_or_gain_scope_over_bot_session() {
             HumanAgentMessageRequest {
                 message: message.clone(),
                 mentions: message.mentions.clone(),
+                side_chat_parent_session_id: None,
             },
             "human:local".to_string(),
         )

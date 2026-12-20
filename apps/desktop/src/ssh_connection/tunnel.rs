@@ -8,7 +8,7 @@ use std::fmt;
 use std::io::Read as _;
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -131,9 +131,30 @@ impl std::error::Error for TunnelError {}
 
 #[derive(Debug)]
 pub struct TunnelProcess {
-    child: Child,
+    child: command_group::GroupChild,
     local_port: u16,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
+}
+
+fn spawn_tunnel_command(
+    mut command: std::process::Command,
+) -> std::io::Result<command_group::GroupChild> {
+    use command_group::CommandGroup as _;
+
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        vibex_core::process_environment::attach_parent_death_signal(&mut command);
+        let mut group = command.group();
+        // `command-group` starts with `creation_flags = 0` and overwrites any
+        // flags set on the inner `Command` when adding `CREATE_SUSPENDED`, so
+        // `CREATE_NO_WINDOW` must be re-applied directly on the group builder.
+        #[cfg(windows)]
+        group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        // On Windows this sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on the
+        // Job Object so the kernel terminates `ssh.exe` (and any ProxyCommand
+        // child) even if the desktop crashes or is force-killed.
+        group.kill_on_drop(true);
+        group.spawn()
+    })
 }
 
 impl TunnelProcess {
@@ -147,25 +168,21 @@ impl TunnelProcess {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let mut child =
-            vibex_core::process_environment::spawn_std_command_with_parent_death_signal(
-                process_command,
-            )
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    TunnelError::new(
-                        "ssh_tunnel_client_missing",
-                        "the SSH client is not available",
-                    )
-                } else {
-                    TunnelError::retryable(
-                        "ssh_tunnel_spawn_failed",
-                        format!("the SSH tunnel could not be started: {error}"),
-                    )
-                }
-            })?;
+        let mut child = spawn_tunnel_command(process_command).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                TunnelError::new(
+                    "ssh_tunnel_client_missing",
+                    "the SSH client is not available",
+                )
+            } else {
+                TunnelError::retryable(
+                    "ssh_tunnel_spawn_failed",
+                    format!("the SSH tunnel could not be started: {error}"),
+                )
+            }
+        })?;
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(mut stderr) = child.inner().stderr.take() {
             let buffer = stderr_tail.clone();
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 512];
@@ -522,6 +539,42 @@ mod tests {
             TunnelState::Exited {
                 restart_in: Duration::from_millis(20)
             }
+        );
+    }
+
+    #[test]
+    fn tunnel_process_binds_windows_job_object_no_window_and_linux_pdeathsig() {
+        let source = include_str!("tunnel.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("tunnel.rs test module boundary");
+        let (_, helper_body) = production
+            .split_once("fn spawn_tunnel_command(")
+            .expect("spawn_tunnel_command must exist");
+        let helper_body = helper_body
+            .split_once("impl TunnelProcess {")
+            .map(|(head, _)| head)
+            .unwrap_or(helper_body);
+        assert!(helper_body.contains("spawn_on_parent_death_signal_thread"));
+        assert!(helper_body.contains("attach_parent_death_signal"));
+        assert!(helper_body.contains("command.group()"));
+        assert!(helper_body.contains(
+            "group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW)"
+        ));
+        assert!(helper_body.contains("group.kill_on_drop(true)"));
+
+        let (_, tunnel_impl) = production
+            .split_once("impl TunnelProcess {")
+            .expect("impl TunnelProcess must exist");
+        let tunnel_impl = tunnel_impl
+            .split_once("impl Drop for TunnelProcess {")
+            .map(|(head, _)| head)
+            .unwrap_or(tunnel_impl);
+        assert!(tunnel_impl.contains("spawn_tunnel_command("));
+        assert!(
+            !tunnel_impl.contains(".spawn()"),
+            "TunnelProcess must not bypass spawn_tunnel_command with raw .spawn()"
         );
     }
 }

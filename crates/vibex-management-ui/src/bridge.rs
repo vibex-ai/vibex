@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vibex_core::{
-    AgentAuthMethodKind, AgentBuiltinTool, AgentInstallStatus, AgentManagedInstallStatus,
-    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, McpMarketEntry,
-    McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse, McpServerEnvEntry,
-    McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind, ModelCatalogAvailability,
-    Prompt, PromptStatus, ProviderKind, ProviderModelWireApi, ProviderReasoningEffortLevel,
-    RouteStrategy, Skill, SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry,
-    SkillMarketSort,
+    AgentAuthMethodKind, AgentAutoUpdateMode, AgentBuiltinTool, AgentInstallStatus,
+    AgentManagedInstallStatus, AgentPerAgentUpdatePolicy, AgentProgramPreference, GatewayKeyState,
+    GatewayTokenWindow, MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
+    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
+    McpServerTransportKind, ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind,
+    ProviderModelWireApi, ProviderReasoningEffortLevel, RouteStrategy, Skill,
+    SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance};
+use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, format_bytes};
 
 /// Page size used by both MCP and Skill markets (matches desktop contract).
 pub const MARKET_PAGE_SIZE: usize = 20;
@@ -180,6 +180,7 @@ pub struct SkillsSlice {
     pub market_sort: SkillMarketSort,
     pub market_entries: Vec<SkillMarketEntry>,
     pub market_summaries: BTreeMap<String, String>,
+    pub market_summary_pending: BTreeSet<String>,
     pub market_page: usize,
     pub market_next_cursor: Option<String>,
     pub market_loading: bool,
@@ -212,6 +213,7 @@ impl Default for SkillsSlice {
             market_sort: SkillMarketSort::Recommended,
             market_entries: Vec::new(),
             market_summaries: BTreeMap::new(),
+            market_summary_pending: BTreeSet::new(),
             market_page: 1,
             market_next_cursor: None,
             market_loading: false,
@@ -277,6 +279,8 @@ pub struct AgentSidebarItem {
     pub provider_profile_count: usize,
     pub show_install_prompt: bool,
     pub pending: bool,
+    pub update_pinned: bool,
+    pub update_suppressed: bool,
     pub tools: Vec<AgentBuiltinToolState>,
 }
 
@@ -294,6 +298,9 @@ pub struct AgentInstallView {
     pub resolved_origin_summary: String,
     pub user_cli_upgrade_command: Option<String>,
     pub program_preference: AgentProgramPreference,
+    pub can_configure_update_policy: bool,
+    pub global_auto_update_mode: AgentAutoUpdateMode,
+    pub update_policy: AgentPerAgentUpdatePolicy,
     pub last_error_message: Option<String>,
     pub installing_or_upgrading: bool,
     pub checking_update: bool,
@@ -508,7 +515,7 @@ pub struct CustomAgentSubmit {
 pub const MAX_SIDEBAR_AGENT_LOGOS: usize = 5;
 
 /// Maximum number of members allowed in one Route Group pipeline.
-pub const MAX_ROUTE_GROUP_MEMBERS: usize = 8;
+pub const MAX_ROUTE_GROUP_MEMBERS: usize = vibex_core::MAX_ROUTE_MEMBERS;
 
 /// Active detail selection in the Providers & Gateway workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -710,9 +717,19 @@ pub struct ProviderSidebarItem {
     pub health_tone: ProviderHealthTone,
     pub health_label: String,
     pub endpoint_url: String,
+    pub wire_api: Option<ProviderModelWireApi>,
+    pub primary_model: Option<String>,
     pub model_ids: Vec<String>,
     pub key_names: Vec<String>,
     pub bound_agent_ids: Vec<String>,
+}
+
+/// Compact upstream member preview carried on a Route Group overview card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteGroupSidebarMember {
+    pub provider_name: String,
+    pub model_id: String,
+    pub enabled: bool,
 }
 
 /// Sidebar row for one Route Group.
@@ -723,8 +740,11 @@ pub struct RouteGroupSidebarItem {
     pub enabled: bool,
     pub hidden: bool,
     pub strategy: RouteStrategy,
+    pub agent_model_id: Option<String>,
     pub enabled_member_count: usize,
     pub total_member_count: usize,
+    pub rule_count: usize,
+    pub members: Vec<RouteGroupSidebarMember>,
     pub bound_agent_ids: Vec<String>,
 }
 
@@ -1326,11 +1346,130 @@ pub struct ProviderNativeImportModalView {
     pub sources: Vec<NativeImportSourceGroupView>,
 }
 
+/// Active tab inside the NSH Agent Add-Configuration picker modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentProviderModalTab {
+    #[default]
+    Providers,
+    RouteGroups,
+}
+
+/// Opening step of the NSH Agent Add/Edit Model Provider modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentProviderModalMode {
+    #[default]
+    Picker,
+    Form,
+    CreateRouteGroup,
+}
+
+/// One existing shared Provider row shown in the Agent Add-Configuration picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPickerProviderItem {
+    pub id: String,
+    pub display_name: String,
+    pub brand_identity: String,
+    pub subtitle: String,
+    pub in_use: bool,
+}
+
+/// One existing Route Group row shown in the Agent Add-Configuration picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPickerRouteGroupItem {
+    pub id: String,
+    pub display_name: String,
+    pub subtitle: String,
+    pub in_use: bool,
+}
+
+/// One model row edited inside the NSH Agent Model Provider modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProfileModelItem {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub configured: bool,
+    pub enabled: bool,
+    pub wire_api: Option<ProviderModelWireApi>,
+    pub reasoning: Option<bool>,
+    pub reasoning_efforts: Vec<ProviderReasoningEffortLevel>,
+    pub reasoning_efforts_text: String,
+    pub supports_image: Option<bool>,
+    pub supports_pdf: Option<bool>,
+    pub supports_temperature: Option<bool>,
+    pub context_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+/// Root-layer NSH modal state for Agent "Add Configuration" (`Picker`) and
+/// "Add / Edit Model Provider" (`Form`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentProviderModalView {
+    pub nonce: u64,
+    pub agent_id: String,
+    pub agent_label: String,
+    pub initial_mode: AgentProviderModalMode,
+    pub initial_tab: AgentProviderModalTab,
+    pub editing_profile_id: Option<String>,
+    pub shared_profile_id: Option<String>,
+    pub agent_owns_catalog: bool,
+    pub shows_api_key: bool,
+    pub non_api_key_credential_title: Option<String>,
+    pub non_api_key_credential_detail: Option<String>,
+    pub shows_model: bool,
+    pub fixed_endpoint: Option<String>,
+    pub supported_wire_apis: Vec<ProviderModelWireApi>,
+    pub existing_providers: Vec<AgentPickerProviderItem>,
+    pub route_groups: Vec<AgentPickerRouteGroupItem>,
+    pub presets: Vec<ProviderPresetView>,
+    pub palette_providers: Vec<RoutePaletteProviderView>,
+    pub palette_suggestions: Vec<RoutePaletteSuggestionView>,
+    pub display_name: String,
+    pub note: String,
+    pub website_url: String,
+    pub base_url: String,
+    pub secret_configured: bool,
+    pub secret_loaded: Option<String>,
+    pub protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+    pub headers: Vec<(String, String)>,
+    pub configured_models: Vec<AgentProfileModelItem>,
+    pub fetched_nonce: u64,
+    pub fetched_models: Vec<AgentProfileModelItem>,
+    pub fetching_models: bool,
+    pub saving: bool,
+    pub testing: bool,
+    pub detecting_apis: bool,
+    pub detected_wire_api: Option<ProviderModelWireApi>,
+    pub error: Option<String>,
+}
+
+/// Complete form payload submitted from the NSH Agent Model Provider modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProfileModalSubmit {
+    pub agent_id: String,
+    pub editing_profile_id: Option<String>,
+    pub preset_id: Option<String>,
+    pub no_key: bool,
+    pub display_name: String,
+    pub note: String,
+    pub website_url: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub secret_edited: bool,
+    pub secret_clear: bool,
+    pub protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+    pub headers: Vec<(String, String)>,
+    pub detected_wire_api: Option<ProviderModelWireApi>,
+    pub configured_models: Vec<AgentProfileModelItem>,
+}
+
 /// Complete Arc-sharded snapshot sent from GPUI `ManagementCenter` into NSH
 /// `ManagementRoot`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManagementSnapshot {
     pub revision: u64,
+    /// Monotonic sequence incremented each time the user opens Config Center
+    /// from the sidebar so the page replays its staggered entrance reveal.
+    pub enter_seq: u64,
     pub theme: NshThemePalette,
     pub appearance: NshUiAppearance,
     pub locale: NshLocale,
@@ -1343,6 +1482,7 @@ pub struct ManagementSnapshot {
     pub providers_section: Arc<ProvidersSlice>,
     pub gateway_live: Arc<GatewayLiveSlice>,
     pub native_import_modal: Option<Arc<ProviderNativeImportModalView>>,
+    pub agent_provider_modal: Option<Arc<AgentProviderModalView>>,
     /// Runtime-fetched market & installed resource icons encoded as
     /// `data:<mime>;base64,...` URIs keyed by MCP market `entry.id` or asset URL.
     pub market_icons: Arc<BTreeMap<String, String>>,
@@ -1355,6 +1495,7 @@ impl Default for ManagementSnapshot {
     fn default() -> Self {
         Self {
             revision: 0,
+            enter_seq: 0,
             theme: NshThemePalette::default_for_mode(false),
             appearance: NshUiAppearance::default(),
             locale: NshLocale::En,
@@ -1367,6 +1508,7 @@ impl Default for ManagementSnapshot {
             providers_section: Arc::new(ProvidersSlice::default()),
             gateway_live: Arc::new(GatewayLiveSlice::default()),
             native_import_modal: None,
+            agent_provider_modal: None,
             market_icons: Arc::new(BTreeMap::new()),
             mcp: Arc::new(McpSlice::default()),
             skills: Arc::new(SkillsSlice::default()),
@@ -1553,6 +1695,17 @@ pub enum ManagementCommand {
         agent_id: String,
         preference: AgentProgramPreference,
     },
+    SetAgentUpdateModeOverride {
+        agent_id: String,
+        mode_override: Option<AgentAutoUpdateMode>,
+    },
+    SetAgentUpdatePinned {
+        agent_id: String,
+        pinned: bool,
+    },
+    ClearAgentSkippedVersion {
+        agent_id: String,
+    },
     RefreshAgentAuth,
     VerifyAgentAuth,
     RefreshAgentAuthModels,
@@ -1629,6 +1782,45 @@ pub enum ManagementCommand {
     ReorderAgentProviderProfiles {
         agent_id: String,
         ordered_profile_ids: Vec<String>,
+    },
+    CloseAgentProviderModal,
+    BindAgentExistingProvider {
+        agent_id: String,
+        shared_provider_id: String,
+    },
+    BindAgentExistingRouteGroup {
+        agent_id: String,
+        route_id: String,
+    },
+    OpenAgentNewRouteGroupFromPicker {
+        agent_id: String,
+    },
+    OpenSharedProviderFromAgentModal {
+        shared_provider_id: String,
+    },
+    FetchAgentProfileModalModels {
+        agent_id: String,
+        editing_profile_id: Option<String>,
+        preset_id: Option<String>,
+        base_url: String,
+        api_key: String,
+        protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+        headers: Vec<(String, String)>,
+        configured_models: Vec<AgentProfileModelItem>,
+    },
+    TestAgentProfileModalConnection(Box<AgentProfileModalSubmit>),
+    DetectAgentProfileModalApis {
+        agent_id: String,
+        base_url: String,
+        api_key: String,
+        no_key: bool,
+        protocol_base_urls: Vec<(ProviderModelWireApi, String)>,
+        headers: Vec<(String, String)>,
+    },
+    SaveAgentProfileModal(Box<AgentProfileModalSubmit>),
+    SaveAgentRouteGroupModal {
+        agent_id: String,
+        submit: Box<RouteGroupFormSubmit>,
     },
 
     // ── MCP ──────────────────────────────────────────────────────────────
@@ -2238,6 +2430,156 @@ pub fn mcp_market_entry_id(tags: &[String]) -> Option<&str> {
         .filter(|entry_id| !entry_id.is_empty())
 }
 
+/// Extract the host[:port] component from an `http://` or `https://` URL.
+pub fn extract_url_host(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Format a Unix epoch millisecond timestamp as a UTC calendar date
+/// (`YYYY-MM-DD`). Returns `None` for non-positive timestamps.
+pub fn format_epoch_ms_date(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
+    let days = ms / 86_400_000;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+/// Concise localized summary of an MCP catalog entry's environment / header
+/// configuration requirements for detail header cards.
+pub fn format_mcp_market_env_summary(env: &[MarketEnvRequirement], locale: NshLocale) -> String {
+    if env.is_empty() {
+        return locale.tr("Zero-config", "免配置", "免設定").to_string();
+    }
+    let required = env.iter().filter(|e| e.required).count();
+    let has_secret = env.iter().any(|e| e.secret);
+    let total = env.len();
+
+    if required > 0 && has_secret {
+        locale.tr_fmt(
+            "{n} required · secret",
+            "{n} 项必填 · 含密钥",
+            "{n} 項必填 · 含金鑰",
+            &[("n", required.to_string())],
+        )
+    } else if required > 0 {
+        locale.tr_fmt(
+            "{n} required",
+            "{n} 项必填",
+            "{n} 項必填",
+            &[("n", required.to_string())],
+        )
+    } else if has_secret {
+        locale.tr_fmt(
+            "{n} optional · secret",
+            "{n} 项可选 · 含密钥",
+            "{n} 項可選 · 含金鑰",
+            &[("n", total.to_string())],
+        )
+    } else {
+        locale.tr_fmt(
+            "{n} optional",
+            "{n} 项可选",
+            "{n} 項可選",
+            &[("n", total.to_string())],
+        )
+    }
+}
+
+/// Concise localized summary of an installed MCP server's configured env vars,
+/// headers, and secret references.
+pub fn format_mcp_server_params_summary(server: &McpServer, locale: NshLocale) -> String {
+    let mut parts = Vec::new();
+    if !server.env.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} env",
+            "{n} 环境变量",
+            "{n} 環境變數",
+            &[("n", server.env.len().to_string())],
+        ));
+    }
+    if !server.headers.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} headers",
+            "{n} 请求头",
+            "{n} 請求標頭",
+            &[("n", server.headers.len().to_string())],
+        ));
+    }
+    if !server.secret_references.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} secrets",
+            "{n} 密钥",
+            "{n} 金鑰",
+            &[("n", server.secret_references.len().to_string())],
+        ));
+    }
+    if parts.is_empty() {
+        locale.tr("None", "无", "無").to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Compact localized summary of a Skill Markdown document's byte size and line
+/// count.
+pub fn format_skill_content_summary(content: &str, locale: NshLocale) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let size = format_bytes(content.len() as u64);
+    let lines = content.lines().count().max(1);
+    Some(locale.tr_fmt(
+        "{size} · {lines} lines",
+        "{size} · {lines} 行",
+        "{size} · {lines} 行",
+        &[("size", size), ("lines", lines.to_string())],
+    ))
+}
+
+/// Filter out internal registry tracking tags (`market:*`) and blanks so detail
+/// cards only show user-facing tags.
+pub fn user_facing_tags(tags: &[String]) -> Vec<&str> {
+    tags.iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("market:"))
+        .collect()
+}
+
+/// Derive a repository URL for an installed Skill when its `source_uri` points
+/// to a marketplace slug (`market:<owner>/<repo>/<skill>`) or an HTTP(S) URL.
+pub fn skill_installed_repo_url(source_uri: Option<&str>) -> Option<String> {
+    let raw = source_uri?.trim();
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        return Some(raw.to_string());
+    }
+    let entry_id = raw.strip_prefix("market:")?.trim();
+    let mut parts = entry_id.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() {
+        None
+    } else {
+        Some(format!("https://github.com/{owner}/{repo}"))
+    }
+}
+
 /// Derive the publisher avatar URL from a market-installed Skill's
 /// `source_uri` (`market:<owner>/<repo>/<skill>`).
 pub fn skill_market_icon_url_for_source_uri(source_uri: &str) -> Option<String> {
@@ -2488,6 +2830,27 @@ pub fn route_group_matches_search(item: &RouteGroupSidebarItem, query: &str) -> 
         return true;
     }
     item.display_name.to_lowercase().contains(&needle)
+        || item
+            .agent_model_id
+            .as_deref()
+            .is_some_and(|m| m.to_lowercase().contains(&needle))
+        || item.members.iter().any(|m| {
+            m.provider_name.to_lowercase().contains(&needle)
+                || m.model_id.to_lowercase().contains(&needle)
+        })
+}
+
+/// Compact wire protocol label suitable for tight overview card subtitles.
+pub fn wire_api_compact_label(wire: ProviderModelWireApi) -> &'static str {
+    match wire {
+        ProviderModelWireApi::OpenaiChatCompletions => "OpenAI",
+        ProviderModelWireApi::OpenaiResponses => "Responses",
+        ProviderModelWireApi::AnthropicMessages => "Anthropic",
+        ProviderModelWireApi::MistralConversations => "Mistral",
+        ProviderModelWireApi::GoogleGenerativeAi => "Gemini",
+        ProviderModelWireApi::GoogleVertex => "Vertex",
+        ProviderModelWireApi::AwsBedrockConverse => "Bedrock",
+    }
 }
 
 /// Format wire API enum into a crisp human-readable badge label.

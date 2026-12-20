@@ -1080,7 +1080,10 @@ impl ComputerRuntime {
         let mut installer = tokio::process::Command::new(&command.program);
         installer
             .args(&command.args)
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
         // The vendor script downloads and installs a host binary, so the mount
         // it would otherwise inherit is not part of the install: the packages
         // and the `python` it may use are the machine's own.
@@ -1090,13 +1093,24 @@ impl ComputerRuntime {
         // The installer is a console program and Vibex is a GUI one, so without
         // this the whole install — minutes of it — runs behind a black window
         // on the reader's desktop.
-        #[cfg(windows)]
-        installer.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS),
-            installer.output(),
-        )
-        .await;
+        vibex_core::process_environment::apply_windows_no_window(installer.as_std_mut());
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
+        let spawned =
+            vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+                let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+                vibex_core::process_environment::attach_parent_death_signal(installer.as_std_mut());
+                installer.spawn()
+            });
+        let outcome = match spawned {
+            Ok(child) => {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS),
+                    child.wait_with_output(),
+                )
+                .await
+            }
+            Err(error) => Ok(Err(error)),
+        };
         let state = match outcome {
             Ok(Ok(output)) if output.status.success() => {
                 let detected = self.detect_driver().await;
@@ -1134,11 +1148,6 @@ impl ComputerRuntime {
 
 /// How long the vendor installer may take.
 const DRIVER_INSTALL_TIMEOUT_SECS: u64 = 600;
-
-/// `CREATE_NO_WINDOW`, the creation flag that keeps a console program from
-/// being given a console window it would show over the reader's desktop.
-#[cfg(windows)]
-const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The fixed installer for one platform.
 ///
@@ -1861,5 +1870,19 @@ mod tests {
         assert!(!resolve_wayland_decision(false, None, Some(no_protocol)));
         // Nothing measured is not evidence of native windows.
         assert!(!resolve_wayland_decision(false, None, None));
+    }
+
+    #[test]
+    fn driver_installer_applies_windows_no_window_kill_on_drop_and_pdeathsig() {
+        let source = include_str!("computer.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("computer.rs test module boundary");
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains(".kill_on_drop(true)"));
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert!(!production.contains("installer.output()"));
     }
 }

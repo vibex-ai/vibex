@@ -95,6 +95,15 @@ enum LocalHistoryLocator {
         database: PathBuf,
         metadata: Option<PathBuf>,
     },
+    QwenProjectTranscript(PathBuf),
+    GooseSqlite {
+        database: PathBuf,
+        session_id: String,
+    },
+    Cagent {
+        database: PathBuf,
+        session_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +143,13 @@ fn cacheable(source: LocalHistorySource) -> bool {
             | LocalHistorySource::Codex
             | LocalHistorySource::CodeBuddy
             | LocalHistorySource::Pi
+            | LocalHistorySource::QwenCode
+            | LocalHistorySource::Omp
+            | LocalHistorySource::Kimchi
+            | LocalHistorySource::Goose
+            | LocalHistorySource::FactoryDroid
+            | LocalHistorySource::Qoder
+            | LocalHistorySource::QoderCn
     )
 }
 
@@ -222,6 +238,39 @@ fn source_root(source: LocalHistorySource) -> Option<PathBuf> {
         LocalHistorySource::Zcode => env_path("ZCODE_HOME").unwrap_or_else(|| home.join(".zcode")),
         LocalHistorySource::Antigravity => {
             resolve_antigravity_acp_dir_from(std::env::var_os("GEMINI_HOME"), Some(home))
+        }
+        LocalHistorySource::QwenCode => env_path("QWEN_HOME")
+            .or_else(|| env_path("QWEN_RUNTIME_DIR"))
+            .unwrap_or_else(|| home.join(".qwen")),
+        LocalHistorySource::Omp => env_path("OMP_CONFIG_DIR")
+            .map(|path| path.join("sessions"))
+            .unwrap_or_else(|| home.join(".omp").join("agent").join("sessions")),
+        LocalHistorySource::Kimchi => env_path("KIMCHI_CODING_AGENT_DIR")
+            .map(|path| path.join("sessions"))
+            .unwrap_or_else(|| home.join(".kimchi").join("sessions")),
+        LocalHistorySource::Kilo => env_path("KILO_DATA_DIR")
+            .or_else(|| xdg_data().map(|path| PathBuf::from(path).join("kilo")))
+            .unwrap_or_else(|| home.join(".local").join("share").join("kilo")),
+        LocalHistorySource::Goose => env_path("GOOSE_HOME")
+            .map(|path| path.join("sessions"))
+            .or_else(|| xdg_data().map(|path| PathBuf::from(path).join("goose").join("sessions")))
+            .unwrap_or_else(|| {
+                home.join(".local")
+                    .join("share")
+                    .join("goose")
+                    .join("sessions")
+            }),
+        LocalHistorySource::Cagent => {
+            env_path("DOCKER_AGENT_DATA_DIR").unwrap_or_else(|| home.join(".cagent"))
+        }
+        LocalHistorySource::FactoryDroid => {
+            env_path("FACTORY_HOME").unwrap_or_else(|| home.join(".factory"))
+        }
+        LocalHistorySource::Qoder => {
+            env_path("QODER_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder"))
+        }
+        LocalHistorySource::QoderCn => {
+            env_path("QODERCN_CONFIG_DIR").unwrap_or_else(|| home.join(".qoder-cn"))
         }
     })
 }
@@ -418,6 +467,17 @@ fn scan_source(root: LocalHistorySourceRoot) -> ScanBatch {
         LocalHistorySource::Cursor => scan_cursor(&root),
         LocalHistorySource::DeepSeek => scan_deepseek(&root),
         LocalHistorySource::Antigravity => scan_antigravity(&root),
+        LocalHistorySource::QwenCode => scan_qwen(&root),
+        LocalHistorySource::Omp => scan_pi_with_source(&root, LocalHistorySource::Omp),
+        LocalHistorySource::Kimchi => scan_pi_with_source(&root, LocalHistorySource::Kimchi),
+        LocalHistorySource::Kilo => {
+            scan_opencode_with_source(&root, LocalHistorySource::Kilo, &["kilo.db", "opencode.db"])
+        }
+        LocalHistorySource::Goose => scan_goose(&root),
+        LocalHistorySource::Cagent => scan_cagent(&root),
+        LocalHistorySource::FactoryDroid => scan_factory_droid(&root),
+        LocalHistorySource::Qoder => scan_claude_with_source(&root, LocalHistorySource::Qoder),
+        LocalHistorySource::QoderCn => scan_claude_with_source(&root, LocalHistorySource::QoderCn),
     };
     if let Ok(mut cache) = locator_cache().lock() {
         for item in &batch.found {
@@ -949,6 +1009,10 @@ fn system_entry(text: String, timestamp_ms: Option<i64>) -> Option<LocalHistoryT
 // ---------------------------------------------------------------------------
 
 fn scan_claude(root: &LocalHistorySourceRoot) -> ScanBatch {
+    scan_claude_with_source(root, LocalHistorySource::Claude)
+}
+
+fn scan_claude_with_source(root: &LocalHistorySourceRoot, source: LocalHistorySource) -> ScanBatch {
     let mut batch = ScanBatch::default();
     let projects = root_child(&root.root, "projects");
     for project in direct_subdirs(&projects) {
@@ -960,12 +1024,12 @@ fn scan_claude(root: &LocalHistorySourceRoot) -> ScanBatch {
             .into_iter()
             .filter(|path| is_jsonl(path))
         {
-            let parsed = cached_file_summary(LocalHistorySource::Claude, &path, || {
-                parse_claude_summary(&path, fallback_workspace.clone())
+            let parsed = cached_file_summary(source, &path, || {
+                parse_claude_summary_for(&path, fallback_workspace.clone(), source)
             });
             append_summary(
                 &mut batch,
-                LocalHistorySource::Claude,
+                source,
                 parsed,
                 LocalHistoryLocator::Transcript(path),
             );
@@ -988,6 +1052,14 @@ fn claude_message_text(value: &Value) -> String {
 fn parse_claude_summary(
     path: &Path,
     fallback_workspace: Option<String>,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    parse_claude_summary_for(path, fallback_workspace, LocalHistorySource::Claude)
+}
+
+fn parse_claude_summary_for(
+    path: &Path,
+    fallback_workspace: Option<String>,
+    source: LocalHistorySource,
 ) -> Result<Option<LocalHistorySessionSummary>, String> {
     let fallback_id = path
         .file_stem()
@@ -1073,7 +1145,7 @@ fn parse_claude_summary(
         }
     })?;
     Ok(build_summary(SummaryCandidate {
-        source: LocalHistorySource::Claude,
+        source,
         external_id: id.unwrap_or(fallback_id),
         title: custom_title.or(ai_title).or(first_user),
         workspace_root: workspace.or(fallback_workspace),
@@ -1357,6 +1429,10 @@ fn parse_codex_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntr
 // ---------------------------------------------------------------------------
 
 fn scan_gemini(root: &LocalHistorySourceRoot) -> ScanBatch {
+    scan_gemini_with_source(root, LocalHistorySource::Gemini)
+}
+
+fn scan_gemini_with_source(root: &LocalHistorySourceRoot, source: LocalHistorySource) -> ScanBatch {
     let mut batch = ScanBatch::default();
     for store in [root.root.join("tmp"), root.root.join("history")] {
         for alias_dir in direct_subdirs(&store) {
@@ -1374,11 +1450,11 @@ fn scan_gemini(root: &LocalHistorySourceRoot) -> ScanBatch {
                     continue;
                 }
                 let parsed = parse_gemini_document(&path).and_then(|document| {
-                    parse_gemini_summary(&root.root, &alias_dir, &path, &document)
+                    parse_gemini_summary_for(&root.root, &alias_dir, &path, &document, source)
                 });
                 append_summary(
                     &mut batch,
-                    LocalHistorySource::Gemini,
+                    source,
                     parsed,
                     LocalHistoryLocator::Transcript(path),
                 );
@@ -1476,6 +1552,16 @@ fn parse_gemini_summary(
     path: &Path,
     document: &Value,
 ) -> Result<Option<LocalHistorySessionSummary>, String> {
+    parse_gemini_summary_for(root, alias_dir, path, document, LocalHistorySource::Gemini)
+}
+
+fn parse_gemini_summary_for(
+    root: &Path,
+    alias_dir: &Path,
+    path: &Path,
+    document: &Value,
+    source: LocalHistorySource,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
     let id = string_field(document, "sessionId").or_else(|| {
         path.file_stem()
             .and_then(|stem| stem.to_str())
@@ -1533,7 +1619,7 @@ fn parse_gemini_summary(
         }
     }
     Ok(build_summary(SummaryCandidate {
-        source: LocalHistorySource::Gemini,
+        source,
         external_id: id,
         title: title.or(first_user),
         workspace_root: gemini_workspace(root, alias_dir),
@@ -1804,11 +1890,23 @@ fn parse_cline_timeline(
 // ---------------------------------------------------------------------------
 
 fn scan_opencode(root: &LocalHistorySourceRoot) -> ScanBatch {
+    scan_opencode_with_source(root, LocalHistorySource::OpenCode, &["opencode.db"])
+}
+
+fn scan_opencode_with_source(
+    root: &LocalHistorySourceRoot,
+    source: LocalHistorySource,
+    db_candidates: &[&str],
+) -> ScanBatch {
     let mut batch = ScanBatch::default();
     let database = if root.root.is_file() {
         root.root.clone()
     } else {
-        root.root.join("opencode.db")
+        db_candidates
+            .iter()
+            .map(|name| root.root.join(name))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| root.root.join(db_candidates[0]))
     };
     let Ok(connection) = open_readonly(&database) else {
         return batch;
@@ -1859,7 +1957,7 @@ fn scan_opencode(root: &LocalHistorySourceRoot) -> ScanBatch {
             continue;
         }
         let Some(summary) = build_summary(SummaryCandidate {
-            source: LocalHistorySource::OpenCode,
+            source,
             external_id: id.clone(),
             title,
             workspace_root: directory,
@@ -1885,6 +1983,14 @@ fn scan_opencode(root: &LocalHistorySourceRoot) -> ScanBatch {
 fn parse_opencode_summary(
     database: &Path,
     session_id: &str,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    parse_opencode_summary_for(database, session_id, LocalHistorySource::OpenCode)
+}
+
+fn parse_opencode_summary_for(
+    database: &Path,
+    session_id: &str,
+    source: LocalHistorySource,
 ) -> Result<Option<LocalHistorySessionSummary>, String> {
     let connection = open_readonly(database).map_err(|error| error.to_string())?;
     let query = r#"
@@ -1930,7 +2036,7 @@ fn parse_opencode_summary(
         return Ok(None);
     }
     Ok(build_summary(SummaryCandidate {
-        source: LocalHistorySource::OpenCode,
+        source,
         external_id: id,
         title,
         workspace_root: directory,
@@ -1953,17 +2059,30 @@ fn parse_opencode_timeline(
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    let mut statement = connection
-        .prepare(
-            "SELECT data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created ASC",
+    let message_columns = sqlite_table_columns(&connection, "message");
+    let has_message_id = message_columns.contains("id");
+    let part_columns = sqlite_table_columns(&connection, "part");
+    let has_part_table =
+        has_message_id && part_columns.contains("message_id") && part_columns.contains("data");
+    let query = if has_message_id {
+        "SELECT id, data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created ASC"
+    } else {
+        "SELECT '' AS id, data, time_created FROM message WHERE session_id = ?1 ORDER BY time_created ASC"
+    };
+    let mut statement = connection.prepare(query).map_err(|error| {
+        VibexError::storage(
+            "local_history_timeline_query_failed",
+            "failed to query local history database",
         )
-        .map_err(|error| {
-            VibexError::storage("local_history_timeline_query_failed", "failed to query local history database")
-                .with_diagnostic("error", error.to_string())
-        })?;
+        .with_diagnostic("error", error.to_string())
+    })?;
     let rows = statement
         .query_map(params![session_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
         })
         .map_err(|error| {
             VibexError::storage(
@@ -1974,10 +2093,11 @@ fn parse_opencode_timeline(
         })?;
     let mut timeline = Vec::new();
     for row in rows.flatten() {
-        let Ok(value) = serde_json::from_str::<Value>(&row.0) else {
+        let (message_id, raw_data, created) = row;
+        let Ok(value) = serde_json::from_str::<Value>(&raw_data) else {
             continue;
         };
-        let timestamp = Some(timestamp_number_to_ms(row.1));
+        let timestamp = Some(timestamp_number_to_ms(created));
         let role = string_field(&value, "role").or_else(|| {
             value
                 .pointer("/message/role")
@@ -1988,6 +2108,7 @@ fn parse_opencode_timeline(
             .get("content")
             .or_else(|| value.get("parts"))
             .or_else(|| value.pointer("/message/content"));
+        let before_len = timeline.len();
         match role.as_deref() {
             Some("user") => {
                 if let Some(entry) = user_entry(text_string_or_parts(content), timestamp) {
@@ -2032,8 +2153,93 @@ fn parse_opencode_timeline(
             }
             _ => {}
         }
+        // Modern OpenCode and Kilo store message content blocks in the `part`
+        // table instead of inlining `content` inside `message.data`.
+        if timeline.len() == before_len && has_part_table && !message_id.is_empty() {
+            append_opencode_message_parts(
+                &connection,
+                &message_id,
+                role.as_deref(),
+                timestamp,
+                &part_columns,
+                &mut timeline,
+            );
+        }
     }
     require_timeline(timeline)
+}
+
+fn append_opencode_message_parts(
+    connection: &Connection,
+    message_id: &str,
+    role: Option<&str>,
+    timestamp: Option<i64>,
+    part_columns: &HashSet<String>,
+    timeline: &mut Vec<LocalHistoryTimelineEntry>,
+) {
+    let order_by = if part_columns.contains("time_created") {
+        "ORDER BY time_created ASC, rowid ASC"
+    } else {
+        "ORDER BY rowid ASC"
+    };
+    let query = format!("SELECT data FROM part WHERE message_id = ?1 {order_by}");
+    let Ok(mut statement) = connection.prepare(&query) else {
+        return;
+    };
+    let Ok(rows) = statement.query_map(params![message_id], |row| row.get::<_, String>(0)) else {
+        return;
+    };
+    let mut texts = Vec::new();
+    for raw in rows.flatten() {
+        let Ok(part) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = string_field(&part, "text") {
+                    texts.push(text);
+                }
+            }
+            Some("reasoning") => {
+                if let Some(text) = string_field(&part, "text")
+                    && let Some(entry) = reasoning_entry(text, timestamp)
+                {
+                    timeline.push(entry);
+                }
+            }
+            Some("tool") => {
+                let state = part.get("state");
+                let failed = state
+                    .and_then(|s| string_field(s, "status"))
+                    .is_some_and(|status| matches!(status.as_str(), "error" | "failed"));
+                timeline.push(tool_entry(
+                    string_field(&part, "callID").or_else(|| string_field(&part, "id")),
+                    string_field(&part, "tool").or_else(|| string_field(&part, "name")),
+                    state.and_then(|s| json_preview(s.get("input"))),
+                    state.and_then(|s| json_preview(s.get("output").or_else(|| s.get("error")))),
+                    failed,
+                    timestamp,
+                ));
+            }
+            _ => {}
+        }
+    }
+    if !texts.is_empty() {
+        let joined = texts.join("\n");
+        match role {
+            Some("user") => {
+                if let Some(entry) = user_entry(joined, timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            Some("assistant") | Some("model") => {
+                if let Some(entry) = agent_entry(joined, timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2389,6 +2595,61 @@ fn parse_hermes_timeline(
 
 fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+fn sqlite_table_columns(connection: &Connection, table: &str) -> HashSet<String> {
+    let query = format!("PRAGMA table_info({table})");
+    let Ok(mut statement) = connection.prepare(&query) else {
+        return HashSet::new();
+    };
+    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(1)) else {
+        return HashSet::new();
+    };
+    rows.flatten().collect()
+}
+
+fn sqlite_timestamp_value(value: rusqlite::types::Value) -> Option<i64> {
+    match value {
+        rusqlite::types::Value::Integer(number) => Some(timestamp_number_to_ms(number)),
+        rusqlite::types::Value::Real(number) => {
+            if number.abs() < 100_000_000_000.0 {
+                Some(seconds_number_to_ms(number))
+            } else if number.is_finite() && number >= i64::MIN as f64 && number <= i64::MAX as f64 {
+                Some(number as i64)
+            } else {
+                None
+            }
+        }
+        rusqlite::types::Value::Text(text) => parse_flexible_timestamp(&text),
+        _ => None,
+    }
+}
+
+fn parse_flexible_timestamp(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(number) = text.parse::<i64>() {
+        return Some(timestamp_number_to_ms(number));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Some(dt.timestamp_millis());
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(text, format) {
+            return Some(dt.timestamp_millis());
+        }
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(text, format) {
+            return Some(dt.and_utc().timestamp_millis());
+        }
+    }
+    None
 }
 
 fn timestamp_number_to_ms(value: i64) -> i64 {
@@ -2967,14 +3228,18 @@ fn parse_kimi_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry
 // ---------------------------------------------------------------------------
 
 fn scan_pi(root: &LocalHistorySourceRoot) -> ScanBatch {
+    scan_pi_with_source(root, LocalHistorySource::Pi)
+}
+
+fn scan_pi_with_source(root: &LocalHistorySourceRoot, source: LocalHistorySource) -> ScanBatch {
     let mut batch = ScanBatch::default();
     let mut paths = Vec::new();
     collect_jsonl_files(&root.root, 0, 6, &mut paths);
     for path in paths.into_iter().take(MAX_SESSIONS_PER_SOURCE) {
-        let parsed = cached_file_summary(LocalHistorySource::Pi, &path, || parse_pi_summary(&path));
+        let parsed = cached_file_summary(source, &path, || parse_pi_summary_for(&path, source));
         append_summary(
             &mut batch,
-            LocalHistorySource::Pi,
+            source,
             parsed,
             LocalHistoryLocator::Transcript(path),
         );
@@ -3006,6 +3271,13 @@ fn pi_message_text(message: &Value) -> String {
 }
 
 fn parse_pi_summary(path: &Path) -> Result<Option<LocalHistorySessionSummary>, String> {
+    parse_pi_summary_for(path, LocalHistorySource::Pi)
+}
+
+fn parse_pi_summary_for(
+    path: &Path,
+    source: LocalHistorySource,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
     let mut id = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -3032,11 +3304,15 @@ fn parse_pi_summary(path: &Path) -> Result<Option<LocalHistorySessionSummary>, S
                 set_last_i64(&mut updated, timestamp);
             }
             "session_info" => title = string_field(&value, "name").or(title.take()),
-            "model_change" => model = string_field(&value, "modelId").or(model.take()),
+            "model_change" => {
+                model = string_field(&value, "modelId")
+                    .or_else(|| string_field(&value, "model"))
+                    .or(model.take());
+            }
             "message" => {
-                let Some(message) = value.get("message") else {
-                    return;
-                };
+                // Pi wraps `{message: {role, content}}`; OMP v2 can emit flat
+                // `{type: "message", role, content}` records as well.
+                let message = value.get("message").unwrap_or(&value);
                 match message.get("role").and_then(Value::as_str) {
                     Some("user") | Some("assistant") => {
                         let text = pi_message_text(message);
@@ -3059,7 +3335,7 @@ fn parse_pi_summary(path: &Path) -> Result<Option<LocalHistorySessionSummary>, S
         }
     })?;
     Ok(build_summary(SummaryCandidate {
-        source: LocalHistorySource::Pi,
+        source,
         external_id: id,
         title: title.or(first_user),
         workspace_root: workspace,
@@ -3081,9 +3357,7 @@ fn parse_pi_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>>
         let timestamp = field_timestamp(&value, "timestamp");
         match kind {
             "message" => {
-                let Some(message) = value.get("message") else {
-                    return;
-                };
+                let message = value.get("message").unwrap_or(&value);
                 match message.get("role").and_then(Value::as_str) {
                     Some("user") => {
                         if let Some(entry) = user_entry(pi_message_text(message), timestamp) {
@@ -4954,50 +5228,323 @@ fn parse_cursor_timeline(database: &Path) -> VibexResult<Vec<LocalHistoryTimelin
 // Google Antigravity
 // ---------------------------------------------------------------------------
 
+fn antigravity_conversation_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let (Some(name), Some(parent)) = (
+        root.file_name().and_then(|name| name.to_str()),
+        root.parent(),
+    ) {
+        if name == "antigravity-acp" {
+            // Antigravity 1.5.x unified CLI (`antigravity acp` / `agy acp`)
+            // stores conversations under `antigravity-cli/conversations`, while
+            // legacy `agy_acp_server` (`<= 1.5.2`) stored them under
+            // `antigravity-acp/conversations`. Prefer `antigravity-cli` first
+            // so newer trajectories take precedence on id collision.
+            dirs.push(root_child(&parent.join("antigravity-cli"), "conversations"));
+            dirs.push(root_child(root, "conversations"));
+            return dirs;
+        }
+        if name == "antigravity-cli" {
+            dirs.push(root_child(root, "conversations"));
+            dirs.push(root_child(&parent.join("antigravity-acp"), "conversations"));
+            return dirs;
+        }
+    }
+    dirs.push(root_child(root, "conversations"));
+    dirs
+}
+
+#[derive(Clone, Debug, Default)]
+struct AntigravityIndexedSummary {
+    title: Option<String>,
+    workspace_root: Option<String>,
+    updated_at_ms: Option<i64>,
+    is_subagent: bool,
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn antigravity_file_uri_to_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let after_scheme = &trimmed[7..];
+        let path_part = if let Some(after_host) = after_scheme.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else {
+            after_scheme.to_string()
+        };
+        let decoded = percent_decode_uri_path(&path_part);
+        let decoded_bytes = decoded.as_bytes();
+        // Convert Windows file URIs like `/C:/work` -> `C:/work`.
+        if decoded_bytes.len() >= 4
+            && decoded_bytes[0] == b'/'
+            && decoded_bytes[1].is_ascii_alphabetic()
+            && decoded_bytes[2] == b':'
+            && (decoded_bytes[3] == b'/' || decoded_bytes[3] == b'\\')
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
+    } else if trimmed.starts_with('/')
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'/' || trimmed.as_bytes()[2] == b'\\'))
+    {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    let trimmed_path = rest.trim();
+    (!trimmed_path.is_empty()).then(|| trimmed_path.to_string())
+}
+
+fn parse_antigravity_workspace_uris(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) {
+        for item in items {
+            if let Some(uri) = item.as_str()
+                && let Some(path) = antigravity_file_uri_to_path(uri)
+            {
+                return Some(path);
+            }
+        }
+        return None;
+    }
+    antigravity_file_uri_to_path(trimmed)
+}
+
+fn parse_antigravity_summary_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%:z"))
+        .or_else(|_| chrono::DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%:z"))
+        .ok()?;
+    let ms = parsed.timestamp_millis();
+    // Ignore Go zero time (`0001-01-01 00:00:00+00:00`) and non-positive epochs.
+    (ms > 0).then_some(ms)
+}
+
+fn parse_antigravity_indexed_summary_row(
+    title: Option<String>,
+    workspace_uris: Option<String>,
+    last_modified_time: Option<String>,
+    parent_conversation_id: Option<String>,
+    nesting_depth: Option<i64>,
+) -> AntigravityIndexedSummary {
+    let title = title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let workspace_root = workspace_uris
+        .as_deref()
+        .and_then(parse_antigravity_workspace_uris);
+    let updated_at_ms = last_modified_time
+        .as_deref()
+        .and_then(parse_antigravity_summary_timestamp);
+    let has_parent = parent_conversation_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    let is_subagent = has_parent || nesting_depth.unwrap_or(0) > 0;
+    AntigravityIndexedSummary {
+        title,
+        workspace_root,
+        updated_at_ms,
+        is_subagent,
+    }
+}
+
+fn open_antigravity_summaries_readonly(antigravity_dir: &Path) -> Option<Connection> {
+    let db_path = antigravity_dir.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    if fs::metadata(&db_path)
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    let connection = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = connection.busy_timeout(std::time::Duration::from_millis(200));
+    Some(connection)
+}
+
+fn load_antigravity_indexed_summaries(
+    antigravity_dir: &Path,
+) -> std::collections::HashMap<String, AntigravityIndexedSummary> {
+    let mut map = std::collections::HashMap::new();
+    let Some(connection) = open_antigravity_summaries_readonly(antigravity_dir) else {
+        return map;
+    };
+    let Ok(mut statement) = connection.prepare(
+        "SELECT conversation_id, title, workspace_uris, last_modified_time, \
+         parent_conversation_id, nesting_depth \
+         FROM conversation_summaries",
+    ) else {
+        return map;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1).ok().flatten(),
+            row.get::<_, Option<String>>(2).ok().flatten(),
+            row.get::<_, Option<String>>(3).ok().flatten(),
+            row.get::<_, Option<String>>(4).ok().flatten(),
+            row.get::<_, Option<i64>>(5).ok().flatten(),
+        ))
+    }) else {
+        return map;
+    };
+    for row in rows.flatten() {
+        let (id, title, workspace_uris, last_modified_time, parent_id, nesting_depth) = row;
+        if id.trim().is_empty() {
+            continue;
+        }
+        map.insert(
+            id,
+            parse_antigravity_indexed_summary_row(
+                title,
+                workspace_uris,
+                last_modified_time,
+                parent_id,
+                nesting_depth,
+            ),
+        );
+    }
+    map
+}
+
+fn load_antigravity_indexed_summary(
+    antigravity_dir: &Path,
+    conversation_id: &str,
+) -> Option<AntigravityIndexedSummary> {
+    let connection = open_antigravity_summaries_readonly(antigravity_dir)?;
+    let mut statement = connection
+        .prepare(
+            "SELECT title, workspace_uris, last_modified_time, \
+             parent_conversation_id, nesting_depth \
+             FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+        )
+        .ok()?;
+    statement
+        .query_row(params![conversation_id], |row| {
+            Ok(parse_antigravity_indexed_summary_row(
+                row.get::<_, Option<String>>(0).ok().flatten(),
+                row.get::<_, Option<String>>(1).ok().flatten(),
+                row.get::<_, Option<String>>(2).ok().flatten(),
+                row.get::<_, Option<String>>(3).ok().flatten(),
+                row.get::<_, Option<i64>>(4).ok().flatten(),
+            ))
+        })
+        .ok()
+}
+
+fn antigravity_workspace_from_metadata_blob(blob: &[u8]) -> Option<String> {
+    if let Some(uri) = proto::first_string(blob, 7)
+        && let Some(path) = antigravity_file_uri_to_path(&uri)
+    {
+        return Some(path);
+    }
+    if let Some(nested) = proto::first_bytes(blob, 1)
+        && let Some(uri) = proto::first_string(&nested, 1)
+        && let Some(path) = antigravity_file_uri_to_path(&uri)
+    {
+        return Some(path);
+    }
+    None
+}
+
 fn scan_antigravity(root: &LocalHistorySourceRoot) -> ScanBatch {
     let mut batch = ScanBatch::default();
-    let conversations = root_child(&root.root, "conversations");
-    for path in direct_files(&conversations) {
-        if path.extension().and_then(|extension| extension.to_str()) != Some("db") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(ToOwned::to_owned)
-        else {
-            continue;
-        };
-        let metadata = path.with_extension("meta");
-        let metadata_path = metadata.is_file().then_some(metadata.clone());
-        match parse_antigravity_summary(&path, metadata_path.clone(), &id) {
-            Ok(Some(summary)) => batch.found.push(FoundSession {
-                summary,
-                locator: LocalHistoryLocator::Antigravity {
-                    database: path,
-                    metadata: metadata_path,
-                },
-            }),
-            Ok(None) => {}
-            Err(_) => batch.diagnostics.push(diagnostic(
-                LocalHistorySource::Antigravity,
-                "local_history_database_unreadable",
-                "A local history database could not be opened or queried",
-            )),
-        }
-        if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
-            break;
+    let mut seen_ids = std::collections::HashSet::new();
+    for conversations in antigravity_conversation_dirs(&root.root) {
+        let indexed_summaries = conversations
+            .parent()
+            .map(load_antigravity_indexed_summaries)
+            .unwrap_or_default();
+        for path in direct_files(&conversations) {
+            if path.extension().and_then(|extension| extension.to_str()) != Some("db") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(ToOwned::to_owned)
+            else {
+                continue;
+            };
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let indexed = indexed_summaries.get(&id);
+            if indexed.is_some_and(|entry| entry.is_subagent) {
+                continue;
+            }
+            let metadata = path.with_extension("meta");
+            let metadata_path = metadata.is_file().then_some(metadata.clone());
+            match parse_antigravity_summary(&path, metadata_path.clone(), indexed, &id) {
+                Ok(Some(summary)) => batch.found.push(FoundSession {
+                    summary,
+                    locator: LocalHistoryLocator::Antigravity {
+                        database: path,
+                        metadata: metadata_path,
+                    },
+                }),
+                Ok(None) => {}
+                Err(_) => batch.diagnostics.push(diagnostic(
+                    LocalHistorySource::Antigravity,
+                    "local_history_database_unreadable",
+                    "A local history database could not be opened or queried",
+                )),
+            }
+            if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+                return batch;
+            }
         }
     }
     batch
 }
 
-fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
+fn open_antigravity_conversation_db(database: &Path) -> Result<Option<Connection>, String> {
     if fs::metadata(database)
         .map(|metadata| metadata.len() == 0)
         .unwrap_or(true)
     {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         database,
@@ -5011,6 +5558,10 @@ fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
     })
     .map_err(|error| error.to_string())?;
     let _ = connection.busy_timeout(std::time::Duration::from_millis(200));
+    Ok(Some(connection))
+}
+
+fn antigravity_steps_from_connection(connection: &Connection) -> Result<Vec<Vec<u8>>, String> {
     let mut statement = match connection.prepare("SELECT step_payload FROM steps ORDER BY idx ASC")
     {
         Ok(statement) => statement,
@@ -5021,6 +5572,28 @@ fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
         .query_map([], |row| row.get::<_, Vec<u8>>(0))
         .map_err(|error| error.to_string())?;
     Ok(rows.flatten().collect())
+}
+
+fn antigravity_steps(database: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let Some(connection) = open_antigravity_conversation_db(database)? else {
+        return Ok(Vec::new());
+    };
+    antigravity_steps_from_connection(&connection)
+}
+
+fn antigravity_steps_and_workspace(
+    database: &Path,
+) -> Result<(Vec<Vec<u8>>, Option<String>), String> {
+    let Some(connection) = open_antigravity_conversation_db(database)? else {
+        return Ok((Vec::new(), None));
+    };
+    let steps = antigravity_steps_from_connection(&connection)?;
+    let workspace = connection
+        .prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
+        .ok()
+        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, Vec<u8>>(0)).ok())
+        .and_then(|blob| antigravity_workspace_from_metadata_blob(&blob));
+    Ok((steps, workspace))
 }
 
 fn antigravity_metadata(path: Option<&Path>) -> Result<Option<Value>, String> {
@@ -5379,28 +5952,40 @@ fn antigravity_projection(
 fn parse_antigravity_summary(
     database: &Path,
     metadata_path: Option<PathBuf>,
+    indexed: Option<&AntigravityIndexedSummary>,
     id: &str,
 ) -> Result<Option<LocalHistorySessionSummary>, String> {
-    let steps = antigravity_steps(database)?;
+    let (steps, blob_workspace) = antigravity_steps_and_workspace(database)?;
     let meta = antigravity_metadata(metadata_path.as_deref())?;
     let workspace = meta
         .as_ref()
-        .and_then(|value| string_field(value, "cwd").or_else(|| string_field(value, "workspace")));
+        .and_then(|value| string_field(value, "cwd").or_else(|| string_field(value, "workspace")))
+        .or_else(|| indexed.and_then(|entry| entry.workspace_root.clone()))
+        .or(blob_workspace);
     let (timeline, parsed_model, started, updated, count) = antigravity_projection(&steps);
     let first_user = timeline.iter().find_map(|entry| match &entry.payload {
         TimelinePayload::UserMessage(message) => Some(title_from_text(&message.text)),
         _ => None,
     });
-    let model =
-        parsed_model.or_else(|| meta.as_ref().and_then(|value| string_field(value, "model")));
+    let title = indexed
+        .and_then(|entry| entry.title.as_deref())
+        .map(title_from_text)
+        .filter(|value| !value.is_empty())
+        .or(first_user);
+    let updated_at_ms = updated.or_else(|| indexed.and_then(|entry| entry.updated_at_ms));
+    let model = parsed_model.or_else(|| {
+        meta.as_ref().and_then(|value| {
+            string_field(value, "model").or_else(|| string_field(value, "model_id"))
+        })
+    });
     Ok(build_summary(SummaryCandidate {
         source: LocalHistorySource::Antigravity,
         external_id: id.to_string(),
-        title: first_user,
+        title,
         workspace_root: workspace,
         source_path: database,
         started_at_ms: started,
-        updated_at_ms: updated,
+        updated_at_ms,
         message_count: count,
         model,
     }))
@@ -5470,6 +6055,1241 @@ pub fn materialize_local_history_from(
         })?;
 
     materialize_with_locator(root, selection, &locator)
+}
+
+// ---------------------------------------------------------------------------
+// Qwen Code (~/.qwen/projects/<sanitized>/chats/*.jsonl + legacy Gemini format)
+// ---------------------------------------------------------------------------
+
+fn scan_qwen(root: &LocalHistorySourceRoot) -> ScanBatch {
+    let mut batch = ScanBatch::default();
+    let projects = root_child(&root.root, "projects");
+    for project in direct_subdirs(&projects) {
+        let fallback_workspace = project
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.replace('-', "/"));
+        let chats = project.join("chats");
+        for dir in [chats.clone(), chats.join("archive")] {
+            for path in direct_files(&dir).into_iter().filter(|path| is_jsonl(path)) {
+                let parsed = cached_file_summary(LocalHistorySource::QwenCode, &path, || {
+                    parse_qwen_project_jsonl_summary(&path, fallback_workspace.clone())
+                });
+                append_summary(
+                    &mut batch,
+                    LocalHistorySource::QwenCode,
+                    parsed,
+                    LocalHistoryLocator::QwenProjectTranscript(path),
+                );
+                if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+                    return batch;
+                }
+            }
+        }
+    }
+    // Also scan legacy Gemini-derived `~/.qwen/{tmp,history}/<alias>/chats/session-*.json[l]`.
+    let legacy = scan_gemini_with_source(root, LocalHistorySource::QwenCode);
+    for item in legacy.found {
+        if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+            break;
+        }
+        batch.found.push(item);
+    }
+    batch.diagnostics.extend(legacy.diagnostics);
+    batch
+}
+
+fn qwen_record_role(value: &Value) -> Option<&str> {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "user" | "assistant" | "model" | "gemini" | "tool"))
+        .or_else(|| value.get("role").and_then(Value::as_str))
+        .or_else(|| value.pointer("/message/role").and_then(Value::as_str))
+}
+
+fn qwen_record_content(value: &Value) -> Option<&Value> {
+    value
+        .pointer("/message/content")
+        .or_else(|| value.pointer("/message/parts"))
+        .or_else(|| value.get("content"))
+        .or_else(|| value.get("parts"))
+}
+
+fn parse_qwen_project_jsonl_summary(
+    path: &Path,
+    fallback_workspace: Option<String>,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    let fallback_id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    let mut id = None;
+    let mut workspace = None;
+    let mut title = None;
+    let mut first_user = None;
+    let mut model = None;
+    let mut started = None;
+    let mut updated = None;
+    let mut message_count = 0u32;
+    for_each_jsonl(path, |value| {
+        if id.is_none() {
+            id = string_field(&value, "sessionId").or_else(|| string_field(&value, "session_id"));
+        }
+        set_first_string(&mut workspace, string_field(&value, "cwd"));
+        if let Some(custom) = string_field(&value, "title") {
+            title = Some(custom);
+        }
+        let timestamp = field_timestamp(&value, "timestamp")
+            .or_else(|| field_timestamp(&value, "createdAt"))
+            .or_else(|| field_timestamp(&value, "created_at"));
+        set_first_i64(&mut started, timestamp);
+        set_last_i64(&mut updated, timestamp);
+        match qwen_record_role(&value) {
+            Some("user") => {
+                let text = text_string_or_parts(qwen_record_content(&value));
+                if !text.is_empty() && !text.trim_start().starts_with("<session_context") {
+                    message_count = message_count.saturating_add(1);
+                    set_first_string(&mut first_user, Some(title_from_text(&text)));
+                }
+            }
+            Some("assistant" | "model" | "gemini") => {
+                let text = text_string_or_parts(qwen_record_content(&value));
+                let has_tools = value
+                    .get("toolCalls")
+                    .or_else(|| value.get("tool_calls"))
+                    .or_else(|| value.pointer("/message/toolCalls"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| !calls.is_empty());
+                if !text.is_empty() || has_tools {
+                    message_count = message_count.saturating_add(1);
+                }
+                set_last_string(
+                    &mut model,
+                    string_field(&value, "model").or_else(|| {
+                        value
+                            .pointer("/message/model")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    }),
+                );
+            }
+            _ => {}
+        }
+    })?;
+    Ok(build_summary(SummaryCandidate {
+        source: LocalHistorySource::QwenCode,
+        external_id: id.unwrap_or(fallback_id),
+        title: title.or(first_user),
+        workspace_root: workspace.or(fallback_workspace),
+        source_path: path,
+        started_at_ms: started,
+        updated_at_ms: updated,
+        message_count,
+        model,
+    }))
+}
+
+fn parse_qwen_project_jsonl_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
+    let mut timeline = Vec::new();
+    for_each_jsonl(path, |value| {
+        let timestamp = field_timestamp(&value, "timestamp")
+            .or_else(|| field_timestamp(&value, "createdAt"))
+            .or_else(|| field_timestamp(&value, "created_at"));
+        match qwen_record_role(&value) {
+            Some("user") => {
+                let text = text_string_or_parts(qwen_record_content(&value));
+                if !text.trim_start().starts_with("<session_context")
+                    && let Some(entry) = user_entry(text, timestamp)
+                {
+                    timeline.push(entry);
+                }
+            }
+            Some("assistant" | "model" | "gemini") => {
+                let text = text_string_or_parts(qwen_record_content(&value));
+                if let Some(entry) = agent_entry(text, timestamp) {
+                    timeline.push(entry);
+                }
+                if let Some(parts) = qwen_record_content(&value).and_then(Value::as_array) {
+                    for part in parts {
+                        if matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("thinking" | "thought")
+                        ) && let Some(entry) = reasoning_entry(
+                            string_field(part, "thinking")
+                                .or_else(|| string_field(part, "text"))
+                                .unwrap_or_default(),
+                            timestamp,
+                        ) {
+                            timeline.push(entry);
+                        }
+                        if let Some(call) = part.get("functionCall") {
+                            timeline.push(tool_entry(
+                                string_field(call, "id"),
+                                string_field(call, "name"),
+                                json_preview(call.get("args")),
+                                None,
+                                false,
+                                timestamp,
+                            ));
+                        }
+                    }
+                }
+                for call in value
+                    .get("toolCalls")
+                    .or_else(|| value.get("tool_calls"))
+                    .or_else(|| value.pointer("/message/toolCalls"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let failed = matches!(
+                        call.get("status").and_then(Value::as_str),
+                        Some("error" | "failed")
+                    );
+                    timeline.push(tool_entry(
+                        string_field(call, "id"),
+                        string_field(call, "name").or_else(|| {
+                            call.pointer("/function/name")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        }),
+                        json_preview(call.get("args").or_else(|| call.get("input")))
+                            .or_else(|| json_preview(call.pointer("/function/arguments"))),
+                        json_preview(call.get("result"))
+                            .or_else(|| json_preview(call.get("resultDisplay"))),
+                        failed,
+                        timestamp,
+                    ));
+                }
+            }
+            Some("tool") => {
+                timeline.push(tool_entry(
+                    string_field(&value, "toolCallId")
+                        .or_else(|| string_field(&value, "tool_call_id")),
+                    string_field(&value, "name"),
+                    None,
+                    json_preview(qwen_record_content(&value)),
+                    bool_field(&value, "isError") || bool_field(&value, "is_error"),
+                    timestamp,
+                ));
+            }
+            _ => {}
+        }
+    })
+    .map_err(local_history_read_error)?;
+    require_timeline(timeline)
+}
+
+// ---------------------------------------------------------------------------
+// Goose (SQLite sessions.db + legacy JSONL transcripts)
+// ---------------------------------------------------------------------------
+
+fn scan_goose(root: &LocalHistorySourceRoot) -> ScanBatch {
+    let mut batch = ScanBatch::default();
+    let sessions_dir = root_child(&root.root, "sessions");
+    let database = if root.root.is_file() {
+        root.root.clone()
+    } else if root.root.join("sessions.db").is_file() {
+        root.root.join("sessions.db")
+    } else {
+        sessions_dir.join("sessions.db")
+    };
+    if database.is_file() {
+        scan_goose_sqlite(&database, &mut batch);
+    }
+    let mut jsonl_dirs = vec![root.root.clone()];
+    if sessions_dir != root.root {
+        jsonl_dirs.push(sessions_dir);
+    }
+    for dir in jsonl_dirs {
+        for path in direct_files(&dir).into_iter().filter(|path| is_jsonl(path)) {
+            if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+                return batch;
+            }
+            let parsed = cached_file_summary(LocalHistorySource::Goose, &path, || {
+                parse_goose_jsonl_summary(&path)
+            });
+            append_summary(
+                &mut batch,
+                LocalHistorySource::Goose,
+                parsed,
+                LocalHistoryLocator::Transcript(path),
+            );
+        }
+    }
+    batch
+}
+
+fn goose_model_from_row(
+    provider: Option<String>,
+    model_config_json: Option<String>,
+) -> Option<String> {
+    if let Some(raw) = model_config_json
+        && let Ok(value) = serde_json::from_str::<Value>(&raw)
+        && let Some(model) =
+            string_field(&value, "model_name").or_else(|| string_field(&value, "model"))
+    {
+        return Some(model);
+    }
+    provider
+}
+
+fn goose_title_sql(columns: &HashSet<String>) -> &'static str {
+    match (columns.contains("name"), columns.contains("description")) {
+        (true, true) => "COALESCE(NULLIF(TRIM(s.name), ''), NULLIF(TRIM(s.description), ''))",
+        (true, false) => "NULLIF(TRIM(s.name), '')",
+        (false, true) => "NULLIF(TRIM(s.description), '')",
+        (false, false) => "NULL",
+    }
+}
+
+fn scan_goose_sqlite(database: &Path, batch: &mut ScanBatch) {
+    let Ok(connection) = open_readonly(database) else {
+        return;
+    };
+    let session_cols = sqlite_table_columns(&connection, "sessions");
+    let message_cols = sqlite_table_columns(&connection, "messages");
+    if !session_cols.contains("id") || !message_cols.contains("session_id") {
+        return;
+    }
+    let title_expr = goose_title_sql(&session_cols);
+    let working_dir_expr = if session_cols.contains("working_dir") {
+        "s.working_dir"
+    } else {
+        "NULL"
+    };
+    let provider_expr = if session_cols.contains("provider_name") {
+        "s.provider_name"
+    } else {
+        "NULL"
+    };
+    let model_cfg_expr = if session_cols.contains("model_config_json") {
+        "s.model_config_json"
+    } else {
+        "NULL"
+    };
+    let created_expr = if session_cols.contains("created_at") {
+        "s.created_at"
+    } else {
+        "NULL"
+    };
+    let updated_expr = if session_cols.contains("updated_at") {
+        "s.updated_at"
+    } else {
+        created_expr
+    };
+    let query = format!(
+        "SELECT s.id, {title_expr}, {working_dir_expr}, {provider_expr}, {model_cfg_expr}, \
+                {created_expr}, {updated_expr}, \
+                COALESCE((SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id), 0) \
+           FROM sessions s \
+          ORDER BY {updated_expr} DESC"
+    );
+    let Ok(mut statement) = connection.prepare(&query) else {
+        return;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, rusqlite::types::Value>(5)?,
+            row.get::<_, rusqlite::types::Value>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    }) else {
+        return;
+    };
+    for row in rows.flatten().take(MAX_SESSIONS_PER_SOURCE) {
+        let (id, title, working_dir, provider, model_cfg, created, updated, count) = row;
+        if count <= 0 {
+            continue;
+        }
+        let started_at_ms = sqlite_timestamp_value(created);
+        let updated_at_ms = sqlite_timestamp_value(updated).or(started_at_ms);
+        let Some(summary) = build_summary(SummaryCandidate {
+            source: LocalHistorySource::Goose,
+            external_id: id.clone(),
+            title,
+            workspace_root: working_dir,
+            source_path: database,
+            started_at_ms,
+            updated_at_ms,
+            message_count: count.min(u32::MAX as i64) as u32,
+            model: goose_model_from_row(provider, model_cfg),
+        }) else {
+            continue;
+        };
+        batch.found.push(FoundSession {
+            summary,
+            locator: LocalHistoryLocator::GooseSqlite {
+                database: database.to_path_buf(),
+                session_id: id,
+            },
+        });
+    }
+}
+
+fn parse_goose_sqlite_summary(
+    database: &Path,
+    session_id: &str,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    let connection = open_readonly(database).map_err(|error| error.to_string())?;
+    let session_cols = sqlite_table_columns(&connection, "sessions");
+    let title_expr = goose_title_sql(&session_cols);
+    let working_dir_expr = if session_cols.contains("working_dir") {
+        "s.working_dir"
+    } else {
+        "NULL"
+    };
+    let provider_expr = if session_cols.contains("provider_name") {
+        "s.provider_name"
+    } else {
+        "NULL"
+    };
+    let model_cfg_expr = if session_cols.contains("model_config_json") {
+        "s.model_config_json"
+    } else {
+        "NULL"
+    };
+    let created_expr = if session_cols.contains("created_at") {
+        "s.created_at"
+    } else {
+        "NULL"
+    };
+    let updated_expr = if session_cols.contains("updated_at") {
+        "s.updated_at"
+    } else {
+        created_expr
+    };
+    let query = format!(
+        "SELECT s.id, {title_expr}, {working_dir_expr}, {provider_expr}, {model_cfg_expr}, \
+                {created_expr}, {updated_expr}, \
+                COALESCE((SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id), 0) \
+           FROM sessions s \
+          WHERE s.id = ?1 \
+          LIMIT 1"
+    );
+    let row = connection
+        .query_row(&query, params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, rusqlite::types::Value>(5)?,
+                row.get::<_, rusqlite::types::Value>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((id, title, working_dir, provider, model_cfg, created, updated, count)) = row else {
+        return Ok(None);
+    };
+    let started_at_ms = sqlite_timestamp_value(created);
+    let updated_at_ms = sqlite_timestamp_value(updated).or(started_at_ms);
+    Ok(build_summary(SummaryCandidate {
+        source: LocalHistorySource::Goose,
+        external_id: id,
+        title,
+        workspace_root: working_dir,
+        source_path: database,
+        started_at_ms,
+        updated_at_ms,
+        message_count: count.max(0).min(u32::MAX as i64) as u32,
+        model: goose_model_from_row(provider, model_cfg),
+    }))
+}
+
+fn append_goose_content_entries(
+    role: &str,
+    content: &Value,
+    timestamp: Option<i64>,
+    timeline: &mut Vec<LocalHistoryTimelineEntry>,
+) {
+    if let Some(text) = content.as_str() {
+        match role {
+            "user" => {
+                if let Some(entry) = user_entry(text.to_string(), timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            "assistant" => {
+                if let Some(entry) = agent_entry(text.to_string(), timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    let Some(items) = content.as_array() else {
+        return;
+    };
+    let mut texts = Vec::new();
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = string_field(item, "text") {
+                    texts.push(text);
+                }
+            }
+            Some("thinking") => {
+                if let Some(entry) = reasoning_entry(
+                    string_field(item, "thinking")
+                        .or_else(|| string_field(item, "text"))
+                        .unwrap_or_default(),
+                    timestamp,
+                ) {
+                    timeline.push(entry);
+                }
+            }
+            Some("toolRequest") => {
+                let call = item
+                    .pointer("/toolCall/value")
+                    .or_else(|| item.get("toolCall"));
+                timeline.push(tool_entry(
+                    string_field(item, "id"),
+                    call.and_then(|c| string_field(c, "name")),
+                    call.and_then(|c| json_preview(c.get("arguments"))),
+                    None,
+                    false,
+                    timestamp,
+                ));
+            }
+            Some("toolResponse") => {
+                let result = item.get("toolResult");
+                let failed = result
+                    .and_then(|r| string_field(r, "status"))
+                    .is_some_and(|status| status == "error");
+                timeline.push(tool_entry(
+                    string_field(item, "id"),
+                    Some("tool result".to_string()),
+                    None,
+                    result.and_then(|r| json_preview(r.get("value").or_else(|| r.get("error")))),
+                    failed,
+                    timestamp,
+                ));
+            }
+            _ => {
+                if let Some(text) = string_field(item, "text") {
+                    texts.push(text);
+                }
+            }
+        }
+    }
+    if !texts.is_empty() {
+        let joined = texts.join("\n");
+        match role {
+            "user" => {
+                if let Some(entry) = user_entry(joined, timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            "assistant" => {
+                if let Some(entry) = agent_entry(joined, timestamp) {
+                    timeline.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_goose_sqlite_timeline(
+    database: &Path,
+    session_id: &str,
+) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
+    let connection = open_readonly(database).map_err(|error| {
+        VibexError::storage(
+            "local_history_database_unreadable",
+            "failed to open local history database",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let cols = sqlite_table_columns(&connection, "messages");
+    let content_col = if cols.contains("content_json") {
+        "content_json"
+    } else if cols.contains("content") {
+        "content"
+    } else {
+        "metadata_json"
+    };
+    let time_col = if cols.contains("timestamp") {
+        "timestamp"
+    } else if cols.contains("created_at") {
+        "created_at"
+    } else {
+        "NULL"
+    };
+    let order_col = if cols.contains("id") { "id" } else { "rowid" };
+    let query = format!(
+        "SELECT role, {content_col}, {time_col} FROM messages WHERE session_id = ?1 ORDER BY {order_col} ASC"
+    );
+    let mut statement = connection.prepare(&query).map_err(|error| {
+        VibexError::storage(
+            "local_history_timeline_query_failed",
+            "failed to query local history database",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let rows = statement
+        .query_map(params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, rusqlite::types::Value>(2)?,
+            ))
+        })
+        .map_err(|error| {
+            VibexError::storage(
+                "local_history_timeline_query_failed",
+                "failed to query local history database",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    let mut timeline = Vec::new();
+    for row in rows.flatten() {
+        let (role, raw_content, raw_ts) = row;
+        let timestamp = sqlite_timestamp_value(raw_ts);
+        let value = serde_json::from_str::<Value>(&raw_content)
+            .unwrap_or_else(|_| Value::String(raw_content));
+        append_goose_content_entries(&role, &value, timestamp, &mut timeline);
+    }
+    require_timeline(timeline)
+}
+
+fn parse_goose_jsonl_summary(path: &Path) -> Result<Option<LocalHistorySessionSummary>, String> {
+    let id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    let mut workspace = None;
+    let mut title = None;
+    let mut first_user = None;
+    let mut started = None;
+    let mut updated = None;
+    let mut message_count = 0u32;
+    for_each_jsonl(path, |value| {
+        if value.get("role").is_none() {
+            set_first_string(&mut workspace, string_field(&value, "working_dir"));
+            title = string_field(&value, "description")
+                .or_else(|| string_field(&value, "name"))
+                .or(title.take());
+            set_first_i64(
+                &mut started,
+                field_timestamp(&value, "created_at")
+                    .or_else(|| field_timestamp(&value, "created")),
+            );
+            set_last_i64(
+                &mut updated,
+                field_timestamp(&value, "updated_at")
+                    .or_else(|| field_timestamp(&value, "created_at")),
+            );
+            return;
+        }
+        let timestamp =
+            field_timestamp(&value, "created").or_else(|| field_timestamp(&value, "timestamp"));
+        set_first_i64(&mut started, timestamp);
+        set_last_i64(&mut updated, timestamp);
+        match value.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                message_count = message_count.saturating_add(1);
+                let text = text_string_or_parts(value.get("content"));
+                if !text.is_empty() {
+                    set_first_string(&mut first_user, Some(title_from_text(&text)));
+                }
+            }
+            Some("assistant") => {
+                message_count = message_count.saturating_add(1);
+            }
+            _ => {}
+        }
+    })?;
+    Ok(build_summary(SummaryCandidate {
+        source: LocalHistorySource::Goose,
+        external_id: id,
+        title: title.or(first_user),
+        workspace_root: workspace,
+        source_path: path,
+        started_at_ms: started,
+        updated_at_ms: updated,
+        message_count,
+        model: None,
+    }))
+}
+
+fn parse_goose_jsonl_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
+    let mut timeline = Vec::new();
+    for_each_jsonl(path, |value| {
+        let Some(role) = value.get("role").and_then(Value::as_str) else {
+            return;
+        };
+        let timestamp =
+            field_timestamp(&value, "created").or_else(|| field_timestamp(&value, "timestamp"));
+        if let Some(content) = value.get("content") {
+            append_goose_content_entries(role, content, timestamp, &mut timeline);
+        }
+    })
+    .map_err(local_history_read_error)?;
+    require_timeline(timeline)
+}
+
+// ---------------------------------------------------------------------------
+// Docker Agent / cagent (~/.cagent/session.db)
+// ---------------------------------------------------------------------------
+
+fn cagent_model_from_overrides(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let value = serde_json::from_str::<Value>(&raw).ok()?;
+    match value {
+        Value::Object(map) => map.values().find_map(|entry| {
+            entry
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned)
+        }),
+        Value::Array(items) => items.iter().find_map(|entry| {
+            entry
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(ToOwned::to_owned)
+        }),
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn scan_cagent(root: &LocalHistorySourceRoot) -> ScanBatch {
+    let mut batch = ScanBatch::default();
+    let database = if root.root.is_file() {
+        root.root.clone()
+    } else {
+        root.root.join("session.db")
+    };
+    let Ok(connection) = open_readonly(&database) else {
+        return batch;
+    };
+    let session_cols = sqlite_table_columns(&connection, "sessions");
+    if !session_cols.contains("id") {
+        return batch;
+    }
+    let item_cols = sqlite_table_columns(&connection, "session_items");
+    let has_items = item_cols.contains("session_id") && item_cols.contains("message_data");
+    let has_legacy_messages = session_cols.contains("messages");
+    if !has_items && !has_legacy_messages {
+        return batch;
+    }
+    let parent_expr = if session_cols.contains("parent_id") {
+        "s.parent_id"
+    } else {
+        "NULL"
+    };
+    let working_dir_expr = if session_cols.contains("working_dir") {
+        "s.working_dir"
+    } else {
+        "NULL"
+    };
+    let title_expr = if session_cols.contains("title") {
+        "s.title"
+    } else {
+        "NULL"
+    };
+    let created_expr = if session_cols.contains("created_at") {
+        "s.created_at"
+    } else {
+        "NULL"
+    };
+    let model_expr = if session_cols.contains("agent_model_overrides") {
+        "s.agent_model_overrides"
+    } else if session_cols.contains("custom_models_used") {
+        "s.custom_models_used"
+    } else {
+        "NULL"
+    };
+    let count_expr = if has_items {
+        "COALESCE((SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id), 0)"
+    } else {
+        "CASE WHEN s.messages IS NOT NULL AND TRIM(s.messages) != '' AND TRIM(s.messages) != '[]' THEN 1 ELSE 0 END"
+    };
+    let updated_expr = if has_items && item_cols.contains("created_at") {
+        "COALESCE((SELECT MAX(i.created_at) FROM session_items i WHERE i.session_id = s.id), s.created_at)"
+    } else {
+        created_expr
+    };
+    let query = format!(
+        "SELECT s.id, {title_expr}, {working_dir_expr}, {created_expr}, {updated_expr}, \
+                {parent_expr}, {model_expr}, {count_expr} \
+           FROM sessions s \
+          ORDER BY {updated_expr} DESC"
+    );
+    let Ok(mut statement) = connection.prepare(&query) else {
+        return batch;
+    };
+    let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, rusqlite::types::Value>(3)?,
+            row.get::<_, rusqlite::types::Value>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, i64>(7)?,
+        ))
+    }) else {
+        return batch;
+    };
+    for row in rows.flatten().take(MAX_SESSIONS_PER_SOURCE) {
+        let (id, title, working_dir, created, updated, parent_id, model_raw, count) = row;
+        if parent_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            || count <= 0
+        {
+            continue;
+        }
+        let started_at_ms = sqlite_timestamp_value(created);
+        let updated_at_ms = sqlite_timestamp_value(updated).or(started_at_ms);
+        let Some(summary) = build_summary(SummaryCandidate {
+            source: LocalHistorySource::Cagent,
+            external_id: id.clone(),
+            title,
+            workspace_root: working_dir,
+            source_path: &database,
+            started_at_ms,
+            updated_at_ms,
+            message_count: count.min(u32::MAX as i64) as u32,
+            model: cagent_model_from_overrides(model_raw),
+        }) else {
+            continue;
+        };
+        batch.found.push(FoundSession {
+            summary,
+            locator: LocalHistoryLocator::Cagent {
+                database: database.clone(),
+                session_id: id,
+            },
+        });
+    }
+    batch
+}
+
+fn parse_cagent_summary(
+    database: &Path,
+    session_id: &str,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    let connection = open_readonly(database).map_err(|error| error.to_string())?;
+    let session_cols = sqlite_table_columns(&connection, "sessions");
+    let item_cols = sqlite_table_columns(&connection, "session_items");
+    let has_items = item_cols.contains("session_id") && item_cols.contains("message_data");
+    let parent_expr = if session_cols.contains("parent_id") {
+        "s.parent_id"
+    } else {
+        "NULL"
+    };
+    let working_dir_expr = if session_cols.contains("working_dir") {
+        "s.working_dir"
+    } else {
+        "NULL"
+    };
+    let title_expr = if session_cols.contains("title") {
+        "s.title"
+    } else {
+        "NULL"
+    };
+    let created_expr = if session_cols.contains("created_at") {
+        "s.created_at"
+    } else {
+        "NULL"
+    };
+    let model_expr = if session_cols.contains("agent_model_overrides") {
+        "s.agent_model_overrides"
+    } else if session_cols.contains("custom_models_used") {
+        "s.custom_models_used"
+    } else {
+        "NULL"
+    };
+    let count_expr = if has_items {
+        "COALESCE((SELECT COUNT(*) FROM session_items i WHERE i.session_id = s.id), 0)"
+    } else {
+        "1"
+    };
+    let updated_expr = if has_items && item_cols.contains("created_at") {
+        "COALESCE((SELECT MAX(i.created_at) FROM session_items i WHERE i.session_id = s.id), s.created_at)"
+    } else {
+        created_expr
+    };
+    let query = format!(
+        "SELECT s.id, {title_expr}, {working_dir_expr}, {created_expr}, {updated_expr}, \
+                {parent_expr}, {model_expr}, {count_expr} \
+           FROM sessions s \
+          WHERE s.id = ?1 \
+          LIMIT 1"
+    );
+    let row = connection
+        .query_row(&query, params![session_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, rusqlite::types::Value>(3)?,
+                row.get::<_, rusqlite::types::Value>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((id, title, working_dir, created, updated, parent_id, model_raw, count)) = row else {
+        return Ok(None);
+    };
+    if parent_id
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let started_at_ms = sqlite_timestamp_value(created);
+    let updated_at_ms = sqlite_timestamp_value(updated).or(started_at_ms);
+    Ok(build_summary(SummaryCandidate {
+        source: LocalHistorySource::Cagent,
+        external_id: id,
+        title,
+        workspace_root: working_dir,
+        source_path: database,
+        started_at_ms,
+        updated_at_ms,
+        message_count: count.max(0).min(u32::MAX as i64) as u32,
+        model: cagent_model_from_overrides(model_raw),
+    }))
+}
+
+fn append_cagent_message_value(
+    value: &Value,
+    fallback_timestamp: Option<i64>,
+    timeline: &mut Vec<LocalHistoryTimelineEntry>,
+) {
+    let message = value.get("message").unwrap_or(value);
+    let timestamp = field_timestamp(message, "created_at")
+        .or_else(|| field_timestamp(value, "created_at"))
+        .or(fallback_timestamp);
+    let role = string_field(message, "role");
+    let content = message
+        .get("content")
+        .or_else(|| message.get("multi_content"));
+    match role.as_deref() {
+        Some("user") => {
+            if let Some(entry) = user_entry(text_string_or_parts(content), timestamp) {
+                timeline.push(entry);
+            }
+        }
+        Some("assistant") => {
+            if let Some(reasoning) = string_field(message, "reasoning_content")
+                && let Some(entry) = reasoning_entry(reasoning, timestamp)
+            {
+                timeline.push(entry);
+            }
+            if let Some(entry) = agent_entry(text_string_or_parts(content), timestamp) {
+                timeline.push(entry);
+            }
+            if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    timeline.push(tool_entry(
+                        string_field(call, "id"),
+                        call.pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .or_else(|| string_field(call, "name")),
+                        call.pointer("/function/arguments")
+                            .and_then(|v| json_preview(Some(v)))
+                            .or_else(|| json_preview(call.get("arguments"))),
+                        None,
+                        false,
+                        timestamp,
+                    ));
+                }
+            }
+        }
+        Some("tool") => {
+            timeline.push(tool_entry(
+                string_field(message, "tool_call_id"),
+                string_field(message, "name"),
+                None,
+                json_preview(content),
+                false,
+                timestamp,
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn parse_cagent_timeline(
+    database: &Path,
+    session_id: &str,
+) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
+    let connection = open_readonly(database).map_err(|error| {
+        VibexError::storage(
+            "local_history_database_unreadable",
+            "failed to open local history database",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let item_cols = sqlite_table_columns(&connection, "session_items");
+    let mut timeline = Vec::new();
+    if item_cols.contains("session_id") && item_cols.contains("message_data") {
+        let time_col = if item_cols.contains("created_at") {
+            "created_at"
+        } else {
+            "NULL"
+        };
+        let order_col = if item_cols.contains("id") {
+            "id"
+        } else {
+            "rowid"
+        };
+        let query = format!(
+            "SELECT message_data, {time_col} FROM session_items WHERE session_id = ?1 ORDER BY {order_col} ASC"
+        );
+        let mut statement = connection.prepare(&query).map_err(|error| {
+            VibexError::storage(
+                "local_history_timeline_query_failed",
+                "failed to query local history database",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+        let rows = statement
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
+                ))
+            })
+            .map_err(|error| {
+                VibexError::storage(
+                    "local_history_timeline_query_failed",
+                    "failed to query local history database",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        for row in rows.flatten() {
+            let Ok(value) = serde_json::from_str::<Value>(&row.0) else {
+                continue;
+            };
+            append_cagent_message_value(&value, sqlite_timestamp_value(row.1), &mut timeline);
+        }
+    } else {
+        let raw_messages: Option<String> = connection
+            .query_row(
+                "SELECT messages FROM sessions WHERE id = ?1 LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| {
+                VibexError::storage(
+                    "local_history_timeline_query_failed",
+                    "failed to query local history database",
+                )
+                .with_diagnostic("error", error.to_string())
+            })?;
+        if let Some(raw) = raw_messages
+            && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw)
+        {
+            for item in items {
+                append_cagent_message_value(&item, None, &mut timeline);
+            }
+        }
+    }
+    require_timeline(timeline)
+}
+
+// ---------------------------------------------------------------------------
+// Factory Droid (~/.factory/sessions/<encoded-cwd>/<uuid>.jsonl)
+// ---------------------------------------------------------------------------
+
+fn scan_factory_droid(root: &LocalHistorySourceRoot) -> ScanBatch {
+    let mut batch = ScanBatch::default();
+    let sessions = root_child(&root.root, "sessions");
+    for project in direct_subdirs(&sessions) {
+        let fallback_workspace = project
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.replace('-', "/"));
+        for path in direct_files(&project)
+            .into_iter()
+            .filter(|path| is_jsonl(path))
+        {
+            let parsed = cached_file_summary(LocalHistorySource::FactoryDroid, &path, || {
+                parse_factory_droid_summary(&path, fallback_workspace.clone())
+            });
+            append_summary(
+                &mut batch,
+                LocalHistorySource::FactoryDroid,
+                parsed,
+                LocalHistoryLocator::Transcript(path),
+            );
+            if batch.found.len() >= MAX_SESSIONS_PER_SOURCE {
+                return batch;
+            }
+        }
+    }
+    batch
+}
+
+fn factory_droid_settings_model(transcript_path: &Path) -> Option<String> {
+    let stem = transcript_path.file_stem()?.to_str()?;
+    let settings_path = transcript_path.with_file_name(format!("{stem}.settings.json"));
+    let settings = json_file(&settings_path).ok()?;
+    string_field(&settings, "model").or_else(|| string_field(&settings, "modelId"))
+}
+
+fn parse_factory_droid_summary(
+    path: &Path,
+    fallback_workspace: Option<String>,
+) -> Result<Option<LocalHistorySessionSummary>, String> {
+    let fallback_id = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
+    let mut id = None;
+    let mut workspace = None;
+    let mut title = None;
+    let mut first_user = None;
+    let mut model = factory_droid_settings_model(path);
+    let mut started = None;
+    let mut updated = None;
+    let mut message_count = 0u32;
+    for_each_jsonl(path, |value| {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "session_start" || (id.is_none() && value.get("cwd").is_some()) {
+            id = id
+                .take()
+                .or_else(|| string_field(&value, "id"))
+                .or_else(|| string_field(&value, "sessionId"));
+            set_first_string(&mut workspace, string_field(&value, "cwd"));
+            if let Some(session_title) = string_field(&value, "title") {
+                title = Some(session_title);
+            }
+        }
+        let timestamp = field_timestamp(&value, "timestamp");
+        set_first_i64(&mut started, timestamp);
+        set_last_i64(&mut updated, timestamp);
+        let message = value.get("message").unwrap_or(&value);
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .or_else(|| matches!(kind, "user" | "assistant").then_some(kind));
+        match role {
+            Some("user") => {
+                let text = text_string_or_parts(message.get("content"));
+                if !text.is_empty() {
+                    message_count = message_count.saturating_add(1);
+                    set_first_string(&mut first_user, Some(title_from_text(&text)));
+                }
+            }
+            Some("assistant") => {
+                let text = text_string_or_parts(message.get("content"));
+                if !text.is_empty() || message.get("content").is_some() {
+                    message_count = message_count.saturating_add(1);
+                }
+                set_first_string(
+                    &mut model,
+                    string_field(message, "model").or_else(|| string_field(&value, "model")),
+                );
+            }
+            _ => {}
+        }
+    })?;
+    Ok(build_summary(SummaryCandidate {
+        source: LocalHistorySource::FactoryDroid,
+        external_id: id.unwrap_or(fallback_id),
+        title: title.or(first_user),
+        workspace_root: workspace.or(fallback_workspace),
+        source_path: path,
+        started_at_ms: started,
+        updated_at_ms: updated,
+        message_count,
+        model,
+    }))
+}
+
+fn parse_factory_droid_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
+    let mut timeline = Vec::new();
+    for_each_jsonl(path, |value| {
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "session_start" {
+            return;
+        }
+        let timestamp = field_timestamp(&value, "timestamp");
+        let message = value.get("message").unwrap_or(&value);
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .or_else(|| matches!(kind, "user" | "assistant").then_some(kind));
+        match role {
+            Some("user") => {
+                if let Some(entry) =
+                    user_entry(text_string_or_parts(message.get("content")), timestamp)
+                {
+                    timeline.push(entry);
+                }
+            }
+            Some("assistant") => {
+                if let Some(entry) =
+                    agent_entry(text_string_or_parts(message.get("content")), timestamp)
+                {
+                    timeline.push(entry);
+                }
+                if let Some(parts) = message.get("content").and_then(Value::as_array) {
+                    for part in parts {
+                        match part.get("type").and_then(Value::as_str) {
+                            Some("thinking") => {
+                                if let Some(entry) = reasoning_entry(
+                                    string_field(part, "thinking")
+                                        .or_else(|| string_field(part, "text"))
+                                        .unwrap_or_default(),
+                                    timestamp,
+                                ) {
+                                    timeline.push(entry);
+                                }
+                            }
+                            Some("tool_use") => timeline.push(tool_entry(
+                                string_field(part, "id"),
+                                string_field(part, "name"),
+                                json_preview(part.get("input")),
+                                None,
+                                false,
+                                timestamp,
+                            )),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    })
+    .map_err(local_history_read_error)?;
+    require_timeline(timeline)
 }
 
 fn materialize_with_locator(
@@ -5654,12 +7474,133 @@ fn materialize_with_locator(
         (
             LocalHistorySource::Antigravity,
             LocalHistoryLocator::Antigravity { database, metadata },
-        ) => (
-            parse_antigravity_summary(database, metadata.clone(), &selection.external_id)
+        ) => {
+            let indexed = database
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|dir| load_antigravity_indexed_summary(dir, &selection.external_id));
+            (
+                parse_antigravity_summary(
+                    database,
+                    metadata.clone(),
+                    indexed.as_ref(),
+                    &selection.external_id,
+                )
                 .map_err(materialize_error)?
                 .ok_or_else(not_found)?,
-            parse_antigravity_timeline(database)?,
+                parse_antigravity_timeline(database)?,
+            )
+        }
+        (LocalHistorySource::QwenCode, LocalHistoryLocator::QwenProjectTranscript(path)) => {
+            let fallback = path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|project| project.file_name())
+                .and_then(|name| name.to_str())
+                .map(|name| name.replace('-', "/"));
+            (
+                parse_qwen_project_jsonl_summary(path, fallback)
+                    .map_err(materialize_error)?
+                    .ok_or_else(not_found)?,
+                parse_qwen_project_jsonl_timeline(path)?,
+            )
+        }
+        (LocalHistorySource::QwenCode, LocalHistoryLocator::Transcript(path)) => {
+            let document = parse_gemini_document(path).map_err(materialize_error)?;
+            let alias_dir = path.parent().and_then(Path::parent).ok_or_else(not_found)?;
+            (
+                parse_gemini_summary_for(
+                    &root.root,
+                    alias_dir,
+                    path,
+                    &document,
+                    LocalHistorySource::QwenCode,
+                )
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+                parse_gemini_timeline(path)?,
+            )
+        }
+        (
+            source @ (LocalHistorySource::Omp | LocalHistorySource::Kimchi),
+            LocalHistoryLocator::Transcript(path),
+        ) => (
+            parse_pi_summary_for(path, source)
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+            parse_pi_timeline(path)?,
         ),
+        (
+            LocalHistorySource::Kilo,
+            LocalHistoryLocator::OpenCode {
+                database,
+                session_id,
+            },
+        ) => (
+            parse_opencode_summary_for(database, session_id, LocalHistorySource::Kilo)
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+            parse_opencode_timeline(database, session_id)?,
+        ),
+        (
+            LocalHistorySource::Goose,
+            LocalHistoryLocator::GooseSqlite {
+                database,
+                session_id,
+            },
+        ) => (
+            parse_goose_sqlite_summary(database, session_id)
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+            parse_goose_sqlite_timeline(database, session_id)?,
+        ),
+        (LocalHistorySource::Goose, LocalHistoryLocator::Transcript(path)) => (
+            parse_goose_jsonl_summary(path)
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+            parse_goose_jsonl_timeline(path)?,
+        ),
+        (
+            LocalHistorySource::Cagent,
+            LocalHistoryLocator::Cagent {
+                database,
+                session_id,
+            },
+        ) => (
+            parse_cagent_summary(database, session_id)
+                .map_err(materialize_error)?
+                .ok_or_else(not_found)?,
+            parse_cagent_timeline(database, session_id)?,
+        ),
+        (LocalHistorySource::FactoryDroid, LocalHistoryLocator::Transcript(path)) => {
+            let fallback = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                .map(|name| name.replace('-', "/"));
+            (
+                parse_factory_droid_summary(path, fallback)
+                    .map_err(materialize_error)?
+                    .ok_or_else(not_found)?,
+                parse_factory_droid_timeline(path)?,
+            )
+        }
+        (
+            source @ (LocalHistorySource::Qoder | LocalHistorySource::QoderCn),
+            LocalHistoryLocator::Transcript(path),
+        ) => {
+            let fallback = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                .map(|name| name.replace('-', "/"));
+            (
+                parse_claude_summary_for(path, fallback, source)
+                    .map_err(materialize_error)?
+                    .ok_or_else(not_found)?,
+                parse_claude_timeline(path)?,
+            )
+        }
         _ => return Err(not_found()),
     };
     let expected_key: LocalHistoryKey = selection.clone().into();
@@ -6296,5 +8237,334 @@ mod tests {
                     && tool.output_summary.as_deref() == Some("file contents")
                     && tool.status == ToolCallStatus::Completed
         ));
+    }
+
+    #[test]
+    fn antigravity_1_5_32_imports_without_meta_uses_summaries_and_filters_subagents() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli_root = temp.path().join("antigravity-cli");
+        let conv_dir = cli_root.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+
+        let create_conv_db = |name: &str, prompt: &str, blob: Option<&[u8]>| {
+            let db_path = conv_dir.join(format!("{name}.db"));
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB NOT NULL);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB NOT NULL);",
+            )
+            .unwrap();
+            let mut input = Vec::new();
+            pb_string(1, prompt, &mut input);
+            let mut user_step = Vec::new();
+            pb_bytes(19, &input, &mut user_step);
+            let mut planner = Vec::new();
+            pb_string(1, "done", &mut planner);
+            let mut agent_step = Vec::new();
+            pb_bytes(20, &planner, &mut agent_step);
+            conn.execute(
+                "INSERT INTO steps (idx, step_payload) VALUES (0, ?1), (1, ?2)",
+                params![user_step, agent_step],
+            )
+            .unwrap();
+            if let Some(blob) = blob {
+                conn.execute(
+                    "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                    params![blob],
+                )
+                .unwrap();
+            }
+        };
+
+        // root-1: no .meta file, enriched by conversation_summaries.db
+        let mut blob_root_1 = Vec::new();
+        pb_string(7, "file:///work/from-blob", &mut blob_root_1);
+        create_conv_db("root-1", "raw first prompt", Some(&blob_root_1));
+
+        // root-2: no .meta file and absent from conversation_summaries.db; recovers
+        // percent-encoded workspace from trajectory_metadata_blob field 1 -> field 1.
+        let mut nested_workspace = Vec::new();
+        pb_string(1, "file:///work/my%20repo", &mut nested_workspace);
+        let mut blob_root_2 = Vec::new();
+        pb_bytes(1, &nested_workspace, &mut blob_root_2);
+        create_conv_db("root-2", "inspect blob fallback", Some(&blob_root_2));
+
+        // sub-1: subagent trajectory that must be filtered out of the picker.
+        create_conv_db("sub-1", "subagent task", Some(&blob_root_1));
+
+        let summaries_db = cli_root.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&summaries_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    last_modified_time TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'root-1',
+                    'Refactor Auth Flow',
+                    '[\"file:///work/from-summary\"]',
+                    '2026-12-19 10:00:00.123456+00:00',
+                    '',
+                    0
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'sub-1',
+                    'Worker',
+                    '[\"file:///work/from-summary\"]',
+                    '2026-12-19 10:01:00+00:00',
+                    'root-1',
+                    1
+                );",
+            )
+            .unwrap();
+        }
+
+        // Point scanner at legacy `antigravity-acp` root; dual-dir scanning must
+        // pick up `antigravity-cli` alongside it.
+        let roots = vec![LocalHistorySourceRoot {
+            source: LocalHistorySource::Antigravity,
+            root: temp.path().join("antigravity-acp"),
+        }];
+        let scan = scan_local_history_from(&roots, &[]);
+        assert_eq!(scan.total_sessions, 2);
+
+        let sessions: std::collections::HashMap<String, LocalHistorySessionSummary> = scan
+            .folders
+            .iter()
+            .flat_map(|folder| folder.sessions.iter())
+            .map(|item| (item.summary.key.external_id.clone(), item.summary.clone()))
+            .collect();
+        assert!(!sessions.contains_key("sub-1"));
+
+        let root1 = sessions.get("root-1").expect("root-1 present");
+        assert_eq!(root1.title, "Refactor Auth Flow");
+        assert_eq!(root1.workspace_root.as_deref(), Some("/work/from-summary"));
+        assert!(root1.updated_at_ms.is_some());
+
+        let root2 = sessions.get("root-2").expect("root-2 present");
+        assert_eq!(root2.title, "inspect blob fallback");
+        assert_eq!(root2.workspace_root.as_deref(), Some("/work/my repo"));
+
+        // Materializing root-1 and root-2 preserves workspace_root and timeline.
+        let mat1 = materialize_local_history_from(&root1.key.clone().into(), &roots).unwrap();
+        assert_eq!(mat1.summary.title, "Refactor Auth Flow");
+        assert_eq!(
+            mat1.summary.workspace_root.as_deref(),
+            Some("/work/from-summary")
+        );
+        assert_eq!(mat1.timeline.len(), 2);
+
+        let mat2 = materialize_local_history_from(&root2.key.clone().into(), &roots).unwrap();
+        assert_eq!(
+            mat2.summary.workspace_root.as_deref(),
+            Some("/work/my repo")
+        );
+        assert_eq!(mat2.timeline.len(), 2);
+
+        // Zero Go timestamp is ignored; Windows file URI decodes cleanly.
+        assert_eq!(
+            parse_antigravity_summary_timestamp("0001-01-01 00:00:00+00:00"),
+            None
+        );
+        assert_eq!(
+            antigravity_file_uri_to_path("file:///C:/Users/dev/vibex"),
+            Some("C:/Users/dev/vibex".to_string())
+        );
+    }
+
+    #[test]
+    fn high_frequency_new_sources_scan_and_materialize() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Qwen Code (modern projects/<sanitized>/chats/*.jsonl + legacy tmp/*/chats/session-*.json)
+        let qwen_root = temp.path().join("qwen");
+        let qwen_chats = qwen_root.join("projects").join("-work-qwen").join("chats");
+        fs::create_dir_all(&qwen_chats).unwrap();
+        fs::write(
+            qwen_chats.join("qwen-sess-1.jsonl"),
+            concat!(
+                "{\"sessionId\":\"qwen-sess-1\",\"cwd\":\"/work/qwen\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix qwen parser\"}}\n",
+                "{\"sessionId\":\"qwen-sess-1\",\"cwd\":\"/work/qwen\",\"timestamp\":\"2026-12-20T10:01:00Z\",\"type\":\"assistant\",\"model\":\"qwen3-coder\",\"message\":{\"role\":\"assistant\",\"content\":\"done\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        // 2. OMP (flat v2 Pi-family JSONL) & 3. Kimchi (nested Pi-family JSONL)
+        let omp_root = temp.path().join("omp");
+        fs::create_dir_all(&omp_root).unwrap();
+        fs::write(
+            omp_root.join("omp-1.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"omp-sess-1\",\"cwd\":\"/work/omp\",\"timestamp\":1766224800000}\n",
+                "{\"type\":\"model_change\",\"model\":\"claude-sonnet-4-6\"}\n",
+                "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"check omp\"}],\"timestamp\":1766224810000}\n",
+                "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"checked\"}],\"timestamp\":1766224820000}\n"
+            ),
+        )
+        .unwrap();
+        let kimchi_root = temp.path().join("kimchi");
+        fs::create_dir_all(&kimchi_root).unwrap();
+        fs::write(
+            kimchi_root.join("kimchi-1.jsonl"),
+            concat!(
+                "{\"type\":\"session\",\"id\":\"kimchi-sess-1\",\"cwd\":\"/work/kimchi\",\"timestamp\":1766224800000}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello kimchi\"},\"timestamp\":1766224810000}\n",
+                "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"timestamp\":1766224820000}\n"
+            ),
+        )
+        .unwrap();
+
+        // 4. Kilo (OpenCode-family kilo.db with `part` table)
+        let kilo_root = temp.path().join("kilo");
+        fs::create_dir_all(&kilo_root).unwrap();
+        {
+            let conn = Connection::open(kilo_root.join("kilo.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT, time_created INTEGER);
+                 INSERT INTO session VALUES ('kilo-1', '/work/kilo', 'Kilo Task', 1766224800, 1766224860, NULL);
+                 INSERT INTO message VALUES ('m1', 'kilo-1', '{\"role\":\"user\"}', 1766224810);
+                 INSERT INTO message VALUES ('m2', 'kilo-1', '{\"role\":\"assistant\",\"modelID\":\"kilo/claude\"}', 1766224820);
+                 INSERT INTO part VALUES ('p1', 'm1', 'kilo-1', '{\"type\":\"text\",\"text\":\"add tests\"}', 1766224810);
+                 INSERT INTO part VALUES ('p2', 'm2', 'kilo-1', '{\"type\":\"text\",\"text\":\"tests added\"}', 1766224820);",
+            )
+            .unwrap();
+        }
+
+        // 5. Goose (SQLite sessions.db + legacy JSONL)
+        let goose_root = temp.path().join("goose");
+        fs::create_dir_all(&goose_root).unwrap();
+        {
+            let conn = Connection::open(goose_root.join("sessions.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, description TEXT, working_dir TEXT, provider_name TEXT, model_config_json TEXT, created_at TEXT, updated_at TEXT);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content_json TEXT, timestamp TEXT);
+                 INSERT INTO sessions VALUES ('goose-1', 'Goose Migration', '/work/goose', 'anthropic', '{\"model_name\":\"claude-sonnet-4-6\"}', '2026-12-20 10:00:00', '2026-12-20 10:05:00');
+                 INSERT INTO messages (session_id, role, content_json, timestamp) VALUES ('goose-1', 'user', '[{\"type\":\"text\",\"text\":\"migrate schema\"}]', '2026-12-20 10:00:10');
+                 INSERT INTO messages (session_id, role, content_json, timestamp) VALUES ('goose-1', 'assistant', '[{\"type\":\"text\",\"text\":\"migrated\"}]', '2026-12-20 10:00:20');",
+            )
+            .unwrap();
+        }
+
+        // 6. Cagent / Docker Agent (session.db with sessions + session_items)
+        let cagent_root = temp.path().join("cagent");
+        fs::create_dir_all(&cagent_root).unwrap();
+        {
+            let conn = Connection::open(cagent_root.join("session.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, working_dir TEXT, created_at TEXT, parent_id TEXT, agent_model_overrides TEXT);
+                 CREATE TABLE session_items (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, message_data TEXT, created_at TEXT);
+                 INSERT INTO sessions VALUES ('cagent-1', 'Docker Build Fix', '/work/cagent', '2026-12-20T10:00:00Z', NULL, '{\"root\":\"openai/gpt-5\"}');
+                 INSERT INTO session_items (session_id, message_data, created_at) VALUES ('cagent-1', '{\"role\":\"user\",\"content\":\"fix dockerfile\"}', '2026-12-20T10:00:05Z');
+                 INSERT INTO session_items (session_id, message_data, created_at) VALUES ('cagent-1', '{\"role\":\"assistant\",\"content\":\"fixed\"}', '2026-12-20T10:00:10Z');",
+            )
+            .unwrap();
+        }
+
+        // 7. Factory Droid (~/.factory/sessions/<encoded>/<uuid>.jsonl + .settings.json)
+        let droid_root = temp.path().join("factory");
+        let droid_dir = droid_root.join("sessions").join("-work-droid");
+        fs::create_dir_all(&droid_dir).unwrap();
+        fs::write(
+            droid_dir.join("droid-1.settings.json"),
+            "{\"model\":\"claude-opus-4-6\"}",
+        )
+        .unwrap();
+        fs::write(
+            droid_dir.join("droid-1.jsonl"),
+            concat!(
+                "{\"type\":\"session_start\",\"id\":\"droid-1\",\"title\":\"Droid Audit\",\"cwd\":\"/work/droid\",\"timestamp\":\"2026-12-20T10:00:00Z\"}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"audit crate\"},\"timestamp\":\"2026-12-20T10:00:05Z\"}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"all clear\"},\"timestamp\":\"2026-12-20T10:00:10Z\"}\n"
+            ),
+        )
+        .unwrap();
+
+        // 8. Qoder & 9. Qoder CN (Claude-style ~/.qoder/projects/<project>/*.jsonl)
+        let qoder_root = temp.path().join("qoder");
+        let qoder_proj = qoder_root.join("projects").join("-work-qoder");
+        fs::create_dir_all(&qoder_proj).unwrap();
+        fs::write(
+            qoder_proj.join("qoder-1.jsonl"),
+            concat!(
+                "{\"type\":\"user\",\"sessionId\":\"qoder-1\",\"cwd\":\"/work/qoder\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello qoder\"}}\n",
+                "{\"type\":\"assistant\",\"sessionId\":\"qoder-1\",\"cwd\":\"/work/qoder\",\"timestamp\":\"2026-12-20T10:00:05Z\",\"message\":{\"role\":\"assistant\",\"model\":\"qwen-max\",\"content\":\"hi\"}}\n"
+            ),
+        )
+        .unwrap();
+        let qoder_cn_root = temp.path().join("qoder-cn");
+        let qoder_cn_proj = qoder_cn_root.join("projects").join("-work-qodercn");
+        fs::create_dir_all(&qoder_cn_proj).unwrap();
+        fs::write(
+            qoder_cn_proj.join("qodercn-1.jsonl"),
+            concat!(
+                "{\"type\":\"user\",\"sessionId\":\"qodercn-1\",\"cwd\":\"/work/qodercn\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hello qoder cn\"}}\n",
+                "{\"type\":\"assistant\",\"sessionId\":\"qodercn-1\",\"cwd\":\"/work/qodercn\",\"timestamp\":\"2026-12-20T10:00:05Z\",\"message\":{\"role\":\"assistant\",\"model\":\"qwen-max\",\"content\":\"hi cn\"}}\n"
+            ),
+        )
+        .unwrap();
+
+        let roots = vec![
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::QwenCode,
+                root: qwen_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Omp,
+                root: omp_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Kimchi,
+                root: kimchi_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Kilo,
+                root: kilo_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Goose,
+                root: goose_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Cagent,
+                root: cagent_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::FactoryDroid,
+                root: droid_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::Qoder,
+                root: qoder_root,
+            },
+            LocalHistorySourceRoot {
+                source: LocalHistorySource::QoderCn,
+                root: qoder_cn_root,
+            },
+        ];
+
+        let scan = scan_local_history_from(&roots, &[]);
+        assert_eq!(scan.total_sessions, 9);
+        assert_eq!(scan.unassigned_count, 0);
+        for folder in &scan.folders {
+            for item in &folder.sessions {
+                let mat = materialize_local_history_from(&item.summary.key.clone().into(), &roots)
+                    .unwrap_or_else(|err| {
+                        panic!("failed to materialize {:?}: {err:?}", item.summary.key)
+                    });
+                assert_eq!(
+                    mat.timeline.len(),
+                    2,
+                    "expected 2 timeline entries for {:?}",
+                    item.summary.key
+                );
+            }
+        }
     }
 }

@@ -24,6 +24,45 @@ use crate::{
     theme::{ForgeTheme, with_alpha},
 };
 
+type PendingStateFilterSlide = (u8, String, f32, f32, std::time::Instant);
+type SegmentRects = std::rc::Rc<std::cell::RefCell<Vec<Option<(f32, f32)>>>>;
+
+const STATE_FILTER_SLIDE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+thread_local! {
+    static LAST_STATE_FILTER_SLIDE: std::cell::RefCell<Option<PendingStateFilterSlide>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn record_state_filter_slide(tab_tag: u8, to_state: &str, delta_x: f32, scale_x: f32) {
+    LAST_STATE_FILTER_SLIDE.with(|slot| {
+        *slot.borrow_mut() = Some((
+            tab_tag,
+            to_state.to_string(),
+            delta_x,
+            scale_x,
+            std::time::Instant::now(),
+        ));
+    });
+}
+
+fn take_state_filter_slide(tab_tag: u8, state_filter: &str) -> Option<(f32, f32)> {
+    LAST_STATE_FILTER_SLIDE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let (recorded_tab, to_state, delta_x, scale_x, at) = guard.as_ref()?;
+        if at.elapsed() > STATE_FILTER_SLIDE_WINDOW {
+            *guard = None;
+            return None;
+        }
+        if *recorded_tab == tab_tag && to_state == state_filter {
+            let delta = (*delta_x, *scale_x);
+            *guard = None;
+            return Some(delta);
+        }
+        None
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CiStatusFilter {
     #[default]
@@ -157,7 +196,25 @@ pub fn render_master_list(
             ]
         };
 
+        let active_pos = states
+            .iter()
+            .position(|(key, _, _, _)| snap.state_filter == *key);
+        let tab_tag: u8 = match snap.active_tab {
+            RepoHubTab::ChangeRequests => 1,
+            RepoHubTab::Issues => 2,
+            RepoHubTab::CiRuns => 3,
+            RepoHubTab::Releases => 4,
+            RepoHubTab::Projects => 5,
+            RepoHubTab::Automation => 6,
+        };
+        let entering = take_state_filter_slide(tab_tag, snap.state_filter.as_str());
+        let active_ref = element_ref();
+        let rects: SegmentRects =
+            std::rc::Rc::new(std::cell::RefCell::new(vec![None; states.len()]));
+
         let mut state_row = view()
+            .role(AccessibilityRole::Tablist)
+            .relative()
             .flex_row()
             .items_center()
             .gap(px(2.0))
@@ -167,18 +224,70 @@ pub fn render_master_list(
             .flex_1()
             .min_w(px(0.0));
 
-        for (key, en, zh_cn, zh_tw) in states {
+        if active_pos.is_some() {
+            let mut indicator = view()
+                .absolute()
+                .top(px(2.0))
+                .h(px(23.0))
+                .rounded(px(5.5))
+                .bg(theme.surface_card)
+                .shadow_xs()
+                .pointer_events(PointerEvents::None)
+                .accessibility_elements_hidden(true)
+                .follow(Some(active_ref));
+
+            if let Some((delta_x, scale_x)) = entering
+                && !reduce_motion()
+            {
+                let mut spec = nsh_core::animation::MotionSpec::new(
+                    nsh_core::animation::KeyframeTiming::new(280.0),
+                )
+                .spring(Spring::new(280.0).damping_ratio(0.85))
+                .values(
+                    nsh_core::animation::MotionChannel::TranslateX,
+                    [delta_x, 0.0],
+                );
+                if (scale_x - 1.0).abs() > 0.005 {
+                    spec = spec.values(nsh_core::animation::MotionChannel::ScaleX, [scale_x, 1.0]);
+                }
+                let slide_motion = motion().entering(spec);
+                indicator = indicator.bind_motion(&slide_motion);
+            }
+            state_row = state_row.child(indicator);
+        }
+
+        for (pos, (key, en, zh_cn, zh_tw)) in states.iter().enumerate() {
             let active = snap.state_filter == *key;
             let key_owned = (*key).to_string();
             let b_state = bridge.clone();
-            let bg = if active {
-                theme.surface_card
-            } else {
-                rgba(0x00000000).into()
-            };
+            let rects_layout = rects.clone();
+            let rects_press = rects.clone();
             let fg = if active { theme.fg } else { theme.fg_muted };
             let mut seg = button()
+                .role(AccessibilityRole::Tab)
+                .selected(active)
+                .on_layout(move |bounds: &Bounds<nsh_core::geometry::Points>| {
+                    if let Some(slot) = rects_layout.borrow_mut().get_mut(pos) {
+                        *slot = Some((bounds.origin.x.0, bounds.size.width.0));
+                    }
+                })
                 .on_press(move || {
+                    if let Some(old_pos) = active_pos
+                        && old_pos != pos
+                    {
+                        let rects = rects_press.borrow();
+                        if let (Some(Some((ox, ow))), Some(Some((nx, nw)))) =
+                            (rects.get(old_pos), rects.get(pos))
+                            && *ow > 0.5
+                            && *nw > 0.5
+                        {
+                            let delta_x = (ox + ow * 0.5) - (nx + nw * 0.5);
+                            let scale_x = (ow / nw).clamp(0.25, 4.0);
+                            if delta_x.abs() > 0.5 || (scale_x - 1.0).abs() > 0.005 {
+                                record_state_filter_slide(tab_tag, &key_owned, delta_x, scale_x);
+                            }
+                        }
+                    }
                     b_state.send(ForgeHubCommand::SelectStateFilter(key_owned.clone()));
                 })
                 .flex_1()
@@ -187,10 +296,7 @@ pub fn render_master_list(
                 .rounded(px(5.5))
                 .items_center()
                 .justify_center()
-                .bg(bg)
-                .transition_all()
-                .duration(120.0)
-                .ease_out()
+                .bg(rgba(0x00000000))
                 .child(
                     text(locale.tr(en, zh_cn, zh_tw))
                         .text_size(px(11.5))
@@ -203,7 +309,13 @@ pub fn render_master_list(
                         .truncate(),
                 );
             if active {
-                seg = seg.shadow_xs();
+                seg = seg.element_ref(&active_ref);
+            } else {
+                seg = seg
+                    .transition_colors()
+                    .duration(120.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover));
             }
             state_row = state_row.child(seg);
         }

@@ -197,9 +197,15 @@ impl AgentManager {
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
-        let (selection, binding, _, route) = self.durable_session_execution(&conn, &session)?;
+        // Resolve against the committed running binding rather than the
+        // prompt-admission gate so an in-flight delegated turn can still be
+        // interrupted while a runtime switch (e.g. mode/model change) waits for
+        // the session to become idle.
+        let (selection, binding, _, route) = self.resolve_user_input_execution(&conn, &session)?;
+        drop(conn);
         let provider = self.runtime(&route)?;
-        let capabilities = provider.capabilities_for_profile(selection.provider_profile_id());
+        let capabilities = provider
+            .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
         if !capabilities.interrupt {
             return Err(VibexError::capability(
                 "acp_interrupt_unsupported",

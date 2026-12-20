@@ -212,27 +212,121 @@ pub(crate) fn append_known_terminal_auth_fallback(
     {
         return false;
     }
-    let (acp_mode, terminal_args, title, description) = match agent_id.as_str() {
+    let (acp_tail, replacement_args, terminal_args, title, description): (
+        &[&str],
+        &[&str],
+        Vec<String>,
+        &str,
+        &str,
+    ) = match agent_id.as_str() {
         "auggie" => (
-            Some("--acp"),
+            &["--acp"],
+            &["login"],
             Vec::new(),
             "Sign in to Augment CLI",
             "Open the Augment CLI login flow in a terminal.",
         ),
         "kiro" => (
-            Some("acp"),
+            &["acp"],
+            &["login"],
             Vec::new(),
             "Sign in to Kiro CLI",
             "Open the Kiro CLI login flow in a terminal.",
         ),
         "poolside" => (
-            Some("acp"),
+            &["acp"],
+            &["login"],
             Vec::new(),
             "Sign in to Poolside CLI",
             "Open the Poolside CLI login flow in a terminal.",
         ),
+        "trae" => (
+            &["acp", "serve"],
+            &["login", "--personal"],
+            Vec::new(),
+            "Sign in to TRAE CLI",
+            "Open the TRAE CLI personal login flow in a terminal.",
+        ),
+        "cortex-code" => (
+            &["acp", "serve"],
+            &["login"],
+            Vec::new(),
+            "Sign in to Cortex Code",
+            "Open the Snowflake Cortex Code login flow in a terminal.",
+        ),
+        "gitlab-duo" => (
+            &["acp"],
+            &["auth", "login"],
+            Vec::new(),
+            "Sign in to GitLab Duo",
+            "Open the GitLab Duo authentication flow in a terminal.",
+        ),
+        "blackbox" => (
+            &["--experimental-acp"],
+            &["configure"],
+            Vec::new(),
+            "Configure Blackbox AI CLI",
+            "Open the Blackbox CLI setup and login flow in a terminal.",
+        ),
+        "bob" => (
+            &["acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to IBM Bob",
+            "Open the IBM Bob login flow in a terminal.",
+        ),
+        "junie" => (
+            &["--acp", "true"],
+            &["login"],
+            Vec::new(),
+            "Sign in to Junie",
+            "Open the JetBrains Junie login flow in a terminal.",
+        ),
+        "goose" => (
+            &["acp"],
+            &["configure"],
+            Vec::new(),
+            "Configure goose",
+            "Open the goose provider configuration flow in a terminal.",
+        ),
+        "kilo" => (
+            &["acp"],
+            &["auth", "login"],
+            Vec::new(),
+            "Sign in to Kilo",
+            "Open the Kilo CLI login flow in a terminal.",
+        ),
+        "omp" => (
+            &["acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to OMP",
+            "Open the OMP login flow in a terminal.",
+        ),
+        "qoder" | "qoder-cn" => (
+            &["--acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to Qoder CLI",
+            "Open the Qoder CLI login flow in a terminal.",
+        ),
+        "command-code" => (
+            &["acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to Command Code",
+            "Open the Command Code login flow in a terminal.",
+        ),
+        "openclaw" => (
+            &["acp"],
+            &["login"],
+            Vec::new(),
+            "Sign in to OpenClaw",
+            "Open the OpenClaw login flow in a terminal.",
+        ),
         "pi" => (
-            None,
+            &[],
+            &[],
             vec!["--terminal-login".to_string()],
             "Launch pi in the terminal",
             "Start pi in an interactive terminal to configure API keys or login.",
@@ -240,14 +334,19 @@ pub(crate) fn append_known_terminal_auth_fallback(
         _ => return false,
     };
     let mut login_args = base_args.to_vec();
-    if let Some(acp_mode) = acp_mode {
-        let Some(mode) = login_args.last_mut() else {
+    if !acp_tail.is_empty() {
+        let Some(prefix_len) = login_args.len().checked_sub(acp_tail.len()) else {
             return false;
         };
-        if mode != acp_mode {
+        let matches_tail = login_args[prefix_len..]
+            .iter()
+            .zip(acp_tail.iter())
+            .all(|(actual, expected)| actual == expected);
+        if !matches_tail {
             return false;
         }
-        *mode = "login".to_string();
+        login_args.truncate(prefix_len);
+        login_args.extend(replacement_args.iter().map(|arg| (*arg).to_string()));
     }
     let Some(terminal) = standard_terminal_spec(
         title,
@@ -825,5 +924,54 @@ mod tests {
             );
             assert!(!parsed.catalog.supports_logout);
         }
+    }
+
+    #[test]
+    fn antigravity_1_5_32_terminal_auth_and_logout_capabilities_parse() {
+        let parsed = parse_initialize_auth_catalog(
+            AgentId::parse("antigravity").unwrap(),
+            &json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "auth": {
+                        "logout": {}
+                    }
+                },
+                "authMethods": [
+                    {
+                        "id": "oauth-personal",
+                        "name": "Log in with Google",
+                        "description": "Use your personal Google account"
+                    },
+                    {
+                        "id": "terminal-login",
+                        "name": "Log in from the terminal",
+                        "description": "Log in with your Google account by pasting a code in a terminal; works over SSH",
+                        "type": "terminal",
+                        "args": ["--login"]
+                    }
+                ]
+            }),
+            "/managed/antigravity",
+            &["acp".to_string()],
+            &[],
+            Some("/workspace".to_string()),
+        );
+
+        assert!(parsed.catalog.supports_logout);
+        let terminal_method = parsed
+            .catalog
+            .methods
+            .iter()
+            .find(|method| method.id == "terminal-login")
+            .expect("terminal-login method present");
+        assert_eq!(terminal_method.kind, AgentAuthMethodKind::Terminal);
+        let spec = parsed
+            .terminal_methods
+            .get("terminal-login")
+            .expect("terminal-login launch spec");
+        assert_eq!(spec.command, "/managed/antigravity");
+        assert_eq!(spec.args, vec!["acp".to_string(), "--login".to_string()]);
+        assert_eq!(spec.cwd.as_deref(), Some("/workspace"));
     }
 }

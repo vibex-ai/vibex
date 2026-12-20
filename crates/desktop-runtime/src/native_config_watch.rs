@@ -267,6 +267,17 @@ pub(crate) fn native_config_watch_targets_with_overrides(
         ),
         // Antigravity ACP server & CLI
         watch_target(
+            home_dir.join(".gemini").join("antigravity-cli"),
+            &["settings.json"],
+        ),
+        watch_target(
+            home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("cache"),
+            &["onboarding.json", "acp-auth-state.json"],
+        ),
+        watch_target(
             home_dir.join(".gemini").join("antigravity-acp"),
             &["acp_token.json", "acp_business_token.json", "settings.json"],
         ),
@@ -321,7 +332,51 @@ pub(crate) fn native_config_watch_targets_with_overrides(
             &["user-state.json", "settings.json"],
         ),
         // Qwen Code
-        watch_target(home_dir.join(".qwen"), &["oauth_creds.json"]),
+        watch_target(
+            home_dir.join(".qwen"),
+            &["oauth_creds.json", "settings.json"],
+        ),
+        // Kiro CLI
+        watch_target(home_dir.join(".kiro"), &["auth.json", "credentials.json"]),
+        // goose
+        watch_target(xdg_config.join("goose"), &["config.yaml", "config.json"]),
+        // Mistral Vibe
+        watch_target(home_dir.join(".vibe"), &["config.toml"]),
+        // Augment CLI
+        watch_target(home_dir.join(".augment"), &["session.json"]),
+        // Factory Droid
+        watch_target(home_dir.join(".factory"), &["auth.json", "settings.json"]),
+        // Kilo
+        watch_target(xdg_config.join("kilo"), &["auth.json", "kilo.json"]),
+        // Qoder & Qoder CN
+        watch_target(home_dir.join(".qoder"), &["auth.json", "settings.json"]),
+        watch_target(home_dir.join(".qoder-cn"), &["auth.json", "settings.json"]),
+        // TRAE CLI
+        watch_target(
+            home_dir.join(".trae"),
+            &["auth.json", "credentials.json", "config.toml"],
+        ),
+        // OMP
+        watch_target(
+            xdg_config.join("omp"),
+            &["auth.json", "settings.json", "models.json"],
+        ),
+        // Kimchi
+        watch_target(
+            xdg_config.join("kimchi").join("harness"),
+            &["auth.json", "settings.json", "models.json"],
+        ),
+        // OpenHands
+        watch_target(
+            home_dir.join(".openhands"),
+            &["config.toml", "settings.json"],
+        ),
+        // OpenClaw
+        watch_target(xdg_config.join("openclaw"), &["openclaw.json"]),
+        // Crush
+        watch_target(xdg_config.join("crush"), &["crush.json"]),
+        // GitLab Duo
+        watch_target(xdg_config.join("gitlab-duo"), &["auth.json", "config.json"]),
     ];
 
     if let Some(catalog_path) = resolve_codex_model_catalog_path(&codex_dir, home_dir) {
@@ -758,6 +813,21 @@ mod tests {
             .watch(&codex_dir, RecursiveMode::NonRecursive)
             .expect("watch .codex");
 
+        // On macOS FSEvents, starting a watch right after creating `config.toml`
+        // can replay that setup write 100-300ms later. Drain any initial setup
+        // events until quiet (bounded by a 2s cap) before asserting that reads
+        // emit no events.
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while let Some(remaining) = drain_deadline.checked_duration_since(std::time::Instant::now())
+        {
+            if rx
+                .recv_timeout(remaining.min(Duration::from_millis(300)))
+                .is_err()
+            {
+                break;
+            }
+        }
+
         // Repeatedly reading the watched config file must NOT emit any event.
         for _ in 0..5 {
             let _ = std::fs::read_to_string(&config_path).expect("read config.toml");
@@ -770,7 +840,7 @@ mod tests {
         // Writing the watched config file MUST still emit a mutating event.
         std::fs::write(&config_path, "model_provider = \"magpie\"\n").expect("write config.toml");
         assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "modifying a watched config file must still trigger the native config watcher"
         );
     }

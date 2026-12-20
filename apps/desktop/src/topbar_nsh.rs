@@ -263,6 +263,6 @@ impl Render for SshHomeConflictDialogView {
             .size_full()
             .rounded(gpui::px(16.0))
             .overflow_hidden()
-            .child(nsh_view)
+            .child(nsh_view.cached(gpui::StyleRefinement::default().size_full()))
     }
 }

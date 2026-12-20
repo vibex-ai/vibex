@@ -132,8 +132,9 @@ Geometry::world(Point<Pixels>) -> Option<Vec2>
   the chest hops and chomps, the whale swims and breaches, and the helmet
   strafes, banks and barrel-rolls. Roaming spans most of the home while keeping the
   whole model inside it, and every loop starts in the upper half, clear of the
-  composer. Dialogs freeze preview, and inactive windows follow the
-  existing ambient-animation appearance preference.
+  composer. Dialogs keep the preview roaming while still blocking battle entry,
+  and inactive windows follow the existing ambient-animation appearance
+  preference.
 - `scene::Entry` measures the current raster and positions a native ghost
   `Button` around the visible model, excluding its shadow. The target is that
   fitted art grown by `ENTRY_SLOP` on every side, clamped to the scene: the

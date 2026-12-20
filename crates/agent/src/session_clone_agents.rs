@@ -181,6 +181,288 @@ enum AgentPayloadV1 {
         source_zcode_sid: String,
         db_dump: SqliteSessionDump,
     },
+    GenericSessionFiles {
+        source_session_id: String,
+        #[serde(default)]
+        is_directory: bool,
+        #[serde(default)]
+        file_extension: String,
+        files: Vec<BundleFileEntry>,
+    },
+}
+
+struct GenericAgentCloneSpec {
+    agent_id: &'static str,
+    env_key: &'static str,
+    default_relative: &'static [&'static str],
+    sessions_subdir: &'static str,
+}
+
+const GENERIC_AGENT_CLONE_SPECS: &[GenericAgentCloneSpec] = &[
+    GenericAgentCloneSpec {
+        agent_id: "qwen-code",
+        env_key: "QWEN_HOME",
+        default_relative: &[".qwen"],
+        sessions_subdir: "tmp",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "kiro",
+        env_key: "KIRO_HOME",
+        default_relative: &[".kiro"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "factory-droid",
+        env_key: "FACTORY_HOME",
+        default_relative: &[".factory"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "goose",
+        env_key: "GOOSE_HOME",
+        default_relative: &[".local", "share", "goose"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "junie",
+        env_key: "JUNIE_HOME",
+        default_relative: &[".junie"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "amp-acp",
+        env_key: "AMP_HOME",
+        default_relative: &[".local", "share", "amp"],
+        sessions_subdir: "threads",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "auggie",
+        env_key: "AUGMENT_HOME",
+        default_relative: &[".augment"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "kilo",
+        env_key: "KILO_HOME",
+        default_relative: &[".local", "share", "kilo"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "mistral-vibe",
+        env_key: "VIBE_HOME",
+        default_relative: &[".vibe"],
+        sessions_subdir: "logs/session",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "qoder",
+        env_key: "QODER_HOME",
+        default_relative: &[".qoder"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "qoder-cn",
+        env_key: "QODER_CN_HOME",
+        default_relative: &[".qodercn"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "codewhale",
+        env_key: "CODEWHALE_HOME",
+        default_relative: &[".codewhale"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "glm-acp-agent",
+        env_key: "GLM_ACP_HOME",
+        default_relative: &[".glm-acp"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "poolside",
+        env_key: "POOLSIDE_HOME",
+        default_relative: &[".poolside"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "stakpak",
+        env_key: "STAKPAK_HOME",
+        default_relative: &[".stakpak"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "vtcode",
+        env_key: "VTCODE_HOME",
+        default_relative: &[".vtcode"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "crow-cli",
+        env_key: "CROW_HOME",
+        default_relative: &[".crow"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "dirac",
+        env_key: "DIRAC_HOME",
+        default_relative: &[".dirac"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "dimcode",
+        env_key: "DIMCODE_HOME",
+        default_relative: &[".dimcode"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "deepagents",
+        env_key: "DEEPAGENTS_HOME",
+        default_relative: &[".deepagents"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "minion-code",
+        env_key: "MINION_HOME",
+        default_relative: &[".minion"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "nova",
+        env_key: "NOVA_HOME",
+        default_relative: &[".nova"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "gitlab-duo",
+        env_key: "GITLAB_DUO_HOME",
+        default_relative: &[".gitlab-duo"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "muse-code",
+        env_key: "MUSE_HOME",
+        default_relative: &[".muse"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "minimax-code",
+        env_key: "MINIMAX_CODE_HOME",
+        default_relative: &[".minimax"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "bob",
+        env_key: "BOB_HOME",
+        default_relative: &[".bob"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "cortex-code",
+        env_key: "CORTEX_HOME",
+        default_relative: &[".snowflake", "cortex"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "autohand",
+        env_key: "AUTOHAND_HOME",
+        default_relative: &[".autohand"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "fast-agent",
+        env_key: "FAST_AGENT_HOME",
+        default_relative: &[".fast-agent"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "sigit",
+        env_key: "SIGIT_HOME",
+        default_relative: &[".sigit"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "kimchi",
+        env_key: "KIMCHI_CODING_AGENT_DIR",
+        default_relative: &[".kimchi"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "harn",
+        env_key: "HARN_HOME",
+        default_relative: &[".harn"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "corust-agent",
+        env_key: "CORUST_HOME",
+        default_relative: &[".corust"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "trae",
+        env_key: "TRAE_HOME",
+        default_relative: &[".trae"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "omp",
+        env_key: "OMP_CONFIG_DIR",
+        default_relative: &[".omp", "agent"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "openhands",
+        env_key: "OPENHANDS_HOME",
+        default_relative: &[".openhands"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "cagent",
+        env_key: "CAGENT_HOME",
+        default_relative: &[".cagent"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "blackbox",
+        env_key: "BLACKBOX_HOME",
+        default_relative: &[".blackbox"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "openclaw",
+        env_key: "OPENCLAW_HOME",
+        default_relative: &[".openclaw"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "command-code",
+        env_key: "COMMAND_CODE_HOME",
+        default_relative: &[".command-code"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "autodev",
+        env_key: "AUTODEV_HOME",
+        default_relative: &[".autodev"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "crush",
+        env_key: "CRUSH_HOME",
+        default_relative: &[".local", "share", "crush"],
+        sessions_subdir: "sessions",
+    },
+    GenericAgentCloneSpec {
+        agent_id: "aider",
+        env_key: "AIDER_HOME",
+        default_relative: &[".aider"],
+        sessions_subdir: "sessions",
+    },
+];
+
+fn generic_agent_clone_spec(agent_id: &str) -> Option<&'static GenericAgentCloneSpec> {
+    GENERIC_AGENT_CLONE_SPECS
+        .iter()
+        .find(|spec| spec.agent_id == agent_id)
 }
 
 /// Resolves candidate private home directories for an Agent that uses a
@@ -279,7 +561,12 @@ pub(crate) fn export_extended_agent_artifact(
         DEVIN_AGENT_ID => export_devin(native_session_id, profile),
         CLINE_AGENT_ID => export_cline(db_path, native_session_id, workspace_root, profile),
         ZCODE_AGENT_ID => export_zcode(db_path, native_session_id, workspace_root, profile),
-        _ => ExportOutcome::Missing,
+        other => match generic_agent_clone_spec(other) {
+            Some(spec) => {
+                export_generic_agent(spec, db_path, native_session_id, workspace_root, profile)
+            }
+            None => ExportOutcome::Missing,
+        },
     };
 
     match payload {
@@ -459,6 +746,29 @@ pub(crate) fn import_extended_agent_artifact(
             target_profile,
         )
         .map(Some),
+        (
+            other,
+            AgentPayloadV1::GenericSessionFiles {
+                source_session_id,
+                is_directory,
+                file_extension,
+                files,
+            },
+        ) => match generic_agent_clone_spec(other) {
+            Some(spec) => import_generic_agent(
+                spec,
+                db_path,
+                &source_session_id,
+                is_directory,
+                &file_extension,
+                &files,
+                source_workspace_root,
+                target_workspace_root,
+                target_profile,
+            )
+            .map(Some),
+            None => Ok(None),
+        },
         _ => Ok(None),
     }
 }
@@ -3393,6 +3703,309 @@ fn import_zcode(
     Ok(new_acp_id)
 }
 
+// ---------------------------------------------------------------------------
+// 13. Generic local-session bundle handlers for extended ACP catalog Agents
+// ---------------------------------------------------------------------------
+
+fn find_generic_session_entry(
+    sessions_dir: &Path,
+    native_session_id: &str,
+) -> Option<(PathBuf, bool)> {
+    let direct_dir = sessions_dir.join(native_session_id);
+    if direct_dir.is_dir() {
+        return Some((direct_dir, true));
+    }
+    for ext in ["jsonl", "json"] {
+        let direct_file = sessions_dir.join(format!("{native_session_id}.{ext}"));
+        if direct_file.is_file() {
+            return Some((direct_file, false));
+        }
+    }
+
+    let suffix_jsonl = format!("_{native_session_id}.jsonl");
+    let suffix_json = format!("_{native_session_id}.json");
+    let entries = fs::read_dir(sessions_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_file() && (name.ends_with(&suffix_jsonl) || name.ends_with(&suffix_json)) {
+            return Some((path, false));
+        }
+        if path.is_dir() {
+            let nested_dir = path.join(native_session_id);
+            if nested_dir.is_dir() {
+                return Some((nested_dir, true));
+            }
+            for ext in ["jsonl", "json"] {
+                let nested_file = path.join(format!("{native_session_id}.{ext}"));
+                if nested_file.is_file() {
+                    return Some((nested_file, false));
+                }
+            }
+            if let Ok(sub_entries) = fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    let sub_path = sub.path();
+                    let Some(sub_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if sub_path.is_file()
+                        && (sub_name.ends_with(&suffix_jsonl) || sub_name.ends_with(&suffix_json))
+                    {
+                        return Some((sub_path, false));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn export_generic_agent(
+    spec: &GenericAgentCloneSpec,
+    db_path: &Path,
+    native_session_id: &str,
+    workspace_root: &Path,
+    profile: Option<&ProviderProfile>,
+) -> ExportOutcome {
+    for home in private_home_candidates(
+        db_path,
+        workspace_root,
+        profile,
+        spec.env_key,
+        spec.default_relative,
+        true,
+    ) {
+        let sessions_dir = home.join(spec.sessions_subdir);
+        let Some((entry_path, is_directory)) =
+            find_generic_session_entry(&sessions_dir, native_session_id)
+        else {
+            continue;
+        };
+        if is_directory {
+            match collect_session_directory_files(&entry_path, &["logs", "cache"]) {
+                Ok(files) if !files.is_empty() => {
+                    return ExportOutcome::Payload(AgentPayloadV1::GenericSessionFiles {
+                        source_session_id: native_session_id.to_string(),
+                        is_directory: true,
+                        file_extension: String::new(),
+                        files,
+                    });
+                }
+                Err(true) => return ExportOutcome::TooLarge,
+                _ => continue,
+            }
+        } else {
+            let Ok(meta) = fs::metadata(&entry_path) else {
+                continue;
+            };
+            if meta.len() as usize > MAX_SINGLE_FILE_BYTES {
+                return ExportOutcome::TooLarge;
+            }
+            let Ok(bytes) = fs::read(&entry_path) else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let ext = entry_path
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("jsonl")
+                .to_string();
+            let file_name = entry_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("session.jsonl")
+                .to_string();
+            return ExportOutcome::Payload(AgentPayloadV1::GenericSessionFiles {
+                source_session_id: native_session_id.to_string(),
+                is_directory: false,
+                file_extension: ext,
+                files: vec![BundleFileEntry {
+                    relative_path: file_name,
+                    bytes_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                }],
+            });
+        }
+    }
+    ExportOutcome::Missing
+}
+
+fn rewrite_generic_session_json_value(
+    value: &mut Value,
+    source_session_id: &str,
+    new_session_id: &str,
+    source_workspace_root: &str,
+    target_workspace_root: &str,
+) {
+    match value {
+        Value::String(text) => {
+            if text == source_session_id {
+                *text = new_session_id.to_string();
+            } else {
+                *text =
+                    remap_workspace_path_string(text, source_workspace_root, target_workspace_root);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                rewrite_generic_session_json_value(
+                    item,
+                    source_session_id,
+                    new_session_id,
+                    source_workspace_root,
+                    target_workspace_root,
+                );
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if matches!(key.as_str(), "id" | "sessionId" | "session_id")
+                    && item.as_str() == Some(source_session_id)
+                {
+                    *item = Value::String(new_session_id.to_string());
+                } else {
+                    rewrite_generic_session_json_value(
+                        item,
+                        source_session_id,
+                        new_session_id,
+                        source_workspace_root,
+                        target_workspace_root,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_generic_session_bytes(
+    relative_path: &str,
+    bytes: Vec<u8>,
+    source_session_id: &str,
+    new_session_id: &str,
+    source_workspace_root: &str,
+    target_workspace_root: &str,
+) -> Vec<u8> {
+    let lower = relative_path.to_ascii_lowercase();
+    if lower.ends_with(".json")
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(mut parsed) = serde_json::from_str::<Value>(text)
+    {
+        rewrite_generic_session_json_value(
+            &mut parsed,
+            source_session_id,
+            new_session_id,
+            source_workspace_root,
+            target_workspace_root,
+        );
+        if let Ok(encoded) = serde_json::to_vec_pretty(&parsed) {
+            return encoded;
+        }
+    } else if lower.ends_with(".jsonl")
+        && let Ok(text) = std::str::from_utf8(&bytes)
+    {
+        let mut rewritten = String::with_capacity(text.len() + 128);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+                rewrite_generic_session_json_value(
+                    &mut parsed,
+                    source_session_id,
+                    new_session_id,
+                    source_workspace_root,
+                    target_workspace_root,
+                );
+                if let Ok(encoded) = serde_json::to_string(&parsed) {
+                    rewritten.push_str(&encoded);
+                    rewritten.push('\n');
+                    continue;
+                }
+            }
+            rewritten.push_str(trimmed);
+            rewritten.push('\n');
+        }
+        return rewritten.into_bytes();
+    }
+    bytes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_generic_agent(
+    spec: &GenericAgentCloneSpec,
+    db_path: &Path,
+    source_session_id: &str,
+    is_directory: bool,
+    file_extension: &str,
+    files: &[BundleFileEntry],
+    source_workspace_root: &str,
+    target_workspace_root: &str,
+    target_profile: Option<&ProviderProfile>,
+) -> VibexResult<String> {
+    let home = private_home_candidates(
+        db_path,
+        Path::new(target_workspace_root),
+        target_profile,
+        spec.env_key,
+        spec.default_relative,
+        false,
+    )
+    .into_iter()
+    .next()
+    .ok_or_else(|| {
+        VibexError::storage(
+            "session_clone_agent_home_unavailable",
+            format!(
+                "{} home directory could not be resolved on target instance",
+                spec.agent_id
+            ),
+        )
+    })?;
+
+    let new_session_id = Uuid::new_v4().to_string();
+    let sessions_dir = home.join(spec.sessions_subdir);
+
+    if is_directory {
+        let target_dir = sessions_dir.join(&new_session_id);
+        for entry in files {
+            let (rel, raw_bytes) = decode_bundle_file(entry)?;
+            let rewritten = rewrite_generic_session_bytes(
+                &entry.relative_path,
+                raw_bytes,
+                source_session_id,
+                &new_session_id,
+                source_workspace_root,
+                target_workspace_root,
+            );
+            write_file_atomic(&target_dir.join(rel), &rewritten)?;
+        }
+    } else if let Some(entry) = files.first() {
+        let (_, raw_bytes) = decode_bundle_file(entry)?;
+        let rewritten = rewrite_generic_session_bytes(
+            &entry.relative_path,
+            raw_bytes,
+            source_session_id,
+            &new_session_id,
+            source_workspace_root,
+            target_workspace_root,
+        );
+        let safe_ext = if file_extension.eq_ignore_ascii_case("json") {
+            "json"
+        } else {
+            "jsonl"
+        };
+        let target_file = sessions_dir.join(format!("{new_session_id}.{safe_ext}"));
+        write_file_atomic(&target_file, &rewritten)?;
+    }
+
+    Ok(new_session_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3423,7 +4036,7 @@ mod tests {
 
     #[test]
     fn all_user_visible_agents_are_covered_by_native_session_clone() {
-        let supported: HashSet<&str> = HashSet::from([
+        let mut supported: HashSet<&str> = HashSet::from([
             "claude",
             "codex",
             "opencode",
@@ -3441,12 +4054,92 @@ mod tests {
             CLINE_AGENT_ID,
             ZCODE_AGENT_ID,
         ]);
+        supported.extend(GENERIC_AGENT_CLONE_SPECS.iter().map(|spec| spec.agent_id));
         for agent_id in vibex_core::USER_VISIBLE_AGENT_IDS {
             assert!(
                 supported.contains(agent_id),
                 "user-visible agent `{agent_id}` is missing native session clone support"
             );
         }
+    }
+
+    #[test]
+    fn extended_generic_agents_roundtrip_single_file_and_directory_sessions() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let src_ws = dir.path().join("src-ws");
+        let dst_ws = dir.path().join("dst-ws");
+
+        // Single JSONL file roundtrip (OMP / Pi-like session file).
+        let omp_src = dir.path().join("src-omp");
+        let omp_dst = dir.path().join("dst-omp");
+        let omp_sid = Uuid::new_v4().to_string();
+        let omp_file = omp_src
+            .join("sessions")
+            .join(dash_wrapped_cwd_slug(src_ws.to_str().unwrap()))
+            .join(format!("2026-12-20_{omp_sid}.jsonl"));
+        let jsonl = format!(
+            "{}\n{}\n",
+            json!({ "id": omp_sid, "cwd": src_ws.to_str().unwrap() }),
+            json!({ "role": "user", "content": "hello omp" }),
+        );
+        write_file_atomic(&omp_file, jsonl.as_bytes()).unwrap();
+        let new_omp_id = roundtrip_expect_payload(
+            &db_path,
+            "omp",
+            &omp_sid,
+            &src_ws,
+            &dst_ws,
+            &profile_with_env("omp", "OMP_CONFIG_DIR", &omp_src),
+            &profile_with_env("omp", "OMP_CONFIG_DIR", &omp_dst),
+        );
+        assert_ne!(new_omp_id, omp_sid);
+        let restored =
+            fs::read_to_string(omp_dst.join("sessions").join(format!("{new_omp_id}.jsonl")))
+                .unwrap();
+        let first_line: Value = serde_json::from_str(restored.lines().next().unwrap()).unwrap();
+        assert_eq!(first_line["id"], new_omp_id);
+        assert_eq!(first_line["cwd"], dst_ws.to_str().unwrap());
+
+        // Directory bundle roundtrip (TRAE session directory).
+        let trae_src = dir.path().join("src-trae");
+        let trae_dst = dir.path().join("dst-trae");
+        let trae_sid = Uuid::new_v4().to_string();
+        write_file_atomic(
+            &trae_src
+                .join("sessions")
+                .join(&trae_sid)
+                .join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "sessionId": trae_sid,
+                "cwd": src_ws.to_str().unwrap(),
+            }))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        let new_trae_id = roundtrip_expect_payload(
+            &db_path,
+            "trae",
+            &trae_sid,
+            &src_ws,
+            &dst_ws,
+            &profile_with_env("trae", "TRAE_HOME", &trae_src),
+            &profile_with_env("trae", "TRAE_HOME", &trae_dst),
+        );
+        assert_ne!(new_trae_id, trae_sid);
+        let restored_json: Value = serde_json::from_str(
+            &fs::read_to_string(
+                trae_dst
+                    .join("sessions")
+                    .join(&new_trae_id)
+                    .join("session.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored_json["sessionId"], new_trae_id);
+        assert_eq!(restored_json["cwd"], dst_ws.to_str().unwrap());
     }
 
     fn roundtrip_expect_payload(

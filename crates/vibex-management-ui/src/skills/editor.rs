@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshTheme, breadcrumb_header, callout_banner, centered_stage, icons, multiline_field,
-    primary_btn, secondary_btn, section_card, text_field,
+    NshTheme, accent_cta_btn, callout_banner, centered_stage, icons, multiline_field,
+    secondary_btn, section_card, text_field, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -29,28 +29,16 @@ pub fn render_skill_editor(
     };
 
     let b_back = bridge.clone();
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(20.0))
-        .pb(px(12.0))
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            breadcrumb_header(
-                vec![
-                    format!("← {}", locale.tr("Skills", "Skills 技能", "Skills 技能")),
-                    title.to_string(),
-                ],
-                None,
-                theme,
-                move |idx| {
-                    if idx == 0 {
-                        b_back.send(ManagementCommand::CloseSkillEditor);
-                    }
-                },
-            ),
-        ));
+    let header = workbench_breadcrumb_bar(
+        locale.tr("Skills", "Skills", "Skills"),
+        title,
+        None,
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseSkillEditor),
+    );
 
     let error_slot = dynamic(move || {
         if let Some(err) = local.draft_error.get() {
@@ -181,7 +169,7 @@ pub fn render_skill_editor(
                     theme,
                     move || b_cancel.send(ManagementCommand::CloseSkillEditor),
                 ))
-                .child(primary_btn(
+                .child(accent_cta_btn(
                     locale.tr("Save", "保存", "儲存"),
                     None,
                     snap.skills.busy_action.is_some(),

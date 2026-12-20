@@ -1017,3 +1017,90 @@ async fn stdio_unpacks_stringified_json_object_arguments_and_rejects_invalid_str
         ]
     );
 }
+
+#[test]
+fn list_tools_marks_per_turn_vibex_tools_for_antigravity_always_load() {
+    struct AlwaysLoadHost;
+
+    impl VibexUseToolHost for AlwaysLoadHost {
+        fn activation_revision(&self) -> u64 {
+            1
+        }
+
+        fn authorize_actor(&self, _actor: &VibexUseActor) -> VibexResult<()> {
+            Ok(())
+        }
+
+        fn call(
+            &self,
+            _actor: VibexUseActor,
+            _tool: VibexUseTool,
+            _arguments: Value,
+        ) -> vibex_core::VibexUseToolFuture<'_> {
+            Box::pin(async { Ok(json!({})) })
+        }
+
+        fn response_delivered(
+            &self,
+            _actor: &VibexUseActor,
+            _tool: VibexUseTool,
+            _response: &Value,
+        ) -> VibexResult<()> {
+            Ok(())
+        }
+
+        fn tool_definitions(&self, _: &VibexUseActor) -> Vec<vibex_core::VibexUseToolDefinition> {
+            [
+                "vibex_react",
+                "vibex_set_session_title",
+                "vibex_predict_input",
+                "vibex_render_ui",
+                "vibex_update_ui",
+                "vibex_render_html",
+                "vibex_wait",
+                "vibex_delegate",
+            ]
+            .into_iter()
+            .map(|name| vibex_core::VibexUseToolDefinition {
+                name: name.to_string(),
+                description: "Test tool".to_string(),
+                input_schema: json!({ "type": "object" }),
+            })
+            .collect()
+        }
+    }
+
+    let actor = VibexUseActor::new("test", VibexSessionId::new(), 1);
+    let listed = super::list_tools(&AlwaysLoadHost, &actor);
+    let tools = listed["tools"].as_array().expect("tools array");
+
+    for eager in [
+        "vibex_react",
+        "vibex_set_session_title",
+        "vibex_predict_input",
+        "vibex_render_ui",
+        "vibex_update_ui",
+        "vibex_render_html",
+    ] {
+        let entry = tools
+            .iter()
+            .find(|tool| tool["name"] == eager)
+            .unwrap_or_else(|| panic!("missing eager tool {eager}"));
+        assert_eq!(
+            entry["_meta"]["antigravity/alwaysLoad"],
+            json!(true),
+            "{eager} should opt into antigravity/alwaysLoad"
+        );
+    }
+
+    for lazy in ["vibex_wait", "vibex_delegate", "delegate_to_agent"] {
+        let entry = tools
+            .iter()
+            .find(|tool| tool["name"] == lazy)
+            .unwrap_or_else(|| panic!("missing lazy tool {lazy}"));
+        assert!(
+            entry.get("_meta").is_none(),
+            "{lazy} should remain lazy-loaded without _meta"
+        );
+    }
+}

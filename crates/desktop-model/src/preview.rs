@@ -48,6 +48,20 @@ pub enum PreviewTarget {
         #[serde(alias = "focusRequestId")]
         focus_request_id: Option<u64>,
     },
+    GitStash {
+        oid: String,
+        #[serde(alias = "stashRef")]
+        stash_ref: String,
+        summary: Option<String>,
+        #[serde(alias = "focusPath")]
+        focus_path: Option<String>,
+        #[serde(alias = "focusRequestId")]
+        focus_request_id: Option<u64>,
+    },
+    SideChat {
+        #[serde(alias = "sessionId")]
+        session_id: String,
+    },
 }
 
 impl PreviewTarget {
@@ -80,6 +94,21 @@ impl PreviewTarget {
                 *subject = subject.take().and_then(|value| normalized_text(&value));
                 *focus_path = focus_path.take().and_then(|value| normalized_text(&value));
             }
+            Self::GitStash {
+                oid,
+                stash_ref,
+                summary,
+                focus_path,
+                ..
+            } => {
+                *oid = normalized_text(oid)?;
+                *stash_ref = normalized_text(stash_ref)?;
+                *summary = summary.take().and_then(|value| normalized_text(&value));
+                *focus_path = focus_path.take().and_then(|value| normalized_text(&value));
+            }
+            Self::SideChat { session_id } => {
+                *session_id = normalized_text(session_id)?;
+            }
         }
         Some(self)
     }
@@ -93,6 +122,8 @@ impl PreviewTarget {
                 format!("git:{}:{path}", if *staged { "staged" } else { "unstaged" })
             }
             Self::GitCommit { commit_hash, .. } => format!("git-commit:{commit_hash}"),
+            Self::GitStash { oid, .. } => format!("git-stash:{oid}"),
+            Self::SideChat { session_id } => format!("side-chat:{session_id}"),
         }
     }
 
@@ -117,6 +148,19 @@ impl PreviewTarget {
                 focus_path: focus_path.as_deref().map(move_path),
                 focus_request_id: *focus_request_id,
             },
+            Self::GitStash {
+                oid,
+                stash_ref,
+                summary,
+                focus_path,
+                focus_request_id,
+            } => Self::GitStash {
+                oid: oid.clone(),
+                stash_ref: stash_ref.clone(),
+                summary: summary.clone(),
+                focus_path: focus_path.as_deref().map(move_path),
+                focus_request_id: *focus_request_id,
+            },
             other => other.clone(),
         }
     }
@@ -126,7 +170,7 @@ impl PreviewTarget {
             Self::File { path: target } | Self::GitDiff { path: target, .. } => {
                 path_is_equal_or_descendant(target, path)
             }
-            Self::GitCommit { focus_path, .. } => focus_path
+            Self::GitCommit { focus_path, .. } | Self::GitStash { focus_path, .. } => focus_path
                 .as_deref()
                 .is_some_and(|target| path_is_equal_or_descendant(target, path)),
             // Terminal and browser tabs are path-independent: moving or

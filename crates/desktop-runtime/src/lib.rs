@@ -9,6 +9,7 @@ mod agent_limit_notices;
 pub mod agent_local_account;
 mod agent_quota;
 mod agent_self_check;
+mod agent_update;
 mod auth_catalog;
 mod bot;
 mod browser;
@@ -132,6 +133,7 @@ pub use peer_pool::{
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
 pub use agent_quota::AgentSubscriptionQuotaService;
+pub use agent_update::AgentUpdateMonitor;
 pub use auth_catalog::AgentAuthCatalogService;
 pub use catalog::{
     ProviderModelRuntimeOptionKey, ProviderModelRuntimeOptionProbeResult,
@@ -855,9 +857,19 @@ pub struct AgentHandle {
     auth_catalog: Arc<AgentAuthCatalogService>,
     auth_contexts: Arc<AgentAuthContextService>,
     install_service: Arc<AgentInstallService>,
+    update_monitor: Arc<std::sync::OnceLock<std::sync::Weak<AgentUpdateMonitor>>>,
 }
 
 impl AgentHandle {
+    pub(crate) fn install_service(&self) -> &Arc<AgentInstallService> {
+        &self.install_service
+    }
+
+    fn notify_update_monitor(&self, agent_id: &vibex_core::AgentId) {
+        if let Some(monitor) = self.update_monitor.get().and_then(std::sync::Weak::upgrade) {
+            monitor.reconcile_agent(agent_id);
+        }
+    }
     pub fn manager(&self) -> Arc<AgentManager> {
         self.manager.clone()
     }
@@ -994,6 +1006,7 @@ impl AgentHandle {
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
         let state = self.install_service.install(agent_id.clone()).await?;
         self.refresh_agent_model_catalog(&agent_id).await;
+        self.notify_update_monitor(&agent_id);
         Ok(state)
     }
 
@@ -1005,13 +1018,14 @@ impl AgentHandle {
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
         let state = self.install_service.rollback(agent_id.clone()).await?;
         self.refresh_agent_model_catalog(&agent_id).await;
+        self.notify_update_monitor(&agent_id);
         Ok(state)
     }
 
     /// A managed installation changes the launch identity the Agent-account
     /// model catalog is keyed by. Re-discover it here so the next new session
     /// does not have to fail once before the catalog catches up.
-    async fn refresh_agent_model_catalog(&self, agent_id: &vibex_core::AgentId) {
+    pub(crate) async fn refresh_agent_model_catalog(&self, agent_id: &vibex_core::AgentId) {
         if let Err(error) = self
             .auth_contexts
             .refresh_agent_model_catalog(agent_id)
@@ -1030,14 +1044,18 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        self.install_service.check_update(agent_id).await
+        let state = self.install_service.check_update(agent_id.clone()).await?;
+        self.notify_update_monitor(&agent_id);
+        Ok(state)
     }
 
     pub async fn uninstall_managed_agent(
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        self.install_service.uninstall(agent_id).await
+        let state = self.install_service.uninstall(agent_id.clone()).await?;
+        self.notify_update_monitor(&agent_id);
+        Ok(state)
     }
 
     pub async fn authenticate(
@@ -3257,6 +3275,7 @@ pub trait DesktopRuntimeFacade: Send + Sync {
 pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
     app_update: AppUpdateService,
+    agent_updates: Arc<AgentUpdateMonitor>,
     agent: AgentHandle,
     bots: BotHandle,
     forge: ForgeHandle,
@@ -3646,6 +3665,8 @@ impl DesktopRuntime {
         vibex_use.attach_peer_pool(peer_pool.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
+        let agent_update_monitor_cell =
+            Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3667,6 +3688,7 @@ impl DesktopRuntime {
                 auth_catalog: auth_catalog.clone(),
                 auth_contexts: auth_contexts.clone(),
                 install_service: install_service.clone(),
+                update_monitor: agent_update_monitor_cell.clone(),
             })))
             .with_management_snapshot_source({
                 let (source, cell) = ManagementSnapshotSource::new();
@@ -3683,6 +3705,7 @@ impl DesktopRuntime {
                     auth_catalog: auth_catalog.clone(),
                     auth_contexts: auth_contexts.clone(),
                     install_service: install_service.clone(),
+                    update_monitor: agent_update_monitor_cell.clone(),
                 },
                 files.clone(),
                 providers.clone(),
@@ -3827,7 +3850,13 @@ impl DesktopRuntime {
             auth_catalog,
             auth_contexts,
             install_service,
+            update_monitor: agent_update_monitor_cell.clone(),
         };
+        let agent_updates = Arc::new(AgentUpdateMonitor::new(
+            config.home_dir.clone(),
+            agent.clone(),
+        ));
+        let _ = agent_update_monitor_cell.set(Arc::downgrade(&agent_updates));
         // The embedded browser is assembled here, before the runtime handle
         // exists, because the runtime struct owns it. The endpoint and the MCP
         // tool installation happen after the struct is built, so a failure in
@@ -3912,6 +3941,7 @@ impl DesktopRuntime {
         let runtime = Arc::new(Self {
             config,
             app_update,
+            agent_updates,
             agent,
             bots,
             forge,
@@ -5832,6 +5862,7 @@ impl DesktopRuntime {
             self.ui_state_path(),
             self.agent.clone(),
             self.workspace.clone(),
+            self.bots.clone(),
             self.vibex_use.clone(),
             self.remote.gateway(),
             self.events.subscribe(),
@@ -5941,6 +5972,10 @@ impl DesktopRuntime {
 
     pub fn app_update(&self) -> AppUpdateService {
         self.app_update.clone()
+    }
+
+    pub fn agent_updates(&self) -> Arc<AgentUpdateMonitor> {
+        Arc::clone(&self.agent_updates)
     }
 
     pub fn ui_state_path(&self) -> PathBuf {
@@ -6736,6 +6771,7 @@ impl DesktopRuntime {
             return Ok(());
         }
         let mut first_error = None;
+        self.agent_updates.shutdown();
         self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;

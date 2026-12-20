@@ -301,55 +301,123 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
+struct InflightReadGuard<'a> {
+    inflight_reads: &'a Mutex<HashMap<String, broadcast::Sender<DedupResult>>>,
+    dedup_key: String,
+    finished: bool,
+}
+
+impl<'a> InflightReadGuard<'a> {
+    fn new(
+        inflight_reads: &'a Mutex<HashMap<String, broadcast::Sender<DedupResult>>>,
+        dedup_key: String,
+    ) -> Self {
+        Self {
+            inflight_reads,
+            dedup_key,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, res: &ForgeResult<CliOutput>) {
+        self.finished = true;
+        let tx = {
+            let mut guard = self
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.dedup_key)
+        };
+        if let Some(tx) = tx {
+            let payload = match res {
+                Ok(out) => Ok(out.clone()),
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(payload);
+        }
+    }
+}
+
+impl Drop for InflightReadGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let removed = {
+            let mut guard = self
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.dedup_key)
+        };
+        drop(removed);
+    }
+}
+
+impl TokioCliRunner {
+    async fn run_deduped<F, Fut>(
+        &self,
+        dedup_key: String,
+        program: &str,
+        wait_timeout: Duration,
+        execute: F,
+    ) -> ForgeResult<CliOutput>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ForgeResult<CliOutput>>,
+    {
+        let (existing_rx, leader_guard) = {
+            let mut guard = self
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.get(&dedup_key) {
+                (Some(tx.subscribe()), None)
+            } else {
+                let (tx, _rx) = broadcast::channel(4);
+                guard.insert(dedup_key.clone(), tx);
+                (
+                    None,
+                    Some(InflightReadGuard::new(&self.inflight_reads, dedup_key)),
+                )
+            }
+        };
+
+        if let Some(mut rx) = existing_rx {
+            return match tokio::time::timeout(wait_timeout, rx.recv()).await {
+                Ok(Ok(Ok(out))) => Ok(out),
+                Ok(Ok(Err(msg))) => Err(ForgeError::CommandFailed {
+                    exit_code: None,
+                    message: msg,
+                    definitely_not_executed: true,
+                }),
+                Ok(Err(_)) => execute().await,
+                Err(_) => Err(ForgeError::Timeout {
+                    program: program.to_string(),
+                    timeout_ms: wait_timeout.as_millis().min(u64::MAX as u128) as u64,
+                }),
+            };
+        }
+
+        let leader_guard = leader_guard.expect("leader guard must exist when not following");
+        let res = execute().await;
+        leader_guard.finish(&res);
+        res
+    }
+}
+
 #[async_trait]
 impl CliRunner for TokioCliRunner {
     async fn run(&self, request: CliRequest) -> ForgeResult<CliOutput> {
         let Some(dedup_key) = request.dedup_key.clone() else {
             return self.execute_uncached(request).await;
         };
-
-        let existing_rx = {
-            let mut guard = self
-                .inflight_reads
-                .lock()
-                .expect("inflight_reads lock poisoned");
-            if let Some(tx) = guard.get(&dedup_key) {
-                Some(tx.subscribe())
-            } else {
-                let (tx, _rx) = broadcast::channel(4);
-                guard.insert(dedup_key.clone(), tx);
-                None
-            }
-        };
-
-        if let Some(mut rx) = existing_rx {
-            return match rx.recv().await {
-                Ok(Ok(out)) => Ok(out),
-                Ok(Err(msg)) => Err(ForgeError::CommandFailed {
-                    exit_code: None,
-                    message: msg,
-                    definitely_not_executed: true,
-                }),
-                Err(_) => self.execute_uncached(request).await,
-            };
-        }
-
-        let res = self.execute_uncached(request).await;
-        let tx = {
-            let mut guard = self
-                .inflight_reads
-                .lock()
-                .expect("inflight_reads lock poisoned");
-            guard.remove(&dedup_key)
-        };
-        if let Some(tx) = tx {
-            let payload = match &res {
-                Ok(out) => Ok(out.clone()),
-                Err(err) => Err(err.to_string()),
-            };
-            let _ = tx.send(payload);
-        }
-        res
+        let program = request.program.clone();
+        let wait_timeout = Duration::from_millis(request.timeout_ms.max(100)).saturating_mul(2);
+        self.run_deduped(dedup_key, &program, wait_timeout, || {
+            self.execute_uncached(request)
+        })
+        .await
     }
 }
 
@@ -420,7 +488,41 @@ impl CliRunner for MockCliRunner {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
     use super::*;
+
+    fn ok_output(stdout: &str) -> CliOutput {
+        CliOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    async fn wait_for_follower_subscribed(runner: &TokioCliRunner, key: &str) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let count = runner
+                    .inflight_reads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .map(broadcast::Sender::receiver_count)
+                    .unwrap_or(0);
+                if count >= 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("follower should subscribe to in-flight broadcast sender");
+    }
 
     #[test]
     fn debug_redacts_env_values() {
@@ -442,5 +544,254 @@ mod tests {
         assert!(out.success());
         assert!(out.stdout.contains("2.67.0"));
         assert_eq!(mock.recorded_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dedup_leader_shares_result_and_clears_inflight_reads() {
+        let runner = Arc::new(TokioCliRunner::new());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let executions = Arc::new(AtomicUsize::new(0));
+        let key = "pr:detail:42";
+
+        let leader = {
+            let runner = Arc::clone(&runner);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            let executions = Arc::clone(&executions);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        executions.fetch_add(1, Ordering::SeqCst);
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(ok_output("leader-shared-result"))
+                    })
+                    .await
+            })
+        };
+
+        started.notified().await;
+
+        let follower = {
+            let runner = Arc::clone(&runner);
+            let executions = Arc::clone(&executions);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        executions.fetch_add(1, Ordering::SeqCst);
+                        Ok(ok_output("follower-fallback"))
+                    })
+                    .await
+            })
+        };
+
+        wait_for_follower_subscribed(&runner, key).await;
+        release.notify_one();
+
+        let leader_out = leader.await.expect("leader join").expect("leader ok");
+        let follower_out = follower.await.expect("follower join").expect("follower ok");
+        assert_eq!(leader_out.stdout, "leader-shared-result");
+        assert_eq!(follower_out.stdout, "leader-shared-result");
+        assert_eq!(executions.load(Ordering::SeqCst), 1);
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "inflight_reads must be empty after leader completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_cancelled_leader_cleans_inflight_and_unblocks_follower_and_next_request() {
+        let runner = Arc::new(TokioCliRunner::new());
+        let started = Arc::new(Notify::new());
+        let key = "pr:detail:cancelled";
+
+        let leader = {
+            let runner = Arc::clone(&runner);
+            let started = Arc::clone(&started);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        started.notify_one();
+                        std::future::pending::<ForgeResult<CliOutput>>().await
+                    })
+                    .await
+            })
+        };
+
+        started.notified().await;
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(key)
+        );
+
+        let follower = {
+            let runner = Arc::clone(&runner);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        Ok(ok_output("follower-fallback-ok"))
+                    })
+                    .await
+            })
+        };
+
+        wait_for_follower_subscribed(&runner, key).await;
+
+        // Abort/drop the leader future mid-flight.
+        leader.abort();
+        let join_err = leader.await.expect_err("leader task should be cancelled");
+        assert!(join_err.is_cancelled());
+
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "RAII guard must remove dedup_key immediately when leader is dropped"
+        );
+
+        let follower_out = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang after leader cancellation")
+            .expect("follower join")
+            .expect("follower fallback must succeed");
+        assert_eq!(follower_out.stdout, "follower-fallback-ok");
+
+        // Subsequent request with the same key must not block either.
+        let next_out = tokio::time::timeout(
+            Duration::from_secs(2),
+            runner.run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                Ok(ok_output("subsequent-ok"))
+            }),
+        )
+        .await
+        .expect("subsequent request must not hang")
+        .expect("subsequent request must succeed");
+        assert_eq!(next_out.stdout, "subsequent-ok");
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_panicking_leader_cleans_inflight_and_unblocks_follower() {
+        let runner = Arc::new(TokioCliRunner::new());
+        let started = Arc::new(Notify::new());
+        let trigger_panic = Arc::new(Notify::new());
+        let key = "pr:detail:panic";
+
+        let leader = {
+            let runner = Arc::clone(&runner);
+            let started = Arc::clone(&started);
+            let trigger_panic = Arc::clone(&trigger_panic);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        started.notify_one();
+                        trigger_panic.notified().await;
+                        panic!("simulated leader panic");
+                    })
+                    .await
+            })
+        };
+
+        started.notified().await;
+
+        let follower = {
+            let runner = Arc::clone(&runner);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        Ok(ok_output("post-panic-fallback"))
+                    })
+                    .await
+            })
+        };
+
+        wait_for_follower_subscribed(&runner, key).await;
+        trigger_panic.notify_one();
+
+        let join_err = leader.await.expect_err("leader task should panic");
+        assert!(join_err.is_panic());
+
+        let follower_out = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must not hang after leader panic")
+            .expect("follower join")
+            .expect("follower fallback must succeed");
+        assert_eq!(follower_out.stdout, "post-panic-fallback");
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn dedup_follower_times_out_with_forge_timeout() {
+        let runner = Arc::new(TokioCliRunner::new());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let key = "pr:detail:slow-leader";
+
+        let leader = {
+            let runner = Arc::clone(&runner);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                runner
+                    .run_deduped(key.to_string(), "gh", Duration::from_secs(2), || async {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok(ok_output("slow-leader-done"))
+                    })
+                    .await
+            })
+        };
+
+        started.notified().await;
+
+        let err = runner
+            .run_deduped(key.to_string(), "gh", Duration::from_millis(50), || async {
+                Ok(ok_output("unexpected-fallback"))
+            })
+            .await
+            .expect_err("follower should time out waiting for slow leader");
+        match err {
+            ForgeError::Timeout {
+                program,
+                timeout_ms,
+            } => {
+                assert_eq!(program, "gh");
+                assert_eq!(timeout_ms, 50);
+            }
+            other => panic!("expected ForgeError::Timeout, got {other:?}"),
+        }
+
+        release.notify_one();
+        let leader_out = leader.await.expect("leader join").expect("leader ok");
+        assert_eq!(leader_out.stdout, "slow-leader-done");
+        assert!(
+            runner
+                .inflight_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
     }
 }

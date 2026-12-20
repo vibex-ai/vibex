@@ -11,8 +11,8 @@ use vibex_core::{
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
     GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitRebaseRequest,
     GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
-    GitStashAction, GitStashRequest, GitStashResult, GitStatusSummary, VibexError, VibexResult,
-    WorkspaceId, WorkspaceRecord,
+    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
+    GitStatusSummary, VibexError, VibexResult, WorkspaceId, WorkspaceRecord,
 };
 use vibex_db::{GitSnapshotRepository, WorkspaceRepository, open_database};
 use vibex_fs::{
@@ -559,6 +559,12 @@ impl GitHandle {
             persist_git_snapshot(&connection, status)?;
         }
         Ok(result)
+    }
+
+    pub fn stash_detail(&self, request: &GitStashDetailRequest) -> VibexResult<GitStashDetail> {
+        let connection = open_database(&self.db_path)?;
+        let workspace = workspace_record(&connection, &request.workspace_id)?.1;
+        vibex_git::stash_detail(&workspace.root_path, request)
     }
 }
 

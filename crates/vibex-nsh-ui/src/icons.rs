@@ -59,6 +59,12 @@ pub fn bot() -> ImageSrc {
     )
 }
 
+pub fn git_branch() -> ImageSrc {
+    make(
+        r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#,
+    )
+}
+
 pub fn archive() -> ImageSrc {
     make(
         r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#,
@@ -504,15 +510,170 @@ pub fn agent_brand_logo(
     )
 }
 
-/// Resolves a model or model-provider brand SVG from `vibex-brands`
-/// (`model_mark`, falling back to `agent_mark`), or a clean monochrome icon.
+/// Resolves a model or provider brand mark from `vibex-brands` across one or
+/// more `|`-separated candidate keys without falling prey to loose substring
+/// collisions (such as `"deepinfra"` matching `"pi"` or `"sambanova"` matching
+/// `"nova"`).
+pub fn resolve_model_brand_mark(identity: &str) -> Option<vibex_brands::Mark> {
+    let candidates: Vec<&str> = identity
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // 1. Exact/canonical `model_mark` match on each candidate in priority order.
+    for candidate in &candidates {
+        if let Some(mark) = vibex_brands::model_mark(candidate) {
+            return Some(mark);
+        }
+    }
+
+    // 2. Token-level `model_mark` match (e.g. "Baidu Qianfan" -> "baidu",
+    //    "iFlytek Spark" -> "iflytek", "GitHub Models" -> "github").
+    for candidate in &candidates {
+        for token in candidate.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+            if trimmed.len() >= 2
+                && let Some(mark) = vibex_brands::model_mark(trimmed)
+            {
+                return Some(mark);
+            }
+        }
+    }
+
+    // 3. Exact known agent/CLI slug fallback (for native-import source tabs
+    //    like "codex", "claude", "cursor", "opencode", "cline", etc.).
+    for candidate in &candidates {
+        let lower = candidate.to_ascii_lowercase();
+        let is_known_agent_slug = matches!(
+            lower.as_str(),
+            "codex"
+                | "claude"
+                | "claude-code"
+                | "openai"
+                | "anthropic"
+                | "gemini"
+                | "qwen"
+                | "qwen-code"
+                | "opencode"
+                | "cursor"
+                | "cline"
+                | "copilot"
+                | "github-copilot"
+                | "kimi"
+                | "grok"
+                | "hermes"
+                | "goose"
+                | "kilo"
+                | "kiro"
+                | "antigravity"
+                | "devin"
+                | "junie"
+                | "auggie"
+                | "qoder"
+                | "qoder-cn"
+                | "codebuddy-code"
+                | "deepseek-harness"
+                | "mistral-vibe"
+                | "amp-acp"
+                | "codewhale"
+                | "crow-cli"
+                | "deepagents"
+                | "dimcode"
+                | "dirac"
+                | "factory-droid"
+                | "glm-acp-agent"
+                | "minion-code"
+                | "nova"
+                | "poolside"
+                | "stakpak"
+                | "vtcode"
+                | "gitlab-duo"
+                | "muse-code"
+                | "minimax-code"
+                | "bob"
+                | "cortex-code"
+                | "autohand"
+                | "fast-agent"
+                | "sigit"
+                | "kimchi"
+                | "harn"
+                | "corust-agent"
+                | "trae"
+                | "omp"
+                | "openhands"
+                | "cagent"
+                | "blackbox"
+                | "openclaw"
+                | "command-code"
+                | "autodev"
+                | "crush"
+                | "aider"
+        );
+        if is_known_agent_slug && let Some(mark) = vibex_brands::agent_mark(&lower) {
+            return Some(mark);
+        }
+    }
+
+    None
+}
+
+/// Resolves a model or model-provider brand SVG from `vibex-brands`, falling
+/// back cleanly to a monochrome sparkles icon.
 pub fn model_brand_logo(
     model_or_provider: &str,
     size_px: f32,
     mono_color: Hsla,
     fallback_color: Hsla,
 ) -> AnyElement {
-    let mark = vibex_brands::model_mark(model_or_provider)
-        .or_else(|| vibex_brands::agent_mark(model_or_provider));
-    render_brand_mark(mark, sparkles(), size_px, mono_color, fallback_color)
+    render_brand_mark(
+        resolve_model_brand_mark(model_or_provider),
+        sparkles(),
+        size_px,
+        mono_color,
+        fallback_color,
+    )
+}
+
+/// Resolves a model-provider brand SVG from `vibex-brands`, falling back to a
+/// crisp bold uppercase monogram initial of `display_name` when no SVG mark
+/// exists (for custom user templates and unbranded endpoints).
+pub fn provider_brand_logo(
+    brand_identity: &str,
+    display_name: &str,
+    size_px: f32,
+    mono_color: Hsla,
+    fallback_color: Hsla,
+) -> AnyElement {
+    let mark =
+        resolve_model_brand_mark(brand_identity).or_else(|| resolve_model_brand_mark(display_name));
+    if mark.is_some() {
+        return render_brand_mark(mark, sparkles(), size_px, mono_color, fallback_color);
+    }
+
+    let initial = display_name
+        .trim()
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().to_string());
+    if let Some(ch) = initial {
+        return view()
+            .size(px(size_px))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .child(
+                text(ch)
+                    .text_size(px((size_px * 0.62).clamp(11.0, 18.0)))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fallback_color),
+            )
+            .into_element();
+    }
+
+    render_brand_mark(None, sparkles(), size_px, mono_color, fallback_color)
 }
