@@ -55247,23 +55247,10 @@ impl VibexWorkbench {
         true
     }
 
-    /// Backspace on the session composer: when the user has not typed anything
-    /// (empty draft, no attachments, no active IME composition) and an
-    /// AI-predicted follow-up is shown in the composer, Backspace dismisses
-    /// the prediction so the composer returns to its normal empty state;
-    /// otherwise fall through to inline attachment deletion.
+    /// Backspace on the session composer: delegate to inline attachment
+    /// deletion without dismissing an active AI-predicted follow-up (predicted
+    /// prompts are dismissed via Escape only).
     fn capture_composer_backspace_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let empty_uncomposed = self.composer_input_entity().is_some_and(|input| {
-            let state = input.read(cx);
-            state.value().is_empty() && !state.is_composing()
-        });
-        if empty_uncomposed
-            && self.composer_attachments.is_empty()
-            && self.dismiss_active_predicted_session_input(cx)
-        {
-            cx.stop_propagation();
-            return;
-        }
         self.capture_inline_attachment_edit(InlineAttachmentEdit::Backspace, false, window, cx);
     }
 
@@ -164318,15 +164305,35 @@ mod tests {
         assert_eq!(extracted.text, "Run clippy next");
         assert!(!extracted.text.contains("[Tab]"));
 
-        // Verify the bundled key-tab SVG icon asset and Esc/Backspace dismissal paths stay wired.
+        // Verify the bundled key-tab SVG icon asset and Esc-only dismissal path stay wired.
         let assets_source = include_str!("assets.rs");
         assert!(
             assets_source.contains(PREDICTED_INPUT_TAB_ICON_PATH),
             "key-tab icon asset path should remain registered in VibexAssets"
         );
         let app_source = include_str!("app.rs");
-        assert!(app_source.contains("fn capture_composer_backspace_action("));
-        assert!(app_source.contains("fn dismiss_active_predicted_session_input("));
+        let backspace_fn = app_source
+            .split_once("    fn capture_composer_backspace_action(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Escape on the session composer."))
+            .map(|(body, _)| body)
+            .expect("capture_composer_backspace_action should remain inspectable");
+        assert!(
+            !backspace_fn.contains("dismiss_active_predicted_session_input"),
+            "Backspace must not dismiss active predicted input"
+        );
+        assert!(
+            backspace_fn.contains("capture_inline_attachment_edit(InlineAttachmentEdit::Backspace"),
+            "Backspace must keep inline attachment deletion wired"
+        );
+        let escape_fn = app_source
+            .split_once("    fn capture_composer_escape_action(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Whether the suggestion popup"))
+            .map(|(body, _)| body)
+            .expect("capture_composer_escape_action should remain inspectable");
+        assert!(
+            escape_fn.contains("dismiss_active_predicted_session_input"),
+            "Escape must remain wired to dismiss active predicted input"
+        );
 
         // Once the user sends a newer message, the previous turn's prediction expires.
         let second_user = user_item(5, "Run clippy next");
@@ -164340,6 +164347,122 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn predicted_session_input_dismisses_on_escape_only_not_backspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let session_id = VibexSessionId::new();
+        let user_item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: 1,
+            timestamp_ms: 0,
+            source: TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "Run the unit tests".to_string(),
+                ..Default::default()
+            }),
+        };
+        let predicted_item = TimelineItem {
+            id: TimelineItemId::new(),
+            session_id,
+            sequence: 2,
+            timestamp_ms: 1,
+            source: TimelineSource::System,
+            kind: vibex_core::TimelineItemKind::SystemNotice,
+            correlation_id: None,
+            provider_correlation_id: Some(format!(
+                "{}{}",
+                vibex_core::VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX,
+                user_item.id
+            )),
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload: TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message: "Check clippy warnings".to_string(),
+            }),
+        };
+        let predicted_id = predicted_item.id.to_string();
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.timeline.items = vec![user_item, predicted_item];
+                let input = this.ensure_composer_input(window, cx);
+                assert_eq!(
+                    this.active_predicted_session_input().map(|p| p.item_id),
+                    Some(predicted_id.clone())
+                );
+
+                // Backspace in an empty composer must leave the predicted input active.
+                this.capture_composer_backspace_action(window, cx);
+                assert_eq!(
+                    this.active_predicted_session_input().map(|p| p.item_id),
+                    Some(predicted_id.clone()),
+                    "Backspace on an empty composer must not dismiss predicted input"
+                );
+                assert!(this.dismissed_predicted_inputs.is_empty());
+
+                // Typing and deleting back to empty followed by Backspace also keeps it active.
+                input.update(cx, |state, cx| {
+                    state.set_value("a", window, cx);
+                    state.set_value("", window, cx);
+                });
+                this.capture_composer_backspace_action(window, cx);
+                assert_eq!(
+                    this.active_predicted_session_input().map(|p| p.item_id),
+                    Some(predicted_id.clone()),
+                    "Backspace after clearing text must not dismiss predicted input"
+                );
+
+                // Escape while the composer has text does not dismiss the prediction.
+                input.update(cx, |state, cx| state.set_value("draft", window, cx));
+                this.capture_composer_escape_action(window, cx);
+                assert!(
+                    this.dismissed_predicted_inputs.is_empty(),
+                    "Escape with non-empty draft must not dismiss predicted input"
+                );
+
+                // Escape in an empty uncomposed composer dismisses the predicted input cleanly.
+                input.update(cx, |state, cx| state.set_value("", window, cx));
+                this.capture_composer_escape_action(window, cx);
+                assert!(
+                    this.active_predicted_session_input().is_none(),
+                    "Escape in an empty uncomposed composer must dismiss predicted input"
+                );
+                assert!(this.dismissed_predicted_inputs.contains(&predicted_id));
+            });
+        });
     }
 
     #[test]
