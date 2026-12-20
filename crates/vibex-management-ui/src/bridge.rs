@@ -5,13 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use vibex_core::{
-    AgentAuthMethodKind, AgentBuiltinTool, AgentInstallStatus, AgentManagedInstallStatus,
-    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, MarketEnvRequirement,
-    McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse,
-    McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind,
-    ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind, ProviderModelWireApi,
-    ProviderReasoningEffortLevel, RouteStrategy, Skill, SkillDiscoveryResponse,
-    SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
+    AgentAuthMethodKind, AgentAutoUpdateMode, AgentBuiltinTool, AgentInstallStatus,
+    AgentManagedInstallStatus, AgentPerAgentUpdatePolicy, AgentProgramPreference, GatewayKeyState,
+    GatewayTokenWindow, MarketEnvRequirement, McpMarketEntry, McpMarketTransportFilter, McpServer,
+    McpServerDiscoveryResponse, McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind,
+    McpServerTransportKind, ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind,
+    ProviderModelWireApi, ProviderReasoningEffortLevel, RouteStrategy, Skill,
+    SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, format_bytes};
@@ -296,6 +296,8 @@ pub struct AgentInstallView {
     pub resolved_origin_summary: String,
     pub user_cli_upgrade_command: Option<String>,
     pub program_preference: AgentProgramPreference,
+    pub global_auto_update_mode: AgentAutoUpdateMode,
+    pub update_policy: AgentPerAgentUpdatePolicy,
     pub last_error_message: Option<String>,
     pub installing_or_upgrading: bool,
     pub checking_update: bool,
@@ -1462,6 +1464,9 @@ pub struct AgentProfileModalSubmit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManagementSnapshot {
     pub revision: u64,
+    /// Monotonic sequence incremented each time the user opens Config Center
+    /// from the sidebar so the page replays its staggered entrance reveal.
+    pub enter_seq: u64,
     pub theme: NshThemePalette,
     pub appearance: NshUiAppearance,
     pub locale: NshLocale,
@@ -1487,6 +1492,7 @@ impl Default for ManagementSnapshot {
     fn default() -> Self {
         Self {
             revision: 0,
+            enter_seq: 0,
             theme: NshThemePalette::default_for_mode(false),
             appearance: NshUiAppearance::default(),
             locale: NshLocale::En,
@@ -1685,6 +1691,17 @@ pub enum ManagementCommand {
     SetAgentProgramPreference {
         agent_id: String,
         preference: AgentProgramPreference,
+    },
+    SetAgentUpdateModeOverride {
+        agent_id: String,
+        mode_override: Option<AgentAutoUpdateMode>,
+    },
+    SetAgentUpdatePinned {
+        agent_id: String,
+        pinned: bool,
+    },
+    ClearAgentSkippedVersion {
+        agent_id: String,
     },
     RefreshAgentAuth,
     VerifyAgentAuth,

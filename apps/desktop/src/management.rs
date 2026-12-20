@@ -198,6 +198,12 @@ pub(crate) enum ManagementEvent {
     /// to the Provider page keep the drawer closed by default until the user
     /// explicitly opens it again.
     RouteGroupRecommendationsDismissed,
+    /// A per-Agent managed update override (mode override, pin state, or
+    /// restored skipped version) changed in the Management -> Agents card.
+    AgentUpdatePolicyChanged {
+        agent_id: String,
+        policy: Option<vibex_core::AgentPerAgentUpdatePolicy>,
+    },
 }
 
 /// Why the MCP market is asking the runtime for a window of the registry.
@@ -791,6 +797,9 @@ pub struct ManagementCenter {
     /// cards render the same on a paired seat, which has no local manager to
     /// ask; the workbench pushes the list here whenever it changes.
     agent_tools: vibex_core::AgentToolPreferences,
+    /// Desktop managed Agent update settings mirrored from the workbench so
+    /// each managed Agent card can render and edit per-Agent overrides.
+    agent_update_settings: vibex_core::AgentUpdateSettings,
     /// Whether computer use is set up and running on this authority.
     ///
     /// Until it is, a per-Agent computer switch cannot mean anything — the
@@ -1127,6 +1136,7 @@ impl ManagementCenter {
             route_group_display_order: BTreeMap::new(),
             selected_agent_id: None,
             agent_tools: vibex_core::AgentToolPreferences::default(),
+            agent_update_settings: vibex_core::AgentUpdateSettings::default(),
             computer_tools_ready: false,
             selected_provider_profile_id: None,
             selected_agent_route_id: None,
@@ -1342,6 +1352,84 @@ impl ManagementCenter {
             enabled,
         });
         cx.notify();
+    }
+
+    pub fn set_agent_update_settings(
+        &mut self,
+        settings: vibex_core::AgentUpdateSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agent_update_settings == settings {
+            return;
+        }
+        self.agent_update_settings = settings;
+        cx.notify();
+    }
+
+    fn emit_agent_update_policy(
+        &mut self,
+        agent_id: String,
+        mutate: impl FnOnce(&mut vibex_core::AgentPerAgentUpdatePolicy),
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self
+            .agent_update_settings
+            .agent_overrides
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_default();
+        mutate(&mut policy);
+        let stored =
+            if policy.mode_override.is_none() && !policy.pinned && policy.ignored_version.is_none()
+            {
+                self.agent_update_settings.agent_overrides.remove(&agent_id);
+                None
+            } else {
+                self.agent_update_settings
+                    .agent_overrides
+                    .insert(agent_id.clone(), policy.clone());
+                Some(policy)
+            };
+        cx.emit(ManagementEvent::AgentUpdatePolicyChanged {
+            agent_id,
+            policy: stored,
+        });
+        cx.notify();
+    }
+
+    fn set_agent_update_mode_override(
+        &mut self,
+        agent_id: String,
+        mode_override: Option<vibex_core::AgentAutoUpdateMode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.mode_override = mode_override;
+            },
+            cx,
+        );
+    }
+
+    fn set_agent_update_pinned(&mut self, agent_id: String, pinned: bool, cx: &mut Context<Self>) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.pinned = pinned;
+            },
+            cx,
+        );
+    }
+
+    fn clear_agent_skipped_version(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.emit_agent_update_policy(
+            agent_id,
+            |policy| {
+                policy.ignored_version = None;
+            },
+            cx,
+        );
     }
 
     pub fn set_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {

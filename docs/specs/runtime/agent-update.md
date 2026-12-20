@@ -95,3 +95,8 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
      - `System notifications` toggle
      - `Automatic updates` segmented control (`Notify only` / `Verified releases` / `Latest releases`)
      - Status summary row (`Last checked … · Vibex-managed Agents only`) with `Check now` action.
+5. **Per-Agent Overrides in Management → Agents (`crates/vibex-management-ui/src/agents/install.rs`)**
+   - For installed Vibex-managed Agents, the top Agent identity card renders a compact **Update policy** block with:
+     - Per-Agent mode override segmented control (`Follow global` / `Notify only` / `Verified` / `Latest`, disabled while pinned),
+     - `Pin current version` toggle (pauses background checks, prompts, and auto-updates and surfaces a `Pinned` status badge in the card header),
+     - Conditional `Skipped version` strip showing the muted version pill and a `Restore` action that clears `ignored_version` and immediately reconciles the Agent back into the title-bar update panel when an update is still available.

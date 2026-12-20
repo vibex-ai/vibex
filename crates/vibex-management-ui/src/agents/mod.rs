@@ -1113,25 +1113,36 @@ fn render_agent_identity_hero(
         locale.tr("Local CLI Agent", "本地 CLI Agent", "本機 CLI Agent")
     };
 
-    let title_badge = (detail.install.managed_status == AgentManagedInstallStatus::UpdateAvailable)
+    let title_badge = (detail.install.managed && detail.install.update_policy.pinned)
         .then(|| {
-            let label = match detail
-                .install
-                .latest_version
-                .as_deref()
-                .filter(|v| !v.is_empty() && v.len() <= 14)
-            {
-                Some(ver) => locale.tr_fmt(
-                    "Update v{ver}",
-                    "可更新 v{ver}",
-                    "可更新 v{ver}",
-                    &[("ver", ver.to_string())],
-                ),
-                None => locale
-                    .tr("Update available", "可更新", "可更新")
-                    .to_string(),
-            };
-            status_badge(label, theme.success).into_element()
+            status_badge(
+                locale.tr("Pinned", "已固定版本", "已固定版本"),
+                theme.warning,
+            )
+            .into_element()
+        })
+        .or_else(|| {
+            (detail.install.managed_status == AgentManagedInstallStatus::UpdateAvailable).then(
+                || {
+                    let label = match detail
+                        .install
+                        .latest_version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && v.len() <= 14)
+                    {
+                        Some(ver) => locale.tr_fmt(
+                            "Update v{ver}",
+                            "可更新 v{ver}",
+                            "可更新 v{ver}",
+                            &[("ver", ver.to_string())],
+                        ),
+                        None => locale
+                            .tr("Update available", "可更新", "可更新")
+                            .to_string(),
+                    };
+                    status_badge(label, theme.success).into_element()
+                },
+            )
         })
         .or_else(|| {
             detail.is_custom.then(|| {

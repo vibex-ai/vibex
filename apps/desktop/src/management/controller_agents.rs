@@ -114,6 +114,18 @@ impl ManagementCenter {
             } => {
                 self.set_agent_program_preference(agent_id, preference, cx);
             }
+            ManagementCommand::SetAgentUpdateModeOverride {
+                agent_id,
+                mode_override,
+            } => {
+                self.set_agent_update_mode_override(agent_id, mode_override, cx);
+            }
+            ManagementCommand::SetAgentUpdatePinned { agent_id, pinned } => {
+                self.set_agent_update_pinned(agent_id, pinned, cx);
+            }
+            ManagementCommand::ClearAgentSkippedVersion { agent_id } => {
+                self.clear_agent_skipped_version(agent_id, cx);
+            }
             ManagementCommand::RefreshAgentAuth => {
                 self.load_agent_auth(true, cx);
             }

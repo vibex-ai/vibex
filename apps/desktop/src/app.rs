@@ -17833,6 +17833,33 @@ impl VibexWorkbench {
                         this.flush_ui_state_now();
                     }
                 }
+                ManagementEvent::AgentUpdatePolicyChanged { agent_id, policy } => {
+                    match policy.clone() {
+                        Some(policy) => {
+                            this.ui_state
+                                .desktop_behavior
+                                .agent_updates
+                                .agent_overrides
+                                .insert(agent_id.clone(), policy);
+                        }
+                        None => {
+                            this.ui_state
+                                .desktop_behavior
+                                .agent_updates
+                                .agent_overrides
+                                .remove(agent_id);
+                        }
+                    }
+                    this.sync_agent_update_settings(cx);
+                    if let Some(runtime) = this.runtime.as_ref()
+                        && let Ok(parsed_id) = AgentId::parse(agent_id)
+                    {
+                        runtime.agent_updates().reconcile_agent(&parsed_id);
+                    }
+                    this.sync_update_panel(cx);
+                    this.queue_ui_state();
+                    cx.notify();
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe_in(
@@ -17849,6 +17876,10 @@ impl VibexWorkbench {
         // remote seat simply has no authority to tell.
         management_view.update(cx, |management, cx| {
             management.set_agent_tools(ui_state.agent_tools.clone(), false, cx);
+            management.set_agent_update_settings(
+                ui_state.desktop_behavior.agent_updates.clone(),
+                cx,
+            );
             management.set_route_group_order(ui_state.composer.route_group_order.clone(), cx);
             management.set_route_group_recommendations_dismissed(
                 ui_state.route_group_recommendations_dismissed,
@@ -24588,11 +24619,13 @@ impl VibexWorkbench {
             right_rail.set_mode(right_rail_mode, cx)
         });
         let agent_tools = self.ui_state.agent_tools.clone();
+        let agent_update_settings = self.ui_state.desktop_behavior.agent_updates.clone();
         let route_group_order = self.ui_state.composer.route_group_order.clone();
         let recommendations_dismissed = self.ui_state.route_group_recommendations_dismissed;
         let local_ready = self.local_authority().is_some();
         self.management_view.update(cx, |management, cx| {
             management.set_agent_tools(agent_tools, local_ready, cx);
+            management.set_agent_update_settings(agent_update_settings, cx);
             management.set_route_group_order(route_group_order, cx);
             management.set_route_group_recommendations_dismissed(recommendations_dismissed, cx);
         });
@@ -24743,12 +24776,14 @@ impl VibexWorkbench {
         }
     }
 
-    fn sync_agent_update_settings(&self) {
+    fn sync_agent_update_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = self.ui_state.desktop_behavior.agent_updates.clone();
         if let Some(runtime) = self.runtime.as_ref() {
-            runtime
-                .agent_updates()
-                .set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
+            runtime.agent_updates().set_settings(settings.clone());
         }
+        self.management_view.update(cx, |management, cx| {
+            management.set_agent_update_settings(settings, cx);
+        });
     }
 
     fn agent_update_surfaces_enabled(&self) -> bool {
@@ -24787,6 +24822,7 @@ impl VibexWorkbench {
                     .ignore_version(agent_id.as_str(), version.clone());
                 self.queue_ui_state();
                 runtime.agent_updates().skip_version(&agent_id, version);
+                self.sync_agent_update_settings(cx);
                 self.sync_update_panel(cx);
                 cx.notify();
             }
@@ -76511,11 +76547,13 @@ impl VibexWorkbench {
             right_rail.set_mode(right_rail_mode, cx)
         });
         let agent_tools = self.ui_state.agent_tools.clone();
+        let agent_update_settings = self.ui_state.desktop_behavior.agent_updates.clone();
         let route_group_order = self.ui_state.composer.route_group_order.clone();
         let recommendations_dismissed = self.ui_state.route_group_recommendations_dismissed;
         let local_ready = self.local_authority().is_some();
         self.management_view.update(cx, |management, cx| {
             management.set_agent_tools(agent_tools, local_ready, cx);
+            management.set_agent_update_settings(agent_update_settings, cx);
             management.set_route_group_order(route_group_order, cx);
             management.set_route_group_recommendations_dismissed(recommendations_dismissed, cx);
         });
@@ -76525,7 +76563,7 @@ impl VibexWorkbench {
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
         self.rebuild_timeline_sizes();
-        self.sync_agent_update_settings();
+        self.sync_agent_update_settings(cx);
         self.sync_update_panel(cx);
         self.queue_ui_state();
         cx.notify();
@@ -129502,7 +129540,7 @@ impl FoundationSettings {
                 .desktop_behavior
                 .agent_updates
                 .auto_check_enabled = enabled;
-            this.sync_agent_update_settings();
+            this.sync_agent_update_settings(cx);
             this.queue_ui_state();
             cx.notify();
         });
@@ -129516,7 +129554,7 @@ impl FoundationSettings {
     ) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.agent_updates.check_interval = interval;
-            this.sync_agent_update_settings();
+            this.sync_agent_update_settings(cx);
             this.queue_ui_state();
             cx.notify();
         });
@@ -129529,7 +129567,7 @@ impl FoundationSettings {
                 .desktop_behavior
                 .agent_updates
                 .show_update_prompts = enabled;
-            this.sync_agent_update_settings();
+            this.sync_agent_update_settings(cx);
             this.sync_update_panel(cx);
             this.queue_ui_state();
             cx.notify();
@@ -129543,7 +129581,7 @@ impl FoundationSettings {
                 .desktop_behavior
                 .agent_updates
                 .notify_os_enabled = enabled;
-            this.sync_agent_update_settings();
+            this.sync_agent_update_settings(cx);
             this.queue_ui_state();
             cx.notify();
         });
@@ -129556,7 +129594,7 @@ impl FoundationSettings {
                 .desktop_behavior
                 .agent_updates
                 .auto_update_mode = mode;
-            this.sync_agent_update_settings();
+            this.sync_agent_update_settings(cx);
             this.queue_ui_state();
             cx.notify();
         });
