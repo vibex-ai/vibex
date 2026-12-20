@@ -903,6 +903,36 @@ pub struct WorkbenchUiState {
     /// than a full browse history.
     #[serde(default)]
     pub favorite_project_directories: Vec<String>,
+    /// Whether the chat composer displays quick-reference suggestions and pills
+    /// for `@pr`, `@issue`, `@ci`, and `#` while Repo Hub is enabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub repo_hub_composer_references: bool,
+    /// Whether the Git side panel fetches and displays the active branch's
+    /// pull-request status card while Repo Hub is enabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub repo_hub_git_branch_card: bool,
+    /// Default landing tab when opening Repo Hub from the sidebar.
+    #[serde(default, skip_serializing_if = "RepoHubDefaultTab::is_default")]
+    pub repo_hub_default_tab: RepoHubDefaultTab,
+}
+
+/// Default landing tab when opening Repo Hub without a specific target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubDefaultTab {
+    #[default]
+    ChangeRequests,
+    Issues,
+    CiRuns,
+    Releases,
+    Projects,
+    Automation,
+}
+
+impl RepoHubDefaultTab {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ChangeRequests)
+    }
 }
 
 impl Default for WorkbenchUiState {
@@ -925,8 +955,23 @@ impl Default for WorkbenchUiState {
             workspace_state_scope: WorkspaceStateScope::default(),
             default_new_session_location: NewSessionLocation::CurrentCheckout,
             favorite_project_directories: Vec::new(),
+            repo_hub_composer_references: true,
+            repo_hub_git_branch_card: true,
+            repo_hub_default_tab: RepoHubDefaultTab::default(),
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_remember_layout() -> bool {
@@ -1035,6 +1080,117 @@ impl SidebarMultiInstanceLayout {
     }
 }
 
+/// Reorderable top-level navigation entries below the sidebar instance
+/// switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTopNavItem {
+    NewSession,
+    ConfigCenter,
+    UsageStatistics,
+    RepoHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTopNavMoveAction {
+    MoveUp,
+    MoveDown,
+    MoveToTop,
+    MoveToBottom,
+    ResetDefault,
+}
+
+impl SidebarTopNavItem {
+    pub const DEFAULT_ORDER: [Self; 4] = [
+        Self::NewSession,
+        Self::ConfigCenter,
+        Self::UsageStatistics,
+        Self::RepoHub,
+    ];
+
+    pub fn normalize_order(order: &[Self]) -> Vec<Self> {
+        let mut normalized = Vec::with_capacity(Self::DEFAULT_ORDER.len());
+        for &item in order {
+            if !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        for item in Self::DEFAULT_ORDER {
+            if !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        normalized
+    }
+
+    pub fn is_default_order(order: &[Self]) -> bool {
+        order.is_empty() || Self::normalize_order(order).as_slice() == Self::DEFAULT_ORDER
+    }
+
+    pub fn reorder_item(order: &[Self], dragged: Self, target: Self, after: bool) -> Vec<Self> {
+        let mut next = Self::normalize_order(order);
+        if dragged == target {
+            return next;
+        }
+        let Some(from_idx) = next.iter().position(|&item| item == dragged) else {
+            return next;
+        };
+        let moved = next.remove(from_idx);
+        let Some(target_idx) = next.iter().position(|&item| item == target) else {
+            next.push(moved);
+            return next;
+        };
+        next.insert(target_idx + usize::from(after), moved);
+        next
+    }
+
+    pub fn move_visible_item(
+        order: &[Self],
+        visible: &[Self],
+        item: Self,
+        action: SidebarTopNavMoveAction,
+    ) -> Vec<Self> {
+        let current = Self::normalize_order(order);
+        if action == SidebarTopNavMoveAction::ResetDefault {
+            return Self::DEFAULT_ORDER.to_vec();
+        }
+        let Some(vis_idx) = visible.iter().position(|&candidate| candidate == item) else {
+            return current;
+        };
+        match action {
+            SidebarTopNavMoveAction::MoveUp => {
+                if vis_idx == 0 {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[vis_idx - 1], false)
+                }
+            }
+            SidebarTopNavMoveAction::MoveDown => {
+                if vis_idx + 1 >= visible.len() {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[vis_idx + 1], true)
+                }
+            }
+            SidebarTopNavMoveAction::MoveToTop => {
+                if vis_idx == 0 {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[0], false)
+                }
+            }
+            SidebarTopNavMoveAction::MoveToBottom => {
+                if vis_idx + 1 >= visible.len() {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[visible.len() - 1], true)
+                }
+            }
+            SidebarTopNavMoveAction::ResetDefault => Self::DEFAULT_ORDER.to_vec(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
@@ -1106,6 +1262,14 @@ pub struct SidebarUiState {
     /// Runtime ids collapsed in aggregated sidebar mode.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed_runtime_ids: BTreeSet<String>,
+    /// User-customized order of the top navigation rows below the instance
+    /// switcher. Empty means [`SidebarTopNavItem::DEFAULT_ORDER`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_nav_order: Vec<SidebarTopNavItem>,
+    /// Whether the user hid the Repo Hub navigation item from the left sidebar
+    /// (re-enableable in Settings -> Workspace -> Repo Hub).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repo_hub_sidebar_disabled: bool,
 }
 
 /// The sidebar arrangement owned by one runtime authority.
@@ -1313,6 +1477,14 @@ impl SidebarUiState {
             &mut self.collapsed_runtime_ids,
             Self::AUTHORITY_ARRANGEMENT_LIMIT,
         );
+    }
+
+    pub fn normalize_top_nav_fields(&mut self) {
+        if SidebarTopNavItem::is_default_order(&self.top_nav_order) {
+            self.top_nav_order.clear();
+        } else {
+            self.top_nav_order = SidebarTopNavItem::normalize_order(&self.top_nav_order);
+        }
     }
 
     /// Authority whose arrangement is currently loaded into the live fields.
@@ -2435,9 +2607,9 @@ pub struct BotCustomGroupState {
 }
 
 /// Persisted organization preferences for the Bots sidebar (pinned favorites,
-/// custom Bot groups, per-Bot group assignment, short Bot tags, and right
-/// inspector drawer width).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// custom Bot groups, per-Bot group assignment, short Bot tags, unread badge
+/// visibility, and right inspector drawer width).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarUiState {
     #[serde(default)]
@@ -2450,6 +2622,23 @@ pub struct BotSidebarUiState {
     pub bot_tags: BTreeMap<String, String>,
     #[serde(default)]
     pub inspector_width: Option<u32>,
+    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
+    /// on the Bots tab.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_unread_badge: bool,
+}
+
+impl Default for BotSidebarUiState {
+    fn default() -> Self {
+        Self {
+            pinned_keys: Vec::new(),
+            groups: Vec::new(),
+            bot_group_assignments: BTreeMap::new(),
+            bot_tags: BTreeMap::new(),
+            inspector_width: None,
+            show_unread_badge: true,
+        }
+    }
 }
 
 impl BotSidebarUiState {
@@ -2692,6 +2881,7 @@ impl DesktopUiStateV1 {
                 .filter(|authority| !authority.trim().is_empty());
         self.sidebar.normalize_authority_arrangements();
         self.sidebar.normalize_multi_instance_fields();
+        self.sidebar.normalize_top_nav_fields();
         normalize_ids(&mut self.preview.pinned_tab_ids, 500);
         self.preview.focused_pane_id = bounded_optional(self.preview.focused_pane_id.take(), 256);
         self.preview.split_sizes =
@@ -6460,5 +6650,108 @@ mod tests {
         );
         store.save(&loaded).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
+    #[test]
+    fn sidebar_top_nav_order_and_workspace_feature_prefs_round_trip() {
+        assert_eq!(
+            SidebarTopNavItem::normalize_order(&[
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::NewSession,
+            ]),
+            vec![
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::RepoHub,
+            ]
+        );
+        assert!(SidebarTopNavItem::is_default_order(&[]));
+        assert!(SidebarTopNavItem::is_default_order(
+            &SidebarTopNavItem::DEFAULT_ORDER
+        ));
+
+        // Moving relative to visible items skips hidden items cleanly.
+        let order = vec![
+            SidebarTopNavItem::NewSession,
+            SidebarTopNavItem::RepoHub,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavItem::UsageStatistics,
+        ];
+        let visible = vec![
+            SidebarTopNavItem::NewSession,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavItem::UsageStatistics,
+        ];
+        let moved_up = SidebarTopNavItem::move_visible_item(
+            &order,
+            &visible,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavMoveAction::MoveUp,
+        );
+        assert_eq!(
+            moved_up,
+            vec![
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::UsageStatistics,
+            ]
+        );
+        let moved_bottom = SidebarTopNavItem::move_visible_item(
+            &moved_up,
+            &[
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::UsageStatistics,
+            ],
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavMoveAction::MoveToBottom,
+        );
+        assert_eq!(
+            moved_bottom,
+            vec![
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::ConfigCenter,
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        state.sidebar.top_nav_order = vec![
+            SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::ConfigCenter,
+        ];
+        state.sidebar.repo_hub_sidebar_disabled = true;
+        state.bot_sidebar.show_unread_badge = false;
+        state.workbench.repo_hub_composer_references = false;
+        state.workbench.repo_hub_git_branch_card = false;
+        state.workbench.repo_hub_default_tab = RepoHubDefaultTab::Issues;
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(4_000).unwrap().state;
+        assert_eq!(
+            reloaded.sidebar.top_nav_order,
+            vec![
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+            ]
+        );
+        assert!(reloaded.sidebar.repo_hub_sidebar_disabled);
+        assert!(!reloaded.bot_sidebar.show_unread_badge);
+        assert!(!reloaded.workbench.repo_hub_composer_references);
+        assert!(!reloaded.workbench.repo_hub_git_branch_card);
+        assert_eq!(
+            reloaded.workbench.repo_hub_default_tab,
+            RepoHubDefaultTab::Issues
+        );
     }
 }

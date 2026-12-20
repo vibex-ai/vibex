@@ -53,8 +53,10 @@ pub use bridge::{
     WslProvisioningDialogSnapshot,
 };
 pub use search::{
-    SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, search_candidates_for_query,
-    section_for_query, settings_search_candidates, wrap_search_selection,
+    SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, SettingsSearchVisibility,
+    search_candidates_for_query, search_candidates_for_query_with_visibility, section_for_query,
+    section_for_query_with_visibility, settings_search_candidates,
+    settings_search_candidates_with_visibility, wrap_search_selection,
 };
 pub use theme::{SettingsTheme, SettingsThemePalette, ThemeRgba};
 
@@ -122,7 +124,7 @@ fn preview_search_selection(
     query: &str,
     index: usize,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     active_section_sig: Signal<SettingsSection>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -134,7 +136,7 @@ fn preview_search_selection(
         return;
     }
 
-    let candidates = search_candidates_for_query(trimmed, loc, im_visible);
+    let candidates = search_candidates_for_query_with_visibility(trimmed, loc, search_visibility);
     if let Some(chosen) = candidates
         .get(index.min(candidates.len().saturating_sub(1)))
         .copied()
@@ -152,7 +154,7 @@ fn preview_search_selection(
     } else {
         signals.search_selected_index.set(0);
         signals.highlighted_title.set(None);
-        if let Some(section) = section_for_query(trimmed, loc, im_visible) {
+        if let Some(section) = section_for_query_with_visibility(trimmed, loc, search_visibility) {
             if active_section_sig.get_untracked() != section {
                 active_section_sig.set(section);
             }
@@ -191,7 +193,8 @@ pub fn SettingsRoot() -> impl IntoElement {
         initial.theme_palette,
     ));
     let locale_sig = signal(initial.locale);
-    let im_visible_sig = signal(initial.developer.im_channels_beta);
+    let search_visibility_sig =
+        signal(SettingsSearchVisibility::from_developer(&initial.developer));
     let active_section_sig = signal(effective_section_for(&initial));
     let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
@@ -391,8 +394,9 @@ pub fn SettingsRoot() -> impl IntoElement {
                 signals.op_listener_error.set(None);
                 signals.im_create_error.set(None);
             }
-            if snap.developer.im_channels_beta != im_visible_sig.get_untracked() {
-                im_visible_sig.set(snap.developer.im_channels_beta);
+            let next_visibility = SettingsSearchVisibility::from_developer(&snap.developer);
+            if next_visibility != search_visibility_sig.get_untracked() {
+                search_visibility_sig.set(next_visibility);
             }
             if snap.can_undo != can_undo_sig.get_untracked() {
                 can_undo_sig.set(snap.can_undo);
@@ -491,14 +495,14 @@ pub fn SettingsRoot() -> impl IntoElement {
         let wide_layout = wide_layout_sig.get();
         let theme = theme_sig.get();
         let loc = locale_sig.get();
-        let im_visible = im_visible_sig.get();
+        let search_visibility = search_visibility_sig.get();
         let ui_font = ui_font_sig.get();
 
         let search_box = render_search_bar(
             active_section_sig,
             has_snapshot_modal_sig,
             loc,
-            im_visible,
+            search_visibility,
             signals,
             &b_shell,
             theme,
@@ -826,7 +830,7 @@ pub fn SettingsRoot() -> impl IntoElement {
         let mut shell = if wide_layout {
             let sidebar = render_wide_sidebar(
                 active_section_sig,
-                im_visible,
+                search_visibility,
                 loc,
                 search_box,
                 signals,
@@ -852,7 +856,7 @@ pub fn SettingsRoot() -> impl IntoElement {
         } else {
             let compact_nav = render_compact_nav(
                 active_section_sig,
-                im_visible,
+                search_visibility,
                 loc,
                 search_box,
                 signals,
@@ -935,13 +939,14 @@ pub fn SettingsRoot() -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn render_wide_sidebar(
     active_section_sig: Signal<SettingsSection>,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     loc: SettingsLocale,
     search_box: AnyElement,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
+    let im_visible = search_visibility.im_channels;
     let b_body = bridge.clone();
     let search_active = signal(!signals.search_query.get_untracked().trim().is_empty());
     effect(move || {
@@ -967,7 +972,7 @@ fn render_wide_sidebar(
                             render_inline_search_results(
                                 active_section_sig,
                                 loc,
-                                im_visible,
+                                search_visibility,
                                 signals,
                                 &b_res,
                                 theme,
@@ -1125,13 +1130,14 @@ fn render_wide_sidebar(
 #[allow(clippy::too_many_arguments)]
 fn render_compact_nav(
     active_section_sig: Signal<SettingsSection>,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     loc: SettingsLocale,
     search_box: AnyElement,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
+    let im_visible = search_visibility.im_channels;
     let b_body = bridge.clone();
     let body = dynamic(move || {
         if !signals.search_query.get().trim().is_empty() {
@@ -1141,7 +1147,7 @@ fn render_compact_nav(
                 .child(render_inline_search_results(
                     active_section_sig,
                     loc,
-                    im_visible,
+                    search_visibility,
                     signals,
                     &b_body,
                     theme,
@@ -1202,7 +1208,7 @@ fn render_search_bar(
     active_section_sig: Signal<SettingsSection>,
     has_snapshot_modal_sig: Signal<bool>,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
@@ -1258,7 +1264,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
                         let next = wrap_search_selection(cur, 1, results.len());
@@ -1266,7 +1276,7 @@ fn render_search_bar(
                             &cur_query,
                             next,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_down,
@@ -1287,7 +1297,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
                         let next = wrap_search_selection(cur, -1, results.len());
@@ -1295,7 +1309,7 @@ fn render_search_bar(
                             &cur_query,
                             next,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_up,
@@ -1316,7 +1330,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let idx = signals
                             .search_selected_index
@@ -1326,7 +1344,7 @@ fn render_search_bar(
                             &cur_query,
                             idx,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_enter,
@@ -1387,7 +1405,7 @@ fn render_search_bar(
                 v,
                 0,
                 loc,
-                im_visible,
+                search_visibility,
                 active_section_sig,
                 signals,
                 &b_change,
@@ -1467,13 +1485,13 @@ fn render_search_bar(
 fn render_inline_search_results(
     active_section_sig: Signal<SettingsSection>,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
     let query = signals.search_query.get();
-    let results = search_candidates_for_query(&query, loc, im_visible);
+    let results = search_candidates_for_query_with_visibility(&query, loc, search_visibility);
     let selected_idx = signals
         .search_selected_index
         .get()
@@ -1696,6 +1714,50 @@ mod tests {
                 .iter()
                 .any(|c| c.section == SettingsSection::Channels),
             "IM Channels should surface in search when beta is enabled"
+        );
+
+        let bot_off = search_candidates_for_query_with_visibility(
+            "Bot inspector width",
+            SettingsLocale::En,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(bot_off.is_empty());
+        let bot_on = search_candidates_for_query_with_visibility(
+            "Bot inspector width",
+            SettingsLocale::En,
+            SettingsSearchVisibility {
+                vibex_bot: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            bot_on
+                .iter()
+                .any(|c| c.section == SettingsSection::Workbench)
+        );
+
+        let repo_off = search_candidates_for_query_with_visibility(
+            "仓库中心",
+            SettingsLocale::ZhCn,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(
+            !repo_off
+                .iter()
+                .any(|c| c.section == SettingsSection::Workbench)
+        );
+        let repo_on = search_candidates_for_query_with_visibility(
+            "仓库中心",
+            SettingsLocale::ZhCn,
+            SettingsSearchVisibility {
+                repo_hub: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            repo_on
+                .iter()
+                .any(|c| c.section == SettingsSection::Workbench)
         );
 
         assert_eq!(wrap_search_selection(0, -1, 5), 4);

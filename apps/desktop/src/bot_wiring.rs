@@ -3907,7 +3907,11 @@ impl VibexWorkbench {
 
         let projects_unread_badge =
             Self::render_mode_tab_unread_badge(projects_unread, !bot_mode, theme);
-        let bots_unread_badge = Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme);
+        let bots_unread_badge = if self.ui_state.bot_sidebar.show_unread_badge {
+            Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme)
+        } else {
+            None
+        };
 
         let projects_content = h_flex()
             .items_center()

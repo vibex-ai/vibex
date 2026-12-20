@@ -8,7 +8,8 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit, CloseBehavior, EditorAutosaveMode,
     LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode, NewSessionLocation,
-    PreviewWindowMode, SidebarHierarchyMode, StartupDestination, ThemeMode, WorkspaceStateScope,
+    PreviewWindowMode, RepoHubDefaultTab, SidebarHierarchyMode, StartupDestination, ThemeMode,
+    WorkspaceStateScope,
 };
 
 use crate::{
@@ -1916,6 +1917,34 @@ pub fn render_workbench_page(
         theme,
     );
 
+    let top_nav_customized = snap.sidebar_top_nav_customized;
+    let b_reset_nav = bridge.clone();
+    let top_nav_title = locale.tr("Top navigation order", "顶部功能区排序", "頂部功能區排序");
+    let top_nav_row = setting_row(
+        top_nav_title,
+        Some(
+            locale
+                .tr(
+                    "Drag rows below the instance switcher or right-click them to reorder.",
+                    "可在左侧栏按住拖动实例切换行下方的入口，或右键调整顺序。",
+                    "可在左側邊欄按住拖曳執行個體切換列下方的入口，或右鍵調整順序。",
+                )
+                .to_string(),
+        ),
+        secondary_btn(
+            locale.tr("Reset order", "恢复默认", "還原預設"),
+            Some(icons::rotate_ccw()),
+            !top_nav_customized,
+            true,
+            30.0,
+            theme,
+            move || b_reset_nav.send(SettingsCommand::ResetSidebarTopNavOrder),
+        ),
+        stacked,
+        is_highlighted(signals, top_nav_title),
+        theme,
+    );
+
     let sidebar_card = settings_card(
         Some(locale.tr(
             "Sidebar & sessions",
@@ -1924,7 +1953,7 @@ pub fn render_workbench_page(
         )),
         None,
         None,
-        vec![hier_row, git_row, loc_row, ov_row],
+        vec![hier_row, top_nav_row, git_row, loc_row, ov_row],
         theme,
     );
 
@@ -2158,13 +2187,345 @@ pub fn render_workbench_page(
         theme,
     );
 
-    view()
+    let mut page = view()
         .flex_col()
         .w_full()
         .gap(px(20.0))
         .child(sidebar_card)
-        .child(layout_card)
-        .into_element()
+        .child(layout_card);
+
+    if snap.developer.vibex_bot_beta {
+        let show_worktrees = snap.show_bot_created_worktrees;
+        let b_wt = bridge.clone();
+        let wt_title = locale.tr(
+            "Show Bot-created worktrees",
+            "显示 Bot 创建的 Worktree",
+            "顯示 Bot 建立的 Worktree",
+        );
+        let wt_row = setting_row(
+            wt_title,
+            Some(
+                locale
+                    .tr(
+                        "Display Git worktrees created by Bots inside the Projects sidebar.",
+                        "在项目侧栏中显示由 Bot 自动创建的 Git Worktree。",
+                        "在專案側邊欄中顯示由 Bot 自動建立的 Git Worktree。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(show_worktrees, false, theme, move || {
+                b_wt.send(SettingsCommand::SetShowBotCreatedWorktrees(!show_worktrees));
+            }),
+            stacked,
+            is_highlighted(signals, wt_title),
+            theme,
+        );
+
+        let show_unread = snap.bot_show_unread_badge;
+        let b_unread = bridge.clone();
+        let unread_title = locale.tr(
+            "Show Bot unread badge",
+            "显示 Bot 未读角标",
+            "顯示 Bot 未讀角標",
+        );
+        let unread_row = setting_row(
+            unread_title,
+            Some(
+                locale
+                    .tr(
+                        "Show unread message counts on the Bots tab in the sidebar switcher.",
+                        "在侧栏的「Bots」模式切换标签上显示未读消息数量角标。",
+                        "在側邊欄的「Bots」模式切換分頁上顯示未讀訊息數量角標。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(show_unread, false, theme, move || {
+                b_unread.send(SettingsCommand::SetBotShowUnreadBadge(!show_unread));
+            }),
+            stacked,
+            is_highlighted(signals, unread_title),
+            theme,
+        );
+
+        let inspector_w = snap.bot_inspector_width.clamp(280, 560);
+        let b_w_dec = bridge.clone();
+        let b_w_inc = bridge.clone();
+        let inspector_title = locale.tr(
+            "Bot inspector width",
+            "Bot 详情面板宽度",
+            "Bot 詳情面板寬度",
+        );
+        let inspector_row = setting_row(
+            inspector_title,
+            Some(
+                locale
+                    .tr(
+                        "Default width of the right-hand Bot inspector drawer (20 px steps).",
+                        "Bot 工作台右侧详情面板的默认宽度（280–560 px，每次增减 20 px）。",
+                        "Bot 工作台右側詳情面板的預設寬度（280–560 px，每次增減 20 px）。",
+                    )
+                    .to_string(),
+            ),
+            number_stepper(
+                format!("{inspector_w} px"),
+                inspector_w > 280,
+                inspector_w < 560,
+                theme,
+                move || {
+                    b_w_dec.send(SettingsCommand::SetBotInspectorWidth(
+                        inspector_w.saturating_sub(20).max(280),
+                    ));
+                },
+                move || {
+                    b_w_inc.send(SettingsCommand::SetBotInspectorWidth(
+                        (inspector_w + 20).min(560),
+                    ));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, inspector_title),
+            theme,
+        );
+
+        let has_bot_org = snap.bot_sidebar_has_organization;
+        let b_reset_bot = bridge.clone();
+        let org_desc = if has_bot_org {
+            locale.tr_fmt(
+                "{pins} pinned item(s), {groups} custom group(s). Reset to clear pins, groups, tags, and custom drawer width.",
+                "当前有 {pins} 个置顶项、{groups} 个自定义分组；重置将清空置顶、分组、标签与自定义面板宽度。",
+                "目前有 {pins} 個釘選項目、{groups} 個自訂分組；重設將清除釘選、分組、標籤與自訂面板寬度。",
+                &[
+                    ("pins", snap.bot_sidebar_pinned_count.to_string()),
+                    ("groups", snap.bot_sidebar_group_count.to_string()),
+                ],
+            )
+        } else {
+            locale
+                .tr(
+                    "No custom Bot pins, groups, tags, or inspector width overrides.",
+                    "当前未设置自定义 Bot 置顶、分组、标签或详情面板宽度。",
+                    "目前未設定自訂 Bot 釘選、分組、標籤或詳情面板寬度。",
+                )
+                .to_string()
+        };
+        let bot_org_row = setting_row(
+            locale.tr(
+                "Reset Bot sidebar organization",
+                "重置 Bot 侧栏布局",
+                "重設 Bot 側邊欄配置",
+            ),
+            Some(org_desc),
+            secondary_btn(
+                locale.tr("Reset", "重置", "重設"),
+                Some(icons::rotate_ccw()),
+                !has_bot_org,
+                true,
+                30.0,
+                theme,
+                move || b_reset_bot.send(SettingsCommand::ResetBotSidebarOrganization),
+            ),
+            stacked,
+            false,
+            theme,
+        );
+
+        let bot_card = settings_card(
+            Some(locale.tr("Bot", "Bot", "Bot")),
+            Some(locale.tr(
+                "Configure Bot workspace visibility and sidebar behavior.",
+                "配置 Bot 在工作区与侧栏中的显示与交互偏好。",
+                "設定 Bot 在工作區與側邊欄中的顯示與互動偏好。",
+            )),
+            None,
+            vec![wt_row, unread_row, inspector_row, bot_org_row],
+            theme,
+        );
+        page = page.child(bot_card);
+    }
+
+    if snap.developer.repo_hub_beta {
+        let show_in_sidebar = !snap.repo_hub_sidebar_disabled;
+        let b_show_repo = bridge.clone();
+        let show_repo_title = locale.tr(
+            "Show Repo Hub in sidebar",
+            "在侧栏显示仓库中心",
+            "在側邊欄顯示倉庫中心",
+        );
+        let show_repo_row = setting_row(
+            show_repo_title,
+            Some(
+                locale
+                    .tr(
+                        "Display Repo Hub in the left sidebar top navigation. Re-enable here after hiding it from the context menu.",
+                        "在左侧栏顶部功能区显示仓库中心入口；通过右键菜单禁用后可在此重新开启。",
+                        "在左側邊欄頂部功能區顯示倉庫中心入口；透過右鍵選單停用後可於此重新開啟。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(show_in_sidebar, false, theme, move || {
+                b_show_repo.send(SettingsCommand::SetRepoHubSidebarDisabled(show_in_sidebar));
+            }),
+            stacked,
+            is_highlighted(signals, show_repo_title),
+            theme,
+        );
+
+        let default_tab_opts = [
+            (
+                RepoHubDefaultTab::ChangeRequests,
+                "change_requests",
+                locale.tr("Pull Requests", "Pull Requests", "Pull Requests"),
+            ),
+            (
+                RepoHubDefaultTab::Issues,
+                "issues",
+                locale.tr("Issues", "Issues", "Issues"),
+            ),
+            (
+                RepoHubDefaultTab::CiRuns,
+                "ci_runs",
+                locale.tr("CI / Actions", "CI / Actions", "CI / Actions"),
+            ),
+            (
+                RepoHubDefaultTab::Releases,
+                "releases",
+                locale.tr("Releases", "发行版", "發行版"),
+            ),
+            (
+                RepoHubDefaultTab::Projects,
+                "projects",
+                locale.tr("Projects", "项目看板", "專案看板"),
+            ),
+            (
+                RepoHubDefaultTab::Automation,
+                "automation",
+                locale.tr("Automation", "自动化", "自動化"),
+            ),
+        ];
+        let (cur_tab_key, cur_tab_label) = default_tab_opts
+            .iter()
+            .find(|(tab, _, _)| *tab == wb.repo_hub_default_tab)
+            .map(|(_, key, label)| (*key, *label))
+            .unwrap_or(("change_requests", "Pull Requests"));
+        let tab_dropdown_opts: Vec<DropdownOption> = default_tab_opts
+            .iter()
+            .map(|(_, key, label)| DropdownOption::new(*key, *label))
+            .collect();
+        let b_default_tab = bridge.clone();
+        let default_tab_title = locale.tr(
+            "Default Repo Hub tab",
+            "仓库中心默认标签页",
+            "倉庫中心預設分頁",
+        );
+        let default_tab_row = setting_row(
+            default_tab_title,
+            Some(
+                locale
+                    .tr(
+                        "Choose which view opens first when entering Repo Hub from the sidebar.",
+                        "从侧栏进入仓库中心时默认打开的标签页。",
+                        "從側邊欄進入倉庫中心時預設開啟的分頁。",
+                    )
+                    .to_string(),
+            ),
+            select_dropdown(
+                "workbench-repo-hub-default-tab",
+                cur_tab_label,
+                cur_tab_key,
+                tab_dropdown_opts,
+                false,
+                false,
+                190.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |val| {
+                    let next = match val.as_str() {
+                        "issues" => RepoHubDefaultTab::Issues,
+                        "ci_runs" => RepoHubDefaultTab::CiRuns,
+                        "releases" => RepoHubDefaultTab::Releases,
+                        "projects" => RepoHubDefaultTab::Projects,
+                        "automation" => RepoHubDefaultTab::Automation,
+                        _ => RepoHubDefaultTab::ChangeRequests,
+                    };
+                    b_default_tab.send(SettingsCommand::SetRepoHubDefaultTab(next));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, default_tab_title),
+            theme,
+        );
+
+        let composer_refs = wb.repo_hub_composer_references;
+        let b_refs = bridge.clone();
+        let refs_title = locale.tr(
+            "Composer Forge references",
+            "输入框 PR / Issue 引用提示",
+            "輸入框 PR / Issue 引用提示",
+        );
+        let refs_row = setting_row(
+            refs_title,
+            Some(
+                locale
+                    .tr(
+                        "Show @pr, @issue, @ci, and # quick-reference suggestions above the chat composer.",
+                        "在对话输入框上方显示 @pr、@issue、@ci 与 # 快捷引用提示。",
+                        "在對話輸入框上方顯示 @pr、@issue、@ci 與 # 快捷引用提示。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(composer_refs, false, theme, move || {
+                b_refs.send(SettingsCommand::SetRepoHubComposerReferences(
+                    !composer_refs,
+                ));
+            }),
+            stacked,
+            is_highlighted(signals, refs_title),
+            theme,
+        );
+
+        let git_card = wb.repo_hub_git_branch_card;
+        let b_git_card = bridge.clone();
+        let git_card_title = locale.tr(
+            "Git branch PR status card",
+            "Git 面板分支 PR 状态卡片",
+            "Git 面板分支 PR 狀態卡片",
+        );
+        let git_card_row = setting_row(
+            git_card_title,
+            Some(
+                locale
+                    .tr(
+                        "Fetch and display the active branch's pull-request status inside the Git panel.",
+                        "在右侧 Git 面板中自动查询并显示当前分支的 PR 状态卡片。",
+                        "在右側 Git 面板中自動查詢並顯示目前分支的 PR 狀態卡片。",
+                    )
+                    .to_string(),
+            ),
+            toggle_switch(git_card, false, theme, move || {
+                b_git_card.send(SettingsCommand::SetRepoHubGitBranchCard(!git_card));
+            }),
+            stacked,
+            is_highlighted(signals, git_card_title),
+            theme,
+        );
+
+        let repo_hub_card = settings_card(
+            Some(locale.tr("Repo Hub", "仓库中心", "倉庫中心")),
+            Some(locale.tr(
+                "Control sidebar visibility, default landing tab, and workbench integrations for Repo Hub.",
+                "管理仓库中心的侧栏入口显隐、默认打开页面与工作台联动功能。",
+                "管理倉庫中心的側邊欄入口顯示、預設開啟頁面與工作台連動功能。",
+            )),
+            None,
+            vec![show_repo_row, default_tab_row, refs_row, git_card_row],
+            theme,
+        );
+        page = page.child(repo_hub_card);
+    }
+
+    page.into_element()
 }
 
 // ---------------------------------------------------------------------------

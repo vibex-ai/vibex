@@ -76,8 +76,27 @@ struct UsageNshHostState {
     _command_task: Task<()>,
 }
 
+/// Identifies one runtime backend bound to [`UsageView`] so repeated opens
+/// with the same live runtime(s) reuse cached statistics without flashing the
+/// loading skeleton.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageBackendKey {
+    pub runtime_id: String,
+    pub instance_token: usize,
+}
+
+impl UsageBackendKey {
+    pub fn new(runtime_id: impl Into<String>, instance_token: usize) -> Self {
+        Self {
+            runtime_id: runtime_id.into(),
+            instance_token,
+        }
+    }
+}
+
 pub struct UsageView {
     backends: Vec<BackendFacade>,
+    backend_keys: Vec<UsageBackendKey>,
     slow_backends: HashMap<usize, Instant>,
     request: AgentUsageStatisticsRequest,
     statistics: Option<Arc<AgentUsageStatistics>>,
@@ -93,6 +112,7 @@ pub struct UsageView {
     quota_generation: u64,
     quota_task: Option<Task<()>>,
     generation: u64,
+    enter_seq: u64,
     refresh_task: Option<Task<()>>,
     pending_invalidation_refresh: bool,
     invalidation_debounce_task: Option<Task<()>>,
@@ -109,6 +129,7 @@ impl UsageView {
     pub fn new() -> Self {
         Self {
             backends: Vec::new(),
+            backend_keys: Vec::new(),
             slow_backends: HashMap::new(),
             request: AgentUsageStatisticsRequest::default(),
             statistics: None,
@@ -124,6 +145,7 @@ impl UsageView {
             quota_generation: 0,
             quota_task: None,
             generation: 0,
+            enter_seq: 0,
             refresh_task: None,
             pending_invalidation_refresh: false,
             invalidation_debounce_task: None,
@@ -136,6 +158,40 @@ impl UsageView {
     }
 
     pub fn set_backends(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
+        self.backend_keys.clear();
+        self.set_backends_inner(backends, cx);
+    }
+
+    /// Synchronizes the bound runtime backends while preserving already-loaded
+    /// statistics and quotas whenever the runtime set and live instances are
+    /// unchanged. Avoids clearing cached data and flashing the loading skeleton
+    /// every time the user reopens Usage Statistics.
+    pub fn sync_backends(
+        &mut self,
+        bindings: Vec<(UsageBackendKey, BackendFacade)>,
+        cx: &mut Context<Self>,
+    ) {
+        if bindings.is_empty() {
+            if !self.backends.is_empty() || !self.backend_keys.is_empty() {
+                self.clear_backend(cx);
+            }
+            return;
+        }
+        let mut next_keys = Vec::with_capacity(bindings.len());
+        let mut next_backends = Vec::with_capacity(bindings.len());
+        for (key, backend) in bindings {
+            next_keys.push(key);
+            next_backends.push(backend);
+        }
+        if !self.backends.is_empty() && self.backend_keys == next_keys {
+            self.backends = next_backends;
+            return;
+        }
+        self.backend_keys = next_keys;
+        self.set_backends_inner(next_backends, cx);
+    }
+
+    fn set_backends_inner(&mut self, backends: Vec<BackendFacade>, cx: &mut Context<Self>) {
         if backends.is_empty() {
             self.clear_backend(cx);
             return;
@@ -165,6 +221,7 @@ impl UsageView {
 
     pub fn clear_backend(&mut self, cx: &mut Context<Self>) {
         self.backends.clear();
+        self.backend_keys.clear();
         self.slow_backends.clear();
         self.statistics = None;
         self.loading = false;
@@ -185,10 +242,18 @@ impl UsageView {
         cx.notify();
     }
 
+    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.enter_seq = self.enter_seq.saturating_add(1);
+        self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
+    }
+
     pub fn set_session_filter(&mut self, session_filter: Option<VibexSessionId>) {
         let next_sessions = session_filter.into_iter().collect::<Vec<_>>();
         if self.request.session_ids != next_sessions {
             self.request.session_ids = next_sessions;
+            self.stale = true;
             self.mark_dirty();
         }
     }
@@ -706,6 +771,7 @@ impl UsageView {
         let is_dark = cx.theme().is_dark();
         UsageSnapshot {
             revision,
+            enter_seq: self.enter_seq,
             locale,
             dark_mode: is_dark,
             theme_palette: Some(build_usage_theme_palette(cx)),
@@ -2113,6 +2179,65 @@ mod tests {
                 Some(UsageFanoutUpdate::Failed { error, .. }) => assert_eq!(error.0, "err_0"),
                 other => panic!("expected Failed update, got {other:?}"),
             }
+        });
+    }
+
+    #[gpui::test]
+    fn sync_backends_preserves_cached_statistics_when_keys_are_unchanged(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        cx.update(gpui_component::init);
+        let view = cx.new(|_| UsageView::new());
+        let key_local = UsageBackendKey::new("local", 42);
+        let key_remote = UsageBackendKey::new("remote-a", 99);
+
+        view.update(cx, |usage, cx| {
+            let mut stats = empty_statistics();
+            stats.totals.requests = 17;
+            usage.backends = vec![vibex_backend::DisconnectedBackend::facade()];
+            usage.backend_keys = vec![key_local.clone()];
+            usage.statistics = Some(Arc::new(stats));
+            usage.loading = false;
+            usage.stale = false;
+            usage.quotas_loaded = true;
+            usage.quotas_loading = false;
+
+            // Re-syncing the exact same live runtime must keep cached statistics
+            // intact and never flip back to loading (no loading flash on reopen).
+            usage.sync_backends(
+                vec![(
+                    key_local.clone(),
+                    vibex_backend::DisconnectedBackend::facade(),
+                )],
+                cx,
+            );
+            assert!(usage.statistics.is_some());
+            assert_eq!(
+                usage.statistics.as_ref().map(|s| s.totals.requests),
+                Some(17)
+            );
+            assert!(!usage.loading);
+            assert!(usage.quotas_loaded);
+            assert!(!usage.quotas_loading);
+
+            // Re-activating with unchanged filter & non-stale cached data keeps
+            // the loaded dashboard ready with zero reload flash.
+            usage.activate(None, cx);
+            assert!(usage.statistics.is_some());
+            assert!(!usage.loading);
+
+            // Switching to a different runtime key clears old stats and reloads.
+            usage.sync_backends(
+                vec![(
+                    key_remote.clone(),
+                    vibex_backend::DisconnectedBackend::facade(),
+                )],
+                cx,
+            );
+            assert!(usage.statistics.is_none());
+            assert!(usage.loading);
+            assert_eq!(usage.backend_keys, vec![key_remote]);
         });
     }
 }

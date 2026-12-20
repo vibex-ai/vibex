@@ -216,24 +216,25 @@ use vibex_desktop_model::{
     NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
     NewSessionWorkspaceState, Pane, PaneLayout, PaneTree, PhoneUiState, PredictedSessionInput,
     PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
-    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
-    SessionGroupSplitPosition, SessionGroupUiState, SessionUiState, SidebarHierarchyMode,
-    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
-    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
-    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    ReasoningExpansionMode, RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection,
+    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
+    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
+    SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
+    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
+    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
-    SidebarSessionSort, SidebarState, SidebarUiState, SidebarWorkspaceProjection,
-    StartupDestination, TerminalOpenMode, TerminalWorkingDirectory, ThemeMode as ModelThemeMode,
-    ThrottledUiStateWriter, TimelineAnchorSpan, TimelineConversationTurn,
-    TimelineDelegationProjection, TimelineFollowState, TimelineModel, TimelineProcessActivityGroup,
-    TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference,
-    WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
-    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
-    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
-    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
-    is_runtime_model_favorite, move_string_relative, move_strings_relative, ordered_agent_ids,
-    parse_unified_diff, predicted_session_input_from_items, runtime_auth_source_use_count,
+    SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
+    SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
+    ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
+    TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
+    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind,
+    UpdateChannelPreference, WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState,
+    WorkspaceStateScope, WorktreeLifecycleDisplayState, active_collaborations,
+    clamp_editor_autosave_delay_ms, complete_string_order, composer_trigger_at,
+    current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
+    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
+    move_strings_relative, ordered_agent_ids, parse_unified_diff,
+    predicted_session_input_from_items, runtime_auth_source_use_count,
     runtime_selection_use_count, sidebar_project_custom_logo_file_is_valid,
     sidebar_project_items_for_workspace_with_sort, sidebar_project_items_with_sort,
     sidebar_project_projections_with_workspace_order_and_sort, sidebar_root_items, split_share,
@@ -12946,6 +12947,114 @@ fn resolve_runtime_drop_target(
     None
 }
 
+#[derive(Clone)]
+struct SidebarTopNavDrag {
+    item: SidebarTopNavItem,
+    label: SharedString,
+    icon_name: Option<IconName>,
+    icon_path: Option<&'static str>,
+}
+
+impl Render for SidebarTopNavDrag {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = if let Some(icon_name) = self.icon_name.clone() {
+            Icon::new(icon_name).size(px(16.0))
+        } else if let Some(path) = self.icon_path {
+            Icon::default().path(path).size(px(16.0))
+        } else {
+            Icon::new(IconName::Settings).size(px(16.0))
+        };
+        h_flex()
+            .w(px(SIDEBAR_DRAG_PREVIEW_WIDTH))
+            .h(px(32.0))
+            .min_w_0()
+            .gap_2()
+            .px_2p5()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(cx.theme().drag_border)
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .shadow_lg()
+            .opacity(0.94)
+            .child(icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_sm()
+                    .font_medium()
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarTopNavDropTarget {
+    item: SidebarTopNavItem,
+    after: bool,
+}
+
+fn top_nav_reorder_would_change(
+    visible_order: &[SidebarTopNavItem],
+    dragged: SidebarTopNavItem,
+    target: SidebarTopNavItem,
+    after: bool,
+) -> bool {
+    if dragged == target {
+        return false;
+    }
+    let Some(from_idx) = visible_order.iter().position(|&item| item == dragged) else {
+        return false;
+    };
+    let mut next = visible_order.to_vec();
+    let moved = next.remove(from_idx);
+    let Some(target_idx) = next.iter().position(|&item| item == target) else {
+        return false;
+    };
+    next.insert(target_idx + usize::from(after), moved);
+    next != visible_order
+}
+
+fn resolve_top_nav_drop_target(
+    visible_order: &[SidebarTopNavItem],
+    dragged: SidebarTopNavItem,
+    target: SidebarTopNavItem,
+    prefer_after: bool,
+    allow_flip_for_adjacent: bool,
+) -> Option<SidebarTopNavDropTarget> {
+    if dragged == target {
+        return None;
+    }
+    if top_nav_reorder_would_change(visible_order, dragged, target, prefer_after) {
+        return Some(SidebarTopNavDropTarget {
+            item: target,
+            after: prefer_after,
+        });
+    }
+    if allow_flip_for_adjacent
+        && top_nav_reorder_would_change(visible_order, dragged, target, !prefer_after)
+    {
+        return Some(SidebarTopNavDropTarget {
+            item: target,
+            after: !prefer_after,
+        });
+    }
+    None
+}
+
+fn repo_hub_tab_from_default(tab: RepoHubDefaultTab) -> vibex_ui::RepoHubTab {
+    match tab {
+        RepoHubDefaultTab::ChangeRequests => vibex_ui::RepoHubTab::ChangeRequests,
+        RepoHubDefaultTab::Issues => vibex_ui::RepoHubTab::Issues,
+        RepoHubDefaultTab::CiRuns => vibex_ui::RepoHubTab::CiRuns,
+        RepoHubDefaultTab::Releases => vibex_ui::RepoHubTab::Releases,
+        RepoHubDefaultTab::Projects => vibex_ui::RepoHubTab::Projects,
+        RepoHubDefaultTab::Automation => vibex_ui::RepoHubTab::Automation,
+    }
+}
+
 fn normalize_sidebar_scroll_offset_y(offset_y: Pixels) -> Pixels {
     let y = f32::from(offset_y);
     if y.is_finite() {
@@ -15503,6 +15612,10 @@ pub struct VibexWorkbench {
     sidebar_runtime_drop_target: Option<SidebarRuntimeDropTarget>,
     /// Runtime id currently being dragged in the multi-instance tab strip or grouped view.
     sidebar_runtime_dragging_id: Option<String>,
+    /// Active drop target while dragging a top-level sidebar navigation row.
+    sidebar_top_nav_drop_target: Option<SidebarTopNavDropTarget>,
+    /// Top-level sidebar navigation item currently being dragged.
+    sidebar_top_nav_dragging_item: Option<SidebarTopNavItem>,
     /// Selected instance tab in `SidebarMultiInstanceLayout::Tabs` mode.
     sidebar_multi_instance_selected_tab_id: Option<String>,
     /// Last vertical scroll offset (`y <= 0`) remembered per runtime id while in
@@ -17676,6 +17789,9 @@ impl VibexWorkbench {
             .unwrap_or_else(|| crate::theme::default_mono_font_family().to_string());
         let code_font_size = ui_state.appearance.code_font.size;
         let initial_repo_hub_beta = ui_state.developer.repo_hub_beta;
+        let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
+        let initial_repo_hub_default_tab =
+            repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
         let code_workbench = cx.new(|cx| {
             let mut workbench = CodeWorkbench::new(
                 parent,
@@ -17695,7 +17811,7 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.right_rail_mode = restored_right_rail_mode;
-            workbench.set_repo_hub_enabled(initial_repo_hub_beta, cx);
+            workbench.set_repo_hub_enabled(initial_repo_hub_beta && initial_repo_hub_git_card, cx);
             workbench
         });
         let browser_texture_orphans = code_workbench.read(cx).browser_texture_orphans();
@@ -17705,7 +17821,11 @@ impl VibexWorkbench {
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
-        let forge_hub_view = cx.new(|cx| crate::forge_hub::ForgeHubView::new(window, cx));
+        let forge_hub_view = cx.new(|cx| {
+            let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
+            hub.set_default_tab(initial_repo_hub_default_tab, cx);
+            hub
+        });
         agent_subscriptions.push(cx.observe_in(
             &code_workbench,
             window,
@@ -18190,6 +18310,8 @@ impl VibexWorkbench {
             local_sidebar_pump_task: None,
             sidebar_runtime_drop_target: None,
             sidebar_runtime_dragging_id: None,
+            sidebar_top_nav_drop_target: None,
+            sidebar_top_nav_dragging_item: None,
             sidebar_multi_instance_selected_tab_id: None,
             sidebar_instance_tab_scroll_offsets: HashMap::new(),
             sidebar_last_rendered_instance_tab_id: None,
@@ -24592,6 +24714,9 @@ impl VibexWorkbench {
         let workspace_id = self.ui_state.workbench.selected_workspace_id.clone();
         let browser_preferences = self.ui_state.browser.clone();
         let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
+        let repo_hub_git_card = self.ui_state.workbench.repo_hub_git_branch_card;
+        let repo_hub_default_tab =
+            repo_hub_tab_from_default(self.ui_state.workbench.repo_hub_default_tab);
         let right_rail_mode = right_rail_mode_from_activity_id(
             self.ui_state.right_rail.selected_activity_id.as_deref(),
         );
@@ -24613,7 +24738,10 @@ impl VibexWorkbench {
             );
             workbench.set_browser_preferences(browser_preferences, cx);
             workbench.right_rail_mode = right_rail_mode;
-            workbench.set_repo_hub_enabled(repo_hub_beta, cx);
+            workbench.set_repo_hub_enabled(repo_hub_beta && repo_hub_git_card, cx);
+        });
+        self.forge_hub_view.update(cx, |hub, cx| {
+            hub.set_default_tab(repo_hub_default_tab, cx);
         });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(right_rail_mode, cx)
@@ -35159,25 +35287,61 @@ impl VibexWorkbench {
         )
     }
 
-    /// Builds a [`BackendFacade`] for any currently online runtime without
-    /// changing `active_authority_id` or disturbing the focal session.
-    fn backend_facade_for_runtime(&self, runtime_id: &str) -> Option<BackendFacade> {
+    /// Builds a [`BackendFacade`] together with a stable live-instance key so
+    /// cached surfaces like [`UsageView`] can recognize unchanged bindings.
+    fn backend_binding_for_runtime(
+        &self,
+        runtime_id: &str,
+    ) -> Option<(crate::usage::UsageBackendKey, BackendFacade)> {
         if runtime_id == LOCAL_RUNTIME_ID {
             if let Some(attached) = self.local_attached.as_ref() {
-                return Some(attached.backend.facade());
+                return Some((
+                    crate::usage::UsageBackendKey::new(
+                        LOCAL_RUNTIME_ID,
+                        Arc::as_ptr(&attached.backend) as usize,
+                    ),
+                    attached.backend.facade(),
+                ));
             }
             if let Some(runtime) = self.runtime.as_ref() {
-                return Some(Arc::new(NativeBackend::new(runtime.clone())).facade());
+                return Some((
+                    crate::usage::UsageBackendKey::new(
+                        LOCAL_RUNTIME_ID,
+                        Arc::as_ptr(runtime) as usize,
+                    ),
+                    Arc::new(NativeBackend::new(runtime.clone())).facade(),
+                ));
             }
             return None;
         }
         if let Some(client) = self.runtime_pool.online_client(runtime_id) {
-            return Some(client.backend.facade());
+            return Some((
+                crate::usage::UsageBackendKey::new(
+                    runtime_id,
+                    Arc::as_ptr(&client.backend) as usize,
+                ),
+                client.backend.facade(),
+            ));
         }
         self.remote_client
             .as_ref()
             .filter(|client| client.runtime_id == runtime_id)
-            .map(|client| client.backend.facade())
+            .map(|client| {
+                (
+                    crate::usage::UsageBackendKey::new(
+                        runtime_id,
+                        Arc::as_ptr(&client.backend) as usize,
+                    ),
+                    client.backend.facade(),
+                )
+            })
+    }
+
+    /// Builds a [`BackendFacade`] for any currently online runtime without
+    /// changing `active_authority_id` or disturbing the focal session.
+    fn backend_facade_for_runtime(&self, runtime_id: &str) -> Option<BackendFacade> {
+        self.backend_binding_for_runtime(runtime_id)
+            .map(|(_, facade)| facade)
     }
 
     /// Active backend facade for Instance-Scoped Settings subviews
@@ -35332,37 +35496,38 @@ impl VibexWorkbench {
             .resolved(|id| self.runtime_registry.remote(id).is_some());
         self.usage_runtime_filter = resolved.clone();
 
-        let backends: Vec<BackendFacade> = match resolved {
+        let bindings: Vec<(crate::usage::UsageBackendKey, BackendFacade)> = match resolved {
             UsageRuntimeFilter::All => {
                 let mut list = Vec::new();
-                if let Some(local) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
+                if let Some(local) = self.backend_binding_for_runtime(LOCAL_RUNTIME_ID) {
                     list.push(local);
                 }
                 for rt in &self.runtime_registry.runtimes {
-                    if let Some(remote) = self.backend_facade_for_runtime(&rt.id) {
+                    if let Some(remote) = self.backend_binding_for_runtime(&rt.id) {
                         list.push(remote);
                     }
                 }
                 if list.is_empty()
                     && let Some(remote) = self.remote_client.as_ref()
                 {
-                    list.push(remote.backend.facade());
+                    list.push((
+                        crate::usage::UsageBackendKey::new(
+                            remote.runtime_id.clone(),
+                            Arc::as_ptr(&remote.backend) as usize,
+                        ),
+                        remote.backend.facade(),
+                    ));
                 }
                 list
             }
             UsageRuntimeFilter::Instance(ref runtime_id) => self
-                .backend_facade_for_runtime(runtime_id)
+                .backend_binding_for_runtime(runtime_id)
                 .into_iter()
                 .collect(),
         };
 
-        if backends.is_empty() {
-            self.usage_view
-                .update(cx, |usage, cx| usage.clear_backend(cx));
-        } else {
-            self.usage_view
-                .update(cx, |usage, cx| usage.set_backends(backends, cx));
-        }
+        self.usage_view
+            .update(cx, |usage, cx| usage.sync_backends(bindings, cx));
     }
 
     /// Renders the compact inline `InstanceScopePicker` pill in the top bar
@@ -44948,6 +45113,8 @@ impl VibexWorkbench {
             | self.sidebar_project_drop_target.take().is_some()
             | self.sidebar_runtime_drop_target.take().is_some()
             | self.sidebar_runtime_dragging_id.take().is_some()
+            | self.sidebar_top_nav_drop_target.take().is_some()
+            | self.sidebar_top_nav_dragging_item.take().is_some()
     }
 
     fn start_sidebar_workspace_drag(
@@ -73152,6 +73319,10 @@ impl VibexWorkbench {
         self.new_session_error = None;
         self.clear_suggestions();
         if self.ui_state.workbench.active_tab == "management" {
+            if exited_bot_mode {
+                self.management_view
+                    .update(cx, |management, cx| management.trigger_page_enter(cx));
+            }
             if sidebar_was_open || exited_bot_mode {
                 cx.notify();
             }
@@ -73164,6 +73335,7 @@ impl VibexWorkbench {
         self.queue_ui_state();
         self.management_view.update(cx, |management, cx| {
             management.collapse_dismissed_route_group_recommendations(cx);
+            management.trigger_page_enter(cx);
         });
         self.sync_config_target_views(cx);
         self.sync_management_agent_ordering(cx);
@@ -73193,6 +73365,10 @@ impl VibexWorkbench {
         if self.ui_state.workbench.active_tab == "usage"
             && self.usage_session_filter == session_filter
         {
+            if exited_bot_mode {
+                self.usage_view
+                    .update(cx, |usage, cx| usage.trigger_page_enter(cx));
+            }
             if sidebar_was_open || exited_bot_mode {
                 cx.notify();
             }
@@ -73203,12 +73379,11 @@ impl VibexWorkbench {
         self.usage_session_filter = session_filter.clone();
         self.sync_agent_streaming_surface_visibility();
         self.queue_ui_state();
-        self.usage_view.update(cx, |usage, _| {
-            usage.set_session_filter(session_filter.clone())
-        });
         self.sync_usage_view_backends(cx);
-        self.usage_view
-            .update(cx, |usage, cx| usage.activate(session_filter, cx));
+        self.usage_view.update(cx, |usage, cx| {
+            usage.activate(session_filter, cx);
+            usage.trigger_page_enter(cx);
+        });
         self.push_current_navigation_entry();
         cx.notify();
     }
@@ -73267,6 +73442,9 @@ impl VibexWorkbench {
             self.sync_config_target_views(cx);
             self.forge_hub_view.update(cx, |hub, cx| {
                 hub.activate(resolved_ws, None, false, cx);
+                if exited_bot_mode {
+                    hub.trigger_page_enter(cx);
+                }
             });
             if sidebar_was_open || exited_bot_mode {
                 cx.notify();
@@ -73280,6 +73458,7 @@ impl VibexWorkbench {
         self.sync_config_target_views(cx);
         self.forge_hub_view.update(cx, |hub, cx| {
             hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
+            hub.trigger_page_enter(cx);
         });
         self.push_current_navigation_entry();
         cx.notify();
@@ -73330,7 +73509,9 @@ impl VibexWorkbench {
         composer_draft: &str,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.ui_state.developer.repo_hub_beta {
+        if !self.ui_state.developer.repo_hub_beta
+            || !self.ui_state.workbench.repo_hub_composer_references
+        {
             return None;
         }
         let tokens = vibex_ui::parse_composer_forge_tokens(composer_draft);
@@ -78984,6 +79165,305 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    fn visible_sidebar_top_nav_items(&self) -> Vec<SidebarTopNavItem> {
+        let repo_hub_visible = self.ui_state.developer.repo_hub_beta
+            && !self.ui_state.sidebar.repo_hub_sidebar_disabled;
+        SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order)
+            .into_iter()
+            .filter(|&item| item != SidebarTopNavItem::RepoHub || repo_hub_visible)
+            .collect()
+    }
+
+    fn update_sidebar_top_nav_drop_target(
+        &mut self,
+        next: Option<SidebarTopNavDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_top_nav_drop_target != next {
+            self.sidebar_top_nav_drop_target = next;
+            cx.notify();
+        }
+    }
+
+    fn finish_sidebar_top_nav_drag(
+        &mut self,
+        dragged: SidebarTopNavItem,
+        fallback_target: Option<SidebarTopNavDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_top_nav_dragging_item = None;
+        let target = self.sidebar_top_nav_drop_target.take().or(fallback_target);
+        if let Some(target) = target {
+            let next = SidebarTopNavItem::reorder_item(
+                &self.ui_state.sidebar.top_nav_order,
+                dragged,
+                target.item,
+                target.after,
+            );
+            let current = SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order);
+            if next != current {
+                self.ui_state.sidebar.top_nav_order = if SidebarTopNavItem::is_default_order(&next)
+                {
+                    Vec::new()
+                } else {
+                    next
+                };
+                self.queue_ui_state();
+            }
+        }
+        cx.notify();
+    }
+
+    fn move_sidebar_top_nav_item(
+        &mut self,
+        item: SidebarTopNavItem,
+        action: SidebarTopNavMoveAction,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.visible_sidebar_top_nav_items();
+        let next = SidebarTopNavItem::move_visible_item(
+            &self.ui_state.sidebar.top_nav_order,
+            &visible,
+            item,
+            action,
+        );
+        let current = SidebarTopNavItem::normalize_order(&self.ui_state.sidebar.top_nav_order);
+        if next != current {
+            self.ui_state.sidebar.top_nav_order = if SidebarTopNavItem::is_default_order(&next) {
+                Vec::new()
+            } else {
+                next
+            };
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    fn reset_sidebar_top_nav_order(&mut self, cx: &mut Context<Self>) {
+        if !self.ui_state.sidebar.top_nav_order.is_empty() {
+            self.ui_state.sidebar.top_nav_order.clear();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    fn set_repo_hub_sidebar_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
+        if self.ui_state.sidebar.repo_hub_sidebar_disabled == disabled {
+            return;
+        }
+        self.ui_state.sidebar.repo_hub_sidebar_disabled = disabled;
+        if disabled && self.ui_state.workbench.active_tab == "forge" {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+            self.sync_agent_streaming_surface_visibility();
+        }
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        cx.notify();
+    }
+
+    fn set_repo_hub_composer_references(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ui_state.workbench.repo_hub_composer_references == enabled {
+            return;
+        }
+        self.ui_state.workbench.repo_hub_composer_references = enabled;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_repo_hub_git_branch_card(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ui_state.workbench.repo_hub_git_branch_card == enabled {
+            return;
+        }
+        self.ui_state.workbench.repo_hub_git_branch_card = enabled;
+        let effective = self.ui_state.developer.repo_hub_beta && enabled;
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_repo_hub_enabled(effective, cx);
+        });
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_repo_hub_default_tab(&mut self, tab: RepoHubDefaultTab, cx: &mut Context<Self>) {
+        if self.ui_state.workbench.repo_hub_default_tab == tab {
+            return;
+        }
+        self.ui_state.workbench.repo_hub_default_tab = tab;
+        let resolved = repo_hub_tab_from_default(tab);
+        self.forge_hub_view.update(cx, |hub, cx| {
+            hub.set_default_tab(resolved, cx);
+        });
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_show_bot_created_worktrees(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self
+            .ui_state
+            .sidebar
+            .organization
+            .show_bot_created_worktrees
+            == show
+        {
+            return;
+        }
+        self.ui_state
+            .sidebar
+            .organization
+            .set_hide_bot_created_worktrees(!show);
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
+        cx.notify();
+    }
+
+    fn set_bot_show_unread_badge(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.ui_state.bot_sidebar.show_unread_badge == show {
+            return;
+        }
+        self.ui_state.bot_sidebar.show_unread_badge = show;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn reset_bot_sidebar_organization(&mut self, cx: &mut Context<Self>) {
+        let sb = &mut self.ui_state.bot_sidebar;
+        let changed = !sb.pinned_keys.is_empty()
+            || !sb.groups.is_empty()
+            || !sb.bot_group_assignments.is_empty()
+            || !sb.bot_tags.is_empty()
+            || sb.inspector_width.is_some();
+        if !changed {
+            return;
+        }
+        sb.pinned_keys.clear();
+        sb.groups.clear();
+        sb.bot_group_assignments.clear();
+        sb.bot_tags.clear();
+        sb.inspector_width = None;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_sidebar_top_nav_menu(
+        mut menu: PopupMenu,
+        item: SidebarTopNavItem,
+        label: SharedString,
+        visible_index: usize,
+        visible_count: usize,
+        is_default_order: bool,
+        entity: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let menu_entity = cx.entity();
+        let _ = entity.update(cx, |this, cx| this.begin_sidebar_menu_hover(cx));
+        Self::hold_sidebar_hover_preview_for_menu(&menu_entity, &entity, window, cx);
+        let at_top = visible_index == 0;
+        let at_bottom = visible_index + 1 >= visible_count;
+
+        let up_entity = entity.clone();
+        let down_entity = entity.clone();
+        let top_entity = entity.clone();
+        let bottom_entity = entity.clone();
+        let reset_entity = entity.clone();
+
+        menu = menu
+            .min_w(px(188.0))
+            .max_w(px(240.0))
+            .item(PopupMenuItem::label(label))
+            .separator()
+            .item(
+                PopupMenuItem::new(locale::text("Move up", "上移", "上移"))
+                    .icon(Icon::new(IconName::ArrowUp))
+                    .disabled(at_top)
+                    .on_click(move |_, _, cx| {
+                        let _ = up_entity.update(cx, |this, cx| {
+                            this.move_sidebar_top_nav_item(
+                                item,
+                                SidebarTopNavMoveAction::MoveUp,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text("Move down", "下移", "下移"))
+                    .icon(Icon::new(IconName::ArrowDown))
+                    .disabled(at_bottom)
+                    .on_click(move |_, _, cx| {
+                        let _ = down_entity.update(cx, |this, cx| {
+                            this.move_sidebar_top_nav_item(
+                                item,
+                                SidebarTopNavMoveAction::MoveDown,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text("Move to top", "移至顶部", "移至頂部"))
+                    .icon(sidebar_icon("icons/vibex/arrow-to-top.svg"))
+                    .disabled(at_top)
+                    .on_click(move |_, _, cx| {
+                        let _ = top_entity.update(cx, |this, cx| {
+                            this.move_sidebar_top_nav_item(
+                                item,
+                                SidebarTopNavMoveAction::MoveToTop,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(locale::text("Move to bottom", "移至底部", "移至底部"))
+                    .icon(Icon::new(IconName::ChevronDown))
+                    .disabled(at_bottom)
+                    .on_click(move |_, _, cx| {
+                        let _ = bottom_entity.update(cx, |this, cx| {
+                            this.move_sidebar_top_nav_item(
+                                item,
+                                SidebarTopNavMoveAction::MoveToBottom,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(locale::text(
+                    "Reset default order",
+                    "恢复默认顺序",
+                    "還原預設順序",
+                ))
+                .icon(sidebar_icon("icons/vibex/rotate-ccw.svg"))
+                .disabled(is_default_order)
+                .on_click(move |_, _, cx| {
+                    let _ = reset_entity.update(cx, |this, cx| {
+                        this.move_sidebar_top_nav_item(
+                            item,
+                            SidebarTopNavMoveAction::ResetDefault,
+                            cx,
+                        )
+                    });
+                }),
+            );
+
+        if item == SidebarTopNavItem::RepoHub {
+            let disable_entity = entity;
+            menu = menu.separator().item(
+                PopupMenuItem::new(locale::text("Disable", "禁用", "停用"))
+                    .icon(sidebar_icon("icons/vibex/circle-slash.svg"))
+                    .on_click(move |_, _, cx| {
+                        let _ = disable_entity.update(cx, |this, cx| {
+                            this.set_repo_hub_sidebar_disabled(true, cx);
+                        });
+                    }),
+            );
+        }
+
+        menu
+    }
+
     fn render_agent_sidebar_top_nav(
         &mut self,
         vibex_bot_beta: bool,
@@ -78993,10 +79473,11 @@ impl VibexWorkbench {
     ) -> (AnyElement, Option<AnyElement>) {
         let strings = self.strings();
         let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
+        let show_repo_hub = repo_hub_beta && !self.ui_state.sidebar.repo_hub_sidebar_disabled;
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected =
-            !bot_mode && repo_hub_beta && self.ui_state.workbench.active_tab == "forge";
+            !bot_mode && show_repo_hub && self.ui_state.workbench.active_tab == "forge";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
@@ -79005,199 +79486,306 @@ impl VibexWorkbench {
         let nav_owner = cx.entity_id();
         let nav_variant = sidebar_nav_ghost_variant(cx);
         let nav_hover_wash = theme::hover_wash(cx.theme().is_dark());
-        let nav_suppressed = cx.has_active_drag();
+        let has_drag = cx.has_active_drag();
+        if !has_drag {
+            self.sidebar_top_nav_drop_target = None;
+            self.sidebar_top_nav_dragging_item = None;
+        }
+        let visible_items = self.visible_sidebar_top_nav_items();
+        let visible_count = visible_items.len();
+        let is_default_order =
+            SidebarTopNavItem::is_default_order(&self.ui_state.sidebar.top_nav_order);
+        let active_drop_target = has_drag
+            .then_some(self.sidebar_top_nav_drop_target)
+            .flatten();
+        let active_dragging_item = has_drag
+            .then_some(self.sidebar_top_nav_dragging_item)
+            .flatten();
+
+        let mut nav_links = v_flex()
+            .id("sidebar-top-nav-links")
+            .relative()
+            .w_full()
+            .gap_1()
+            .on_hover(motion::hover_track_container_listener(
+                nav_owner,
+                SIDEBAR_TOP_NAV_HOVER_TRACK,
+            ))
+            .child(motion::hover_track_backdrop(
+                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                nav_hover_wash,
+                has_drag,
+            ))
+            .child(self.render_sidebar_instance_switcher(window, cx));
+
+        for (visible_index, item) in visible_items.iter().copied().enumerate() {
+            let is_dragging_self = active_dragging_item == Some(item);
+            let drop_after = active_drop_target
+                .filter(|target| target.item == item)
+                .map(|target| target.after);
+            let move_visible_order = visible_items.clone();
+            let drop_visible_order = visible_items.clone();
+            let menu_entity = cx.weak_entity();
+            let drag_start_entity = cx.weak_entity();
+
+            let (slot_id, hover_key, selected, label, drag_payload, button_el): (
+                &'static str,
+                &'static str,
+                bool,
+                SharedString,
+                SidebarTopNavDrag,
+                AnyElement,
+            ) = match item {
+                SidebarTopNavItem::NewSession => {
+                    let label = SharedString::from(top_action_label);
+                    let drag = SidebarTopNavDrag {
+                        item,
+                        label: label.clone(),
+                        icon_name: Some(IconName::Plus),
+                        icon_path: None,
+                    };
+                    let btn = Button::new("sidebar-new-session")
+                        .small()
+                        .custom(nav_variant)
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .icon(Icon::new(IconName::Plus).mr_2())
+                        .label(top_action_label)
+                        .child(div().flex_1())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
+                                this.open_create_bot_home(cx);
+                            } else {
+                                this.open_new_session(None, window, cx);
+                            }
+                        }))
+                        .into_any_element();
+                    (
+                        "sidebar-top-nav-item-new-session",
+                        "sidebar-new-session",
+                        false,
+                        label,
+                        drag,
+                        btn,
+                    )
+                }
+                SidebarTopNavItem::ConfigCenter => {
+                    let label = SharedString::from(strings.sidebar_providers);
+                    let drag = SidebarTopNavDrag {
+                        item,
+                        label: label.clone(),
+                        icon_name: Some(IconName::Settings),
+                        icon_path: None,
+                    };
+                    let btn = Button::new("sidebar-config-center")
+                        .small()
+                        .custom(nav_variant)
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(management_selected)
+                        .icon(Icon::new(IconName::Settings).mr_2())
+                        .label(strings.sidebar_providers)
+                        .child(div().flex_1())
+                        .when(
+                            self.agent_update_surfaces_enabled()
+                                && self.agent_update_snapshot.actionable_count() > 0,
+                            |btn| {
+                                let count = self.agent_update_snapshot.actionable_count();
+                                btn.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(cx.theme().success.opacity(0.16))
+                                        .text_color(cx.theme().success)
+                                        .text_size(px(10.5))
+                                        .font_semibold()
+                                        .child(count.to_string()),
+                                )
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.open_management(cx)))
+                        .into_any_element();
+                    (
+                        "sidebar-top-nav-item-config-center",
+                        "sidebar-config-center",
+                        management_selected,
+                        label,
+                        drag,
+                        btn,
+                    )
+                }
+                SidebarTopNavItem::UsageStatistics => {
+                    let label_text = locale::text("Usage Statistics", "用量统计", "用量統計");
+                    let label = SharedString::from(label_text);
+                    let drag = SidebarTopNavDrag {
+                        item,
+                        label: label.clone(),
+                        icon_name: None,
+                        icon_path: Some("icons/vibex/activity.svg"),
+                    };
+                    let btn = Button::new("sidebar-usage-statistics")
+                        .small()
+                        .custom(nav_variant)
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(usage_selected)
+                        .icon(
+                            Icon::default()
+                                .path("icons/vibex/activity.svg")
+                                .size(px(16.0))
+                                .mr_2(),
+                        )
+                        .label(label_text)
+                        .child(div().flex_1())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx)))
+                        .into_any_element();
+                    (
+                        "sidebar-top-nav-item-usage-statistics",
+                        "sidebar-usage-statistics",
+                        usage_selected,
+                        label,
+                        drag,
+                        btn,
+                    )
+                }
+                SidebarTopNavItem::RepoHub => {
+                    let label_text = locale::text("Repo Hub", "仓库中心", "倉庫中心");
+                    let label = SharedString::from(label_text);
+                    let drag = SidebarTopNavDrag {
+                        item,
+                        label: label.clone(),
+                        icon_name: None,
+                        icon_path: Some("icons/vibex/git-branch.svg"),
+                    };
+                    let btn =
+                        Button::new("sidebar-repo-hub")
+                            .small()
+                            .custom(nav_variant)
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .selected(forge_selected)
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/git-branch.svg")
+                                    .size(px(16.0))
+                                    .mr_2(),
+                            )
+                            .label(label_text)
+                            .child(div().flex_1())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_forge_hub(None, None, false, cx)
+                            }))
+                            .into_any_element();
+                    (
+                        "sidebar-top-nav-item-repo-hub",
+                        "sidebar-repo-hub",
+                        forge_selected,
+                        label,
+                        drag,
+                        btn,
+                    )
+                }
+            };
+
+            let menu_label = label;
+            nav_links = nav_links.child(
+                div()
+                    .id(slot_id)
+                    .relative()
+                    .w_full()
+                    .when(is_dragging_self, |this| this.opacity(0.45))
+                    .on_hover(motion::hover_track_row_listener(
+                        nav_owner,
+                        SIDEBAR_TOP_NAV_HOVER_TRACK,
+                        hover_key,
+                        selected,
+                    ))
+                    .on_prepaint(motion::hover_track_row_prepaint(
+                        SIDEBAR_TOP_NAV_HOVER_TRACK,
+                        hover_key,
+                        8.0,
+                        selected,
+                    ))
+                    .on_drag(drag_payload, move |drag, _, _, cx| {
+                        let _ = drag_start_entity.update(cx, |this, cx| {
+                            this.sidebar_top_nav_dragging_item = Some(drag.item);
+                            cx.notify();
+                        });
+                        cx.new(|_| drag.clone())
+                    })
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<SidebarTopNavDrag>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            let drag = event.drag(cx);
+                            let prefer_after = event.event.position.y >= event.bounds.center().y;
+                            let next = resolve_top_nav_drop_target(
+                                &move_visible_order,
+                                drag.item,
+                                item,
+                                prefer_after,
+                                true,
+                            );
+                            this.update_sidebar_top_nav_drop_target(next, cx);
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, drag: &SidebarTopNavDrag, _, cx| {
+                        let fallback = resolve_top_nav_drop_target(
+                            &drop_visible_order,
+                            drag.item,
+                            item,
+                            true,
+                            true,
+                        );
+                        this.finish_sidebar_top_nav_drag(drag.item, fallback, cx);
+                        cx.stop_propagation();
+                    }))
+                    .context_menu(move |menu, window, cx| {
+                        Self::build_sidebar_top_nav_menu(
+                            menu,
+                            item,
+                            menu_label.clone(),
+                            visible_index,
+                            visible_count,
+                            is_default_order,
+                            menu_entity.clone(),
+                            window,
+                            cx,
+                        )
+                    })
+                    .when_some(drop_after, |this, after| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .rounded_full()
+                                .bg(cx.theme().drag_border)
+                                .map(|line| if after { line.bottom_0() } else { line.top_0() }),
+                        )
+                    })
+                    .child(button_el),
+            );
+        }
+
         let top_nav = v_flex()
             .flex_none()
             .gap_1()
             .px_4()
             .pt_3()
-            .child(
-                v_flex()
-                    .id("sidebar-top-nav-links")
-                    .relative()
-                    .w_full()
-                    .gap_1()
-                    .on_hover(motion::hover_track_container_listener(
-                        nav_owner,
-                        SIDEBAR_TOP_NAV_HOVER_TRACK,
-                    ))
-                    .child(motion::hover_track_backdrop(
-                        SIDEBAR_TOP_NAV_HOVER_TRACK,
-                        nav_hover_wash,
-                        nav_suppressed,
-                    ))
-                    .child(self.render_sidebar_instance_switcher(window, cx))
-                    .child(
-                        div()
-                            .id("sidebar-top-nav-item-new-session")
-                            .w_full()
-                            .on_hover(motion::hover_track_row_listener(
-                                nav_owner,
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-new-session",
-                                false,
-                            ))
-                            .on_prepaint(motion::hover_track_row_prepaint(
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-new-session",
-                                8.0,
-                                false,
-                            ))
-                            .child(
-                                Button::new("sidebar-new-session")
-                                    .small()
-                                    .custom(nav_variant)
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .justify_start()
-                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                                    .icon(Icon::new(IconName::Plus).mr_2())
-                                    .label(top_action_label)
-                                    .child(div().flex_1())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.ui_state.developer.vibex_bot_beta
-                                            && this.bot_shell.bot_mode
-                                        {
-                                            this.open_create_bot_home(cx);
-                                        } else {
-                                            this.open_new_session(None, window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-top-nav-item-config-center")
-                            .w_full()
-                            .on_hover(motion::hover_track_row_listener(
-                                nav_owner,
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-config-center",
-                                management_selected,
-                            ))
-                            .on_prepaint(motion::hover_track_row_prepaint(
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-config-center",
-                                8.0,
-                                management_selected,
-                            ))
-                            .child(
-                                Button::new("sidebar-config-center")
-                                    .small()
-                                    .custom(nav_variant)
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .justify_start()
-                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                                    .selected(management_selected)
-                                    .icon(Icon::new(IconName::Settings).mr_2())
-                                    .label(strings.sidebar_providers)
-                                    .child(div().flex_1())
-                                    .when(
-                                        self.agent_update_surfaces_enabled()
-                                            && self.agent_update_snapshot.actionable_count() > 0,
-                                        |btn| {
-                                            let count =
-                                                self.agent_update_snapshot.actionable_count();
-                                            btn.child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_full()
-                                                    .bg(cx.theme().success.opacity(0.16))
-                                                    .text_color(cx.theme().success)
-                                                    .text_size(px(10.5))
-                                                    .font_semibold()
-                                                    .child(count.to_string()),
-                                            )
-                                        },
-                                    )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.open_management(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-top-nav-item-usage-statistics")
-                            .w_full()
-                            .on_hover(motion::hover_track_row_listener(
-                                nav_owner,
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-usage-statistics",
-                                usage_selected,
-                            ))
-                            .on_prepaint(motion::hover_track_row_prepaint(
-                                SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                "sidebar-usage-statistics",
-                                8.0,
-                                usage_selected,
-                            ))
-                            .child(
-                                Button::new("sidebar-usage-statistics")
-                                    .small()
-                                    .custom(nav_variant)
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .justify_start()
-                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                                    .selected(usage_selected)
-                                    .icon(
-                                        Icon::default()
-                                            .path("icons/vibex/activity.svg")
-                                            .size(px(16.0))
-                                            .mr_2(),
-                                    )
-                                    .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
-                                    .child(div().flex_1())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.open_usage(None, cx)),
-                                    ),
-                            ),
-                    )
-                    .when(repo_hub_beta, |this| {
-                        this.child(
-                            div()
-                                .id("sidebar-top-nav-item-repo-hub")
-                                .w_full()
-                                .on_hover(motion::hover_track_row_listener(
-                                    nav_owner,
-                                    SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                    "sidebar-repo-hub",
-                                    forge_selected,
-                                ))
-                                .on_prepaint(motion::hover_track_row_prepaint(
-                                    SIDEBAR_TOP_NAV_HOVER_TRACK,
-                                    "sidebar-repo-hub",
-                                    8.0,
-                                    forge_selected,
-                                ))
-                                .child(
-                                    Button::new("sidebar-repo-hub")
-                                        .small()
-                                        .custom(nav_variant)
-                                        .w_full()
-                                        .h(px(32.0))
-                                        .justify_start()
-                                        .rounded(gpui_component::button::ButtonRounded::Size(px(
-                                            8.0,
-                                        )))
-                                        .selected(forge_selected)
-                                        .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/git-branch.svg")
-                                                .size(px(16.0))
-                                                .mr_2(),
-                                        )
-                                        .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
-                                        .child(div().flex_1())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_forge_hub(None, None, false, cx)
-                                        })),
-                                ),
-                        )
-                    }),
-            )
+            .child(nav_links)
             .into_any_element();
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
@@ -129735,8 +130323,9 @@ impl FoundationSettings {
                 this.ui_state.workbench.active_tab = "agent".to_string();
                 this.sync_agent_streaming_surface_visibility();
             }
+            let git_card_enabled = enabled && this.ui_state.workbench.repo_hub_git_branch_card;
             this.code_workbench.update(cx, |workbench, cx| {
-                workbench.set_repo_hub_enabled(enabled, cx);
+                workbench.set_repo_hub_enabled(git_card_enabled, cx);
             });
             this.queue_ui_state();
             this.publish_sidebar_invalidation();
@@ -131760,6 +132349,20 @@ impl FoundationSettings {
                 let network_proxy = wb.ui_state.network_proxy.clone();
                 let workbench_state = wb.ui_state.workbench.clone();
                 let sidebar_hierarchy = wb.ui_state.sidebar.hierarchy_mode;
+                let sidebar_top_nav_customized =
+                    !SidebarTopNavItem::is_default_order(&wb.ui_state.sidebar.top_nav_order);
+                let repo_hub_sidebar_disabled = wb.ui_state.sidebar.repo_hub_sidebar_disabled;
+                let show_bot_created_worktrees =
+                    wb.ui_state.sidebar.organization.show_bot_created_worktrees;
+                let bot_show_unread_badge = wb.ui_state.bot_sidebar.show_unread_badge;
+                let bot_inspector_width = wb.ui_state.bot_sidebar.inspector_width.unwrap_or(360);
+                let bot_sidebar_pinned_count = wb.ui_state.bot_sidebar.pinned_keys.len();
+                let bot_sidebar_group_count = wb.ui_state.bot_sidebar.groups.len();
+                let bot_sidebar_has_organization = bot_sidebar_pinned_count > 0
+                    || bot_sidebar_group_count > 0
+                    || !wb.ui_state.bot_sidebar.bot_group_assignments.is_empty()
+                    || !wb.ui_state.bot_sidebar.bot_tags.is_empty()
+                    || wb.ui_state.bot_sidebar.inspector_width.is_some();
                 let editor_autosave = wb.ui_state.preview.editor_autosave;
                 let editor_autosave_delay_ms = wb.ui_state.preview.editor_autosave_delay_ms;
                 let project_location_override_count =
@@ -131834,13 +132437,24 @@ impl FoundationSettings {
                     .as_ref()
                     .map(|runtime| runtime.app_update().installation().clone());
                 let update_snapshot = wb.update_snapshot.clone();
-                let agent_update_snapshot = wb.agent_update_snapshot.clone();
+                let agent_update_snapshot = (
+                    wb.local_authority().is_some(),
+                    wb.agent_update_snapshot.clone(),
+                );
                 (
                     appearance,
                     desktop_behavior,
                     network_proxy,
                     workbench_state,
                     sidebar_hierarchy,
+                    sidebar_top_nav_customized,
+                    repo_hub_sidebar_disabled,
+                    show_bot_created_worktrees,
+                    bot_show_unread_badge,
+                    bot_inspector_width,
+                    bot_sidebar_has_organization,
+                    bot_sidebar_pinned_count,
+                    bot_sidebar_group_count,
                     editor_autosave,
                     editor_autosave_delay_ms,
                     project_location_override_count,
@@ -131889,6 +132503,14 @@ impl FoundationSettings {
             network_proxy,
             workbench_state,
             sidebar_hierarchy,
+            sidebar_top_nav_customized,
+            repo_hub_sidebar_disabled,
+            show_bot_created_worktrees,
+            bot_show_unread_badge,
+            bot_inspector_width,
+            bot_sidebar_has_organization,
+            bot_sidebar_pinned_count,
+            bot_sidebar_group_count,
             editor_autosave,
             editor_autosave_delay_ms,
             project_location_override_count,
@@ -132222,6 +132844,14 @@ impl FoundationSettings {
             network_proxy,
             workbench: workbench_state,
             sidebar_hierarchy,
+            sidebar_top_nav_customized,
+            repo_hub_sidebar_disabled,
+            show_bot_created_worktrees,
+            bot_show_unread_badge,
+            bot_inspector_width,
+            bot_sidebar_has_organization,
+            bot_sidebar_pinned_count,
+            bot_sidebar_group_count,
             editor_autosave,
             editor_autosave_delay_ms,
             project_location_override_count,
@@ -132642,6 +133272,12 @@ impl FoundationSettings {
             SettingsCommand::SetSidebarHierarchy(mode) => {
                 self.set_sidebar_hierarchy(mode, cx);
             }
+            SettingsCommand::ResetSidebarTopNavOrder => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.reset_sidebar_top_nav_order(cx);
+                });
+                cx.notify();
+            }
             SettingsCommand::SetShowGitChangeCount(enabled) => {
                 self.set_show_git_change_count(enabled, cx);
             }
@@ -132673,6 +133309,54 @@ impl FoundationSettings {
             }
             SettingsCommand::SetEditorAutosaveDelayMs(delay_ms) => {
                 self.set_editor_autosave_delay_ms(delay_ms, cx);
+            }
+            SettingsCommand::SetShowBotCreatedWorktrees(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_show_bot_created_worktrees(show, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetBotShowUnreadBadge(show) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_bot_show_unread_badge(show, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetBotInspectorWidth(width) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_bot_inspector_width(width as f32, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::ResetBotSidebarOrganization => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.reset_bot_sidebar_organization(cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRepoHubSidebarDisabled(disabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_repo_hub_sidebar_disabled(disabled, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRepoHubDefaultTab(tab) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_repo_hub_default_tab(tab, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRepoHubComposerReferences(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_repo_hub_composer_references(enabled, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetRepoHubGitBranchCard(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_repo_hub_git_branch_card(enabled, cx);
+                });
+                cx.notify();
             }
 
             // Session
@@ -166521,7 +167205,8 @@ mod tests {
             .map(|(body, _)| body)
             .expect("the Repo Hub beta switch should remain inspectable");
         assert!(switch.contains("this.ui_state.developer.repo_hub_beta = enabled"));
-        assert!(switch.contains("workbench.set_repo_hub_enabled(enabled, cx)"));
+        assert!(switch.contains("enabled && this.ui_state.workbench.repo_hub_git_branch_card"));
+        assert!(switch.contains("workbench.set_repo_hub_enabled(git_card_enabled, cx)"));
         assert!(switch.contains("this.queue_ui_state()"));
         assert!(switch.contains("this.publish_sidebar_invalidation()"));
 
@@ -166533,7 +167218,10 @@ mod tests {
             .map(|(body, _)| body)
             .expect("agent sidebar should remain inspectable");
         assert!(sidebar.contains("let repo_hub_beta = self.ui_state.developer.repo_hub_beta;"));
-        assert!(sidebar.contains(".when(repo_hub_beta, |this|"));
+        assert!(sidebar.contains(
+            "let show_repo_hub = repo_hub_beta && !self.ui_state.sidebar.repo_hub_sidebar_disabled;"
+        ));
+        assert!(sidebar.contains("visible_sidebar_top_nav_items"));
 
         let shell = source
             .split_once("    fn render_shell(")
@@ -182808,5 +183496,74 @@ mod route_picker_tests {
             hover_overlay.contains("overlay_weak.update(cx, |_, cx| cx.notify())"),
             "translation hover animation frames must notify only SelectionTranslationOverlayView"
         );
+    }
+
+    #[test]
+    fn sidebar_top_nav_drag_resolution_and_repo_hub_only_disable_contract() {
+        let visible = [
+            SidebarTopNavItem::NewSession,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::RepoHub,
+        ];
+
+        // Dropping an item onto itself is always ignored.
+        assert_eq!(
+            resolve_top_nav_drop_target(
+                &visible,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::NewSession,
+                false,
+                true,
+            ),
+            None
+        );
+
+        // Dragging item 0 onto top half of adjacent item 1 flips to `after = true`
+        // so dragging downward always produces immediate visual feedback.
+        assert_eq!(
+            resolve_top_nav_drop_target(
+                &visible,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::ConfigCenter,
+                false,
+                true,
+            ),
+            Some(SidebarTopNavDropTarget {
+                item: SidebarTopNavItem::ConfigCenter,
+                after: true,
+            })
+        );
+
+        // Dragging RepoHub onto top half of NewSession inserts before NewSession.
+        assert_eq!(
+            resolve_top_nav_drop_target(
+                &visible,
+                SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::NewSession,
+                false,
+                true,
+            ),
+            Some(SidebarTopNavDropTarget {
+                item: SidebarTopNavItem::NewSession,
+                after: false,
+            })
+        );
+
+        // Context menu exposes Disable exclusively for Repo Hub, while instance
+        // switcher stays outside the reorderable loop.
+        let source = include_str!("app.rs");
+        let menu = source
+            .split_once("    fn build_sidebar_top_nav_menu(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_sidebar_top_nav("))
+            .map(|(body, _)| body)
+            .expect("build_sidebar_top_nav_menu should remain inspectable");
+        assert!(menu.contains("SidebarTopNavMoveAction::MoveUp"));
+        assert!(menu.contains("SidebarTopNavMoveAction::MoveDown"));
+        assert!(menu.contains("SidebarTopNavMoveAction::MoveToTop"));
+        assert!(menu.contains("SidebarTopNavMoveAction::MoveToBottom"));
+        assert!(menu.contains("SidebarTopNavMoveAction::ResetDefault"));
+        assert!(menu.contains("if item == SidebarTopNavItem::RepoHub"));
+        assert!(menu.contains("set_repo_hub_sidebar_disabled(true, cx)"));
     }
 }

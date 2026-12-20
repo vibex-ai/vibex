@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_core::AgentUsageTrendMetric;
+use vibex_nsh_ui::StaggeredReveal;
 
 pub use crate::bridge::{
     ThemeRgba, USAGE_RANGES, UsageAppearance, UsageBridge, UsageCommand, UsageContentState,
@@ -44,6 +45,45 @@ fn use_bridge_snapshot() -> (Arc<UsageBridge>, Signal<UsageSnapshot>) {
 #[component]
 pub fn UsageDashboardRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
+    let reveal = StaggeredReveal::new();
+    let last_enter_seq = stored(0_u64);
+    let last_content_state = stored(snapshot.with_untracked(|snap| {
+        usage_content_state(
+            snap.statistics.as_ref().map(|s| s.totals.requests),
+            snap.loading,
+            snap.error.is_some(),
+        )
+    }));
+
+    effect(move || {
+        let (enter_seq, state) = snapshot.with(|snap| {
+            (
+                snap.enter_seq,
+                usage_content_state(
+                    snap.statistics.as_ref().map(|s| s.totals.requests),
+                    snap.loading,
+                    snap.error.is_some(),
+                ),
+            )
+        });
+        let enter_bumped = enter_seq > 0
+            && last_enter_seq.with(|slot| {
+                if *slot == enter_seq {
+                    false
+                } else {
+                    *slot = enter_seq;
+                    true
+                }
+            });
+        let arrived_from_loading = last_content_state.with(|slot| {
+            let prev = *slot;
+            *slot = state;
+            prev == UsageContentState::Loading && state == UsageContentState::Ready
+        });
+        if enter_bumped || arrived_from_loading {
+            reveal.play();
+        }
+    });
 
     let viewport_width = signal(1160.0_f32);
     let initial_month = month_first_day(resolve_today_date(
@@ -128,6 +168,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
         }
         render_toolbar(snapshot, signals, b_toolbar.clone())
             .mb(px(16.0))
+            .bind_motion(&reveal.slot_clamped(0))
             .into_element()
     });
 
@@ -147,6 +188,12 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
             render_subscription_quotas_card(&snap, vw, signals, theme, b_content.clone());
 
         let mut stack = view().flex_col().w_full().gap(px(16.0));
+        let mut next_slot = 1_usize;
+        let mut push_staggered = |stack: View, child: AnyElement| {
+            let slot_motion = reveal.slot_clamped(next_slot);
+            next_slot = next_slot.saturating_add(1);
+            stack.child(view().w_full().bind_motion(&slot_motion).child(child))
+        };
 
         match state {
             UsageContentState::Ready => {
@@ -166,62 +213,67 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                     )
                 });
 
-                stack = stack
-                    .child(render_summary_grid(
-                        &stats.totals,
-                        &stats.trend_buckets,
-                        vw,
-                        locale,
-                        theme,
-                    ))
-                    .child(render_trend_card(stats, vw, signals, locale, theme))
-                    .child(render_insights_grid(
-                        &snap,
-                        stats,
-                        vw,
-                        signals,
-                        theme,
-                        b_content.clone(),
-                    ));
+                stack = push_staggered(
+                    stack,
+                    render_summary_grid(&stats.totals, &stats.trend_buckets, vw, locale, theme)
+                        .into_element(),
+                );
+                stack = push_staggered(
+                    stack,
+                    render_trend_card(stats, vw, signals, locale, theme).into_element(),
+                );
+                stack = push_staggered(
+                    stack,
+                    render_insights_grid(&snap, stats, vw, signals, theme, b_content.clone())
+                        .into_element(),
+                );
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, q.into_element());
                 }
                 if let Some(wh) = weekday_heatmap {
-                    stack = stack.child(wh);
+                    stack = push_staggered(stack, wh.into_element());
                 }
-                stack = stack.child(render_dimensions_table_card(
-                    &snap,
-                    stats_arc,
-                    signals.table_search,
-                    theme,
-                    b_content.clone(),
-                ));
+                stack = push_staggered(
+                    stack,
+                    render_dimensions_table_card(
+                        &snap,
+                        stats_arc,
+                        signals.table_search,
+                        theme,
+                        b_content.clone(),
+                    )
+                    .into_element(),
+                );
             }
             UsageContentState::Loading => {
-                stack = stack.child(loading_skeleton_dashboard(vw, theme));
+                stack = push_staggered(stack, loading_skeleton_dashboard(vw, theme).into_element());
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, q.into_element());
                 }
             }
             UsageContentState::Empty => {
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, q.into_element());
                 }
-                stack = stack.child(empty_usage_state(locale, theme));
+                stack = push_staggered(stack, empty_usage_state(locale, theme).into_element());
             }
             UsageContentState::Unavailable => {
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, q.into_element());
                 }
-                stack = stack.child(centered_message(
-                    locale.tr(
-                        "Usage data is not available",
-                        "用量数据当前不可用",
-                        "用量資料目前不可用",
-                    ),
-                    180.0,
-                    theme,
-                ));
+                stack = push_staggered(
+                    stack,
+                    centered_message(
+                        locale.tr(
+                            "Usage data is not available",
+                            "用量数据当前不可用",
+                            "用量資料目前不可用",
+                        ),
+                        180.0,
+                        theme,
+                    )
+                    .into_element(),
+                );
             }
         }
 
