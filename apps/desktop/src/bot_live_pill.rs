@@ -509,6 +509,18 @@ impl BotLivePillSurface {
             if self.snapshot.expanded {
                 self.set_expanded(false, window, cx);
             }
+            return;
+        }
+        let primary_mod = event.keystroke.modifiers.platform || event.keystroke.modifiers.control;
+        if primary_mod && event.keystroke.modifiers.shift {
+            if event.keystroke.key.eq_ignore_ascii_case("m")
+                && let Some(live) = self.snapshot.live.as_ref()
+            {
+                let next_muted = !live.muted;
+                self.handle_pill_command(BotLivePillCommand::ToggleMute(next_muted), window, cx);
+            } else if event.keystroke.key.eq_ignore_ascii_case("l") {
+                self.handle_pill_command(BotLivePillCommand::EndCoPilot, window, cx);
+            }
         }
     }
 }

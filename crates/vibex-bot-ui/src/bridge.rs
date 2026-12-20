@@ -1079,6 +1079,8 @@ pub enum BotSpaceCommand {
     },
     /// Triggers a fresh host readiness & capability probe for Live Co-Pilot.
     RefreshBotLiveCapabilities,
+    /// Opens the desktop Computer panel / action audit ledger window.
+    OpenComputerPanel,
 
     CreateBot {
         name: String,

@@ -143,3 +143,13 @@ pub struct FocusNextSessionPane;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct FocusPrevSessionPane;
+
+/// Starts or stops the active Bot Live Co-Pilot session (`Cmd/Ctrl+Shift+L`).
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct ToggleBotLiveCoPilot;
+
+/// Toggles microphone mute during an active Bot Live Co-Pilot session (`Cmd/Ctrl+Shift+M`).
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct ToggleBotLiveMute;

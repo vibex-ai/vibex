@@ -1664,6 +1664,9 @@ impl VibexWorkbench {
             BotSpaceCommand::RefreshBotLiveCapabilities => {
                 self.refresh_bot_live_capabilities_from_ui(cx);
             }
+            BotSpaceCommand::OpenComputerPanel => {
+                self.open_computer_panel(cx);
+            }
             BotSpaceCommand::CreateBot {
                 name,
                 description,
@@ -5550,6 +5553,7 @@ impl VibexWorkbench {
         let saved_cfg = self
             .ui_state
             .bot_live_config_for(&bot.id, bot.autonomy_preset);
+        let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
         let backend_selection = saved_cfg
             .backend
             .or_else(|| self.default_bot_live_backend_selection(&bot));
@@ -5558,6 +5562,7 @@ impl VibexWorkbench {
             mode: Some(saved_cfg.default_mode),
             capture_scope: Some(saved_cfg.default_capture_scope),
             backend: backend_selection,
+            idle_timeout_secs: Some(idle_timeout_secs),
             force_handover,
         };
 
@@ -5658,6 +5663,49 @@ impl VibexWorkbench {
                 .stop_bot_live_copilot(Some("owner_closed".to_string()))
                 .await;
         });
+    }
+
+    pub(crate) fn toggle_bot_live_copilot_shortcut(&mut self, cx: &mut Context<Self>) {
+        if self.bot_shell.active_live_copilot.is_some() {
+            self.stop_bot_live_copilot_from_ui(cx);
+            return;
+        }
+        let target_bot_id = resolve_active_direct_bot_id(
+            self.bot_shell.space_target.as_ref(),
+            self.bot_shell.selected_bot_id.as_ref(),
+        )
+        .or_else(|| {
+            self.bot_shell
+                .bots
+                .iter()
+                .find(|bot| !bot.paused)
+                .or_else(|| self.bot_shell.bots.first())
+                .map(|bot| bot.id.clone())
+        });
+        if let Some(bot_id) = target_bot_id {
+            self.open_bot_live_copilot_from_ui(bot_id, false, cx);
+        }
+    }
+
+    pub(crate) fn toggle_bot_live_mute_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.bot_shell.active_live_copilot.as_ref() else {
+            return;
+        };
+        let next_muted = !active.muted;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let join = tokio.spawn(async move { backend.bot().set_bot_live_muted(next_muted).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(updated)) = join.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.active_live_copilot = Some(updated);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn default_bot_live_backend_selection(

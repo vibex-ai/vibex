@@ -14,14 +14,15 @@ use nsh_core::{LineHeight, prelude::*};
 use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
 use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotBtwResponse,
-    BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotNeedsYouEntry,
-    BotOfferCard, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution,
-    BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary,
-    CommandStatus, ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
-    PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
-    TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
-    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
+    BotExpressionState, BotId, BotInboxMarkState, BotLiveCoPilotMode, BotLiveSummary,
+    BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage, BotRoomReplyMode,
+    BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot, BotTimelineEventKind,
+    BotTimelineEventPayload, BotWorkerSummary, CommandStatus, ElicitationRequest,
+    ElicitationResolution, FileOperationKind, MessageAttachment, PlanStepPayload, PlanStepStatus,
+    ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload,
+    ToolCallStatus, UiSurfaceId, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+    VibexSessionId, bot_live_codes, is_bot_quiet_reply, is_hidden_system_user_message,
+    is_potential_bot_quiet_prefix, parse_live_summary_notice, split_bot_message_bubbles,
     split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
@@ -3675,6 +3676,11 @@ enum DirectStreamEntry {
         target_visual: Option<BotVisualRef>,
         ts_ms: i64,
     },
+    LiveCoPilotSummary {
+        item_id: String,
+        summary: Box<BotLiveSummary>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -3694,9 +3700,10 @@ impl DirectStreamEntry {
                 DirectEntryKind::Bot
             }
             Self::UiSurface { .. } | Self::Elicitation { .. } => DirectEntryKind::Form,
-            Self::BotEvent { .. } | Self::AvatarUpdated { .. } | Self::Error { .. } => {
-                DirectEntryKind::System
-            }
+            Self::BotEvent { .. }
+            | Self::AvatarUpdated { .. }
+            | Self::LiveCoPilotSummary { .. }
+            | Self::Error { .. } => DirectEntryKind::System,
         }
     }
 
@@ -3709,6 +3716,7 @@ impl DirectStreamEntry {
             | Self::UiSurface { ts_ms, .. }
             | Self::BotEvent { ts_ms, .. }
             | Self::AvatarUpdated { ts_ms, .. }
+            | Self::LiveCoPilotSummary { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -3993,6 +4001,14 @@ fn direct_stream_memo(
                                     ts_ms,
                                 });
                             }
+                        } else if let Some(summary) =
+                            parse_live_summary_notice(correlation, &notice.message)
+                        {
+                            entries.push(DirectStreamEntry::LiveCoPilotSummary {
+                                item_id: item.id.as_str().to_string(),
+                                summary: Box::new(summary),
+                                ts_ms,
+                            });
                         }
                     }
                     TimelinePayload::ElicitationRequest(req) => {
@@ -4568,6 +4584,7 @@ pub fn render_direct_chat_stage(
     let tool_drawer_open = signal(false);
     let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
+    let live_summary_collapsed = signal(HashSet::<String>::new());
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
     let composer_history = stored(ComposerHistoryState::default());
@@ -6855,6 +6872,23 @@ pub fn render_direct_chat_stage(
                                 inspector_open,
                                 inspector_tab,
                                 avatar_clock,
+                            ),
+                        ));
+                    }
+                    DirectStreamEntry::LiveCoPilotSummary {
+                        item_id, summary, ..
+                    } => {
+                        stream = stream.child(view().w_full().min_w(px(0.0)).pt(px(10.0)).child(
+                            render_live_copilot_summary_card(
+                                item_id,
+                                summary,
+                                &memo.bot_id,
+                                pal,
+                                bot_max_w,
+                                locale,
+                                theme,
+                                bridge.clone(),
+                                live_summary_collapsed,
                             ),
                         ));
                     }
@@ -13429,6 +13463,317 @@ fn render_context_reset_divider(
         .child(view().flex_1().h(px(1.0)).bg(line_color))
         .child(center)
         .child(view().flex_1().h(px(1.0)).bg(line_color))
+}
+
+fn format_live_summary_duration(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1_000;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3_600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs:02}s")
+        }
+    } else {
+        let hrs = total_secs / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        format!("{hrs}h {mins:02}m")
+    }
+}
+
+fn live_summary_mode_label(mode: BotLiveCoPilotMode, locale: BotSpaceLocale) -> &'static str {
+    match mode {
+        BotLiveCoPilotMode::Guide => locale.tr("Guide", "指导", "指導"),
+        BotLiveCoPilotMode::CoOp => locale.tr("Co-op", "协同", "協同"),
+        BotLiveCoPilotMode::Demonstrate => locale.tr("Demonstrate", "示范", "示範"),
+    }
+}
+
+fn live_summary_end_reason_label(end_reason: &str, locale: BotSpaceLocale) -> Option<&'static str> {
+    if end_reason == bot_live_codes::IDLE_TIMEOUT {
+        Some(locale.tr("Idle timeout", "空闲断开", "閒置中斷"))
+    } else if end_reason == "handover" {
+        Some(locale.tr("Handed over", "已移交", "已移交"))
+    } else if end_reason == bot_live_codes::HARD_STOPPED {
+        Some(locale.tr("Stopped", "已急停", "已急停"))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_copilot_summary_card(
+    item_id: &str,
+    summary: &BotLiveSummary,
+    current_bot_id: &BotId,
+    pal: BotPalette,
+    max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    collapsed_set: Signal<HashSet<String>>,
+) -> impl IntoElement {
+    let is_collapsed = collapsed_set.with(|set| set.contains(item_id));
+    let toggle_id = item_id.to_string();
+    let title = locale.tr("Live co-pilot summary", "实时协同摘要", "即時協同摘要");
+    let mode_label = live_summary_mode_label(summary.mode, locale);
+    let duration_label = format_live_summary_duration(summary.duration_ms);
+    let actions_label = locale.tr_fmt(
+        "{count} actions",
+        "{count} 步操作",
+        "{count} 步操作",
+        &[("count", summary.action_count.to_string())],
+    );
+    let end_reason_badge = live_summary_end_reason_label(&summary.end_reason, locale);
+
+    let mut header_meta = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(badge_pill(mode_label, pal.accent, pal.soft_tint))
+        .child(badge_pill(
+            duration_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ))
+        .child(badge_pill(
+            actions_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ));
+    if let Some(reason_text) = end_reason_badge {
+        header_meta = header_meta.child(badge_pill(
+            reason_text,
+            theme.warning,
+            with_alpha(theme.warning, 0.14),
+        ));
+    }
+
+    let header = button()
+        .on_press(move || {
+            let key = toggle_id.clone();
+            collapsed_set.update(move |set| {
+                if !set.remove(&key) {
+                    set.insert(key);
+                }
+            });
+        })
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::laptop())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(pal.accent),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(header_meta),
+        )
+        .child(
+            svg(if is_collapsed {
+                icons::chevron_down()
+            } else {
+                icons::chevron_up()
+            })
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_muted),
+        );
+
+    let mut content_col = view().flex_1().min_w(px(0.0)).child(header);
+
+    if !is_collapsed {
+        let mut body = view()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(12.0))
+            .pb(px(10.0))
+            .gap(px(5.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .pt(px(8.0));
+
+        for bullet in summary.bullets.iter().take(5) {
+            body = body.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .mt(px(6.0))
+                            .size(px(4.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(pal.accent),
+                    )
+                    .child(
+                        text(bullet.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .line_height(LineHeight::Multiple(1.45))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        let action_btn = |icon_src: nsh_core::element::ImageSrc,
+                          label: &'static str,
+                          accent_fg: Hsla,
+                          bg: Hsla,
+                          hover_bg: Hsla,
+                          on_press: Box<dyn Fn() + 'static>| {
+            button()
+                .on_press(on_press)
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .child(
+                    svg(icon_src)
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(accent_fg),
+                )
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                )
+        };
+
+        let mut footer = view()
+            .w_full()
+            .pt(px(6.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+
+        // 1. View desktop action audit ledger (Computer Panel).
+        {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::clipboard_list(),
+                locale.tr("View ledger", "查看账本", "檢視帳本"),
+                theme.fg_secondary,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenComputerPanel)),
+            ));
+        }
+
+        // 2. Open linked Worker session when delegated work exists.
+        if let Some(worker_sid) = summary.linked_worker_sessions.first().cloned() {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::terminal(),
+                locale.tr("Open Worker", "打开 Worker", "開啟 Worker"),
+                pal.accent,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenWorkerSession(worker_sid.clone()))),
+            ));
+        }
+
+        // 3. Undo owner-confirmed memory saved during this live session.
+        if let Some(journal_id) = summary.memory_journal_ids.first().cloned() {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::undo_ccw(),
+                locale.tr("Undo memory", "撤销记忆", "撤銷記憶"),
+                theme.warning,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || {
+                    b.send(BotSpaceCommand::UndoMemory {
+                        bot_id: bid.clone(),
+                        journal_id: journal_id.clone(),
+                    });
+                }),
+            ));
+        }
+
+        // 4. Resume Live Co-Pilot session with this Bot.
+        {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::mic(),
+                locale.tr("Resume live", "继续协同", "繼續協同"),
+                pal.accent,
+                pal.soft_tint,
+                with_alpha(pal.accent, 0.22),
+                Box::new(move || {
+                    b.send(BotSpaceCommand::OpenLiveCoPilot {
+                        bot_id: bid.clone(),
+                    });
+                }),
+            ));
+        }
+
+        body = body.child(footer);
+        content_col = content_col.child(body);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .justify_start()
+        .child(
+            view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .w_full()
+                .max_w(max_w)
+                .flex_row()
+                .items_stretch()
+                .rounded(px(14.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .overflow_hidden()
+                .child(view().w(px(2.0)).flex_shrink_0().bg(pal.accent))
+                .child(content_col),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -22957,5 +23302,42 @@ mod tests {
             tree.text_node("RefSessionV2").is_some(),
             "renaming a referenced session must update its rendered inline token"
         );
+    }
+
+    #[test]
+    fn live_copilot_summary_helpers_format_duration_and_avoid_trailing_ellipses() {
+        use super::{
+            BotLiveCoPilotMode, BotSpaceLocale, bot_live_codes, format_live_summary_duration,
+            live_summary_end_reason_label, live_summary_mode_label,
+        };
+        assert_eq!(format_live_summary_duration(0), "0s");
+        assert_eq!(format_live_summary_duration(42_500), "42s");
+        assert_eq!(format_live_summary_duration(120_000), "2m");
+        assert_eq!(format_live_summary_duration(135_000), "2m 15s");
+        assert_eq!(format_live_summary_duration(3_840_000), "1h 04m");
+
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for mode in [
+                BotLiveCoPilotMode::Guide,
+                BotLiveCoPilotMode::CoOp,
+                BotLiveCoPilotMode::Demonstrate,
+            ] {
+                let label = live_summary_mode_label(mode, locale);
+                assert!(!label.ends_with('…') && !label.ends_with("..."));
+            }
+            for reason in [
+                bot_live_codes::IDLE_TIMEOUT,
+                "handover",
+                bot_live_codes::HARD_STOPPED,
+            ] {
+                let badge = live_summary_end_reason_label(reason, locale).unwrap();
+                assert!(!badge.ends_with('…') && !badge.ends_with("..."));
+            }
+            assert!(live_summary_end_reason_label("owner_closed", locale).is_none());
+        }
     }
 }

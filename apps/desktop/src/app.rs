@@ -289,8 +289,8 @@ use crate::actions::{
     NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline, OpenQuickOpen,
     OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RephraseComposerDraft,
     RetryRuntime, SaveActiveFile, SendSelectionToChat, SplitSessionDown, SplitSessionRight,
-    ToggleComposerMode, ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar,
-    UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
+    ToggleBotLiveCoPilot, ToggleBotLiveMute, ToggleComposerMode, ToggleLineComment, TogglePreview,
+    ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -75111,6 +75111,30 @@ impl VibexWorkbench {
         self.toggle_right_rail(cx);
     }
 
+    fn on_toggle_bot_live_copilot(
+        &mut self,
+        _: &ToggleBotLiveCoPilot,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open {
+            return;
+        }
+        self.toggle_bot_live_copilot_shortcut(cx);
+    }
+
+    fn on_toggle_bot_live_mute(
+        &mut self,
+        _: &ToggleBotLiveMute,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.onboarding.open {
+            return;
+        }
+        self.toggle_bot_live_mute_shortcut(cx);
+    }
+
     fn on_toggle_composer_mode(
         &mut self,
         _: &ToggleComposerMode,
@@ -128473,6 +128497,8 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("focus_next_session_pane", "cmd-alt-right"),
     ("focus_prev_session_pane", "cmd-alt-left"),
     ("close_session_pane", CLOSE_SESSION_PANE_SHORTCUT),
+    ("toggle_bot_live_copilot", "cmd-shift-l"),
+    ("toggle_bot_live_mute", "cmd-shift-m"),
 ];
 
 // Closing a pane of an ad-hoc split: Ctrl+Alt+W, and Cmd+Ctrl+W on macOS, where an
@@ -128610,6 +128636,18 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
         "close_session_pane" => {
             locale::text_for(locale, "Close split pane", "关闭分屏面板", "關閉分割面板")
         }
+        "toggle_bot_live_copilot" => locale::text_for(
+            locale,
+            "Toggle Live Co-Pilot",
+            "切换实时协同",
+            "切換即時協同",
+        ),
+        "toggle_bot_live_mute" => locale::text_for(
+            locale,
+            "Toggle Live Co-Pilot mute",
+            "切换实时协同静音",
+            "切換即時協同靜音",
+        ),
         _ => locale::text_for(locale, "Shortcut", "快捷键", "快速鍵"),
     }
 }
@@ -128654,6 +128692,9 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
         "navigate_back" | "navigate_forward" => navigation(),
         "undo_image_edit" | "redo_image_edit" => {
             locale::text_for(locale, "Image editor", "图片编辑器", "圖片編輯器")
+        }
+        "toggle_bot_live_copilot" | "toggle_bot_live_mute" => {
+            locale::text_for(locale, "Live Co-Pilot", "实时协同", "即時協同")
         }
         _ => "Vibex",
     }
@@ -135759,6 +135800,8 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_right_rail))
+            .on_action(cx.listener(Self::on_toggle_bot_live_copilot))
+            .on_action(cx.listener(Self::on_toggle_bot_live_mute))
             .on_action(cx.listener(Self::on_toggle_composer_mode))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_runtime_manager))
@@ -136880,6 +136923,12 @@ fn bind_action(
         "close_session_pane" | "vibex::CloseSessionPane" => {
             push!(CloseSessionPane, "vibex::CloseSessionPane")
         }
+        "toggle_bot_live_copilot" | "vibex::ToggleBotLiveCoPilot" => {
+            push!(ToggleBotLiveCoPilot, "vibex::ToggleBotLiveCoPilot")
+        }
+        "toggle_bot_live_mute" | "vibex::ToggleBotLiveMute" => {
+            push!(ToggleBotLiveMute, "vibex::ToggleBotLiveMute")
+        }
         _ => {}
     }
 }
@@ -136917,6 +136966,8 @@ fn action_name(action: &str) -> &'static str {
         "focus_next_session_pane" => "vibex::FocusNextSessionPane",
         "focus_prev_session_pane" => "vibex::FocusPrevSessionPane",
         "close_session_pane" => "vibex::CloseSessionPane",
+        "toggle_bot_live_copilot" => "vibex::ToggleBotLiveCoPilot",
+        "toggle_bot_live_mute" => "vibex::ToggleBotLiveMute",
         _ => "vibex::NoAction",
     }
 }

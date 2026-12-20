@@ -90,6 +90,7 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
                 mode: Some(BotLiveCoPilotMode::CoOp),
                 capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
                 backend: None,
+                idle_timeout_secs: None,
                 force_handover: false,
             },
             Box::new(mock_backend),

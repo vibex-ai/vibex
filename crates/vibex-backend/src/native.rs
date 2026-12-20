@@ -8546,6 +8546,7 @@ mod tests {
                     endpoint_url: None,
                     model: "mock-live".to_string(),
                 }),
+                idle_timeout_secs: None,
                 force_handover: false,
             })
             .await

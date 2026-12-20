@@ -59,8 +59,8 @@ pub use native::{
     wire_for_protocol,
 };
 pub use tools::{
-    ConfirmGate, SceneFence, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
-    parse_owner_confirm_phrase,
+    ConfirmGate, InstantLocalCommand, SceneFence, is_spoken_hard_stop_phrase,
+    live_copilot_tool_defs, parse_instant_local_command, parse_owner_confirm_phrase,
 };
 pub use vision::{
     ACTIVE_CADENCE_MS, CLICK_RIPPLE_WINDOW_MS, DEFAULT_DIFF_THRESHOLD, DEFAULT_JPEG_QUALITY,

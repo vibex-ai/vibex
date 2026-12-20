@@ -62,6 +62,7 @@ async fn input_monitor_grounds_circle_degrades_honestly_and_hard_stops_on_double
                 mode: Some(BotLiveCoPilotMode::CoOp),
                 capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
                 backend: None,
+                idle_timeout_secs: None,
                 force_handover: false,
             },
             Box::new(mock_backend),

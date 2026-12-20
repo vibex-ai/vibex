@@ -466,10 +466,38 @@ pub struct StartBotLiveCoPilotRequest {
     pub capture_scope: Option<BotLiveCaptureScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BotLiveBackendSelection>,
+    /// Optional inactivity timeout override (seconds, clamped to `30..=1800`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
     /// When `true`, atomically ends and archives any currently active Bot's live session
     /// before claiming the desktop write lease for `bot_id`.
     #[serde(default)]
     pub force_handover: bool,
+}
+
+/// Encodes a [`BotLiveSummary`] into a compact JSON string stored inside a
+/// `SystemNoticePayload` tagged with [`BOT_LIVE_SUMMARY_CORRELATION_PREFIX`].
+pub fn encode_live_summary_notice(summary: &BotLiveSummary) -> String {
+    serde_json::to_string(summary).unwrap_or_else(|_| {
+        format!(
+            "Live co-pilot session ended ({} actions): {}",
+            summary.action_count,
+            summary.bullets.join(" ")
+        )
+    })
+}
+
+/// Parses an archived [`BotLiveSummary`] from a Bot home-timeline `SystemNotice`
+/// whose correlation ID carries [`BOT_LIVE_SUMMARY_CORRELATION_PREFIX`].
+pub fn parse_live_summary_notice(
+    correlation_id: Option<&str>,
+    message: &str,
+) -> Option<BotLiveSummary> {
+    let corr = correlation_id?;
+    if !corr.starts_with(BOT_LIVE_SUMMARY_CORRELATION_PREFIX) {
+        return None;
+    }
+    serde_json::from_str::<BotLiveSummary>(message.trim()).ok()
 }
 
 /// Semantic kind of a recorded human step during `Demonstrate` ("show me") mode.
@@ -760,5 +788,29 @@ mod tests {
             serde_json::from_str::<BotLiveDemoRecording>(&json).unwrap(),
             recording
         );
+
+        let summary = BotLiveSummary {
+            session_id: BotLiveSessionId::new(),
+            bot_id: BotId::new(),
+            mode: BotLiveCoPilotMode::CoOp,
+            capture_scope: BotLiveCaptureScope::ActiveWindow,
+            duration_ms: 95_000,
+            action_count: 4,
+            bullets: vec!["Submitted deploy checklist".to_string()],
+            created_item_ids: Vec::new(),
+            linked_worker_sessions: Vec::new(),
+            memory_journal_ids: vec!["mem_1".to_string()],
+            end_reason: "owner_closed".to_string(),
+        };
+        let encoded = encode_live_summary_notice(&summary);
+        let corr = format!(
+            "{BOT_LIVE_SUMMARY_CORRELATION_PREFIX}{}",
+            summary.session_id.as_str()
+        );
+        assert_eq!(
+            parse_live_summary_notice(Some(&corr), &encoded),
+            Some(summary)
+        );
+        assert!(parse_live_summary_notice(Some("other:1"), &encoded).is_none());
     }
 }

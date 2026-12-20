@@ -189,7 +189,8 @@ pub use bot_live::{
     BotLiveDemoRecording, BotLiveDemoStep, BotLiveDemoStepKind, BotLiveExpressionHint,
     BotLiveOverlayShape, BotLivePlatformCapabilities, BotLivePointerGesture, BotLiveSttConfig,
     BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, DeicticPointerContext,
-    StartBotLiveCoPilotRequest, bot_live_codes,
+    StartBotLiveCoPilotRequest, bot_live_codes, encode_live_summary_notice,
+    parse_live_summary_notice,
 };
 pub use canonical_json::canonical_json_vec;
 pub use compute_exec::{
