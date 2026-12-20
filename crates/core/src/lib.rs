@@ -13,6 +13,7 @@ pub mod agent_quota;
 pub mod agent_update;
 pub mod automation_graph;
 pub mod bot;
+pub mod bot_live;
 pub mod browser;
 pub mod canonical_json;
 pub mod compute_exec;
@@ -177,6 +178,18 @@ pub use browser::{
     url_host_redacted, verify_browser_mcp_session_token, verify_phone_mcp_session_token,
 };
 
+pub use bot_live::{
+    BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_IDLE_TIMEOUT_SECS,
+    BOT_LIVE_MAX_OVERLAY_SHAPES, BOT_LIVE_MAX_SELECTION_EXCERPT_CHARS,
+    BOT_LIVE_MAX_SUMMARY_BULLETS, BOT_LIVE_MIN_IDLE_TIMEOUT_SECS,
+    BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveBackendSelection, BotLiveBrainSource,
+    BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotEvent,
+    BotLiveCoPilotEventKind, BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot,
+    BotLiveConfirmRequest, BotLiveConfirmResolution, BotLiveConfirmSource, BotLiveExpressionHint,
+    BotLiveOverlayShape, BotLivePlatformCapabilities, BotLivePointerGesture, BotLiveSttConfig,
+    BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, DeicticPointerContext,
+    StartBotLiveCoPilotRequest, bot_live_codes,
+};
 pub use canonical_json::canonical_json_vec;
 pub use compute_exec::{
     COMPUTE_JOB_CHUNK_BYTES, COMPUTE_JOB_DEFAULT_DISK_BYTES, COMPUTE_JOB_DEFAULT_OUTPUT_BYTES,
@@ -289,15 +302,16 @@ pub use ids::{
     AgentDelegationId, AgentModelProviderBindingId, AgentModelRouteBindingId,
     AgentProviderProjectionDescriptorId, AgentRuntimeProbeId, AgentRuntimeProfileId,
     AutomationEdgeId, AutomationGraphId, AutomationNodeId, AutomationRunId, AutomationRunStepId,
-    BotId, BotItemId, BotWaitId, BrowserSessionId, BrowserTabId, ChannelId, ComputerSessionId,
-    CorrelationId, DeviceId, EventId, HookId, ImActionId, ImBindingId, ImChannelId, ImMessageId,
-    ImPairingId, ImPrincipalId, McpServerId, MessageSubmissionId, ModelProviderProfileId,
-    ModelRouteId, ModelRouteMemberId, NativeStateHomeId, OperatorAuditId, OperatorPrincipalId,
-    OperatorTokenId, ProjectId, PromptId, ProviderProfileId, RelayConnectionId, RelayFrameId,
-    RelayPeerId, RelayRoomId, RelaySessionId, RequestId, RuntimeBindingId, RuntimeClientId,
-    RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId, RuntimeSwitchId, RuntimeSwitchOperationId,
-    ScheduledTaskId, ScheduledTaskRunId, SessionGroupId, SkillId, TerminalId, TimelineItemId,
-    UiSurfaceId, UsageExecutionId, VibexExecutionId, VibexOperationId, VibexSessionId, WorkspaceId,
+    BotId, BotItemId, BotLiveSessionId, BotWaitId, BrowserSessionId, BrowserTabId, ChannelId,
+    ComputerSessionId, CorrelationId, DeviceId, EventId, HookId, ImActionId, ImBindingId,
+    ImChannelId, ImMessageId, ImPairingId, ImPrincipalId, McpServerId, MessageSubmissionId,
+    ModelProviderProfileId, ModelRouteId, ModelRouteMemberId, NativeStateHomeId, OperatorAuditId,
+    OperatorPrincipalId, OperatorTokenId, ProjectId, PromptId, ProviderProfileId,
+    RelayConnectionId, RelayFrameId, RelayPeerId, RelayRoomId, RelaySessionId, RequestId,
+    RuntimeBindingId, RuntimeClientId, RuntimeLeaseId, RuntimeProcessId, RuntimeStreamId,
+    RuntimeSwitchId, RuntimeSwitchOperationId, ScheduledTaskId, ScheduledTaskRunId, SessionGroupId,
+    SkillId, TerminalId, TimelineItemId, UiSurfaceId, UsageExecutionId, VibexExecutionId,
+    VibexOperationId, VibexSessionId, WorkspaceId,
 };
 pub use im::*;
 pub use local_history::{

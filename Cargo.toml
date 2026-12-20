@@ -30,6 +30,7 @@ members = [
   "crates/model-gateway",
   "crates/operator",
   "crates/phone",
+  "crates/realtime",
   "crates/relay",
   "crates/remote",
   "crates/terminal",

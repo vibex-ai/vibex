@@ -1,0 +1,26 @@
+[package]
+name = "vibex-realtime"
+version = "0.1.17"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+image = { workspace = true, features = ["jpeg", "png"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+vibex-core = { path = "../core" }
+
+[dev-dependencies]
+axum.workspace = true

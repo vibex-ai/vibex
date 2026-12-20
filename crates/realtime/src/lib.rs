@@ -1,0 +1,451 @@
+//! Vendor-agnostic Live Cortex runtime for Vibex Bot Live Co-Pilot.
+//!
+//! Exposes a single backend-neutral [`LiveCortexBackend`] trait backed by:
+//! - **Tier 1 ([`NativeRealtimeBackend`])**: standard multimodal WebSocket
+//!   adapters (`OpenAiCompatRealtimeWire` for cloud & self-hosted local
+//!   `vLLM-Omni`/`SGLang-Omni`, `GeminiLiveWire`, `QwenOmniRealtimeWire`, and
+//!   deterministic `MockWire`);
+//! - **Tier 2 ([`ComposedStreamingBackend`])**: local VAD + pluggable cloud or
+//!   loopback-only STT + any vision-capable model via Vibex `Model Gateway` or
+//!   Provider Profiles + optional TTS.
+//!
+//! Also provides [`EchoGate`], change-gated [`FrameScheduler`] +
+//! [`PointerCompositor`], three-state [`FloorController`],
+//! [`DeicticPointerTracker`], [`SceneFence`], and anti-spoof [`ConfirmGate`].
+
+pub mod audio;
+pub mod backend;
+pub mod composed;
+pub mod error;
+pub mod floor;
+pub mod native;
+pub mod tools;
+pub mod vision;
+pub mod wire;
+
+pub use audio::{
+    AudioBackend, AudioProcessor, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE_HZ, EchoGate,
+    EchoGateConfig, EchoGateDecision, NullAudioBackend, PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey,
+    VoiceDeviceState, encode_pcm16_wav, pcm16_mean_square_power, pcm16_rms, resample_pcm16_mono,
+};
+pub use backend::{
+    EncodedVisualFrame, LiveCortexBackend, LiveCortexEvent, LiveCortexEventStream, LiveCortexInit,
+    LiveCortexTier, LiveCortexUsage, LiveToolCall, LiveToolDef, LiveToolResult,
+};
+pub use composed::{
+    ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
+    ComposedTtsEndpoint, LocalVadConfig, validate_loopback_base_url,
+};
+pub use error::{RealtimeError, RealtimeResult};
+pub use floor::{
+    DeicticPointerTracker, FLOOR_POINTER_DEADBAND_PX, FloorController, FloorReaction,
+    HARD_STOP_DOUBLE_ESC_WINDOW_MS, HostInputSignal, POINTER_DWELL_RADIUS_PX,
+    POINTER_DWELL_THRESHOLD_MS, POINTER_HISTORY_WINDOW_MS,
+};
+pub use native::{
+    DEFAULT_REALTIME_HANDSHAKE_TIMEOUT, NativeRealtimeBackend, NativeRealtimeConfig,
+    wire_for_protocol,
+};
+pub use tools::{
+    ConfirmGate, SceneFence, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
+    parse_owner_confirm_phrase,
+};
+pub use vision::{
+    ACTIVE_CADENCE_MS, CLICK_RIPPLE_WINDOW_MS, DEFAULT_DIFF_THRESHOLD, DEFAULT_JPEG_QUALITY,
+    DEFAULT_MAX_FRAME_EDGE_PX, FrameScheduler, FrameSchedulerConfig, IDLE_CADENCE_MS,
+    POINTER_TRAIL_WINDOW_MS, PointerCompositor, PointerOverlayState, RawRgbFrame,
+};
+pub use wire::{
+    GeminiLiveWire, MockLiveCortexBackend, MockScriptedStep, MockWire, OpenAiCompatRealtimeWire,
+    QwenOmniRealtimeWire, RealtimeAudioPolicy, RealtimeOutbound, RealtimeWire, WireDecodeOutcome,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use vibex_core::BOT_LIVE_GATEWAY_AGENT;
+
+    use super::*;
+
+    fn sample_init() -> LiveCortexInit {
+        LiveCortexInit {
+            instructions: "You are a concise co-pilot.".to_string(),
+            tools: live_copilot_tool_defs(),
+            voice: Some("alloy".to_string()),
+            speak_replies: true,
+            language_hint: Some("zh".to_string()),
+        }
+    }
+
+    fn sample_frame() -> EncodedVisualFrame {
+        EncodedVisualFrame {
+            jpeg_bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            width: 320,
+            height: 180,
+            captured_at_ms: 1_000,
+            fingerprint: 42,
+            crop_bounds: None,
+        }
+    }
+
+    async fn spawn_ws_fixture<F, Fut>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(WebSocket, Arc<Mutex<Vec<String>>>) -> Fut + Send + Sync + Copy + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let auth_clone = Arc::clone(&auth_headers);
+        let app = Router::new().route(
+            "/ws",
+            get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let auth_log = Arc::clone(&auth_clone);
+                if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                    auth_log.lock().unwrap().push(auth.to_string());
+                }
+                async move { ws.on_upgrade(move |socket| handler(socket, auth_log)) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("ws://{addr}/ws"), auth_headers)
+    }
+
+    #[tokio::test]
+    async fn openai_compat_wire_works_over_loopback_for_both_cloud_and_keyless_local_omni() {
+        let (ws_url, auth_headers) = spawn_ws_fixture(|mut socket, _| async move {
+            // Read session.update and reply session.updated.
+            if let Some(Ok(AxumWsMessage::Text(first))) = socket.recv().await {
+                let parsed: Value = serde_json::from_str(&first).unwrap();
+                assert_eq!(parsed["type"], "session.update");
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        json!({ "type": "session.updated" }).to_string().into(),
+                    ))
+                    .await;
+            }
+            // Read text + response.create, then emit a tool call + audio delta + turn done.
+            while let Some(Ok(AxumWsMessage::Text(msg))) = socket.recv().await {
+                let parsed: Value = serde_json::from_str(&msg).unwrap();
+                if parsed["type"] == "response.create" {
+                    let _ = socket
+                        .send(AxumWsMessage::Text(
+                            json!({
+                                "type": "response.function_call_arguments.done",
+                                "call_id": "call_1",
+                                "name": "live_say",
+                                "arguments": "{\"text\":\"Hello from local Omni\"}"
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                    let _ = socket
+                        .send(AxumWsMessage::Text(
+                            json!({ "type": "response.done" }).to_string().into(),
+                        ))
+                        .await;
+                    break;
+                }
+            }
+        })
+        .await;
+
+        // Keyless local vLLM-Omni / SGLang-Omni mode (no bearer token required).
+        let mut backend = NativeRealtimeBackend::new(
+            NativeRealtimeConfig::new(ws_url.clone()),
+            wire_for_protocol("openai_realtime_compat", "MiniCPM-o-4.5").unwrap(),
+        );
+        let mut events = backend.start(sample_init()).await.unwrap();
+        backend.send_text("Hi".to_string()).await.unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, LiveCortexEvent::ToolCalls(calls) if calls[0].name == "live_say"));
+        let second = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, LiveCortexEvent::TurnComplete);
+        backend.close().await.unwrap();
+        assert!(auth_headers.lock().unwrap().is_empty());
+
+        // Cloud bearer-auth mode sends Authorization header.
+        let mut authed = NativeRealtimeBackend::new(
+            NativeRealtimeConfig::new(ws_url).with_bearer("sk-test-token"),
+            wire_for_protocol("openai_realtime_compat", "gpt-realtime").unwrap(),
+        );
+        let _stream = authed.start(sample_init()).await.unwrap();
+        authed.close().await.unwrap();
+        assert_eq!(
+            auth_headers.lock().unwrap().as_slice(),
+            &["Bearer sk-test-token".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_live_wire_decodes_setup_interrupted_tool_cancel_and_go_away() {
+        let (ws_url, _) = spawn_ws_fixture(|mut socket, _| async move {
+            if let Some(Ok(AxumWsMessage::Text(first))) = socket.recv().await {
+                let parsed: Value = serde_json::from_str(&first).unwrap();
+                assert!(parsed.get("setup").is_some());
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        json!({ "setupComplete": {} }).to_string().into(),
+                    ))
+                    .await;
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        json!({
+                            "serverContent": { "interrupted": true },
+                            "toolCallCancellation": { "ids": ["g1"] },
+                            "goAway": { "timeLeft": "30s" }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+            }
+            let _ = socket.recv().await;
+        })
+        .await;
+
+        let mut backend = NativeRealtimeBackend::new(
+            NativeRealtimeConfig::new(ws_url),
+            wire_for_protocol("gemini_live", "gemini-2.5-flash-live").unwrap(),
+        );
+        let mut events = backend.start(sample_init()).await.unwrap();
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            got.push(
+                tokio::time::timeout(Duration::from_secs(3), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, LiveCortexEvent::Interrupted))
+        );
+        assert!(got.iter().any(
+            |e| matches!(e, LiveCortexEvent::ToolCallsCancelled { call_ids } if call_ids == &["g1"])
+        ));
+        assert!(
+            got.iter()
+                .any(|e| matches!(e, LiveCortexEvent::SessionRotating { .. }))
+        );
+        backend.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn qwen_omni_wire_enforces_audio_before_image_ordering() {
+        let observed_order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed_clone = Arc::clone(&observed_order);
+
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let log = Arc::clone(&observed_clone);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        if let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await {
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    json!({ "type": "session.updated" }).to_string().into(),
+                                ))
+                                .await;
+                        }
+                        while let Some(Ok(AxumWsMessage::Text(msg))) = socket.recv().await {
+                            let parsed: Value = serde_json::from_str(&msg).unwrap();
+                            let kind = parsed["type"].as_str().unwrap_or_default().to_string();
+                            log.lock().unwrap().push(kind.clone());
+                            if kind == "input_image_buffer.append" {
+                                let _ = socket
+                                    .send(AxumWsMessage::Text(
+                                        json!({ "type": "response.done" }).to_string().into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut backend = NativeRealtimeBackend::new(
+            NativeRealtimeConfig::new(format!("ws://{addr}/ws")),
+            wire_for_protocol("qwen_omni_dashscope", "qwen-omni-turbo-realtime").unwrap(),
+        );
+        let mut events = backend.start(sample_init()).await.unwrap();
+
+        // Send frame BEFORE audio — Qwen wire MUST defer image until first audio chunk!
+        backend.send_frame(sample_frame()).await.unwrap();
+        backend.send_audio_16k(vec![100i16; 320]).await.unwrap();
+
+        let done = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done, LiveCortexEvent::TurnComplete);
+        assert_eq!(
+            observed_order.lock().unwrap().as_slice(),
+            &[
+                "input_audio_buffer.append".to_string(),
+                "input_image_buffer.append".to_string(),
+            ]
+        );
+        backend.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn composed_backend_enforces_loopback_sends_gateway_header_and_supports_barge_in() {
+        // Non-loopback URL in local_loopback_only STT is strictly rejected.
+        assert!(validate_loopback_base_url("https://example.com").is_err());
+        assert!(validate_loopback_base_url("http://127.0.0.1:8178").is_ok());
+
+        let seen_agent_header = Arc::new(Mutex::new(None::<String>));
+        let header_clone = Arc::clone(&seen_agent_header);
+
+        let app = Router::new()
+            .route(
+                "/v1/audio/transcriptions",
+                post(|| async { Json(json!({ "text": "点击提交按钮" })) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let h = Arc::clone(&header_clone);
+                    async move {
+                        if let Some(val) =
+                            headers.get("x-vibex-agent").and_then(|v| v.to_str().ok())
+                        {
+                            *h.lock().unwrap() = Some(val.to_string());
+                        }
+                        assert_eq!(body["model"], "group/vision/claude-sonnet");
+                        Json(json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "好的，我看到提交按钮了。",
+                                    "tool_calls": [{
+                                        "id": "tc_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "live_find",
+                                            "arguments": "{\"query\":\"Submit\"}"
+                                        }
+                                    }]
+                                }
+                            }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 24 }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let mut backend = ComposedStreamingBackend::new(ComposedBackendConfig {
+            brain: ComposedBrainEndpoint {
+                base_url: base.clone(),
+                model: "group/vision/claude-sonnet".to_string(),
+                bearer_token: None,
+                via_model_gateway: true,
+                timeout: Duration::from_secs(5),
+            },
+            stt: ComposedSttEndpoint {
+                base_url: base,
+                model: "whisper-local".to_string(),
+                language: Some("zh".to_string()),
+                bearer_token: None,
+                local_loopback_only: true,
+                timeout: Duration::from_secs(5),
+            },
+            tts: ComposedTtsEndpoint::Off,
+            vad: LocalVadConfig {
+                speech_rms_threshold: 0.05,
+                silence_commit_chunks: 2,
+                min_utterance_chunks: 2,
+                max_utterance_chunks: 50,
+            },
+        })
+        .unwrap();
+
+        let mut events = backend.start(sample_init()).await.unwrap();
+        backend.send_frame(sample_frame()).await.unwrap();
+
+        // Feed 3 speech chunks + 2 silence chunks to commit utterance through local VAD -> STT -> Gateway.
+        for _ in 0..3 {
+            backend.send_audio_16k(vec![8_000i16; 320]).await.unwrap();
+        }
+        for _ in 0..2 {
+            backend.send_audio_16k(vec![0i16; 320]).await.unwrap();
+        }
+
+        let mut saw_transcript = false;
+        let mut saw_text = false;
+        let mut saw_tool_call = false;
+        for _ in 0..6 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await
+            {
+                match ev {
+                    LiveCortexEvent::InputTranscriptDelta { text, is_final } => {
+                        assert!(is_final);
+                        assert_eq!(text, "点击提交按钮");
+                        saw_transcript = true;
+                    }
+                    LiveCortexEvent::OutputTextDelta { text, .. } => {
+                        assert!(text.contains("提交按钮"));
+                        saw_text = true;
+                    }
+                    LiveCortexEvent::ToolCalls(calls) => {
+                        assert_eq!(calls[0].name, "live_find");
+                        saw_tool_call = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_transcript);
+        assert!(saw_text);
+        assert!(saw_tool_call);
+        assert_eq!(
+            seen_agent_header.lock().unwrap().as_deref(),
+            Some(BOT_LIVE_GATEWAY_AGENT)
+        );
+
+        // Explicit barge-in emits Interrupted cleanly.
+        backend.interrupt().await.unwrap();
+        let interrupted = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted, LiveCortexEvent::Interrupted);
+        backend.close().await.unwrap();
+    }
+}

@@ -157,6 +157,7 @@ vibex_id!(UiSurfaceId, "uisurf");
 vibex_id!(BotId, "bot");
 vibex_id!(BotItemId, "bot_item");
 vibex_id!(BotWaitId, "bot_wait");
+vibex_id!(BotLiveSessionId, "bot_live");
 
 impl UsageExecutionId {
     pub fn from_message_submission(submission_id: &MessageSubmissionId) -> Self {

@@ -1462,6 +1462,105 @@ impl ComputerService {
         Ok(())
     }
 
+    /// Queries the conservative capabilities advertised by the installed engine.
+    pub async fn capabilities(&self) -> crate::engine::EngineCapabilities {
+        match self.engine() {
+            Ok(engine) => engine.capabilities().await,
+            Err(_) => crate::engine::EngineCapabilities::default(),
+        }
+    }
+
+    /// Reads the current logical desktop pointer position.
+    pub async fn cursor_position(&self) -> ComputerResult<Option<(f64, f64)>> {
+        let engine = self.engine()?;
+        engine.cursor_position().await
+    }
+
+    /// Resolves the canonical app, window, and accessibility element under `point`,
+    /// preserving credential-app and secure-field redaction.
+    pub async fn ax_hit_test(
+        &self,
+        point: (f64, f64),
+    ) -> ComputerResult<crate::engine::EngineCursorHit> {
+        let engine = self.engine()?;
+        engine.ax_hit_test(point).await
+    }
+
+    /// Performs an incremental (`since` / `query`) observation against the installed engine.
+    pub async fn observe_diff(
+        &self,
+        request: crate::engine::EngineDiffRequest,
+    ) -> ComputerResult<crate::engine::EngineDiffObservation> {
+        let engine = self.engine()?;
+        engine.observe_diff(request).await
+    }
+
+    /// Captures a high-resolution cropped region of a resolved window.
+    pub async fn zoom_region(
+        &self,
+        request: crate::engine::EngineZoomRequest,
+    ) -> ComputerResult<Option<vibex_core::ComputerScreenshot>> {
+        let engine = self.engine()?;
+        engine.zoom_region(request).await
+    }
+
+    /// Deterministically checks an expected post-action UI state.
+    pub async fn verify_state(
+        &self,
+        request: crate::engine::EngineVerifyRequest,
+    ) -> ComputerResult<crate::engine::EngineVerifyResult> {
+        let engine = self.engine()?;
+        engine.verify_state(request).await
+    }
+
+    /// Controls the driver's synthetic agent cursor overlay.
+    pub async fn set_agent_cursor(
+        &self,
+        command: crate::engine::EngineAgentCursorCommand,
+    ) -> ComputerResult<()> {
+        if self.is_stopped() {
+            return Err(ComputerError::conflict(
+                codes::STOPPED_BY_USER,
+                "computer use is currently stopped",
+            ));
+        }
+        let engine = self.engine()?;
+        engine.set_agent_cursor(command).await
+    }
+
+    /// Executes a drag action after enforcing stop state, credential-app denylist,
+    /// and Vibex self-target point guards on both endpoints.
+    pub async fn drag_checked(
+        &self,
+        request: crate::engine::EngineDrag,
+    ) -> ComputerResult<EngineActionResult> {
+        if self.is_stopped() {
+            return Err(ComputerError::conflict(
+                codes::STOPPED_BY_USER,
+                "computer use is currently stopped",
+            ));
+        }
+        if !request.app_id.trim().is_empty()
+            && vibex_core::is_credential_application(&request.app_id)
+        {
+            return Err(ComputerError::permission(
+                codes::CREDENTIAL_TARGET,
+                "credential applications are hard-denied for desktop control",
+            ));
+        }
+        {
+            let guard = self.inner.self_guard.lock().await;
+            if let Some(reason) = guard
+                .block_point(request.from.0, request.from.1)
+                .or_else(|| guard.block_point(request.to.0, request.to.1))
+            {
+                return Err(ComputerError::permission(codes::SELF_TARGET, reason));
+            }
+        }
+        let engine = self.engine()?;
+        engine.drag(request).await
+    }
+
     async fn record_user_action(
         &self,
         session_id: Option<&ComputerSessionId>,

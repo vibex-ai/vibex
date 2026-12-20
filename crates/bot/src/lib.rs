@@ -68,7 +68,9 @@ pub use look_around::{
 pub use memory::{BotMemoryService, MemoryDelta, MemorySaveRequest, MemoryTurnBaseline};
 pub use offers::{BotOfferSpec, is_offer_accepted, record_accepted_offer};
 pub use precheck::{BotPrecheckSpec, PrecheckDecision, evaluate_precheck};
-pub use prompt::{AssembledBotPrompt, BotPromptBuilder, BotPromptContext};
+pub use prompt::{
+    AssembledBotPrompt, BotPromptBuilder, BotPromptContext, LiveCoPilotPromptOptions,
+};
 pub use provenance::{ProvenanceEnvelope, ProvenancePolicy, resolve_peer_collaboration_authority};
 pub use read_only_guard::{ReadOnlyViolation, validate_read_only_command};
 pub use readd_guard::{

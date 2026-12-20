@@ -10927,6 +10927,7 @@ dependencies = [
  "vibex-model-gateway",
  "vibex-operator",
  "vibex-phone",
+ "vibex-realtime",
  "vibex-relay",
  "vibex-remote",
  "vibex-remote-client",
@@ -11211,6 +11212,27 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "uuid",
+ "vibex-core",
+]
+
+[[package]]
+name = "vibex-realtime"
+version = "0.1.17"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "image",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "url",
  "uuid",
  "vibex-core",
 ]

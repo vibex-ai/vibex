@@ -12,6 +12,7 @@ mod agent_self_check;
 mod agent_update;
 mod auth_catalog;
 mod bot;
+pub mod bot_live;
 mod browser;
 mod catalog;
 pub mod composer;
@@ -113,6 +114,7 @@ use acp_terminal::DesktopAcpTerminalHost;
 
 pub use agent_auth_context::AgentAuthContextService;
 pub use bot::BotHandle;
+pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
@@ -3278,6 +3280,7 @@ pub struct DesktopRuntime {
     agent_updates: Arc<AgentUpdateMonitor>,
     agent: AgentHandle,
     bots: BotHandle,
+    bot_live: Arc<BotLiveCoPilotRuntime>,
     forge: ForgeHandle,
     peer_pool: PeerPoolHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
@@ -3942,12 +3945,20 @@ impl DesktopRuntime {
                 sidebar_organization.clone(),
             ),
         )?;
+        let bot_live = BotLiveCoPilotRuntime::new(
+            db_path.clone(),
+            bots.clone(),
+            computer.clone(),
+            model_gateway.clone(),
+            providers.clone(),
+        );
         let runtime = Arc::new(Self {
             config,
             app_update,
             agent_updates,
             agent,
             bots,
+            bot_live,
             forge,
             peer_pool,
             providers,
@@ -5897,6 +5908,13 @@ impl DesktopRuntime {
         self.bots.clone()
     }
 
+    /// Authoritative full-duplex Bot Live Co-Pilot session coordinator
+    /// (single-Bot desktop write lease, vendor-agnostic `LiveCortexBackend`,
+    /// deictic pointer grounding, and redacted timeline archival).
+    pub fn bot_live(&self) -> Arc<BotLiveCoPilotRuntime> {
+        self.bot_live.clone()
+    }
+
     /// Forge & Repository Hub runtime service (PR/Issue/CI/Release CLI integration,
     /// idempotent write ledger, two-tier session links, and Bot handoff).
     pub fn forge(&self) -> ForgeHandle {
@@ -6806,6 +6824,9 @@ impl DesktopRuntime {
             }
             Err(error) => record_shutdown_error(&mut first_error, error),
         }
+        // Stop any active Bot Live Co-Pilot session before closing the model
+        // gateway and computer-use helper so summaries archive cleanly.
+        self.bot_live.shutdown().await;
         // The gateway stops before the Agent runtime: a process that is still
         // running should see its endpoint disappear rather than be handed a
         // half-shut service.

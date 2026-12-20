@@ -57,6 +57,7 @@ vibex-model-catalog = { path = "../model-catalog" }
 vibex-model-gateway = { path = "../model-gateway" }
 vibex-operator = { path = "../operator" }
 vibex-phone = { path = "../phone" }
+vibex-realtime = { path = "../realtime" }
 vibex-relay = { path = "../relay" }
 vibex-remote = { path = "../remote" }
 vibex-terminal = { path = "../terminal" }
