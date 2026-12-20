@@ -103,9 +103,89 @@ pub fn build_bot_token_visuals(statuses: &[BotStatusSnapshot]) -> Vec<BotTokenVi
         .collect()
 }
 
+fn entity_kind_rank(kind: InlineTokenKind) -> u8 {
+    match kind {
+        InlineTokenKind::Bot => 0,
+        InlineTokenKind::Session => 1,
+        InlineTokenKind::Agent => 2,
+        _ => 3,
+    }
+}
+
+fn contains_word_bounded(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let starts_ascii_word = needle_bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let ends_ascii_word = needle_bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let index = start + offset;
+        let end = index + needle.len();
+        let before_ok = !starts_ascii_word
+            || index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_');
+        let after_ok = !ends_ascii_word
+            || end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack[index..].chars().next().map_or(1, char::len_utf8);
+        start = index + step;
+    }
+    false
+}
+
+fn collect_referenced_vibex_uris(
+    text: &str,
+    bot_ids: &mut std::collections::HashSet<String>,
+    session_ids: &mut std::collections::HashSet<String>,
+    agent_ids: &mut std::collections::HashSet<String>,
+) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        if bytes[i..i + 8].eq_ignore_ascii_case(b"vibex://") {
+            let rest = &text[i + 8..];
+            let end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ')' | ']' | '}' | '>' | '"' | '\'' | '`' | ',' | ';' | '?' | '#'
+                        )
+                })
+                .unwrap_or(rest.len());
+            let path = rest[..end].trim_end_matches('.');
+            if let Some((kind, id_tail)) = path.split_once('/') {
+                let id = id_tail.split('/').next().unwrap_or("");
+                if !id.is_empty() {
+                    if kind.eq_ignore_ascii_case("bot") {
+                        bot_ids.insert(id.to_ascii_lowercase());
+                    } else if kind.eq_ignore_ascii_case("session") {
+                        session_ids.insert(id.to_ascii_lowercase());
+                    } else if kind.eq_ignore_ascii_case("agent") {
+                        agent_ids.insert(id.to_ascii_lowercase());
+                    }
+                }
+            }
+            i += 8 + end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Projects only the workspace entities (`@Bot`, `@Agent`, `vibex://...`) and
 /// Bot mascot visuals that are actually referenced by `texts`, sorted in a
-/// canonical deterministic order.
+/// canonical deterministic order preserving `Bot > Session > Agent` precedence.
 ///
 /// This isolates chat stream memos from volatile ordering in
 /// `snap.mention_sessions` (sorted by `updated_at_ms DESC`) and from edits to
@@ -114,20 +194,41 @@ pub fn build_referenced_inline_context<'a>(
     snap: &BotSpaceSnapshot,
     texts: impl IntoIterator<Item = &'a str>,
 ) -> (Vec<KnownInlineEntity>, Vec<BotTokenVisual>) {
-    let lower_texts: Vec<String> = texts
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if lower_texts.is_empty() {
+    let raw_texts: Vec<&'a str> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+    if raw_texts.is_empty() {
         return (Vec::new(), Vec::new());
     }
 
-    let has_vibex_uri = lower_texts.iter().any(|t| t.contains("vibex://"));
-    let has_vibex_token = lower_texts.iter().any(|t| t.contains("vibex-token://"));
-    let has_at = lower_texts.iter().any(|t| t.contains('@'));
-    let any_contains = |needle: &str| -> bool {
-        !needle.is_empty() && lower_texts.iter().any(|t| t.contains(needle))
+    let mut referenced_bot_ids = std::collections::HashSet::new();
+    let mut referenced_session_ids = std::collections::HashSet::new();
+    let mut referenced_agent_ids = std::collections::HashSet::new();
+    let mut lower_at_texts: Vec<String> = Vec::new();
+    let mut lower_token_texts: Vec<String> = Vec::new();
+
+    for &t in &raw_texts {
+        if t.contains("://") {
+            collect_referenced_vibex_uris(
+                t,
+                &mut referenced_bot_ids,
+                &mut referenced_session_ids,
+                &mut referenced_agent_ids,
+            );
+            if t.to_ascii_lowercase().contains("vibex-token://") {
+                lower_token_texts.push(t.to_lowercase());
+            }
+        }
+        if t.contains('@') {
+            lower_at_texts.push(t.to_lowercase());
+        }
+    }
+
+    let has_at = !lower_at_texts.is_empty();
+    let has_vibex_token = !lower_token_texts.is_empty();
+    let any_at_contains = |needle: &str| -> bool {
+        !needle.is_empty() && lower_at_texts.iter().any(|t| t.contains(needle))
+    };
+    let any_token_contains = |needle: &str| -> bool {
+        !needle.is_empty() && lower_token_texts.iter().any(|t| t.contains(needle))
     };
 
     let mut known_entities = Vec::new();
@@ -138,19 +239,25 @@ pub fn build_referenced_inline_context<'a>(
             continue;
         }
         let bot_id = status.bot.id.as_str();
-        let target = format!("vibex://bot/{bot_id}");
-        let target_lower = target.to_lowercase();
+        let bot_id_lower = bot_id.to_ascii_lowercase();
         let clean_name = status.bot.name.trim().trim_start_matches('@').trim();
-        let name_lower = clean_name.to_lowercase();
+        let name_lower = if has_at || has_vibex_token {
+            clean_name.to_lowercase()
+        } else {
+            String::new()
+        };
 
-        let matched_uri = has_vibex_uri && any_contains(&target_lower);
+        let matched_uri = referenced_bot_ids.contains(&bot_id_lower);
         let matched_at =
-            has_at && !name_lower.is_empty() && any_contains(&format!("@{name_lower}"));
-        let matched_bare = clean_name.chars().count() >= 2 && any_contains(&name_lower);
+            has_at && !name_lower.is_empty() && any_at_contains(&format!("@{name_lower}"));
+        let matched_bare = clean_name.chars().count() >= 2
+            && raw_texts
+                .iter()
+                .any(|t| contains_word_bounded(t, clean_name));
         let matched_known = matched_uri || matched_at || matched_bare;
         let matched_token_visual = has_vibex_token
-            && (any_contains(&bot_id.to_lowercase())
-                || (!name_lower.is_empty() && any_contains(&name_lower)));
+            && (any_token_contains(&bot_id_lower)
+                || (!name_lower.is_empty() && any_token_contains(&name_lower)));
 
         if matched_known {
             known_entities.push(KnownInlineEntity::bot_with_color(
@@ -168,46 +275,46 @@ pub fn build_referenced_inline_context<'a>(
         }
     }
 
-    if has_vibex_uri {
+    if !referenced_session_ids.is_empty() {
         for session in &snap.mention_sessions {
-            let target = format!("vibex://session/{}", session.id.as_str());
-            if any_contains(&target.to_lowercase()) {
+            let sid = session.id.as_str();
+            if referenced_session_ids.contains(&sid.to_ascii_lowercase()) {
                 known_entities.push(KnownInlineEntity {
                     kind: InlineTokenKind::Session,
                     name: session.title.clone(),
-                    target,
+                    target: format!("vibex://session/{sid}"),
                     agent_identity: None,
                 });
             }
         }
     }
 
-    if (has_vibex_uri || has_at)
+    if (!referenced_agent_ids.is_empty() || has_at)
         && let Some(catalog) = snap.runtime_catalog.as_ref()
     {
         for agent in &catalog.agents {
-            let target = format!("vibex://agent/{}", agent.agent_id.as_str());
+            let aid = agent.agent_id.as_str();
             let clean_name = agent.label.trim().trim_start_matches('@').trim();
-            let name_lower = clean_name.to_lowercase();
-
-            let matched_uri = has_vibex_uri && any_contains(&target.to_lowercase());
-            let matched_at =
-                has_at && !name_lower.is_empty() && any_contains(&format!("@{name_lower}"));
+            let matched_uri = referenced_agent_ids.contains(&aid.to_ascii_lowercase());
+            let matched_at = has_at && !clean_name.is_empty() && {
+                let name_lower = clean_name.to_lowercase();
+                any_at_contains(&format!("@{name_lower}"))
+            };
 
             if matched_uri || matched_at {
                 known_entities.push(KnownInlineEntity::agent(
                     agent.label.clone(),
-                    target,
-                    Some(agent.agent_id.as_str().to_string()),
+                    format!("vibex://agent/{aid}"),
+                    Some(aid.to_string()),
                 ));
             }
         }
     }
 
     known_entities.sort_by(|a, b| {
-        a.kind
-            .as_str()
-            .cmp(b.kind.as_str())
+        entity_kind_rank(a.kind)
+            .cmp(&entity_kind_rank(b.kind))
+            .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
             .then_with(|| a.target.cmp(&b.target))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.agent_identity.cmp(&b.agent_identity))
@@ -2274,6 +2381,32 @@ mod tests {
         assert_eq!(
             visuals_after_bot_color[0].avatar.tile_color,
             BotAvatarColor::Emerald
+        );
+
+        // Bot precedence over Agent with identical name, plus word-bounded bare bot matching.
+        let bot_codex = BotId::parse("bot_codex").unwrap();
+        let bot_ai = BotId::parse("bot_ai").unwrap();
+        snap.statuses
+            .push(make_status(bot_codex.clone(), "Codex", BotAvatarColor::Sky));
+        snap.statuses
+            .push(make_status(bot_ai, "AI", BotAvatarColor::Coral));
+        let (same_name_known, _) =
+            build_referenced_inline_context(&snap, ["Ask @Codex to check main branch"]);
+        let bot_pos = same_name_known
+            .iter()
+            .position(|e| e.kind == InlineTokenKind::Bot && e.name == "Codex")
+            .expect("Codex Bot must be included");
+        let agent_pos = same_name_known
+            .iter()
+            .position(|e| e.kind == InlineTokenKind::Agent && e.name == "Codex")
+            .expect("Codex Agent must be included");
+        assert!(
+            bot_pos < agent_pos,
+            "Bot must sort ahead of same-named Agent so @Codex resolves to the Bot"
+        );
+        assert!(
+            !same_name_known.iter().any(|e| e.name == "AI"),
+            "short bare Bot name 'AI' must not substring-match 'main'"
         );
     }
 }
