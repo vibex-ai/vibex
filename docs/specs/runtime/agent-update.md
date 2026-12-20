@@ -81,6 +81,7 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
    - Cleared cleanly when switching to a remote runtime (`park_local_runtime`); Settings and Management → Agents scope managed Agent update controls strictly to the local desktop authority.
    - Shows a compact numeric count beside the arrow when managed Agent updates are pending.
    - Inside the floating panel:
+     - Header includes a quick `Check updates` refresh button beside the close control so users can trigger a manual re-check (for both eligible Vibex releases and local managed Agents) without opening Settings.
      - Renders the existing **Software update** section when Vibex itself has a release.
      - Renders the **Managed Agent updates** section when managed Agent items exist: header + `Update all` button (when `>= 2` items are `UpdateAvailable`), scrollable item rows with brand icon, name, `Verified` / `Latest` / `Waiting for idle` / `Failed` badge, `old -> new` monospace version delta, and explicit state-driven action buttons (`Update` + `Skip`, progress bar, `Cancel`, `Retry`, or `Rollback`).
      - Footer actions: `Manage Agents` (opens Management → Agents), `Update settings` (opens Settings → About / Updates), plus `Release notes` when an app release is present.

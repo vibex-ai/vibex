@@ -24966,6 +24966,23 @@ impl VibexWorkbench {
         self.spawn_agent_update_action_task(runner, cx);
     }
 
+    fn refresh_update_panel_checks(&mut self, cx: &mut Context<Self>) {
+        let can_check_app = self.runtime.is_some()
+            && matches!(
+                self.update_snapshot.state,
+                UpdateState::Idle
+                    | UpdateState::Available { .. }
+                    | UpdateState::Unsupported { .. }
+                    | UpdateState::Error { .. }
+            );
+        if can_check_app {
+            self.request_update_check(cx);
+        }
+        if self.local_authority().is_some() && !self.agent_update_snapshot.checking {
+            self.request_agent_update_check(cx);
+        }
+    }
+
     fn handle_agent_update_panel_action(
         &mut self,
         action: AgentUpdatePanelAction,
@@ -77382,6 +77399,18 @@ impl VibexWorkbench {
             );
         }
 
+        let refresh_busy =
+            matches!(state, UpdateState::Checking) || self.agent_update_snapshot.checking;
+        let can_refresh = self.local_authority().is_some()
+            || (self.runtime.is_some()
+                && matches!(
+                    state,
+                    UpdateState::Idle
+                        | UpdateState::Available { .. }
+                        | UpdateState::Unsupported { .. }
+                        | UpdateState::Error { .. }
+                ));
+
         let mut panel_shell = v_flex()
             .id("update-panel")
             .debug_selector(|| "update-panel".to_string());
@@ -77416,17 +77445,35 @@ impl VibexWorkbench {
                     .gap_2()
                     .child(div().text_sm().font_medium().child(panel_title))
                     .child(
-                        Button::new("close-update-panel")
-                            .small()
-                            .ghost()
-                            .compact()
-                            .size(px(24.0))
-                            .px_0()
-                            .tooltip(locale::text("Close", "关闭", "關閉"))
-                            .icon(IconName::Close)
-                            .debug_selector(|| "update-panel-close".to_string())
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.set_update_panel_open(false, cx)),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("refresh-update-panel")
+                                    .xsmall()
+                                    .ghost()
+                                    .loading(refresh_busy)
+                                    .disabled(refresh_busy || !can_refresh)
+                                    .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
+                                    .label(locale::text("Check updates", "检查更新", "檢查更新"))
+                                    .debug_selector(|| "update-panel-refresh".to_string())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_update_panel_checks(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("close-update-panel")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .size(px(24.0))
+                                    .px_0()
+                                    .tooltip(locale::text("Close", "关闭", "關閉"))
+                                    .icon(IconName::Close)
+                                    .debug_selector(|| "update-panel-close".to_string())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_update_panel_open(false, cx)
+                                    })),
                             ),
                     ),
             )
