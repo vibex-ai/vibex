@@ -103,6 +103,123 @@ pub fn build_bot_token_visuals(statuses: &[BotStatusSnapshot]) -> Vec<BotTokenVi
         .collect()
 }
 
+/// Projects only the workspace entities (`@Bot`, `@Agent`, `vibex://...`) and
+/// Bot mascot visuals that are actually referenced by `texts`, sorted in a
+/// canonical deterministic order.
+///
+/// This isolates chat stream memos from volatile ordering in
+/// `snap.mention_sessions` (sorted by `updated_at_ms DESC`) and from edits to
+/// unrelated sessions, Bots, or Agents.
+pub fn build_referenced_inline_context<'a>(
+    snap: &BotSpaceSnapshot,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> (Vec<KnownInlineEntity>, Vec<BotTokenVisual>) {
+    let lower_texts: Vec<String> = texts
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if lower_texts.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let has_vibex_uri = lower_texts.iter().any(|t| t.contains("vibex://"));
+    let has_vibex_token = lower_texts.iter().any(|t| t.contains("vibex-token://"));
+    let has_at = lower_texts.iter().any(|t| t.contains('@'));
+    let any_contains = |needle: &str| -> bool {
+        !needle.is_empty() && lower_texts.iter().any(|t| t.contains(needle))
+    };
+
+    let mut known_entities = Vec::new();
+    let mut bot_visuals = Vec::new();
+
+    for status in &snap.statuses {
+        if status.bot.archived_at_ms.is_some() {
+            continue;
+        }
+        let bot_id = status.bot.id.as_str();
+        let target = format!("vibex://bot/{bot_id}");
+        let target_lower = target.to_lowercase();
+        let clean_name = status.bot.name.trim().trim_start_matches('@').trim();
+        let name_lower = clean_name.to_lowercase();
+
+        let matched_uri = has_vibex_uri && any_contains(&target_lower);
+        let matched_at =
+            has_at && !name_lower.is_empty() && any_contains(&format!("@{name_lower}"));
+        let matched_bare = clean_name.chars().count() >= 2 && any_contains(&name_lower);
+        let matched_known = matched_uri || matched_at || matched_bare;
+        let matched_token_visual = has_vibex_token
+            && (any_contains(&bot_id.to_lowercase())
+                || (!name_lower.is_empty() && any_contains(&name_lower)));
+
+        if matched_known {
+            known_entities.push(KnownInlineEntity::bot_with_color(
+                status.bot.name.clone(),
+                bot_id,
+                status.bot.avatar.tile_color,
+            ));
+        }
+        if matched_known || matched_token_visual {
+            bot_visuals.push(BotTokenVisual {
+                id: bot_id.to_string(),
+                name: status.bot.name.clone(),
+                avatar: status.bot.avatar.clone(),
+            });
+        }
+    }
+
+    if has_vibex_uri {
+        for session in &snap.mention_sessions {
+            let target = format!("vibex://session/{}", session.id.as_str());
+            if any_contains(&target.to_lowercase()) {
+                known_entities.push(KnownInlineEntity {
+                    kind: InlineTokenKind::Session,
+                    name: session.title.clone(),
+                    target,
+                    agent_identity: None,
+                });
+            }
+        }
+    }
+
+    if (has_vibex_uri || has_at)
+        && let Some(catalog) = snap.runtime_catalog.as_ref()
+    {
+        for agent in &catalog.agents {
+            let target = format!("vibex://agent/{}", agent.agent_id.as_str());
+            let clean_name = agent.label.trim().trim_start_matches('@').trim();
+            let name_lower = clean_name.to_lowercase();
+
+            let matched_uri = has_vibex_uri && any_contains(&target.to_lowercase());
+            let matched_at =
+                has_at && !name_lower.is_empty() && any_contains(&format!("@{name_lower}"));
+
+            if matched_uri || matched_at {
+                known_entities.push(KnownInlineEntity::agent(
+                    agent.label.clone(),
+                    target,
+                    Some(agent.agent_id.as_str().to_string()),
+                ));
+            }
+        }
+    }
+
+    known_entities.sort_by(|a, b| {
+        a.kind
+            .as_str()
+            .cmp(b.kind.as_str())
+            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.agent_identity.cmp(&b.agent_identity))
+    });
+    known_entities.dedup();
+
+    bot_visuals.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
+    bot_visuals.dedup_by(|a, b| a.id == b.id && a.name == b.name && a.avatar == b.avatar);
+
+    (known_entities, bot_visuals)
+}
+
 /// Distinct semantic foreground color for each token category in Bot Space.
 pub fn semantic_token_color(kind: InlineTokenKind, dark: bool) -> Hsla {
     match kind {
@@ -1968,5 +2085,195 @@ mod tests {
             inline_text_offset: None,
         };
         assert!(attachment_preview_image_src(&file_att).is_none());
+    }
+
+    #[test]
+    fn referenced_inline_context_ignores_unreferenced_churn_and_preserves_referenced_entities() {
+        use vibex_core::{
+            AgentId, AgentSessionSafety, AgentSessionState, BotAutonomyPreset, BotExecutionPolicy,
+            BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle,
+            RuntimeAgentSummary, SessionRuntimeOptionCatalog, SessionToolSettings, VibexSessionId,
+            WorkspaceId,
+        };
+
+        use crate::bridge::BotMentionSessionChoice;
+
+        fn make_status(id: BotId, name: &str, color: BotAvatarColor) -> BotStatusSnapshot {
+            let avatar = BotAvatar {
+                tile_color: color,
+                ..Default::default()
+            };
+            BotStatusSnapshot {
+                bot: BotRecord {
+                    id,
+                    slug: name.to_lowercase(),
+                    name: name.to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar,
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: None,
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            }
+        }
+
+        let bot_ref = BotId::parse("bot_ref").unwrap();
+        let bot_other = BotId::parse("bot_other").unwrap();
+        let sess_ref = VibexSessionId::parse("session_ref").unwrap();
+        let sess_w1 = VibexSessionId::parse("session_w1").unwrap();
+        let sess_w2 = VibexSessionId::parse("session_w2").unwrap();
+        let claude_id = AgentId::parse("claude").unwrap();
+        let codex_id = AgentId::parse("codex").unwrap();
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![
+                make_status(bot_ref.clone(), "Alpha", BotAvatarColor::Sky),
+                make_status(bot_other.clone(), "UnrelatedBot", BotAvatarColor::Coral),
+            ],
+            mention_sessions: vec![
+                BotMentionSessionChoice {
+                    id: sess_w1.clone(),
+                    title: "Worker One".into(),
+                    project_name: "vibex".into(),
+                    state: AgentSessionState::Running,
+                    updated_at_ms: 5_000,
+                },
+                BotMentionSessionChoice {
+                    id: sess_ref.clone(),
+                    title: "Deploy Check".into(),
+                    project_name: "vibex".into(),
+                    state: AgentSessionState::Idle,
+                    updated_at_ms: 4_000,
+                },
+                BotMentionSessionChoice {
+                    id: sess_w2.clone(),
+                    title: "Worker Two".into(),
+                    project_name: "vibex".into(),
+                    state: AgentSessionState::Running,
+                    updated_at_ms: 3_000,
+                },
+            ],
+            runtime_catalog: Some(SessionRuntimeOptionCatalog {
+                revision: 1,
+                agents: vec![
+                    RuntimeAgentSummary {
+                        agent_id: claude_id.clone(),
+                        label: "Claude Code".into(),
+                    },
+                    RuntimeAgentSummary {
+                        agent_id: codex_id.clone(),
+                        label: "Codex".into(),
+                    },
+                ],
+                auth_sources: Vec::new(),
+                options: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let texts = [
+            "Ask @alpha and @codex to inspect vibex://session/session_ref",
+            "Plain follow-up text",
+        ];
+        let (known_base, visuals_base) = build_referenced_inline_context(&snap, texts);
+
+        assert_eq!(known_base.len(), 3);
+        assert!(
+            known_base
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Bot && e.target == "vibex://bot/bot_ref")
+        );
+        assert!(
+            known_base
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Agent && e.target == "vibex://agent/codex")
+        );
+        assert!(known_base.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref"
+                && e.name == "Deploy Check"
+        }));
+        assert_eq!(visuals_base.len(), 1);
+        assert_eq!(visuals_base[0].id, "bot_ref");
+
+        // Reorder mention_sessions, swap statuses, rename/remove/add unreferenced sessions & bots.
+        snap.mention_sessions.swap(0, 2);
+        snap.mention_sessions[0].title = "Worker Two Renamed".into();
+        snap.mention_sessions.push(BotMentionSessionChoice {
+            id: VibexSessionId::parse("session_w3").unwrap(),
+            title: "Plain follow-up text".into(),
+            project_name: "vibex".into(),
+            state: AgentSessionState::Running,
+            updated_at_ms: 9_999,
+        });
+        snap.statuses.swap(0, 1);
+        snap.statuses[0].bot.name = "UnrelatedRenamed".into();
+        snap.statuses[0].bot.avatar.tile_color = BotAvatarColor::Amber;
+        snap.runtime_catalog.as_mut().unwrap().agents[0].label = "Claude Renamed".into();
+
+        let (known_after_churn, visuals_after_churn) =
+            build_referenced_inline_context(&snap, texts);
+        assert_eq!(known_base, known_after_churn);
+        assert_eq!(visuals_base, visuals_after_churn);
+
+        // Updating referenced session title, referenced bot color, or referenced agent label MUST update.
+        snap.mention_sessions
+            .iter_mut()
+            .find(|s| s.id == sess_ref)
+            .unwrap()
+            .title = "Deploy Check v2".into();
+        let (known_after_sess_rename, _) = build_referenced_inline_context(&snap, texts);
+        assert_ne!(known_after_churn, known_after_sess_rename);
+        assert!(known_after_sess_rename.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref"
+                && e.name == "Deploy Check v2"
+        }));
+
+        snap.statuses
+            .iter_mut()
+            .find(|s| s.bot.id == bot_ref)
+            .unwrap()
+            .bot
+            .avatar
+            .tile_color = BotAvatarColor::Emerald;
+        let (known_after_bot_color, visuals_after_bot_color) =
+            build_referenced_inline_context(&snap, texts);
+        assert_ne!(known_after_sess_rename, known_after_bot_color);
+        assert_ne!(visuals_after_churn, visuals_after_bot_color);
+        assert_eq!(
+            visuals_after_bot_color[0].avatar.tile_color,
+            BotAvatarColor::Emerald
+        );
     }
 }
