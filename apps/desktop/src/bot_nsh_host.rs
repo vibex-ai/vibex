@@ -3846,21 +3846,38 @@ impl VibexWorkbench {
             self.optimistic_runtime_selections
                 .insert(sid.as_str().to_string(), selection.clone());
         }
-        let mut persisted = selection.clone();
-        if let Some(existing) = self
+        self.runtime_preference_write_fence
+            .begin(&selection.agent_id);
+        let prev_agent_defaults = self
             .ui_state
             .composer
             .runtime_selections_by_agent
-            .get(&persisted.agent_id)
+            .get(&selection.agent_id)
+            .map(|existing| (existing.mode_id.clone(), existing.reasoning_effort.clone()));
+        // Persist the actual model selection cleanly so `runtime_selections_by_model`
+        // is never polluted with modes/efforts unsupported by this model, while
+        // preserving saved per-agent mode/effort defaults when `selection` leaves them unset.
+        self.persist_runtime_selection(&selection);
+        if let Some((prev_mode, prev_effort)) = prev_agent_defaults
+            && let Some(saved_agent) = self
+                .ui_state
+                .composer
+                .runtime_selections_by_agent
+                .get_mut(&selection.agent_id)
         {
-            if persisted.mode_id.is_none() {
-                persisted.mode_id = existing.mode_id.clone();
+            let mut preserved = false;
+            if saved_agent.mode_id.is_none() && prev_mode.is_some() {
+                saved_agent.mode_id = prev_mode;
+                preserved = true;
             }
-            if persisted.reasoning_effort.is_none() {
-                persisted.reasoning_effort = existing.reasoning_effort.clone();
+            if saved_agent.reasoning_effort.is_none() && prev_effort.is_some() {
+                saved_agent.reasoning_effort = prev_effort;
+                preserved = true;
+            }
+            if preserved {
+                self.queue_ui_state();
             }
         }
-        self.persist_runtime_selection(&persisted);
         self.bot_shell.action_error = None;
         cx.notify();
 

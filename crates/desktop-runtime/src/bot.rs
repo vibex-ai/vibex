@@ -5,7 +5,7 @@
 //! work item tracking, transactional `Hand to bot` workspace transfer, the
 //! debounced Worker wake coordinator, and the durable `bot_waits` timer loop.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8226,14 +8226,40 @@ impl BotService {
         })
     }
 
-    fn defer_watch_pr_wait(&self, wait_id: &BotWaitId, backoff_ms: i64) {
+    fn watch_pr_wait_is_active(&self, wait_id: &BotWaitId) -> bool {
+        let Ok(conn) = self.open() else {
+            return false;
+        };
+        let Ok(Some(current)) = BotWaitRepository::get(&conn, wait_id) else {
+            return false;
+        };
+        if current.status != BotWaitStatus::Pending {
+            return false;
+        }
+        BotRepository::get(&conn, &current.bot_id)
+            .ok()
+            .flatten()
+            .is_some_and(|bot| bot.archived_at_ms.is_none() && !bot.paused)
+    }
+
+    fn defer_watch_pr_wait(&self, wait_id: &BotWaitId, backoff_ms: i64, advance_cursor: bool) {
         let now = unix_timestamp_ms();
         let next_due = now.saturating_add(backoff_ms);
         if let Ok(conn) = self.open() {
-            let _ = conn.execute(
-                "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3 AND status = 'pending'",
-                rusqlite::params![next_due, now, wait_id.as_str()],
-            );
+            if advance_cursor {
+                let _ = conn.execute(
+                    "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3 AND status = 'pending'",
+                    rusqlite::params![next_due, now, wait_id.as_str()],
+                );
+            } else {
+                // Keep `updated_at_ms` unchanged on timeout/transient failure so
+                // `evaluate_pr_watch_detail` does not skip comments created during
+                // the outage when the watch retries.
+                let _ = conn.execute(
+                    "UPDATE bot_waits SET due_at_ms = ?1 WHERE id = ?2 AND status = 'pending'",
+                    rusqlite::params![next_due, wait_id.as_str()],
+                );
+            }
         }
     }
 
@@ -8261,7 +8287,7 @@ impl BotService {
                     timeout_ms = forge_timeout.as_millis() as u64,
                     "watch_pr forge get_change_request_detail timed out; deferring wait"
                 );
-                self.defer_watch_pr_wait(&wait.id, 60_000);
+                self.defer_watch_pr_wait(&wait.id, 60_000, false);
                 return;
             }
         };
@@ -8302,6 +8328,9 @@ impl BotService {
                 } else {
                     None
                 };
+                if !self.watch_pr_wait_is_active(&wait.id) {
+                    return;
+                }
                 if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
                     &detail,
                     active_bot_login.as_deref(),
@@ -8312,7 +8341,7 @@ impl BotService {
                 } else if wait.attempt < wait.max_attempts {
                     // Still open/pending — adaptive backoff instead of firing prematurely.
                     let backoff_ms = 60_000_i64.saturating_mul((wait.attempt as i64) + 1);
-                    self.defer_watch_pr_wait(&wait.id, backoff_ms.min(300_000));
+                    self.defer_watch_pr_wait(&wait.id, backoff_ms.min(300_000), true);
                 } else {
                     let _ = self
                         .process_pr_watch_signal(&wait.id, BotPrWatchSignal::TimedOut)
@@ -8324,7 +8353,7 @@ impl BotService {
                 let is_rate_limited = err.code.contains("rate_limit")
                     || err.message.to_ascii_lowercase().contains("rate limit");
                 let backoff_ms = if is_rate_limited { 120_000 } else { 60_000 };
-                self.defer_watch_pr_wait(&wait.id, backoff_ms);
+                self.defer_watch_pr_wait(&wait.id, backoff_ms, false);
             }
         }
     }
@@ -8544,13 +8573,34 @@ impl BotService {
         Ok(bot_ids)
     }
 
+    fn collect_permission_fingerprint(
+        conn: &DbConnection,
+        bot_id: &BotId,
+        needs_you: &[BotNeedsYouEntry],
+    ) -> VibexResult<BTreeSet<String>> {
+        let mut fingerprint = BTreeSet::new();
+        for entry in needs_you {
+            fingerprint.insert(format!("ny:{}", entry.id));
+        }
+        for managed in BotManagedSessionRepository::list_by_bot(conn, bot_id, false)? {
+            for req in PermissionRepository::pending_for_session(conn, &managed.session_id)? {
+                fingerprint.insert(format!(
+                    "mg:{}:{}",
+                    managed.session_id.as_str(),
+                    req.id.as_str()
+                ));
+            }
+        }
+        Ok(fingerprint)
+    }
+
     fn emit_needs_you_and_expression_for_bot(
         &self,
         conn: &DbConnection,
         bot_id: &BotId,
         marks: &HashMap<String, BotInboxMarkState>,
         now: i64,
-    ) -> VibexResult<Option<usize>> {
+    ) -> VibexResult<Option<BTreeSet<String>>> {
         let Some(bot) = BotRepository::get(conn, bot_id)? else {
             return Ok(None);
         };
@@ -8562,6 +8612,7 @@ impl BotService {
         let needs_you =
             self.collect_needs_you_for_bot(conn, &bot, &open_items, &links, marks, now)?;
         let pending_count = needs_you.len();
+        let fingerprint = Self::collect_permission_fingerprint(conn, &bot.id, &needs_you)?;
         let active_workers = self.collect_active_workers(conn, &bot)?;
         let pending_waits = BotWaitRepository::list_by_bot(conn, &bot.id, true)?;
         let expression = self.compute_expression_from_parts(
@@ -8580,13 +8631,13 @@ impl BotService {
             bot_id: bot.id,
             expression,
         });
-        Ok(Some(pending_count))
+        Ok(Some(fingerprint))
     }
 
     fn notify_permission_change_for_session(
         &self,
         session_id: &VibexSessionId,
-    ) -> VibexResult<Vec<(BotId, usize)>> {
+    ) -> VibexResult<Vec<(BotId, BTreeSet<String>)>> {
         let conn = self.open()?;
         let bot_ids = self.owning_bot_ids_for_permission_session(&conn, session_id)?;
         if bot_ids.is_empty() {
@@ -8600,10 +8651,10 @@ impl BotService {
                 .collect();
         let mut emitted = Vec::with_capacity(bot_ids.len());
         for bot_id in bot_ids {
-            if let Some(pending_count) =
+            if let Some(fingerprint) =
                 self.emit_needs_you_and_expression_for_bot(&conn, &bot_id, &marks, now)?
             {
-                emitted.push((bot_id, pending_count));
+                emitted.push((bot_id, fingerprint));
             }
         }
         Ok(emitted)
@@ -8611,7 +8662,7 @@ impl BotService {
 
     fn reconcile_permission_needs_you_after_lag(
         &self,
-        last_emitted_counts: &mut HashMap<BotId, usize>,
+        last_emitted_fingerprints: &mut HashMap<BotId, BTreeSet<String>>,
     ) -> VibexResult<()> {
         let conn = self.open()?;
         let bots = BotRepository::list(&conn, false)?;
@@ -8630,10 +8681,16 @@ impl BotService {
             let needs_you =
                 self.collect_needs_you_for_bot(&conn, &bot, &open_items, &links, &marks, now)?;
             let pending_count = needs_you.len();
-            if last_emitted_counts.get(&bot.id).copied() == Some(pending_count) {
-                continue;
+            let fingerprint = Self::collect_permission_fingerprint(&conn, &bot.id, &needs_you)?;
+            match last_emitted_fingerprints.get(&bot.id) {
+                Some(prev) if prev == &fingerprint => continue,
+                None if fingerprint.is_empty() => {
+                    last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
+                    continue;
+                }
+                _ => {}
             }
-            last_emitted_counts.insert(bot.id.clone(), pending_count);
+            last_emitted_fingerprints.insert(bot.id.clone(), fingerprint);
             let active_workers = self.collect_active_workers(&conn, &bot)?;
             let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
             let expression = self.compute_expression_from_parts(
@@ -8664,7 +8721,7 @@ impl BotService {
         let service = Arc::clone(self);
         let mut rx = self.manager.subscribe();
         tokio::spawn(async move {
-            let mut last_emitted_counts: HashMap<BotId, usize> = HashMap::new();
+            let mut last_emitted_fingerprints: HashMap<BotId, BTreeSet<String>> = HashMap::new();
             loop {
                 match rx.recv().await {
                     Ok(event) => {
@@ -8683,8 +8740,8 @@ impl BotService {
                         .await
                         {
                             Ok(Ok(emitted)) => {
-                                for (bot_id, count) in emitted {
-                                    last_emitted_counts.insert(bot_id, count);
+                                for (bot_id, fingerprint) in emitted {
+                                    last_emitted_fingerprints.insert(bot_id, fingerprint);
                                 }
                             }
                             Ok(Err(err)) => {
@@ -8707,18 +8764,19 @@ impl BotService {
                             "Bot permission observer lagged behind timeline broadcast; reconciling"
                         );
                         let svc = Arc::clone(&service);
-                        let mut counts = std::mem::take(&mut last_emitted_counts);
+                        let mut fingerprints = std::mem::take(&mut last_emitted_fingerprints);
                         match tokio::task::spawn_blocking(move || {
-                            let res = svc.reconcile_permission_needs_you_after_lag(&mut counts);
-                            (res, counts)
+                            let res =
+                                svc.reconcile_permission_needs_you_after_lag(&mut fingerprints);
+                            (res, fingerprints)
                         })
                         .await
                         {
                             Ok((Ok(()), updated)) => {
-                                last_emitted_counts = updated;
+                                last_emitted_fingerprints = updated;
                             }
                             Ok((Err(err), updated)) => {
-                                last_emitted_counts = updated;
+                                last_emitted_fingerprints = updated;
                                 tracing::warn!(
                                     error = %err,
                                     "failed to reconcile Bot needs_you after timeline lag"
@@ -21142,6 +21200,11 @@ mod tests {
                 .unwrap()
                 .expect("inline wait exists");
             assert_eq!(wait.status, BotWaitStatus::Pending);
+            assert_eq!(
+                wait.updated_at_ms,
+                now - 10_000,
+                "timeout backoff must not advance updated_at_ms comment cursor"
+            );
             assert!(
                 wait.due_at_ms >= now + 30_000,
                 "timed-out WatchPr due_at_ms should be deferred by backoff, got {} vs now {}",
@@ -21190,6 +21253,11 @@ mod tests {
             .unwrap()
             .expect("spawned wait exists");
         assert_eq!(wait.status, BotWaitStatus::Pending);
+        assert_eq!(
+            wait.updated_at_ms,
+            now2 - 10_000,
+            "spawned timeout backoff must not advance updated_at_ms comment cursor"
+        );
         assert!(
             wait.due_at_ms >= now2 + 30_000,
             "spawned timed-out WatchPr due_at_ms should be deferred by backoff, got {} vs now {}",
@@ -21627,5 +21695,258 @@ mod tests {
         );
         assert_eq!(preserve_explicit.mode_id.as_deref(), Some("ask"));
         assert_eq!(preserve_explicit.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_pr_cancelled_in_flight_does_not_fire_on_late_forge_response() {
+        use async_trait::async_trait;
+
+        struct DelayedMergedPrRunner {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl vibex_forge::CliRunner for DelayedMergedPrRunner {
+            async fn run(
+                &self,
+                _request: vibex_forge::CliRequest,
+            ) -> vibex_forge::ForgeResult<vibex_forge::CliOutput> {
+                self.started.notify_one();
+                self.release.notified().await;
+                let pr_json = serde_json::json!({
+                    "number": 88,
+                    "title": "Merged while cancelled",
+                    "url": "https://github.com/vibex-ai/vibex/pull/88",
+                    "state": "MERGED",
+                    "isDraft": false,
+                    "headRefName": "feat/cancelled",
+                    "baseRefName": "main",
+                    "author": { "login": "owner" },
+                    "updatedAt": "2026-12-20T00:00:00Z",
+                    "body": "",
+                    "comments": [],
+                    "reviews": [],
+                    "statusCheckRollup": []
+                });
+                Ok(vibex_forge::CliOutput {
+                    exit_code: Some(0),
+                    stdout: pr_json.to_string(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                })
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let forge = crate::forge::ForgeHandle::with_runner(
+            bots.service.db_path.clone(),
+            Arc::new(DelayedMergedPrRunner {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+        bots.attach_forge(forge);
+
+        let now = unix_timestamp_ms();
+        let wait_id = BotWaitId::new();
+        let trigger = serde_json::to_value(BotPrWatchTrigger {
+            repo: "vibex-ai/vibex".to_string(),
+            pr_number: 88,
+            pr_url: Some("https://github.com/vibex-ai/vibex/pull/88".to_string()),
+            owner_login: "owner".to_string(),
+            worker_session_id: None,
+            delegation_id: None,
+            head_sha: None,
+            trusted_bot_logins: Vec::new(),
+        })
+        .expect("serialize trigger");
+        {
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: wait_id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::WatchPr,
+                    trigger,
+                    prompt: "Watch PR #88".to_string(),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now - 5_000,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 10_000,
+                    updated_at_ms: now - 10_000,
+                },
+            )
+            .expect("insert wait");
+        }
+
+        let processed = bots
+            .service
+            .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(5))
+            .await
+            .expect("poll due waits");
+        assert_eq!(processed, 1);
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("watch_pr task started");
+
+        // Cancel wait while Forge fetch is in flight.
+        bots.cancel_wait(&wait_id).expect("cancel wait in flight");
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bots
+                    .service
+                    .in_flight_watch_pr_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in-flight watch_pr guard should clear");
+
+        let conn = bots.service.open().expect("open db");
+        let after = BotWaitRepository::get(&conn, &wait_id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(
+            after.status,
+            BotWaitStatus::Cancelled,
+            "late Forge response must not resurrect a cancelled WatchPr wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_permission_needs_you_after_lag_detects_same_count_replacement() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let manager = runtime.agent().manager();
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "LagGuard".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+        let home_sid = bot.home_session_id.clone().expect("home session");
+
+        let mut events_rx = bots.subscribe_events();
+        let mut fingerprints = HashMap::new();
+
+        // First lag when bot has no pending permissions must not emit spurious NeedsYouUpdated(0).
+        bots.service
+            .reconcile_permission_needs_you_after_lag(&mut fingerprints)
+            .expect("initial lag reconcile");
+        assert!(
+            events_rx.try_recv().is_err(),
+            "empty bot on first lag should not emit spurious NeedsYouUpdated"
+        );
+
+        let make_perm = |title: &str| vibex_core::PermissionRequest {
+            id: vibex_core::RequestId::new(),
+            session_id: home_sid.clone(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::Command,
+            title: title.to_string(),
+            details: Vec::new(),
+            allowed_responses: vec![
+                vibex_core::PermissionResponseKind::Approve,
+                vibex_core::PermissionResponseKind::Deny,
+            ],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: unix_timestamp_ms(),
+            expires_at_ms: None,
+        };
+
+        // Record P1 and sync fingerprints.
+        let p1 = make_perm("Approve P1");
+        let p1_id = p1.id.clone();
+        manager
+            .record_permission_request(p1)
+            .await
+            .expect("record p1");
+        bots.service
+            .reconcile_permission_needs_you_after_lag(&mut fingerprints)
+            .expect("reconcile with p1");
+        while events_rx.try_recv().is_ok() {}
+
+        // Replace P1 with P2 (count stays 1 -> 1) directly in DB to simulate missed broadcast.
+        {
+            let conn = bots.service.open().expect("open db");
+            PermissionRepository::resolve(
+                &conn,
+                &vibex_core::PermissionResolution {
+                    request_id: p1_id,
+                    session_id: home_sid.clone(),
+                    response: vibex_core::PermissionResponseKind::Approve,
+                    responder_device_id: None,
+                    provider_resolution_id: None,
+                    note: None,
+                    resolved_at_ms: unix_timestamp_ms(),
+                    responder: None,
+                },
+            )
+            .expect("resolve p1");
+            PermissionRepository::insert_request(&conn, &make_perm("Approve P2"))
+                .expect("insert p2");
+        }
+
+        bots.service
+            .reconcile_permission_needs_you_after_lag(&mut fingerprints)
+            .expect("reconcile after P1->P2 replacement");
+        let mut saw_needs_you = false;
+        while let Ok(ev) = events_rx.try_recv() {
+            if matches!(
+                ev,
+                BotEvent::NeedsYouUpdated {
+                    ref bot_id,
+                    pending_count: 1,
+                } if *bot_id == bot.id
+            ) {
+                saw_needs_you = true;
+            }
+        }
+        assert!(
+            saw_needs_you,
+            "lag reconciliation must emit NeedsYouUpdated when pending permission set changes with same count"
+        );
     }
 }

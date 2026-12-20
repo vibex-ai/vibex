@@ -29,7 +29,8 @@ use gpui_component::{
 use vibex_backend::MutationRequest;
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentId, AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX,
+    AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState,
+    BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX,
     BotAvatar, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
     BotHomeSessionSummary, BotId, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState,
@@ -2928,14 +2929,14 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let session = backend.bot().create_direct_topic(bot_id, title).await?;
-            let mut patched_runtime: Option<SessionRuntimeSelection> = None;
+            let mut patched_state: Option<AgentSessionRuntimeSelectionState> = None;
             if let Ok(state) = backend.agent().runtime_selection(session.id.clone()).await
                 && let Some(patched) = merge_saved_agent_defaults_for_topic(
                     &state.desired,
                     &saved_by_agent,
                     catalog.as_ref(),
                 )
-                && backend
+                && let Ok(updated) = backend
                     .agent()
                     .set_desired_runtime(MutationRequest::new(
                         SetDesiredAgentSessionRuntimeRequest {
@@ -2946,23 +2947,22 @@ impl VibexWorkbench {
                             ),
                             expected_revision: state.session_revision,
                             expected_selection_revision: state.selection_revision,
-                            desired: patched.clone(),
+                            desired: patched,
                             interaction: RuntimeSelectionInteraction::Seamless,
                         },
                     ))
                     .await
-                    .is_ok()
             {
-                patched_runtime = Some(patched);
+                patched_state = Some(updated);
             }
-            Ok::<_, vibex_backend::BackendError>((session, patched_runtime))
+            Ok::<_, vibex_backend::BackendError>((session, patched_state))
         });
         let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
                 this.bot_shell.home_session_tasks.remove(&target_bot_id);
                 match result {
-                    Ok(Ok((session, patched_runtime))) => {
+                    Ok(Ok((session, patched_state))) => {
                         this.bot_shell
                             .bot_home_workspace_ids
                             .insert(session.workspace_id.clone());
@@ -2974,9 +2974,12 @@ impl VibexWorkbench {
                             &session,
                             false,
                         );
-                        if let Some(patched) = patched_runtime {
-                            this.optimistic_runtime_selections
-                                .insert(session.id.as_str().to_string(), patched);
+                        if let Some(updated_state) = patched_state {
+                            this.optimistic_runtime_selections.insert(
+                                session.id.as_str().to_string(),
+                                updated_state.desired.clone(),
+                            );
+                            this.apply_runtime_selection_state(&session.id, updated_state, cx);
                         }
                         if let Some(existing) =
                             this.sessions.iter_mut().find(|s| s.id == session.id)
