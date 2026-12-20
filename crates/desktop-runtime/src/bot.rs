@@ -260,7 +260,8 @@ impl BotHandle {
         }
         let wake_task = self.service.spawn_wake_coordinator();
         let wait_task = self.service.spawn_wait_timer();
-        vec![wake_task, wait_task]
+        let permission_task = self.service.spawn_permission_needs_you_observer();
+        vec![wake_task, wait_task, permission_task]
     }
 
     pub async fn create_bot(&self, request: CreateBotRequest) -> VibexResult<BotRecord> {
@@ -2680,6 +2681,34 @@ impl BotService {
         ))
     }
 
+    async fn resolve_direct_topic_runtime(
+        &self,
+        bot: &BotRecord,
+    ) -> VibexResult<SessionRuntimeSelection> {
+        let home_state = bot
+            .home_session_id
+            .as_ref()
+            .and_then(|sid| self.runtime_selection.get_selection_state(sid).ok());
+        let preferred = bot
+            .default_runtime
+            .clone()
+            .or_else(|| home_state.as_ref().map(|state| state.desired.clone()));
+        let base = self.resolve_runtime_selection(preferred).await?;
+        let catalog = self.runtime_catalog.list_cached().await.ok();
+        let catalog_option = catalog
+            .as_ref()
+            .and_then(|cat| find_matching_catalog_option(cat, &base));
+        let composer_prefs = self.runtime_catalog.composer_preferences();
+        let composer_agent_default = composer_prefs.by_agent.get(&base.agent_id);
+        Ok(apply_inherited_direct_topic_runtime_defaults(
+            base,
+            home_state.as_ref().map(|state| &state.desired),
+            home_state.as_ref().map(|state| &state.effective),
+            composer_agent_default,
+            catalog_option,
+        ))
+    }
+
     fn allocate_unique_slug(&self, conn: &DbConnection, name: &str) -> VibexResult<String> {
         let base = slugify_bot_name(name);
         if BotRepository::get_by_slug(conn, &base)?.is_none() {
@@ -3460,9 +3489,7 @@ impl BotService {
             ));
         }
         let paths = self.home_fs.paths_for_slug(&bot.slug);
-        let runtime = self
-            .resolve_runtime_selection(bot.default_runtime.clone())
-            .await?;
+        let runtime = self.resolve_direct_topic_runtime(&bot).await?;
         let session = self
             .manager
             .create_session(CreateAgentSessionRequest {
@@ -3506,9 +3533,7 @@ impl BotService {
             ));
         }
         let paths = self.home_fs.paths_for_slug(&bot.slug);
-        let runtime = self
-            .resolve_runtime_selection(bot.default_runtime.clone())
-            .await?;
+        let runtime = self.resolve_direct_topic_runtime(&bot).await?;
         let resolved_title = title
             .as_deref()
             .and_then(vibex_core::normalize_agent_session_title)
@@ -4843,6 +4868,7 @@ impl BotService {
                 workers.push(BotWorkerSummary {
                     delegation_id: delegation.id.clone(),
                     bot_id: bot.id.clone(),
+                    parent_session_id: Some(link.session_id.clone()),
                     item_id: matched_item.map(|i| i.id.clone()),
                     item_number: matched_item.map(|i| i.number),
                     child_session_id: delegation.child_session_id.clone(),
@@ -8489,6 +8515,229 @@ impl BotService {
         })
     }
 
+    fn owning_bot_ids_for_permission_session(
+        &self,
+        conn: &DbConnection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<BotId>> {
+        let mut seen = HashSet::new();
+        let mut bot_ids = Vec::new();
+        let mut push_bot = |bot_id: BotId| {
+            if seen.insert(bot_id.clone()) {
+                bot_ids.push(bot_id);
+            }
+        };
+
+        if let Some(link) = BotSessionRepository::get_by_session(conn, session_id)? {
+            push_bot(link.bot_id);
+        }
+        for delegation in list_delegations_for_child(conn, session_id)? {
+            if let Some(parent_link) =
+                BotSessionRepository::get_by_session(conn, &delegation.parent_session_id)?
+            {
+                push_bot(parent_link.bot_id);
+            }
+        }
+        if let Some(managed) = BotManagedSessionRepository::active_for_session(conn, session_id)? {
+            push_bot(managed.bot_id);
+        }
+        Ok(bot_ids)
+    }
+
+    fn emit_needs_you_and_expression_for_bot(
+        &self,
+        conn: &DbConnection,
+        bot_id: &BotId,
+        marks: &HashMap<String, BotInboxMarkState>,
+        now: i64,
+    ) -> VibexResult<Option<usize>> {
+        let Some(bot) = BotRepository::get(conn, bot_id)? else {
+            return Ok(None);
+        };
+        if bot.archived_at_ms.is_some() {
+            return Ok(None);
+        }
+        let open_items = BotItemRepository::list_by_bot(conn, &bot.id, false)?;
+        let links = BotSessionRepository::list_by_bot(conn, &bot.id)?;
+        let needs_you =
+            self.collect_needs_you_for_bot(conn, &bot, &open_items, &links, marks, now)?;
+        let pending_count = needs_you.len();
+        let active_workers = self.collect_active_workers(conn, &bot)?;
+        let pending_waits = BotWaitRepository::list_by_bot(conn, &bot.id, true)?;
+        let expression = self.compute_expression_from_parts(
+            conn,
+            &bot,
+            &needs_you,
+            &active_workers,
+            &pending_waits,
+            &links,
+        )?;
+        self.emit(BotEvent::NeedsYouUpdated {
+            bot_id: bot.id.clone(),
+            pending_count,
+        });
+        self.emit(BotEvent::BotExpressionChanged {
+            bot_id: bot.id,
+            expression,
+        });
+        Ok(Some(pending_count))
+    }
+
+    fn notify_permission_change_for_session(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Vec<(BotId, usize)>> {
+        let conn = self.open()?;
+        let bot_ids = self.owning_bot_ids_for_permission_session(&conn, session_id)?;
+        if bot_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = unix_timestamp_ms();
+        let marks: HashMap<String, BotInboxMarkState> =
+            BotInboxMarkRepository::list_by_kind(&conn, NEEDS_YOU_MARK_KIND)?
+                .into_iter()
+                .map(|m| (m.target_id, m.state))
+                .collect();
+        let mut emitted = Vec::with_capacity(bot_ids.len());
+        for bot_id in bot_ids {
+            if let Some(pending_count) =
+                self.emit_needs_you_and_expression_for_bot(&conn, &bot_id, &marks, now)?
+            {
+                emitted.push((bot_id, pending_count));
+            }
+        }
+        Ok(emitted)
+    }
+
+    fn reconcile_permission_needs_you_after_lag(
+        &self,
+        last_emitted_counts: &mut HashMap<BotId, usize>,
+    ) -> VibexResult<()> {
+        let conn = self.open()?;
+        let bots = BotRepository::list(&conn, false)?;
+        if bots.is_empty() {
+            return Ok(());
+        }
+        let now = unix_timestamp_ms();
+        let marks: HashMap<String, BotInboxMarkState> =
+            BotInboxMarkRepository::list_by_kind(&conn, NEEDS_YOU_MARK_KIND)?
+                .into_iter()
+                .map(|m| (m.target_id, m.state))
+                .collect();
+        for bot in bots {
+            let open_items = BotItemRepository::list_by_bot(&conn, &bot.id, false)?;
+            let links = BotSessionRepository::list_by_bot(&conn, &bot.id)?;
+            let needs_you =
+                self.collect_needs_you_for_bot(&conn, &bot, &open_items, &links, &marks, now)?;
+            let pending_count = needs_you.len();
+            if last_emitted_counts.get(&bot.id).copied() == Some(pending_count) {
+                continue;
+            }
+            last_emitted_counts.insert(bot.id.clone(), pending_count);
+            let active_workers = self.collect_active_workers(&conn, &bot)?;
+            let pending_waits = BotWaitRepository::list_by_bot(&conn, &bot.id, true)?;
+            let expression = self.compute_expression_from_parts(
+                &conn,
+                &bot,
+                &needs_you,
+                &active_workers,
+                &pending_waits,
+                &links,
+            )?;
+            self.emit(BotEvent::NeedsYouUpdated {
+                bot_id: bot.id.clone(),
+                pending_count,
+            });
+            self.emit(BotEvent::BotExpressionChanged {
+                bot_id: bot.id,
+                expression,
+            });
+        }
+        Ok(())
+    }
+
+    /// Watches live timeline broadcasts for local permission requests and
+    /// resolutions on Bot-owned sessions (home, direct topics, delegated
+    /// workers, and managed sessions) so desktop/mobile clients receive
+    /// `BotEvent::NeedsYouUpdated` immediately without polling.
+    fn spawn_permission_needs_you_observer(self: &Arc<Self>) -> JoinHandle<()> {
+        let service = Arc::clone(self);
+        let mut rx = self.manager.subscribe();
+        tokio::spawn(async move {
+            let mut last_emitted_counts: HashMap<BotId, usize> = HashMap::new();
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        if !matches!(
+                            event.item.payload,
+                            TimelinePayload::PermissionRequest(_)
+                                | TimelinePayload::PermissionResolution(_)
+                        ) {
+                            continue;
+                        }
+                        let session_id = event.session_id;
+                        let svc = Arc::clone(&service);
+                        match tokio::task::spawn_blocking(move || {
+                            svc.notify_permission_change_for_session(&session_id)
+                        })
+                        .await
+                        {
+                            Ok(Ok(emitted)) => {
+                                for (bot_id, count) in emitted {
+                                    last_emitted_counts.insert(bot_id, count);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to notify Bot needs_you after permission event"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Bot permission needs_you observer task panicked"
+                                );
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(
+                            skipped,
+                            "Bot permission observer lagged behind timeline broadcast; reconciling"
+                        );
+                        let svc = Arc::clone(&service);
+                        let mut counts = std::mem::take(&mut last_emitted_counts);
+                        match tokio::task::spawn_blocking(move || {
+                            let res = svc.reconcile_permission_needs_you_after_lag(&mut counts);
+                            (res, counts)
+                        })
+                        .await
+                        {
+                            Ok((Ok(()), updated)) => {
+                                last_emitted_counts = updated;
+                            }
+                            Ok((Err(err), updated)) => {
+                                last_emitted_counts = updated;
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to reconcile Bot needs_you after timeline lag"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "Bot needs_you lag reconciliation task panicked"
+                                );
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+    }
+
     fn check_recent_peer_dispatch(
         &self,
         key: &PeerDispatchDedupKey,
@@ -11860,6 +12109,94 @@ fn build_fallback_initial_greeting(
             "Hey! I'm {name}, all settled in{repo_clause}. {role_clause}. What would you like to tackle first?"
         )
     }
+}
+
+fn find_matching_catalog_option<'a>(
+    catalog: &'a vibex_core::SessionRuntimeOptionCatalog,
+    selection: &SessionRuntimeSelection,
+) -> Option<&'a vibex_core::SessionRuntimeOption> {
+    catalog
+        .options
+        .iter()
+        .find(|opt| {
+            opt.selection.agent_id == selection.agent_id
+                && opt.selection.auth_source == selection.auth_source
+                && opt.selection.model == selection.model
+        })
+        .or_else(|| {
+            catalog.options.iter().find(|opt| {
+                opt.selection.agent_id == selection.agent_id
+                    && opt.selection.model == selection.model
+            })
+        })
+}
+
+fn apply_inherited_direct_topic_runtime_defaults(
+    mut target: SessionRuntimeSelection,
+    home_desired: Option<&SessionRuntimeSelection>,
+    home_effective: Option<&SessionRuntimeSelection>,
+    composer_agent_default: Option<&SessionRuntimeSelection>,
+    catalog_option: Option<&vibex_core::SessionRuntimeOption>,
+) -> SessionRuntimeSelection {
+    let mode_allowed = |mode: &str| {
+        catalog_option
+            .filter(|opt| !opt.modes.is_empty())
+            .map(|opt| opt.modes.iter().any(|v| v.value == mode))
+            .unwrap_or(true)
+    };
+    let effort_allowed = |effort: &str| {
+        catalog_option
+            .filter(|opt| !opt.reasoning_efforts.is_empty())
+            .map(|opt| opt.reasoning_efforts.iter().any(|v| v.value == effort))
+            .unwrap_or(true)
+    };
+
+    let same_agent_sources: [Option<&SessionRuntimeSelection>; 3] = [
+        home_desired.filter(|sel| sel.agent_id == target.agent_id),
+        home_effective.filter(|sel| sel.agent_id == target.agent_id),
+        composer_agent_default.filter(|sel| sel.agent_id == target.agent_id),
+    ];
+
+    if target.mode_id.is_none() {
+        for source in same_agent_sources.into_iter().flatten() {
+            if let Some(mode) = source.mode_id.as_deref()
+                && mode_allowed(mode)
+            {
+                target.mode_id = Some(mode.to_string());
+                break;
+            }
+        }
+        if target.mode_id.is_none()
+            && let Some(opt) = catalog_option
+            && let Some(default_mode) = opt.selection.mode_id.as_deref()
+            && opt.modes.iter().any(|v| v.value == default_mode)
+        {
+            target.mode_id = Some(default_mode.to_string());
+        }
+    }
+
+    if target.reasoning_effort.is_none() {
+        for source in same_agent_sources.into_iter().flatten() {
+            if let Some(effort) = source.reasoning_effort.as_deref()
+                && effort_allowed(effort)
+            {
+                target.reasoning_effort = Some(effort.to_string());
+                break;
+            }
+        }
+        if target.reasoning_effort.is_none()
+            && let Some(opt) = catalog_option
+            && let Some(default_effort) = opt.selection.reasoning_effort.as_deref()
+            && opt
+                .reasoning_efforts
+                .iter()
+                .any(|v| v.value == default_effort)
+        {
+            target.reasoning_effort = Some(default_effort.to_string());
+        }
+    }
+
+    target
 }
 
 #[cfg(test)]
@@ -20859,5 +21196,436 @@ mod tests {
             wait.due_at_ms,
             now2
         );
+    }
+
+    #[tokio::test]
+    async fn local_permission_request_and_resolution_emit_needs_you_and_expression_events() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let manager = runtime.agent().manager();
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Guard".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+        let topic = bots
+            .create_direct_topic(&bot.id, Some("Side chat".to_string()))
+            .await
+            .expect("create direct topic");
+
+        // Create a non-Bot regular session to verify non-Bot permission events
+        // do not emit spurious BotEvent::NeedsYouUpdated.
+        let other_dir = home.path().join("non-bot-project");
+        std::fs::create_dir_all(&other_dir).expect("create other dir");
+        let default_rt = bots
+            .service
+            .resolve_runtime_selection(None)
+            .await
+            .expect("resolve runtime");
+        let regular_session = manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: default_rt.clone(),
+                workspace_root: other_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Regular Session".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: SessionToolSettings::default(),
+            })
+            .await
+            .expect("create regular session");
+
+        // Create a Bot worker session delegated from the direct topic.
+        let worker_session = manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: default_rt.clone(),
+                workspace_root: other_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Bot Worker".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: SessionToolSettings::default(),
+            })
+            .await
+            .expect("create worker session");
+        {
+            let mut conn = bots.service.open().expect("open db");
+            let now = unix_timestamp_ms();
+            let mut delegation = AgentDelegation::single_turn_legacy(
+                topic.id.clone(),
+                "worker-perm-test".to_string(),
+                "Worker task".to_string(),
+                "Run verification".to_string(),
+                Some(default_rt.agent_id.clone()),
+                vibex_core::AgentDelegationStatus::Running,
+                now,
+            );
+            delegation.child_session_id = Some(worker_session.id.clone());
+            AgentDelegationRepository::reserve_or_get(&mut conn, &delegation, 16)
+                .expect("reserve worker delegation");
+        }
+
+        let status_with_worker = bots
+            .get_bot_status(&bot.id)
+            .expect("get bot status with active worker");
+        assert_eq!(status_with_worker.active_workers.len(), 1);
+        assert_eq!(
+            status_with_worker.active_workers[0].parent_session_id,
+            Some(topic.id.clone())
+        );
+        assert_eq!(
+            status_with_worker.active_workers[0].child_session_id,
+            Some(worker_session.id.clone())
+        );
+
+        let mut events_rx = bots.subscribe_events();
+        let make_perm = |session: &AgentSession, title: &str| vibex_core::PermissionRequest {
+            id: vibex_core::RequestId::new(),
+            session_id: session.id.clone(),
+            project_id: Some(session.project_id.clone()),
+            workspace_id: Some(session.workspace_id.clone()),
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::Command,
+            title: title.to_string(),
+            details: Vec::new(),
+            allowed_responses: vec![
+                vibex_core::PermissionResponseKind::Approve,
+                vibex_core::PermissionResponseKind::Deny,
+            ],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: unix_timestamp_ms(),
+            expires_at_ms: None,
+        };
+
+        // 1. Non-Bot session permission must not emit NeedsYouUpdated.
+        let non_bot_req = make_perm(&regular_session, "Run ls");
+        manager
+            .record_permission_request(non_bot_req)
+            .await
+            .expect("record non-bot permission");
+        let unexpected = tokio::time::timeout(Duration::from_millis(120), async {
+            loop {
+                match events_rx.recv().await {
+                    Ok(BotEvent::NeedsYouUpdated { .. }) => return true,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "non-Bot session permission should not emit BotEvent::NeedsYouUpdated"
+        );
+
+        // 2. Direct topic permission request emits NeedsYouUpdated(1) + NeedsYou expression.
+        let topic_req = make_perm(&topic, "Approve direct topic command");
+        let topic_req_id = topic_req.id.clone();
+        manager
+            .record_permission_request(topic_req)
+            .await
+            .expect("record topic permission");
+
+        async fn wait_for_needs_you(
+            rx: &mut broadcast::Receiver<BotEvent>,
+            target_bot: BotId,
+            expected_count: usize,
+        ) -> (bool, Option<BotExpressionState>) {
+            let mut saw_count = false;
+            let mut last_expr = None;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !saw_count || last_expr.is_none() {
+                    match rx.recv().await {
+                        Ok(BotEvent::NeedsYouUpdated {
+                            bot_id,
+                            pending_count,
+                        }) if bot_id == target_bot && pending_count == expected_count => {
+                            saw_count = true;
+                        }
+                        Ok(BotEvent::BotExpressionChanged { bot_id, expression })
+                            if bot_id == target_bot =>
+                        {
+                            last_expr = Some(expression);
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for BotEvent::NeedsYouUpdated");
+            (saw_count, last_expr)
+        }
+
+        let (saw_one, expr_one) = wait_for_needs_you(&mut events_rx, bot.id.clone(), 1).await;
+        assert!(saw_one);
+        assert_eq!(expr_one, Some(BotExpressionState::NeedsYou));
+        let needs_you = bots.list_needs_you(Some(&bot.id)).expect("list needs_you");
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].session_id, topic.id);
+        assert_eq!(
+            needs_you[0].approval_request_id.as_deref(),
+            Some(topic_req_id.as_str())
+        );
+
+        // 3. Delegated worker permission request emits NeedsYouUpdated(2).
+        let worker_req = make_perm(&worker_session, "Approve worker command");
+        let worker_req_id = worker_req.id.clone();
+        manager
+            .record_permission_request(worker_req)
+            .await
+            .expect("record worker permission");
+        let (saw_two, _) = wait_for_needs_you(&mut events_rx, bot.id.clone(), 2).await;
+        assert!(saw_two);
+
+        // 4. Resolving both permissions emits NeedsYouUpdated(0).
+        let resolve_and_publish =
+            |session_id: &VibexSessionId, request_id: &vibex_core::RequestId| {
+                let resolution = vibex_core::PermissionResolution {
+                    request_id: request_id.clone(),
+                    session_id: session_id.clone(),
+                    response: vibex_core::PermissionResponseKind::Approve,
+                    responder_device_id: None,
+                    provider_resolution_id: None,
+                    note: None,
+                    resolved_at_ms: unix_timestamp_ms(),
+                    responder: None,
+                };
+                let item = {
+                    let mut conn = bots.service.open().expect("open db");
+                    PermissionRepository::resolve(&conn, &resolution).expect("resolve permission");
+                    TimelineRepository::append(
+                        &mut conn,
+                        session_id,
+                        TimelineSource::System,
+                        TimelinePayload::PermissionResolution(resolution),
+                        None,
+                        None,
+                        TimelineRedactionState::None,
+                    )
+                    .expect("append permission resolution")
+                };
+                manager
+                    .publish_external_timeline_item(item)
+                    .expect("publish permission resolution");
+            };
+
+        resolve_and_publish(&worker_session.id, &worker_req_id);
+        let (saw_back_to_one, _) = wait_for_needs_you(&mut events_rx, bot.id.clone(), 1).await;
+        assert!(saw_back_to_one);
+
+        resolve_and_publish(&topic.id, &topic_req_id);
+        let (saw_zero, _) = wait_for_needs_you(&mut events_rx, bot.id.clone(), 0).await;
+        assert!(saw_zero);
+        assert!(
+            bots.list_needs_you(Some(&bot.id))
+                .expect("list needs_you after resolve")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_direct_topic_inherits_home_session_mode_and_reasoning() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+        let runtime_selection = bots.service.runtime_selection.clone();
+
+        let home_state = runtime_selection
+            .get_selection_state(&home_sid)
+            .expect("home selection state");
+        let base_runtime = home_state.desired.clone();
+        let mut home_desired = base_runtime.clone();
+        home_desired.mode_id = Some("yolo".to_string());
+        home_desired.reasoning_effort = Some("high".to_string());
+        runtime_selection
+            .set_desired_runtime(vibex_core::SetDesiredAgentSessionRuntimeRequest {
+                session_id: home_sid.clone(),
+                idempotency_key: "test-home-desired-yolo".to_string(),
+                expected_revision: home_state.session_revision,
+                expected_selection_revision: home_state.selection_revision,
+                desired: home_desired.clone(),
+                interaction: vibex_core::RuntimeSelectionInteraction::Seamless,
+            })
+            .await
+            .expect("set home desired runtime");
+        let updated_home_state = runtime_selection
+            .get_selection_state(&home_sid)
+            .expect("updated home selection state");
+        assert_eq!(updated_home_state.desired.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            updated_home_state.desired.reasoning_effort.as_deref(),
+            Some("high")
+        );
+
+        // Clear mode_id and reasoning_effort on bot.default_runtime while the
+        // home session keeps mode_id = "yolo" and reasoning_effort = "high".
+        {
+            let conn = bots.service.open().expect("open db");
+            let mut updated_bot = BotRepository::get(&conn, &bot.id)
+                .expect("get bot")
+                .expect("bot exists");
+            let mut without_mode = base_runtime.clone();
+            without_mode.mode_id = None;
+            without_mode.reasoning_effort = None;
+            updated_bot.default_runtime = Some(without_mode);
+            BotRepository::update(&conn, &updated_bot).expect("clear default_runtime mode_id");
+        }
+
+        let topic = bots
+            .create_direct_topic(&bot.id, Some("Side topic".to_string()))
+            .await
+            .expect("create direct topic");
+        let topic_state = runtime_selection
+            .get_selection_state(&topic.id)
+            .expect("topic runtime state");
+        assert_eq!(topic_state.desired.agent_id, home_desired.agent_id);
+        assert_eq!(topic_state.desired.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            topic_state.desired.reasoning_effort.as_deref(),
+            Some("high")
+        );
+
+        // Also verify when bot.default_runtime is None entirely, direct topics
+        // inherit from the home session's desired runtime.
+        {
+            let conn = bots.service.open().expect("open db");
+            let mut updated_bot = BotRepository::get(&conn, &bot.id)
+                .expect("get bot")
+                .expect("bot exists");
+            updated_bot.default_runtime = None;
+            BotRepository::update(&conn, &updated_bot).expect("clear default_runtime");
+        }
+        let topic_two = bots
+            .create_direct_topic(&bot.id, Some("Side topic 2".to_string()))
+            .await
+            .expect("create direct topic without default_runtime");
+        let topic_two_state = runtime_selection
+            .get_selection_state(&topic_two.id)
+            .expect("topic 2 runtime state");
+        assert_eq!(topic_two_state.desired.agent_id, home_desired.agent_id);
+        assert_eq!(topic_two_state.desired.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            topic_two_state.desired.reasoning_effort.as_deref(),
+            Some("high")
+        );
+    }
+
+    #[test]
+    fn apply_inherited_direct_topic_runtime_defaults_validates_catalog_and_agent_match() {
+        let ag_agent = AgentId::parse("antigravity").expect("antigravity agent id");
+        let oc_agent = AgentId::parse("opencode").expect("opencode agent id");
+        let auth_ctx = vibex_core::AgentAuthContextId::new();
+
+        let make_sel = |agent: &AgentId, mode: Option<&str>, effort: Option<&str>| {
+            let mut sel = SessionRuntimeSelection::agent_default(agent.clone(), auth_ctx.clone());
+            sel.mode_id = mode.map(ToString::to_string);
+            sel.reasoning_effort = effort.map(ToString::to_string);
+            sel
+        };
+        let catalog_opt = vibex_core::SessionRuntimeOption {
+            selection: make_sel(&ag_agent, Some("ask"), Some("medium")),
+            agent_label: "Antigravity".to_string(),
+            auth_source_label: "Default".to_string(),
+            model_label: "Default".to_string(),
+            reasoning_efforts: vec![
+                vibex_core::SessionConfigValue {
+                    value: "medium".to_string(),
+                    label: None,
+                },
+                vibex_core::SessionConfigValue {
+                    value: "high".to_string(),
+                    label: None,
+                },
+            ],
+            modes: vec![
+                vibex_core::SessionConfigValue {
+                    value: "ask".to_string(),
+                    label: None,
+                },
+                vibex_core::SessionConfigValue {
+                    value: "yolo".to_string(),
+                    label: None,
+                },
+            ],
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+
+        // 1. Same-agent home desired mode allowed by catalog option -> inherited.
+        let inherited = apply_inherited_direct_topic_runtime_defaults(
+            make_sel(&ag_agent, None, None),
+            Some(&make_sel(&ag_agent, Some("yolo"), Some("high"))),
+            None,
+            None,
+            Some(&catalog_opt),
+        );
+        assert_eq!(inherited.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(inherited.reasoning_effort.as_deref(), Some("high"));
+
+        // 2. Disallowed home mode is rejected; falls back to saved composer agent default.
+        let fallback_to_composer = apply_inherited_direct_topic_runtime_defaults(
+            make_sel(&ag_agent, None, None),
+            Some(&make_sel(&ag_agent, Some("unsupported"), Some("extreme"))),
+            None,
+            Some(&make_sel(&ag_agent, Some("yolo"), Some("high"))),
+            Some(&catalog_opt),
+        );
+        assert_eq!(fallback_to_composer.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            fallback_to_composer.reasoning_effort.as_deref(),
+            Some("high")
+        );
+
+        // 3. Different-agent home desired runtime is ignored; falls back to composer default.
+        let ignore_other_agent = apply_inherited_direct_topic_runtime_defaults(
+            make_sel(&ag_agent, None, None),
+            Some(&make_sel(&oc_agent, Some("yolo"), Some("high"))),
+            None,
+            Some(&make_sel(&ag_agent, Some("yolo"), None)),
+            Some(&catalog_opt),
+        );
+        assert_eq!(ignore_other_agent.mode_id.as_deref(), Some("yolo"));
+        assert_eq!(
+            ignore_other_agent.reasoning_effort.as_deref(),
+            Some("medium")
+        );
+
+        // 4. Explicit target mode is never overwritten.
+        let preserve_explicit = apply_inherited_direct_topic_runtime_defaults(
+            make_sel(&ag_agent, Some("ask"), None),
+            Some(&make_sel(&ag_agent, Some("yolo"), Some("high"))),
+            None,
+            Some(&make_sel(&ag_agent, Some("yolo"), Some("medium"))),
+            Some(&catalog_opt),
+        );
+        assert_eq!(preserve_explicit.mode_id.as_deref(), Some("ask"));
+        assert_eq!(preserve_explicit.reasoning_effort.as_deref(), Some("high"));
     }
 }

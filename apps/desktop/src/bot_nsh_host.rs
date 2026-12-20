@@ -673,7 +673,16 @@ impl VibexWorkbench {
                     .iter()
                     .find(|opt| opt.availability == RuntimeOptionAvailability::Available)
                     .or_else(|| catalog.options.first())
-                    .map(|opt| opt.selection.clone())
+                    .map(|opt| {
+                        vibex_bot_ui::runtime_picker::build_selection_for_option_with_agent_default(
+                            opt,
+                            None,
+                            self.ui_state
+                                .composer
+                                .runtime_selections_by_agent
+                                .get(&opt.selection.agent_id),
+                        )
+                    })
             })
         })
     }
@@ -1165,6 +1174,11 @@ impl VibexWorkbench {
             idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
             runtime_catalog,
+            saved_runtime_selections_by_agent: self
+                .ui_state
+                .composer
+                .runtime_selections_by_agent
+                .clone(),
             default_new_bot_runtime,
             active_bot_runtime,
             active_bot_runtime_state,
@@ -3832,6 +3846,21 @@ impl VibexWorkbench {
             self.optimistic_runtime_selections
                 .insert(sid.as_str().to_string(), selection.clone());
         }
+        let mut persisted = selection.clone();
+        if let Some(existing) = self
+            .ui_state
+            .composer
+            .runtime_selections_by_agent
+            .get(&persisted.agent_id)
+        {
+            if persisted.mode_id.is_none() {
+                persisted.mode_id = existing.mode_id.clone();
+            }
+            if persisted.reasoning_effort.is_none() {
+                persisted.reasoning_effort = existing.reasoning_effort.clone();
+            }
+        }
+        self.persist_runtime_selection(&persisted);
         self.bot_shell.action_error = None;
         cx.notify();
 

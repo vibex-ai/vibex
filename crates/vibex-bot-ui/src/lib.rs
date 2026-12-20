@@ -848,6 +848,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                         .child(render_runtime_popover_card(
                             snap.runtime_catalog.as_ref(),
                             effective.as_ref(),
+                            &snap.saved_runtime_selections_by_agent,
                             &snap.runtime_agent_icons,
                             &snap.runtime_model_icons,
                             &snap.runtime_source_icons,

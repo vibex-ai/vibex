@@ -1269,6 +1269,8 @@ pub struct BotNeedsYouEntry {
 pub struct BotWorkerSummary {
     pub delegation_id: AgentDelegationId,
     pub bot_id: BotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<VibexSessionId>,
     pub item_id: Option<BotItemId>,
     pub item_number: Option<u64>,
     pub child_session_id: Option<VibexSessionId>,

@@ -51544,6 +51544,18 @@ impl VibexWorkbench {
             self.sync_remote_sessions_unread(newly_unread, true, cx);
         }
         let bot_unread_changed = self.update_unread_bot_replies(&events);
+        let bot_permission_changed = events.iter().any(|event| {
+            timeline_live_event_is_well_formed(event)
+                && matches!(
+                    event.item.payload,
+                    TimelinePayload::PermissionRequest(_)
+                        | TimelinePayload::PermissionResolution(_)
+                )
+                && self.is_bot_permission_session(&event.session_id)
+        });
+        if bot_permission_changed {
+            self.schedule_bot_event_refresh(false, cx);
+        }
         let unread_changed = project_unread_changed || bot_unread_changed;
         // The pending-request index feeds the sidebar rows directly, so it only
         // needs a repaint and an invalidation broadcast, not a projection
