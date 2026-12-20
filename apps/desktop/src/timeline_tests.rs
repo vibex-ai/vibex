@@ -7015,6 +7015,10 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             ui_state.session.enhanced_command_execution_display = false;
             let mut workbench =
                 VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.startup_loading = false;
+            workbench.startup_loading_indicator_visible = false;
+            workbench.startup_loading_indicator_task = None;
+            workbench.startup_loading_release_task = None;
             workbench.agent_loading = false;
             workbench.agent_turn_pending = true;
             workbench
@@ -7297,6 +7301,10 @@ fn settled_turns_elapsed_clock_and_scrolled_up_passthrough_stay_isolated(cx: &mu
             ui_state.session.enhanced_command_execution_display = false;
             let mut workbench =
                 VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.startup_loading = false;
+            workbench.startup_loading_indicator_visible = false;
+            workbench.startup_loading_indicator_task = None;
+            workbench.startup_loading_release_task = None;
             workbench.agent_loading = false;
             workbench.agent_turn_pending = true;
             workbench
