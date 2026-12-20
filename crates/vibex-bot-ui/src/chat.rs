@@ -3527,6 +3527,8 @@ struct DirectHeaderMemo {
     active_topic_is_home: bool,
     active_topic_is_archived: bool,
     left_sidebar_visible: bool,
+    live_active_here: bool,
+    live_active_other_bot: Option<String>,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -5058,6 +5060,14 @@ pub fn render_direct_chat_stage(
                     .count();
                 let home_session_count =
                     topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
+                let live_active_here = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .is_some_and(|live| live.bot_id == status.bot.id);
+                let live_active_other_bot = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .and_then(|live| (live.bot_id != status.bot.id).then(|| live.bot_name.clone()));
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -5078,6 +5088,8 @@ pub fn render_direct_chat_stage(
                     active_topic_is_home,
                     active_topic_is_archived,
                     left_sidebar_visible: snap.left_sidebar_visible,
+                    live_active_here,
+                    live_active_other_bot,
                     locale: snap.locale,
                     theme,
                 })
@@ -5508,6 +5520,82 @@ pub fn render_direct_chat_stage(
                             ),
                     );
                 }
+
+                let bridge_live = bridge_top_right.clone();
+                let bid_live = bid_top_right.clone();
+                let live_here = hdr.live_active_here;
+                let live_other = hdr.live_active_other_bot.is_some();
+                let live_pill_bg = if live_here {
+                    with_alpha(theme.success, 0.14)
+                } else {
+                    with_alpha(theme.surface_elevated, 0.94)
+                };
+                let live_pill_border = if live_here {
+                    with_alpha(theme.success, 0.34)
+                } else {
+                    theme.border_subtle
+                };
+                let live_pill_fg = if live_here {
+                    theme.success
+                } else {
+                    theme.fg_secondary
+                };
+                let live_label = if live_here {
+                    hdr.locale.tr("Live", "协同中", "協同中")
+                } else if live_other {
+                    hdr.locale.tr("Switch co-pilot", "切换协同", "切換協同")
+                } else {
+                    hdr.locale
+                        .tr("Start co-pilot", "开启实时协同", "開啟即時協同")
+                };
+                let mut live_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        history_menu_open.set(false);
+                        quick_menu_open.set(false);
+                        runtime_menu_open.set(false);
+                        bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
+                            bot_id: bid_live.clone(),
+                        });
+                    })
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(live_pill_bg)
+                    .border_1()
+                    .border_color(live_pill_border)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if live_here {
+                            with_alpha(theme.success, 0.20)
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.97));
+                if live_here {
+                    let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
+                    if !crate::effective_reduce_motion() {
+                        live_dot = live_dot.animate_pulse();
+                    }
+                    live_btn = live_btn.child(live_dot);
+                }
+                row = row.child(
+                    live_btn
+                        .child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg))
+                        .child(
+                            text(live_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(live_pill_fg),
+                        ),
+                );
 
                 let bridge_new_topic = bridge_top_right.clone();
                 let bid_new_topic = bid_top_right.clone();

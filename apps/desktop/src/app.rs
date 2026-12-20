@@ -15517,6 +15517,10 @@ pub struct VibexWorkbench {
     phone_panel_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the phone preview panel.
     phone_panel_open_task: Option<Task<()>>,
+    /// Frameless always-on-top Floating Bot Companion Pill window.
+    pub(super) bot_live_pill_window: Option<AnyWindowHandle>,
+    /// In-flight async window creation for the Floating Bot Companion Pill.
+    pub(super) bot_live_pill_open_task: Option<Task<()>>,
     phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
@@ -18372,6 +18376,8 @@ impl VibexWorkbench {
             computer_panel_open_task: None,
             phone_panel_window: None,
             phone_panel_open_task: None,
+            bot_live_pill_window: None,
+            bot_live_pill_open_task: None,
             phone_panel_device_id: None,
             computer_panel_open_mode: None,
             phone_panel_open_mode: None,
@@ -19371,6 +19377,10 @@ impl VibexWorkbench {
         if self.computer_panel_window.map(|handle| handle.window_id()) == Some(window_id) {
             self.computer_panel_window = None;
             self.computer_panel_open_mode = None;
+            cx.notify();
+        }
+        if self.bot_live_pill_window.map(|handle| handle.window_id()) == Some(window_id) {
+            self.bot_live_pill_window = None;
             cx.notify();
         }
         if self.phone_panel_window.map(|handle| handle.window_id()) == Some(window_id) {
@@ -31453,6 +31463,11 @@ impl VibexWorkbench {
         self.session_active_controls.clear();
         self.computer_panel_open_task = None;
         self.phone_panel_open_task = None;
+        self.bot_live_pill_open_task = None;
+        if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.bot_shell.active_live_copilot = None;
         if let Some(handle) = self.computer_panel_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }

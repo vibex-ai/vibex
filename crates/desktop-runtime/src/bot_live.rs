@@ -48,12 +48,13 @@ use vibex_core::{
 use vibex_db::{TimelineRepository, open_database};
 use vibex_model_gateway::ModelGatewayService;
 use vibex_realtime::{
-    ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
-    ComposedTtsEndpoint, ConfirmGate, DeicticPointerTracker, EncodedVisualFrame, FloorController,
-    FloorReaction, HostInputSignal, LiveCortexBackend, LiveCortexEvent, LiveCortexInit,
-    LiveToolCall, LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
-    NativeRealtimeConfig, SceneFence, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
-    wire_for_protocol,
+    AudioBackend, ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend,
+    ComposedSttEndpoint, ComposedTtsEndpoint, ConfirmGate, DeicticPointerTracker, EchoGate,
+    EncodedVisualFrame, FloorController, FloorReaction, HostInputSignal, LiveCortexBackend,
+    LiveCortexEvent, LiveCortexInit, LiveToolCall, LiveToolResult, LocalVadConfig,
+    MockLiveCortexBackend, NativeRealtimeBackend, NativeRealtimeConfig, NullAudioBackend,
+    PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, SceneFence, SystemAudioBackend,
+    is_spoken_hard_stop_phrase, live_copilot_tool_defs, probe_system_audio, wire_for_protocol,
 };
 
 use crate::{BotHandle, ComputerRuntime, ProviderHandle};
@@ -166,6 +167,8 @@ impl LiveSessionState {
 struct ActiveLiveLease {
     state: Arc<Mutex<LiveSessionState>>,
     backend: Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+    audio: Arc<Mutex<Box<dyn AudioBackend>>>,
+    echo_gate: Arc<Mutex<EchoGate>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -273,10 +276,26 @@ impl BotLiveCoPilotRuntime {
             });
         }
 
+        let audio_probe = probe_system_audio();
+        let audio_capture = if audio_probe.has_capture() {
+            BotLiveCapabilitySupport::Full
+        } else {
+            notes.push(
+                "No host streaming microphone backend found; voice input degraded to text mode."
+                    .to_string(),
+            );
+            BotLiveCapabilitySupport::Degraded
+        };
+        let audio_playback = if audio_probe.has_playback() {
+            BotLiveCapabilitySupport::Full
+        } else {
+            BotLiveCapabilitySupport::Degraded
+        };
+
         BotLivePlatformCapabilities {
             display_server: platform,
-            audio_capture: BotLiveCapabilitySupport::Full,
-            audio_playback: BotLiveCapabilitySupport::Full,
+            audio_capture,
+            audio_playback,
             cua_driver_version: driver_caps.driver_version,
             cua_driver_meets_floor: meets_floor,
             cua_persistent_transport: driver_caps.persistent_transport,
@@ -303,15 +322,41 @@ impl BotLiveCoPilotRuntime {
             )
         })?;
         let backend = self.resolve_backend(&selection)?;
-        self.start_session_with_backend(request, backend).await
+        let audio: Box<dyn AudioBackend> = match &selection {
+            BotLiveBackendSelection::NativeRealtime { protocol, .. }
+                if protocol.eq_ignore_ascii_case("mock") =>
+            {
+                Box::new(NullAudioBackend::default())
+            }
+            _ => Box::new(SystemAudioBackend::discover()),
+        };
+        self.start_session_with_backend_and_audio(request, backend, audio)
+            .await
     }
 
     /// Starts a Live Co-Pilot session using an explicit [`LiveCortexBackend`]
-    /// (enforcing single-Bot desktop lease mutual exclusion & atomic handover).
+    /// and a no-op offline audio backend (ideal for automated tests).
     pub async fn start_session_with_backend(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_backend_and_audio(
+            request,
+            backend,
+            Box::new(NullAudioBackend::default()),
+        )
+        .await
+    }
+
+    /// Starts a Live Co-Pilot session using explicit [`LiveCortexBackend`] and
+    /// [`AudioBackend`] instances (enforcing single-Bot desktop lease mutual
+    /// exclusion, atomic handover, and `EchoGate` full-duplex audio pumping).
+    pub async fn start_session_with_backend_and_audio(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
         mut backend: Box<dyn LiveCortexBackend>,
+        mut audio: Box<dyn AudioBackend>,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
         let bot = self.bots.get_bot(&request.bot_id)?;
         let mode = request
@@ -415,18 +460,84 @@ impl BotLiveCoPilotRuntime {
             last_activity_at_ms: now_ms,
         }));
         let backend_arc = Arc::new(Mutex::new(backend));
+        let capture_rx = audio.start_capture_16k().await.ok();
+        let audio_arc = Arc::new(Mutex::new(audio));
+        let echo_gate_arc = Arc::new(Mutex::new(EchoGate::default()));
 
-        // 3. Spawn Live Cortex event pump + LiveToolBridge task.
+        // 3. Spawn Live Cortex event pump + LiveToolBridge + 24 kHz audio playback task.
         let runtime_ref = Arc::clone(self);
         let state_loop = Arc::clone(&state);
         let backend_loop = Arc::clone(&backend_arc);
+        let audio_loop = Arc::clone(&audio_arc);
+        let echo_loop = Arc::clone(&echo_gate_arc);
         let driver_task = tokio::spawn(async move {
+            let mut playback_seq = 1u64;
             while let Some(ev) = event_stream.recv().await {
                 runtime_ref
-                    .handle_cortex_event(&state_loop, &backend_loop, ev)
+                    .handle_cortex_event(
+                        &state_loop,
+                        &backend_loop,
+                        &audio_loop,
+                        &echo_loop,
+                        &mut playback_seq,
+                        ev,
+                    )
                     .await;
             }
         });
+
+        // 3b. Spawn 16 kHz microphone capture -> EchoGate -> LiveCortexBackend pump.
+        let mut spawned_tasks = vec![driver_task];
+        if let Some(mut mic_rx) = capture_rx {
+            let runtime_mic = Arc::clone(self);
+            let state_mic = Arc::clone(&state);
+            let backend_mic = Arc::clone(&backend_arc);
+            let audio_mic = Arc::clone(&audio_arc);
+            let echo_mic = Arc::clone(&echo_gate_arc);
+            let mic_task = tokio::spawn(async move {
+                while let Some(pcm) = mic_rx.recv().await {
+                    let now_ms = unix_timestamp_ms();
+                    let skip = {
+                        let st = state_mic.lock().await;
+                        st.muted || st.floor.is_hard_stopped()
+                    };
+                    if skip {
+                        continue;
+                    }
+                    let decision = echo_mic.lock().await.evaluate_mic_frame(&pcm, now_ms);
+                    if decision.barge_in_detected {
+                        echo_mic.lock().await.flush_playback();
+                        let _ = audio_mic.lock().await.flush_playback().await;
+                        let _ = backend_mic.lock().await.interrupt().await;
+                        let mut st = state_mic.lock().await;
+                        st.speaking = false;
+                        let scene_gen = st.floor.on_barge_in();
+                        runtime_mic.emit_event(
+                            &st.session_id,
+                            &st.bot_id,
+                            BotLiveCoPilotEventKind::PhaseChanged {
+                                phase: st.floor.phase(),
+                                expression_hint: BotLiveExpressionHint::from_phase(
+                                    st.floor.phase(),
+                                    false,
+                                ),
+                                scene_generation: scene_gen,
+                            },
+                        );
+                    }
+                    if decision.forward_audio {
+                        {
+                            let mut st = state_mic.lock().await;
+                            st.last_activity_at_ms = now_ms;
+                        }
+                        if backend_mic.lock().await.send_audio_16k(pcm).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            spawned_tasks.push(mic_task);
+        }
 
         // 4. Spawn bidirectional Worker -> Live Voice notification bridge.
         let runtime_worker = Arc::clone(self);
@@ -456,13 +567,16 @@ impl BotLiveCoPilotRuntime {
                 }
             }
         });
+        spawned_tasks.push(worker_task);
 
         // 5. Commit lease under mutex (verify nobody raced us during async connect).
         let snapshot = {
             let mut active_slot = self.active.lock().await;
             if active_slot.is_some() {
-                driver_task.abort();
-                worker_task.abort();
+                for task in spawned_tasks.drain(..) {
+                    task.abort();
+                }
+                let _ = audio_arc.lock().await.flush_playback().await;
                 let _ = backend_arc.lock().await.close().await;
                 return Err(VibexError::conflict(
                     bot_live_codes::ALREADY_ACTIVE,
@@ -476,7 +590,9 @@ impl BotLiveCoPilotRuntime {
             *active_slot = Some(ActiveLiveLease {
                 state: Arc::clone(&state),
                 backend: backend_arc,
-                tasks: vec![driver_task, worker_task],
+                audio: audio_arc,
+                echo_gate: echo_gate_arc,
+                tasks: spawned_tasks,
             });
             snap
         };
@@ -785,7 +901,9 @@ impl BotLiveCoPilotRuntime {
     }
 
     pub async fn pause(&self) -> VibexResult<BotLiveCoPilotSnapshot> {
-        let (state_arc, backend_arc) = self.require_active().await?;
+        let (state_arc, backend_arc, audio_arc, echo_arc) = self.require_active_full().await?;
+        echo_arc.lock().await.flush_playback();
+        let _ = audio_arc.lock().await.flush_playback().await;
         let _ = backend_arc.lock().await.interrupt().await;
         let mut st = state_arc.lock().await;
         st.floor.pause();
@@ -832,8 +950,10 @@ impl BotLiveCoPilotRuntime {
 
     /// Emergency hard stop (`Esc × 2`, spoken stop, or Companion stop button).
     pub async fn hard_stop(&self, reason: &str) -> VibexResult<BotLiveCoPilotSnapshot> {
-        let (state_arc, backend_arc) = self.require_active().await?;
+        let (state_arc, backend_arc, audio_arc, echo_arc) = self.require_active_full().await?;
         let _ = self.computer.service().stop(reason).await;
+        echo_arc.lock().await.flush_playback();
+        let _ = audio_arc.lock().await.flush_playback().await;
         let _ = backend_arc.lock().await.interrupt().await;
 
         let snap = {
@@ -925,6 +1045,8 @@ impl BotLiveCoPilotRuntime {
         for handle in lease.tasks.drain(..) {
             handle.abort();
         }
+        lease.echo_gate.lock().await.flush_playback();
+        let _ = lease.audio.lock().await.flush_playback().await;
         let _ = lease.backend.lock().await.close().await;
         let _ = self
             .computer
@@ -992,6 +1114,18 @@ impl BotLiveCoPilotRuntime {
         Arc<Mutex<LiveSessionState>>,
         Arc<Mutex<Box<dyn LiveCortexBackend>>>,
     )> {
+        let (state, backend, _, _) = self.require_active_full().await?;
+        Ok((state, backend))
+    }
+
+    async fn require_active_full(
+        &self,
+    ) -> VibexResult<(
+        Arc<Mutex<LiveSessionState>>,
+        Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        Arc<Mutex<Box<dyn AudioBackend>>>,
+        Arc<Mutex<EchoGate>>,
+    )> {
         let active = self.active.lock().await;
         let Some(lease) = active.as_ref() else {
             return Err(VibexError::conflict(
@@ -999,7 +1133,12 @@ impl BotLiveCoPilotRuntime {
                 "no active Bot Live Co-Pilot session",
             ));
         };
-        Ok((Arc::clone(&lease.state), Arc::clone(&lease.backend)))
+        Ok((
+            Arc::clone(&lease.state),
+            Arc::clone(&lease.backend),
+            Arc::clone(&lease.audio),
+            Arc::clone(&lease.echo_gate),
+        ))
     }
 
     async fn ground_pointer(
@@ -1056,11 +1195,16 @@ impl BotLiveCoPilotRuntime {
         &self,
         state_arc: &Arc<Mutex<LiveSessionState>>,
         backend_arc: &Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        audio_arc: &Arc<Mutex<Box<dyn AudioBackend>>>,
+        echo_arc: &Arc<Mutex<EchoGate>>,
+        playback_seq: &mut u64,
         event: LiveCortexEvent,
     ) {
         let now_ms = unix_timestamp_ms();
         match event {
             LiveCortexEvent::SpeechStarted => {
+                echo_arc.lock().await.flush_playback();
+                let _ = audio_arc.lock().await.flush_playback().await;
                 let mut st = state_arc.lock().await;
                 st.last_activity_at_ms = now_ms;
                 st.speaking = false;
@@ -1107,12 +1251,34 @@ impl BotLiveCoPilotRuntime {
                     },
                 );
             }
-            LiveCortexEvent::AudioOut24k(_) => {
-                let mut st = state_arc.lock().await;
-                st.last_activity_at_ms = now_ms;
-                st.speaking = true;
+            LiveCortexEvent::AudioOut24k(pcm) => {
+                let should_play = {
+                    let mut st = state_arc.lock().await;
+                    st.last_activity_at_ms = now_ms;
+                    if st.speak_replies && !st.floor.is_hard_stopped() {
+                        st.speaking = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_play && !pcm.is_empty() {
+                    echo_arc.lock().await.record_playback_chunk(
+                        &pcm,
+                        PLAYBACK_SAMPLE_RATE_HZ,
+                        now_ms,
+                    );
+                    let _ = audio_arc
+                        .lock()
+                        .await
+                        .play_24k(PlaybackKey(*playback_seq), pcm)
+                        .await;
+                }
             }
             LiveCortexEvent::Interrupted => {
+                echo_arc.lock().await.flush_playback();
+                let _ = audio_arc.lock().await.flush_playback().await;
+                *playback_seq = playback_seq.wrapping_add(1);
                 let mut st = state_arc.lock().await;
                 st.speaking = false;
                 let scene_gen = st.floor.on_barge_in();
@@ -1139,6 +1305,7 @@ impl BotLiveCoPilotRuntime {
                 let _ = backend_arc.lock().await.send_tool_results(results).await;
             }
             LiveCortexEvent::TurnComplete => {
+                *playback_seq = playback_seq.wrapping_add(1);
                 let pending_notice = {
                     let mut st = state_arc.lock().await;
                     st.speaking = false;

@@ -16,7 +16,9 @@ use gpui::{
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, WindowExt as _};
+use vibex_backend::BackendFacade;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
@@ -1202,6 +1204,7 @@ impl VibexWorkbench {
             remote_peer_bots: self.bot_shell.remote_peer_bots.clone(),
             remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
+            active_live_copilot: self.bot_shell.active_live_copilot.clone(),
         }
     }
 
@@ -1613,6 +1616,18 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::OpenPathExternal(path) => {
                 self.open_bot_path_external(&path, cx);
+            }
+            BotSpaceCommand::OpenLiveCoPilot { bot_id } => {
+                self.open_bot_live_copilot_from_ui(bot_id, false, cx);
+            }
+            BotSpaceCommand::StartLiveCoPilot {
+                bot_id,
+                force_handover,
+            } => {
+                self.open_bot_live_copilot_from_ui(bot_id, force_handover, cx);
+            }
+            BotSpaceCommand::StopLiveCoPilot => {
+                self.stop_bot_live_copilot_from_ui(cx);
             }
             BotSpaceCommand::CreateBot {
                 name,
@@ -5460,6 +5475,350 @@ fn resolve_active_direct_bot_id(
 /// inline in the current viewport and expanded by the user.
 fn resolve_bot_left_sidebar_visible(sidebar_docked: bool, sidebar_visible: bool) -> bool {
     sidebar_docked && sidebar_visible
+}
+
+impl VibexWorkbench {
+    /// Opens or focuses the Floating Bot Companion Pill for `bot_id`, offering a
+    /// compact handover confirmation dialog if another Bot currently holds the
+    /// single-Bot desktop lease.
+    pub(super) fn open_bot_live_copilot_from_ui(
+        &mut self,
+        bot_id: BotId,
+        force_handover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            return;
+        };
+
+        // Already active on this Bot: reveal or reopen the floating Companion Pill.
+        if let Some(active) = self.bot_shell.active_live_copilot.clone() {
+            if active.bot_id == bot_id {
+                if let Some(handle) = self.bot_live_pill_window {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    return;
+                }
+                self.open_bot_live_pill_window(backend, bot, Some(active), None, cx);
+                return;
+            }
+            if !force_handover {
+                self.prompt_bot_live_handover_dialog(active.bot_name, bot, cx);
+                return;
+            }
+        }
+
+        // Default backend selection: prefer local Model Gateway when available, or
+        // let runtime return a clear actionable `PROVIDER_NOT_CONFIGURED` notice
+        // surfaced cleanly inside the Companion Pill (button is never silently dead).
+        let backend_selection = self.default_bot_live_backend_selection(&bot);
+        let request = vibex_core::StartBotLiveCoPilotRequest {
+            bot_id: bot.id.clone(),
+            mode: Some(vibex_core::BotLiveCoPilotMode::default_for_autonomy(
+                bot.autonomy_preset,
+            )),
+            capture_scope: Some(vibex_core::BotLiveCaptureScope::ActiveWindow),
+            backend: backend_selection,
+            force_handover,
+        };
+
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let start_backend = backend.clone();
+        let join =
+            tokio.spawn(async move { start_backend.bot().start_bot_live_copilot(request).await });
+
+        // Close any previous Bot's floating pill before opening the new one.
+        if let Some(prev) = self.bot_live_pill_window.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let bot_for_open = bot.clone();
+        let backend_for_open = backend.clone();
+        self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(Ok(live)) => Ok(live),
+                Ok(Err(err)) => Err(format_bot_backend_error(&err)),
+                Err(_) => Err("Live co-pilot start task was interrupted".to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_pill_open_task = None;
+                match outcome {
+                    Ok(live) => {
+                        this.bot_shell.active_live_copilot = Some(live.clone());
+                        this.open_bot_live_pill_window(
+                            backend_for_open,
+                            bot_for_open,
+                            Some(live),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(message) => {
+                        // Never silently drop the click: open the Companion Pill expanded
+                        // with the actionable readiness/provider message.
+                        this.open_bot_live_pill_window(
+                            backend_for_open,
+                            bot_for_open,
+                            None,
+                            Some(message),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn stop_bot_live_copilot_from_ui(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.bot_shell.active_live_copilot = None;
+        cx.notify();
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        tokio.spawn(async move {
+            let _ = backend
+                .bot()
+                .stop_bot_live_copilot(Some("owner_closed".to_string()))
+                .await;
+        });
+    }
+
+    fn default_bot_live_backend_selection(
+        &self,
+        bot: &BotRecord,
+    ) -> Option<vibex_core::BotLiveBackendSelection> {
+        let env_ws = std::env::var("VIBEX_BOT_LIVE_REALTIME_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(endpoint_url) = env_ws {
+            let protocol = std::env::var("VIBEX_BOT_LIVE_REALTIME_PROTOCOL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "openai_realtime_compat".to_string());
+            let model = std::env::var("VIBEX_BOT_LIVE_REALTIME_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "gpt-realtime".to_string());
+            return Some(vibex_core::BotLiveBackendSelection::NativeRealtime {
+                protocol,
+                provider_profile_id: None,
+                endpoint_url: Some(endpoint_url),
+                model,
+            });
+        }
+        if let Some(runtime) = self.local_authority()
+            && runtime.model_gateway().base_url().is_some()
+        {
+            let model = bot
+                .default_runtime
+                .as_ref()
+                .and_then(|sel| sel.model_id())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "default".to_string());
+            return Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source: vibex_core::BotLiveBrainSource::Gateway { model },
+                stt: vibex_core::BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: None,
+                },
+                tts: vibex_core::BotLiveTtsConfig::Off,
+            });
+        }
+        None
+    }
+
+    fn prompt_bot_live_handover_dialog(
+        &mut self,
+        holder_name: String,
+        target_bot: BotRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window_handle) = self.window_handle else {
+            return;
+        };
+        let entity = cx.entity().downgrade();
+        let target_id = target_bot.id.clone();
+        let target_name = target_bot.name.clone();
+        let locale = current_bot_locale();
+        let title = locale.tr_fmt(
+            "Switch live co-pilot to \"{target}\"?",
+            "切换实时协同给「{target}」？",
+            "切換即時協同給「{target}」？",
+            &[("target", target_name)],
+        );
+        let body = locale.tr_fmt(
+            "The active session for \"{holder}\" will end and save a summary to its home chat.",
+            "「{holder}」的当前实时协同将结束，并把摘要保存到其主对话。",
+            "「{holder}」的目前即時協同將結束，並把摘要儲存到其主對話。",
+            &[("holder", holder_name)],
+        );
+        let cancel_label = locale.tr("Cancel", "取消", "取消").to_string();
+        let switch_label = locale
+            .tr("Switch control", "切换控制权", "切換控制權")
+            .to_string();
+
+        let _ = window_handle.update(cx, |_, window, cx| {
+            window.open_dialog(cx, move |dialog, _, _| {
+                let accept_entity = entity.clone();
+                let accept_id = target_id.clone();
+                dialog
+                    .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                    .title(title.clone())
+                    .child(div().child(body.clone()))
+                    .footer(
+                        gpui_component::dialog::DialogFooter::new()
+                            .child(
+                                gpui_component::dialog::DialogClose::new().child(
+                                    gpui_component::button::Button::new("cancel-bot-live-handover")
+                                        .secondary()
+                                        .label(cancel_label.clone()),
+                                ),
+                            )
+                            .child(
+                                gpui_component::dialog::DialogAction::new().child(
+                                    gpui_component::button::Button::new(
+                                        "confirm-bot-live-handover",
+                                    )
+                                    .primary()
+                                    .label(switch_label.clone()),
+                                ),
+                            ),
+                    )
+                    .on_ok(move |_, _, cx| {
+                        let _ = accept_entity.update(cx, |this, cx| {
+                            this.open_bot_live_copilot_from_ui(accept_id.clone(), true, cx);
+                        });
+                        true
+                    })
+            });
+        });
+    }
+
+    fn open_bot_live_pill_window(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_size = if initial_error.is_some() {
+            gpui::size(
+                gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
+                gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+            )
+        } else {
+            gpui::size(
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+            )
+        };
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                None,
+                initial_size,
+                cx,
+            ))),
+            kind: gpui::WindowKind::Floating,
+            titlebar: None,
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            focus: false,
+            window_min_size: Some(gpui::size(
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+            )),
+            app_id: super::release_application_id().ok().map(str::to_string),
+            icon: super::window_icon().ok(),
+            ..Default::default()
+        };
+
+        let appearance_state = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let theme_palette = build_bot_theme_palette(cx);
+        let bot_appearance = self.build_bot_space_appearance(cx);
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let workbench = cx.weak_entity();
+
+        let open_window = cx.open_window(options, move |window, cx| {
+            crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            let surface = cx.new(|cx| {
+                crate::bot_live_pill::BotLivePillSurface::new(
+                    backend,
+                    tokio,
+                    bot.id.clone(),
+                    bot.name.clone(),
+                    bot.avatar.clone(),
+                    initial_live,
+                    initial_error,
+                    theme_palette,
+                    bot_appearance,
+                    window,
+                    cx,
+                )
+            });
+
+            let surface_events = surface.clone();
+            cx.subscribe(
+                &surface_events,
+                move |_, event: &crate::bot_live_pill::BotLivePillSurfaceEvent, cx| {
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::SnapshotUpdated(next) => {
+                            let next = next.as_deref().cloned();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.bot_shell.active_live_copilot = next;
+                                cx.notify();
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::OpenWorkerSession(sid) => {
+                            let sid = sid.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.bot_shell.nsh_subview = None;
+                                this.exit_bot_mode(cx);
+                                if this.ui_state.workbench.active_tab != "agent" {
+                                    this.ui_state.workbench.active_tab = "agent".to_string();
+                                }
+                                this.select_session(sid, cx);
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |this, cx| {
+                                if let Some(handle) = this.bot_live_pill_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+        });
+
+        self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_pill_open_task = None;
+                if let Ok(handle) = opened {
+                    this.bot_live_pill_window = Some(handle.into());
+                    cx.notify();
+                }
+            });
+        }));
+    }
 }
 
 #[cfg(test)]

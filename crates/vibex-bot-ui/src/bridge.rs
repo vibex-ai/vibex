@@ -622,6 +622,8 @@ pub struct BotSpaceSnapshot {
     /// Remote federated room members that were unreachable on the latest send,
     /// keyed by `room_id`.
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
+    /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
+    pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -892,6 +894,7 @@ impl BotSpaceSnapshot {
             remote_peer_bots: self.remote_peer_bots.clone(),
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
+            active_live_copilot: self.active_live_copilot.clone(),
             ..Self::default()
         }
     }
@@ -1046,6 +1049,20 @@ pub enum BotSpaceCommand {
     },
     OpenExternalUrl(String),
     OpenPathExternal(String),
+
+    /// Opens or focuses the Floating Bot Companion Pill for `bot_id` (starting
+    /// a session or offering handover if another Bot holds the desktop lease).
+    OpenLiveCoPilot {
+        bot_id: BotId,
+    },
+    /// Starts a Live Co-Pilot session for `bot_id`, optionally forcing atomic
+    /// handover from another active Bot.
+    StartLiveCoPilot {
+        bot_id: BotId,
+        force_handover: bool,
+    },
+    /// Cleanly ends the active Live Co-Pilot session and archives its summary.
+    StopLiveCoPilot,
 
     CreateBot {
         name: String,

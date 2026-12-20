@@ -1,0 +1,482 @@
+//! Frameless, always-on-top, non-focus-stealing GPUI floating window hosting
+//! [`vibex_bot_ui::BotLivePillRoot`] for Vibex Bot Live Co-Pilot.
+//!
+//! All session mutations and event subscriptions flow strictly through
+//! [`vibex_backend::BackendFacade::bot`]; this surface never touches runtime
+//! internals directly.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use futures_util::StreamExt as _;
+use gpui::{
+    Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, Styled as _, Task, Window, WindowControlArea, div,
+    px, size,
+};
+use gpui_component::ActiveTheme as _;
+use vibex_backend::BackendFacade;
+use vibex_bot_ui::{
+    BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
+    BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette, PILL_COLLAPSED_HEIGHT_PX,
+    PILL_COLLAPSED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX,
+};
+use vibex_core::{
+    BotAvatar, BotId, BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase,
+    BotLiveCoPilotSnapshot, BotLiveConfirmSource, BotLiveTranscriptRole, VibexSessionId,
+};
+
+use crate::nsh_host::{NshHostEnv, mount_nsh_view};
+
+const DOUBLE_ESC_WINDOW_MS: u128 = 1_000;
+
+/// Events emitted by [`BotLivePillSurface`] back to [`crate::app::VibexWorkbench`].
+#[derive(Debug, Clone)]
+pub enum BotLivePillSurfaceEvent {
+    SnapshotUpdated(Option<Box<BotLiveCoPilotSnapshot>>),
+    OpenWorkerSession(VibexSessionId),
+    Closed,
+}
+
+/// GPUI floating window view hosting the embedded NSH [`BotLivePillRoot`].
+pub struct BotLivePillSurface {
+    backend: BackendFacade,
+    tokio: tokio::runtime::Handle,
+    nsh_view: Entity<nsh_platform_gpui::AppView>,
+    nsh_env: NshHostEnv,
+    bridge: Arc<BotLivePillBridge>,
+    snapshot: BotLivePillSnapshot,
+    focus_handle: FocusHandle,
+    last_escape_at: Option<Instant>,
+    _command_task: Task<()>,
+    _event_task: Task<()>,
+    action_task: Option<Task<()>>,
+}
+
+impl EventEmitter<BotLivePillSurfaceEvent> for BotLivePillSurface {}
+
+impl Focusable for BotLivePillSurface {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BotLivePillSurface {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        backend: BackendFacade,
+        tokio: tokio::runtime::Handle,
+        bot_id: BotId,
+        bot_name: String,
+        avatar: BotAvatar,
+        initial_live: Option<BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        theme_palette: BotSpaceThemePalette,
+        appearance: BotSpaceAppearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let initial_snapshot = BotLivePillSnapshot {
+            locale: BotSpaceLocale::from_shared(crate::locale::shared_locale()),
+            dark_mode: cx.theme().is_dark(),
+            theme_palette: Some(theme_palette),
+            appearance: appearance.clone(),
+            bot_id,
+            bot_name,
+            avatar,
+            live: initial_live,
+            transcript: Vec::new(),
+            expanded: initial_error.is_some(),
+            status_error: initial_error,
+            pointer_gaze: None,
+        };
+
+        let (bridge, mut command_rx) = BotLivePillBridge::new(initial_snapshot.clone());
+        let (nsh_view, nsh_env) = mount_nsh_view::<BotLivePillRoot, BotLivePillBridge, Self>(
+            "vibex-bot-live-pill",
+            Arc::clone(&bridge),
+            appearance.reduced_motion,
+            true,
+            window,
+            cx,
+        );
+
+        let command_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(cmd) = command_rx.next().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.handle_pill_command(cmd, window, cx);
+                });
+            }
+        });
+
+        let event_backend = backend.clone();
+        let event_tokio = tokio.clone();
+        let event_task = cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotLiveCoPilotEvent>();
+            let pump_handle = event_tokio.spawn(async move {
+                let Ok(mut sub) = event_backend.bot().subscribe_bot_live_events() else {
+                    return;
+                };
+                while let Ok(Some(ev)) = sub.next().await {
+                    if tx.unbounded_send(ev).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            while let Some(ev) = rx.next().await {
+                let updated = this.update(cx, |this, cx| {
+                    this.apply_live_event(ev, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+            pump_handle.abort();
+        });
+
+        Self {
+            backend,
+            tokio,
+            nsh_view,
+            nsh_env,
+            bridge,
+            snapshot: initial_snapshot,
+            focus_handle: cx.focus_handle(),
+            last_escape_at: None,
+            _command_task: command_task,
+            _event_task: event_task,
+            action_task: None,
+        }
+    }
+
+    /// Updates the live session snapshot or inline error from the owning workbench
+    /// (for example once the initial `start_bot_live_copilot` request settles).
+    pub fn apply_external_start_result(
+        &mut self,
+        result: Result<BotLiveCoPilotSnapshot, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(live) => {
+                self.snapshot.status_error = None;
+                self.snapshot.live = Some(live.clone());
+                cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                    live,
+                ))));
+            }
+            Err(err) => {
+                self.snapshot.status_error = Some(err);
+                self.set_expanded(true, window, cx);
+                return;
+            }
+        }
+        self.push_snapshot(cx);
+    }
+
+    fn push_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.snapshot.dark_mode = cx.theme().is_dark();
+        self.snapshot.locale = BotSpaceLocale::from_shared(crate::locale::shared_locale());
+        self.bridge.push_snapshot(self.snapshot.clone());
+        cx.notify();
+    }
+
+    fn set_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.snapshot.expanded = expanded;
+        let target = if expanded {
+            size(px(PILL_EXPANDED_WIDTH_PX), px(PILL_EXPANDED_HEIGHT_PX))
+        } else {
+            size(px(PILL_COLLAPSED_WIDTH_PX), px(PILL_COLLAPSED_HEIGHT_PX))
+        };
+        window.resize(target);
+        self.push_snapshot(cx);
+    }
+
+    fn apply_live_event(&mut self, event: BotLiveCoPilotEvent, cx: &mut Context<Self>) {
+        if event.bot_id != self.snapshot.bot_id {
+            return;
+        }
+        match event.kind {
+            BotLiveCoPilotEventKind::PhaseChanged {
+                phase,
+                expression_hint,
+                scene_generation,
+            } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.phase = phase;
+                    live.expression_hint = expression_hint;
+                    live.scene_generation = scene_generation;
+                    if matches!(
+                        phase,
+                        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                    ) {
+                        live.speaking = false;
+                    }
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live.clone(),
+                    ))));
+                }
+            }
+            BotLiveCoPilotEventKind::TranscriptDelta {
+                role,
+                text,
+                is_final,
+            } => {
+                self.snapshot.push_transcript(role, text, is_final);
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    if matches!(role, BotLiveTranscriptRole::Bot) {
+                        live.speaking = !is_final;
+                    }
+                }
+            }
+            BotLiveCoPilotEventKind::PointerAnchorUpdated { context } => {
+                let gaze =
+                    vibex_bot_ui::live_pill::pointer_to_gaze(context.point, (1920.0, 1080.0));
+                self.snapshot.pointer_gaze = Some((gaze.x, gaze.y));
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.latest_pointer = Some(context);
+                }
+            }
+            BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.overlay_shapes = shapes;
+                }
+            }
+            BotLiveCoPilotEventKind::ConfirmRequested { request } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.pending_confirm = Some(request);
+                    live.phase = BotLiveCoPilotPhase::AwaitingConfirm;
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live.clone(),
+                    ))));
+                }
+            }
+            BotLiveCoPilotEventKind::ConfirmResolved { .. } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.pending_confirm = None;
+                }
+            }
+            BotLiveCoPilotEventKind::WorkerStatusLinked {
+                worker_session_id,
+                summary,
+            } => {
+                if let Some(live) = self.snapshot.live.as_mut()
+                    && !live.linked_worker_sessions.contains(&worker_session_id)
+                {
+                    live.linked_worker_sessions.push(worker_session_id);
+                }
+                self.snapshot
+                    .push_transcript(BotLiveTranscriptRole::System, summary, true);
+            }
+            BotLiveCoPilotEventKind::CapabilitiesDegraded {
+                reason,
+                capabilities,
+            } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.capabilities = capabilities;
+                }
+                self.snapshot
+                    .push_transcript(BotLiveTranscriptRole::System, reason, true);
+            }
+            BotLiveCoPilotEventKind::SessionEnded { .. } => {
+                self.snapshot.live = None;
+                cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(None));
+                cx.emit(BotLivePillSurfaceEvent::Closed);
+            }
+        }
+        self.push_snapshot(cx);
+    }
+
+    fn handle_pill_command(
+        &mut self,
+        cmd: BotLivePillCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            BotLivePillCommand::SetExpanded(expanded) => {
+                self.set_expanded(expanded, window, cx);
+            }
+            BotLivePillCommand::CloseWindow => {
+                cx.emit(BotLivePillSurfaceEvent::Closed);
+            }
+            BotLivePillCommand::OpenWorkerSession(sid) => {
+                cx.emit(BotLivePillSurfaceEvent::OpenWorkerSession(sid));
+            }
+            BotLivePillCommand::ToggleMute(muted) => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().set_bot_live_muted(muted).await }),
+                );
+            }
+            BotLivePillCommand::SetMode(mode) => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().set_bot_live_mode(mode).await }),
+                );
+            }
+            BotLivePillCommand::Pause => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().pause_bot_live_copilot().await }),
+                );
+            }
+            BotLivePillCommand::Resume => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().resume_bot_live_copilot().await }),
+                );
+            }
+            BotLivePillCommand::HardStop => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move {
+                        backend
+                            .bot()
+                            .hard_stop_bot_live_copilot(Some("pill_hard_stop".to_string()))
+                            .await
+                    }),
+                );
+            }
+            BotLivePillCommand::EndCoPilot => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                let join = tokio.spawn(async move {
+                    backend
+                        .bot()
+                        .stop_bot_live_copilot(Some("owner_closed".to_string()))
+                        .await
+                });
+                self.action_task = Some(cx.spawn(async move |this, cx| {
+                    let _ = join.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.snapshot.live = None;
+                        cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(None));
+                        cx.emit(BotLivePillSurfaceEvent::Closed);
+                    });
+                }));
+            }
+            BotLivePillCommand::SendText(text) => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                let join = tokio.spawn(async move { backend.bot().send_bot_live_text(text).await });
+                self.action_task = Some(cx.spawn(async move |this, cx| {
+                    if let Ok(Err(err)) = join.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.snapshot.status_error = Some(err.message);
+                            this.push_snapshot(cx);
+                        });
+                    }
+                }));
+            }
+            BotLivePillCommand::ResolveConfirm {
+                request_id,
+                approved,
+            } => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                let join = tokio.spawn(async move {
+                    backend
+                        .bot()
+                        .resolve_bot_live_confirm(
+                            request_id,
+                            approved,
+                            BotLiveConfirmSource::PhysicalClick,
+                        )
+                        .await
+                });
+                self.action_task = Some(cx.spawn(async move |this, cx| {
+                    if let Ok(Err(err)) = join.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.snapshot.status_error = Some(err.message);
+                            this.push_snapshot(cx);
+                        });
+                    }
+                }));
+            }
+        }
+    }
+
+    fn run_snapshot_command(
+        &mut self,
+        cx: &mut Context<Self>,
+        join: tokio::task::JoinHandle<vibex_backend::BackendResult<BotLiveCoPilotSnapshot>>,
+    ) {
+        self.action_task = Some(cx.spawn(async move |this, cx| match join.await {
+            Ok(Ok(live)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.snapshot.status_error = None;
+                    this.snapshot.live = Some(live.clone());
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live,
+                    ))));
+                    this.push_snapshot(cx);
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.snapshot.status_error = Some(err.message);
+                    this.push_snapshot(cx);
+                });
+            }
+            Err(_) => {}
+        }));
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            let now = Instant::now();
+            if let Some(prev) = self.last_escape_at
+                && now.duration_since(prev).as_millis() <= DOUBLE_ESC_WINDOW_MS
+            {
+                self.last_escape_at = None;
+                self.handle_pill_command(BotLivePillCommand::HardStop, window, cx);
+                return;
+            }
+            self.last_escape_at = Some(now);
+            if self.snapshot.expanded {
+                self.set_expanded(false, window, cx);
+            }
+        }
+    }
+}
+
+impl Render for BotLivePillSurface {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        if self.nsh_env.sync(&self.nsh_view, reduced_motion, cx) {
+            self.snapshot.appearance.reduced_motion = reduced_motion;
+            self.push_snapshot(cx);
+        }
+
+        div()
+            .id("bot-live-pill-window")
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .window_control_area(WindowControlArea::Drag)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.nsh_view.clone())
+    }
+}

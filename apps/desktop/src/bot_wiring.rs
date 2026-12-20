@@ -331,6 +331,8 @@ pub(super) struct BotShellState {
     pub remote_peer_bots: HashMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
     pub remote_peer_workspaces: HashMap<String, Vec<vibex_core::PeerWorkspaceSummary>>,
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
+    /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
+    pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,

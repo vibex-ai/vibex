@@ -4,7 +4,9 @@
 use vibex_core::{
     AgentSession, BotBtwRequest, BotBtwResponse, BotDirectContextResetState, BotDreamReport,
     BotEvent, BotExportBundleResult, BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState,
-    BotItem, BotItemId, BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary,
+    BotItem, BotItemId, BotItemStatus, BotLiveCoPilotEvent, BotLiveCoPilotMode,
+    BotLiveCoPilotSnapshot, BotLiveConfirmResolution, BotLiveConfirmSource,
+    BotLivePlatformCapabilities, BotLiveSummary, BotManagedSessionRecord, BotManagedSessionSummary,
     BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome,
     BotPeerCollaborationRequest, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome,
     BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
@@ -12,8 +14,8 @@ use vibex_core::{
     CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest,
     HandOverSessionRequest, HandOverSessionResult, HandOverWorkspaceRequest,
     HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId,
-    SendBotMessageRequest, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
-    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    SendBotMessageRequest, StartBotLiveCoPilotRequest, SteerAgentMessageRequest,
+    SteerAgentMessageResult, TimelineItem, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
@@ -22,6 +24,12 @@ use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRe
 /// First Look check updates, and Bot CRUD).
 pub trait BotEventSubscription: BackendBound {
     fn next(&mut self) -> BackendFuture<'_, Option<BotEvent>>;
+}
+
+/// Bounded Bot Live Co-Pilot event stream subscription (phase transitions,
+/// transcript deltas, pointer anchors, overlays, confirmations, and archival).
+pub trait BotLiveEventSubscription: BackendBound {
+    fn next(&mut self) -> BackendFuture<'_, Option<BotLiveCoPilotEvent>>;
 }
 
 pub trait BotBackend: BackendBound {
@@ -341,4 +349,126 @@ pub trait BotBackend: BackendBound {
         &self,
         instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>>;
+
+    // -------------------------------------------------------------------------
+    // Bot Live Co-Pilot (full-duplex voice, vision & collaborative control)
+    // -------------------------------------------------------------------------
+
+    fn subscribe_bot_live_events(&self) -> BackendResult<Box<dyn BotLiveEventSubscription>> {
+        Err(BackendError::unsupported(
+            "bot_live_unavailable",
+            "Bot Live Co-Pilot is unavailable on this backend",
+        ))
+    }
+
+    fn probe_bot_live_capabilities(&self) -> BackendFuture<'_, BotLivePlatformCapabilities> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn get_bot_live_snapshot(&self) -> BackendFuture<'_, Option<BotLiveCoPilotSnapshot>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn start_bot_live_copilot(
+        &self,
+        _request: StartBotLiveCoPilotRequest,
+    ) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn stop_bot_live_copilot(
+        &self,
+        _reason: Option<String>,
+    ) -> BackendFuture<'_, Option<BotLiveSummary>> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn send_bot_live_text(&self, _text: String) -> BackendFuture<'_, ()> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_bot_live_mode(
+        &self,
+        _mode: BotLiveCoPilotMode,
+    ) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn set_bot_live_muted(&self, _muted: bool) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn pause_bot_live_copilot(&self) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn resume_bot_live_copilot(&self) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn hard_stop_bot_live_copilot(
+        &self,
+        _reason: Option<String>,
+    ) -> BackendFuture<'_, BotLiveCoPilotSnapshot> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn resolve_bot_live_confirm(
+        &self,
+        _request_id: String,
+        _approved: bool,
+        _source: BotLiveConfirmSource,
+    ) -> BackendFuture<'_, BotLiveConfirmResolution> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
 }

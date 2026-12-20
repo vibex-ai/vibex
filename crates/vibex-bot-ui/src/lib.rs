@@ -15,6 +15,7 @@ pub mod i18n;
 pub mod icons;
 pub mod inline_token;
 pub mod inspector;
+pub mod live_pill;
 pub mod runtime_picker;
 pub mod sidebar;
 pub mod studio;
@@ -36,6 +37,11 @@ pub use crate::bridge::{
     BotWorkspaceChoice, BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
     MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
     clamp_bot_inspector_width,
+};
+pub use crate::live_pill::{
+    BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
+    BotLivePillTranscriptLine, PILL_COLLAPSED_HEIGHT_PX, PILL_COLLAPSED_WIDTH_PX,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX,
 };
 
 use crate::{

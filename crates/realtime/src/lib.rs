@@ -14,6 +14,7 @@
 //! [`DeicticPointerTracker`], [`SceneFence`], and anti-spoof [`ConfirmGate`].
 
 pub mod audio;
+pub mod audio_system;
 pub mod backend;
 pub mod composed;
 pub mod error;
@@ -27,6 +28,9 @@ pub use audio::{
     AudioBackend, AudioProcessor, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE_HZ, EchoGate,
     EchoGateConfig, EchoGateDecision, NullAudioBackend, PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey,
     VoiceDeviceState, encode_pcm16_wav, pcm16_mean_square_power, pcm16_rms, resample_pcm16_mono,
+};
+pub use audio_system::{
+    AudioCommandSpec, SystemAudioBackend, SystemAudioProbe, probe_system_audio,
 };
 pub use backend::{
     EncodedVisualFrame, LiveCortexBackend, LiveCortexEvent, LiveCortexEventStream, LiveCortexInit,
