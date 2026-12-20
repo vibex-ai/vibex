@@ -2420,6 +2420,22 @@ const CATALOG_AGENT_BRANDS: &[(&str, BrandAsset)] = &[
     ),
 ];
 
+fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
+    let bytes = identity.as_bytes();
+    let mut start = 0;
+    while let Some(offset) = identity[start..].find(needle) {
+        let index = start + offset;
+        let end = index + needle.len();
+        let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = index + 1;
+    }
+    false
+}
+
 pub(crate) fn agent_brand_asset(identity: &str) -> Option<BrandAsset> {
     let identity = identity.to_ascii_lowercase();
     let asset = if identity.contains("opencode") {
@@ -2459,9 +2475,9 @@ pub(crate) fn agent_brand_asset(identity: &str) -> Option<BrandAsset> {
             uses_current_color: true,
         }
     } else {
-        return CATALOG_AGENT_BRANDS
-            .iter()
-            .find_map(|(needle, asset)| identity.contains(needle).then_some(*asset));
+        return CATALOG_AGENT_BRANDS.iter().find_map(|(needle, asset)| {
+            agent_keyword_matches(&identity, needle).then_some(*asset)
+        });
     };
     Some(asset)
 }

@@ -7015,6 +7015,10 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
             ui_state.session.enhanced_command_execution_display = false;
             let mut workbench =
                 VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.startup_loading = false;
+            workbench.startup_loading_indicator_visible = false;
+            workbench.startup_loading_indicator_task = None;
+            workbench.startup_loading_release_task = None;
             workbench.agent_loading = false;
             workbench.agent_turn_pending = true;
             workbench
@@ -7197,8 +7201,8 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
     workbench.update(cx, |workbench, cx| {
         workbench.timeline_command_expansion.clear();
         let mut items = workbench.timeline.items.clone();
-        let mut seq = items.last().map(|i| i.sequence).unwrap_or(10) + 1;
-        for step in 0..20usize {
+        let base_seq = items.last().map(|i| i.sequence).unwrap_or(10) + 1;
+        for (seq, step) in (base_seq..).zip(0..20usize) {
             items.push(resume_test_timeline_item(
                 &session_id,
                 seq,
@@ -7211,7 +7215,6 @@ fn timeline_surface_splices_30hz_animations_without_rebuilding_turns(cx: &mut Te
                     raw_extension: None,
                 }),
             ));
-            seq += 1;
         }
         workbench
             .timeline
@@ -7714,6 +7717,10 @@ fn settled_turns_elapsed_clock_and_scrolled_up_passthrough_stay_isolated(cx: &mu
             ui_state.session.enhanced_command_execution_display = false;
             let mut workbench =
                 VibexWorkbench::with_initial_state(None, ui_state, None, window, cx);
+            workbench.startup_loading = false;
+            workbench.startup_loading_indicator_visible = false;
+            workbench.startup_loading_indicator_task = None;
+            workbench.startup_loading_release_task = None;
             workbench.agent_loading = false;
             workbench.agent_turn_pending = true;
             workbench

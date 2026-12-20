@@ -20927,6 +20927,7 @@ mod tests {
                 "103:zero_config_bootstrap_and_auth_metadata",
                 "104:forge_steward_workflows_and_review_cache",
                 "105:compute_jobs",
+                "106:bot_cross_instance_orchestration",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21116,6 +21117,7 @@ mod tests {
                 "103:zero_config_bootstrap_and_auth_metadata",
                 "104:forge_steward_workflows_and_review_cache",
                 "105:compute_jobs",
+                "106:bot_cross_instance_orchestration",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21290,6 +21292,7 @@ mod tests {
                 "103:zero_config_bootstrap_and_auth_metadata",
                 "104:forge_steward_workflows_and_review_cache",
                 "105:compute_jobs",
+                "106:bot_cross_instance_orchestration",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21498,6 +21501,7 @@ mod tests {
                 "103:zero_config_bootstrap_and_auth_metadata",
                 "104:forge_steward_workflows_and_review_cache",
                 "105:compute_jobs",
+                "106:bot_cross_instance_orchestration",
             ]
         );
         assert_eq!(
@@ -23034,6 +23038,7 @@ mod tests {
                 "103:zero_config_bootstrap_and_auth_metadata",
                 "104:forge_steward_workflows_and_review_cache",
                 "105:compute_jobs",
+                "106:bot_cross_instance_orchestration",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

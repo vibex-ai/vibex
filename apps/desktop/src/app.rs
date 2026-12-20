@@ -95324,27 +95324,17 @@ impl VibexWorkbench {
                         .aria_label(aria_label)
                         .focus_visible(move |style| style.bg(ring.opacity(0.08)))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            this.with_session_view_for_render(
-                                hover_session_id.as_ref(),
-                                |this| {
-                                    this.set_turn_preview_active_index(
-                                        preview_index,
-                                        *hovered,
-                                        cx,
-                                    );
-                                    if *hovered && !loaded {
-                                        this.request_rail_turn_preview_text(sequence, cx);
-                                    }
-                                },
-                            );
+                            this.with_session_view_for_render(hover_session_id.as_ref(), |this| {
+                                this.set_turn_preview_active_index(preview_index, *hovered, cx);
+                                if *hovered && !loaded {
+                                    this.request_rail_turn_preview_text(sequence, cx);
+                                }
+                            });
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.with_session_view_for_render(
-                                click_session_id.as_ref(),
-                                |this| {
-                                    this.activate_rail_turn(sequence, cx);
-                                },
-                            );
+                            this.with_session_view_for_render(click_session_id.as_ref(), |this| {
+                                this.activate_rail_turn(sequence, cx);
+                            });
                         }))
                         .child(
                             div()
@@ -145131,7 +145121,7 @@ mod tests {
         let source = include_str!("app.rs");
         let popup = source
             .split_once("    fn render_composer_suggestions(")
-            .and_then(|(_, tail)| tail.split_once("\n    /// One tab of the `/` popup header."))
+            .and_then(|(_, tail)| tail.split_once("\n    /// Header tab bar of the `/` popup."))
             .map(|(body, _)| body)
             .expect("the suggestion popup should remain inspectable");
         assert!(popup.contains("composer_suggestion_scroll("));
@@ -145504,7 +145494,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("composer renderer should remain inspectable");
         assert!(composer.contains("this.capture_composer_arrow_action("));
-        assert!(composer.contains("this.capture_composer_escape_action(window, cx)"));
+        assert!(composer.contains("this.capture_composer_escape_action("));
     }
 
     #[test]
@@ -146279,7 +146269,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("composer footer should remain inspectable");
         assert!(composer.contains("Button::new(\"open-session-usage\")"));
-        assert!(composer.contains("this.open_usage(session_filter, cx);"));
+        assert!(composer.contains("this.open_usage(Some(usage_session_id.clone()), cx);"));
     }
 
     #[test]
@@ -153555,7 +153545,7 @@ mod tests {
             "the live snapshot path must keep a known link"
         );
         assert!(
-            source.contains(".map(|session| this.retain_known_terminal_link(session))"),
+            source.contains("let session = this.retain_known_terminal_link(session);"),
             "the authoritative list must keep a known link"
         );
     }
@@ -155059,7 +155049,7 @@ mod tests {
         assert_eq!(batch.matches("Rc::make_mut").count(), 1);
 
         let workbench = source
-            .split_once("    fn render_agent_workbench(")
+            .split_once("    fn render_agent_workbench_for(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_controls("))
             .map(|(body, _)| body)
             .expect("agent workbench renderer should remain inspectable");
@@ -155246,7 +155236,7 @@ mod tests {
         assert!(alert.contains("this.reveal_pending_permission_card(cx)"));
         assert!(alert.contains("Button::new(\"permission-alert-dismiss\")"));
         assert!(alert.contains("cx.stop_propagation();"));
-        assert!(alert.contains("this.dismiss_pending_permission_alert(cx)"));
+        assert!(alert.contains("this.dismiss_pending_permission_alert("));
 
         let reveal = source
             .split_once("    fn reveal_pending_permission_card(")
@@ -161016,7 +161006,26 @@ mod tests {
                 !source.contains(&legacy_delete_icon),
                 "{name} must use the shared trash icon for delete actions"
             );
-            assert!(source.contains("icons/vibex/trash-2.svg"));
+        }
+        assert!(include_str!("app.rs").contains("icons/vibex/trash-2.svg"));
+        for (name, source) in [
+            (
+                "management agent sources",
+                include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs"),
+            ),
+            (
+                "management MCP",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs"),
+            ),
+            (
+                "management Skills",
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs"),
+            ),
+        ] {
+            assert!(
+                source.contains("icons::trash()"),
+                "{name} must use the shared NSH trash icon for delete actions"
+            );
         }
     }
 
@@ -162768,7 +162777,8 @@ mod tests {
                 .map(|(body, _)| body)
                 .unwrap_or_else(|| panic!("the {name} chooser should remain inspectable"));
             assert!(
-                choose.contains("self.begin_runtime_menu_close(window, cx);"),
+                choose.contains("self.begin_runtime_menu_close(window, cx);")
+                    || choose.contains("this.begin_runtime_menu_close(window, cx);"),
                 "choosing from the {name} cascade must still fade its own panel out"
             );
         }
@@ -167038,26 +167048,50 @@ mod tests {
         assert!(teardown.contains("remove_runtime(runtime_id, cx)"));
     }
 
-    /// The Settings NSH palette builder paints its status inks from the
-    /// framework theme and authored semantic tokens. Every semantic role it
-    /// looks up must be one the shared token source actually authors.
+    /// The Settings NSH palette builder delegates to the shared NSH host
+    /// palette builder and also resolves swatch tokens directly. Every semantic
+    /// role read by either file must be one the shared token source actually
+    /// authors.
     #[test]
     fn connections_page_only_reads_authored_semantic_roles() {
-        let host = include_str!("settings_nsh_host.rs");
+        let settings_host = include_str!("settings_nsh_host.rs");
+        let nsh_host = include_str!("nsh_host.rs");
         let authored: BTreeSet<&str> = vibex_ui::default_theme(GpuiThemeMode::Dark)
             .tokens
             .iter()
             .map(|token| token.name)
             .collect();
         let mut checked = 0;
-        for (index, _) in host.match_indices("semantic_color(\"") {
-            let remainder = &host[index + "semantic_color(\"".len()..];
+        for (source_name, source) in [("settings_nsh_host", settings_host), ("nsh_host", nsh_host)]
+        {
+            for (index, _) in source.match_indices("semantic_color(") {
+                let remainder = source[index + "semantic_color(".len()..].trim_start();
+                let Some(after_quote) = remainder.strip_prefix('"') else {
+                    continue;
+                };
+                let (role, _) = after_quote
+                    .split_once('"')
+                    .expect("a semantic role name ends its literal");
+                assert!(
+                    authored.contains(role),
+                    "{source_name} reads unknown semantic role {role:?}"
+                );
+                checked += 1;
+            }
+        }
+        let swatch = settings_host
+            .split_once("pub(crate) fn swatch_for_definition(")
+            .and_then(|(_, tail)| tail.split_once("\npub(crate) fn build_theme_palette_cards("))
+            .map(|(body, _)| body)
+            .expect("swatch_for_definition should remain inspectable");
+        for (index, _) in swatch.match_indices("tok(\"") {
+            let remainder = &swatch[index + "tok(\"".len()..];
             let (role, _) = remainder
                 .split_once('"')
-                .expect("a semantic role name ends its literal");
+                .expect("a swatch semantic role name ends its literal");
             assert!(
                 authored.contains(role),
-                "settings_nsh_host reads unknown semantic role {role:?}"
+                "swatch_for_definition reads unknown semantic role {role:?}"
             );
             checked += 1;
         }
@@ -170839,7 +170873,8 @@ Intro paragraph.
             "settings search icon {search_icon} is not in the asset bundle"
         );
 
-        let nsh_icons = include_str!("../../../crates/vibex-settings-ui/src/icons.rs");
+        let settings_nsh_icons = include_str!("../../../crates/vibex-settings-ui/src/icons.rs");
+        let shared_nsh_icons = include_str!("../../../crates/vibex-nsh-ui/src/icons.rs");
         let nsh_lib = include_str!("../../../crates/vibex-settings-ui/src/lib.rs");
         let sections = [
             (SettingsSection::General, IconName::Settings2.path()),
@@ -170896,7 +170931,8 @@ Intro paragraph.
                 "NSH settings navigation must include SettingsSection::{section:?}"
             );
         }
-        assert!(nsh_icons.contains("ImageSrc::svg_markup("));
+        assert!(settings_nsh_icons.contains("pub use vibex_nsh_ui::icons::*;"));
+        assert!(shared_nsh_icons.contains("ImageSrc::svg_markup("));
     }
 
     /// `Popover` toggles its panel from a mouse-down handler that also stops
@@ -184362,7 +184398,6 @@ mod route_picker_tests {
             "VibexWorkbench::render must not invoke render_translation_hover_overlay inline"
         );
 
-        let features_source = include_str!("session_features.rs");
         let menu_overlay = features_source
             .split_once("    fn render_selection_floating_menu_overlay(")
             .and_then(|(_, tail)| tail.split_once("\n    fn find_markdown_surface_entry("))

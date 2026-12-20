@@ -813,6 +813,21 @@ mod tests {
             .watch(&codex_dir, RecursiveMode::NonRecursive)
             .expect("watch .codex");
 
+        // On macOS FSEvents, starting a watch right after creating `config.toml`
+        // can replay that setup write 100-300ms later. Drain any initial setup
+        // events until quiet (bounded by a 2s cap) before asserting that reads
+        // emit no events.
+        let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while let Some(remaining) = drain_deadline.checked_duration_since(std::time::Instant::now())
+        {
+            if rx
+                .recv_timeout(remaining.min(Duration::from_millis(300)))
+                .is_err()
+            {
+                break;
+            }
+        }
+
         // Repeatedly reading the watched config file must NOT emit any event.
         for _ in 0..5 {
             let _ = std::fs::read_to_string(&config_path).expect("read config.toml");
@@ -825,7 +840,7 @@ mod tests {
         // Writing the watched config file MUST still emit a mutating event.
         std::fs::write(&config_path, "model_provider = \"magpie\"\n").expect("write config.toml");
         assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "modifying a watched config file must still trigger the native config watcher"
         );
     }

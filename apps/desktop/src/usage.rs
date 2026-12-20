@@ -986,7 +986,7 @@ async fn run_multi_backend_usage_fanout<F, Fut>(
     F: FnMut(usize) -> Fut,
     Fut: std::future::Future<Output = Result<AgentUsageStatistics, (String, String)>> + Send,
 {
-    let started_at = Instant::now();
+    let started_at = tokio::time::Instant::now();
     let mut remaining_blocking: HashSet<usize> = (0..backend_count)
         .filter(|idx| !initial_slow.contains(idx))
         .collect();
@@ -1986,6 +1986,7 @@ mod tests {
     fn multi_backend_fanout_coalesces_healthy_backends_into_single_snapshot() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .start_paused(true)
             .build()
             .expect("tokio runtime");
         rt.block_on(async {
@@ -2035,6 +2036,7 @@ mod tests {
     fn multi_backend_fanout_marks_stalled_peer_and_skips_blocking_on_next_switch() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .start_paused(true)
             .build()
             .expect("tokio runtime");
         rt.block_on(async {
@@ -2042,7 +2044,7 @@ mod tests {
             // must commit together at the coalesce window (not wait for late_timeout)
             // and mark backend 2 slow.
             let (tx, mut rx) = unbounded();
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             let task = tokio::spawn(run_multi_backend_usage_fanout(
                 3,
                 HashSet::new(),
@@ -2085,7 +2087,7 @@ mod tests {
             // soon as healthy backends 0 & 1 finish, without waiting for the long
             // coalesce window or flashing backend 0 alone.
             let (tx2, mut rx2) = unbounded();
-            let started2 = Instant::now();
+            let started2 = tokio::time::Instant::now();
             let task2 = tokio::spawn(run_multi_backend_usage_fanout(
                 3,
                 HashSet::from([2]),
@@ -2124,6 +2126,7 @@ mod tests {
     fn multi_backend_fanout_merges_late_slow_peer_and_propagates_all_failures() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            .start_paused(true)
             .build()
             .expect("tokio runtime");
         rt.block_on(async {

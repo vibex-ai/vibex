@@ -432,12 +432,12 @@ pub trait PinnedScrollbar: InteractiveElement + Styled + ParentElement + Sized {
     }
 
     /// Like [`Self::pinned_scrollbar`], but mounts [`gpui_base::Scrollbar`]
-    /// lazily on hover or wheel interaction (or unconditionally when the theme
-    /// forces always-visible scrollbars).
+    /// lazily on hover or wheel interaction and unmounts it once idle.
     ///
     /// Keeping idle inline scroll regions inside `.cached()` surfaces (such as
     /// timeline detail and diff cards) free of `Scrollbar`'s scroll-offset
-    /// reads preserves `gpui-fast`'s `splice_cached` across 30fps animations.
+    /// reads preserves `gpui-fast`'s `splice_cached` across 30fps animations
+    /// regardless of the platform's default scrollbar visibility mode.
     #[track_caller]
     fn lazy_pinned_scrollbar<H>(
         self,
@@ -508,13 +508,8 @@ impl LazyScrollbarOverlay {
 }
 
 impl gpui::Render for LazyScrollbarOverlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.active
-            && !matches!(
-                gpui_base::Theme::global(cx).scrollbar.mode(),
-                gpui_base::ScrollbarMode::Always
-            )
-        {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if !self.active {
             return gpui::Empty.into_any_element();
         }
         div()
@@ -2096,6 +2091,74 @@ mod tests {
             assert!(
                 cx.debug_bounds("scrollbar-overlay").is_none(),
                 "scrollbar-overlay must unmount after idle timeout"
+            );
+        }
+
+        #[gpui::test]
+        fn lazy_scrollable_stays_unmounted_while_idle_under_always_scrollbar_mode(
+            cx: &mut TestAppContext,
+        ) {
+            use super::super::LazyScrollableExt as _;
+            use std::time::Duration;
+
+            struct LazyAlwaysProbe;
+
+            impl Render for LazyAlwaysProbe {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().pt(px(24.0)).pl(px(24.0)).w(px(260.0)).child(
+                        v_flex()
+                            .min_w_0()
+                            .max_h(px(120.0))
+                            .overflow_y_lazy_scrollbar("lazy-always-probe-box")
+                            .scroll_gutter()
+                            .children((0..20).map(|_| div().h(px(20.0)).flex_none())),
+                    )
+                }
+            }
+
+            cx.update(gpui_component::init);
+            cx.update(|cx| {
+                gpui_component::Theme::set_scrollbar_mode(
+                    gpui_component::scroll::ScrollbarMode::Always,
+                    cx,
+                );
+            });
+            let (_, cx) = cx.add_window_view(|_, _| LazyAlwaysProbe);
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            cx.run_until_parked();
+
+            assert!(
+                cx.debug_bounds("scrollbar-overlay").is_none(),
+                "idle lazy scroll region must stay unmounted even under ScrollbarMode::Always"
+            );
+
+            cx.simulate_event(gpui::ScrollEvent {
+                position: gpui::point(px(60.0), px(60.0)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-120.0))),
+                modifiers: Default::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.debug_bounds("scrollbar-overlay").is_some(),
+                "scrolling must mount scrollbar-overlay under ScrollbarMode::Always"
+            );
+
+            cx.background_executor
+                .advance_clock(Duration::from_millis(2000));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+            assert!(
+                cx.debug_bounds("scrollbar-overlay").is_none(),
+                "scrollbar-overlay must unmount after idle timeout under ScrollbarMode::Always"
             );
         }
     }

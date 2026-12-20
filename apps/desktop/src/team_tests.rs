@@ -11,7 +11,7 @@ use vibex_db::{
 };
 
 enum Observed {
-    Message(HumanAgentMessageRequest),
+    Message(Box<HumanAgentMessageRequest>),
     Permission(ResolvePermissionRequest),
     Timeline(VibexSessionId),
     Delegation(MutationRequest<HumanDelegationRequest>),
@@ -93,7 +93,9 @@ impl vibex_backend::AgentBackend for TeamAgent {
         request: MutationRequest<HumanAgentMessageRequest>,
     ) -> BackendFuture<'_, Vec<TimelineItem>> {
         self.received.lock().unwrap().push(request.payload.clone());
-        let _ = self.observed.send(Observed::Message(request.payload));
+        let _ = self
+            .observed
+            .send(Observed::Message(Box::new(request.payload)));
         Box::pin(async { Ok(Vec::new()) })
     }
     fn resolve_permission(

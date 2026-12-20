@@ -32,26 +32,35 @@ style='position:fixed;bottom:0;right:0;width:200px;height:40px;display:block'>sa
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
-            let request = String::from_utf8_lossy(&buffer);
-            let response = if request.contains("GET /download") {
-                let body = "hello";
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buffer = [0u8; 4096];
+                let Ok(bytes_read) = stream.read(&mut buffer) else {
+                    return;
+                };
+                if bytes_read == 0 {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&buffer[..bytes_read]);
+                let response = if request.contains("GET /download") {
+                    let body = "hello";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
 Content-Disposition: attachment; filename=\"re:port?.txt\"\r\n\
 Content-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                )
-            } else {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    PAGE.len(),
-                    PAGE
-                )
-            };
-            let _ = stream.write_all(response.as_bytes());
+                        body.len(),
+                        body
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        PAGE.len(),
+                        PAGE
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
         }
     });
     port

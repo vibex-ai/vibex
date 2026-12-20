@@ -41422,7 +41422,7 @@
     },
     {
       "type": "file",
-      "bom-ref": "asset:vibex-desktop-reviewed-icons:bcc4b3abe0f926bf",
+      "bom-ref": "asset:vibex-desktop-reviewed-icons:916493da5b387a69",
       "name": "Vibex Desktop GPUI reviewed icon bundle",
       "version": "0.1.1",
       "licenses": [
@@ -41433,7 +41433,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "bcc4b3abe0f926bfd023831b25e5c63f6c705e7de5806e1cfe4f6ffa9d85e2f4"
+          "content": "916493da5b387a69b3a02b07adbbd2547b0091eed18959146b006612875375e5"
         }
       ],
       "externalReferences": [
@@ -41453,7 +41453,7 @@
         },
         {
           "name": "vibex:file-count",
-          "value": "248"
+          "value": "269"
         },
         {
           "name": "vibex:selected-license",
@@ -41931,7 +41931,7 @@
       "dependsOn": []
     },
     {
-      "ref": "asset:vibex-desktop-reviewed-icons:bcc4b3abe0f926bf",
+      "ref": "asset:vibex-desktop-reviewed-icons:916493da5b387a69",
       "dependsOn": []
     },
     {
@@ -49732,6 +49732,7 @@
       "dependsOn": [
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:percent-encoding@2.3.2:c19b7c6f923b580a",
         "cargo:semver@1.0.28:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
@@ -49828,11 +49829,12 @@
       "ref": "cargo:vibex-desktop@0.1.17:8be20e5fa4f9b6f0",
       "dependsOn": [
         "asset:vibex-desktop-application-icons:6d723c8f201e9676",
-        "asset:vibex-desktop-reviewed-icons:bcc4b3abe0f926bf",
+        "asset:vibex-desktop-reviewed-icons:916493da5b387a69",
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:axum@0.8.9:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
+        "cargo:command-group@5.0.1:c19b7c6f923b580a",
         "cargo:embed-resource@3.0.9:c19b7c6f923b580a",
         "cargo:futures-channel@0.3.34:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
