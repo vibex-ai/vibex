@@ -115,13 +115,14 @@ use vibex_db::{
 use crate::antigravity::{
     ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_SKIP_PERMISSIONS_ARG, ANTIGRAVITY_YOLO_MODE_ID,
     ANTIGRAVITY_YOLO_MODE_LABEL, AntigravityBackgroundContinuationResult,
-    AntigravityBackgroundContinuationStatus, AntigravityOrphanedTaskOutcome,
-    AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline, antigravity_gemini_home,
+    AntigravityBackgroundContinuationSnapshot, AntigravityBackgroundContinuationStatus,
+    AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
+    AntigravityTrajectoryActivity, AntigravityTurnBaseline, antigravity_gemini_home,
     detect_antigravity_orphaned_task_completion, ensure_antigravity_yolo_mode,
-    format_antigravity_orphaned_tasks_prompt_notice, inspect_antigravity_background_continuation,
-    is_antigravity_unified_cli_acp, lookup_antigravity_step_description,
-    prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
-    session_request_meta as antigravity_session_request_meta,
+    format_antigravity_orphaned_tasks_prompt_notice,
+    inspect_antigravity_background_continuation_snapshot, is_antigravity_unified_cli_acp,
+    lookup_antigravity_step_description, prepare_antigravity_turn_guard,
+    read_antigravity_turn_usage_since, session_request_meta as antigravity_session_request_meta,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -278,16 +279,41 @@ const ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW: Duration = Duration::from_millis(12
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// Short read-only probe window after Antigravity's `agy_acp_server` returns an
+/// Read-only silent probe window after Antigravity's `agy_acp_server` returns an
 /// early `end_turn` with a staged error envelope (such as Google RPC 400
-/// `Request contains an invalid argument.`). If `localharness_external` is
-/// auto-continuing in the background, new steps appear after `ERROR_MESSAGE`
-/// within this window; otherwise Vibex fails promptly with
-/// `ANTIGRAVITY_EXECUTION_ERROR_CODE`.
+/// `Request contains an invalid argument.`).
+///
+/// When the trajectory shows zero post-error activity (no post-error step, no
+/// active turn step, no compaction/planner progress, and no DB/WAL/transcript/
+/// `gen_metadata` writes), Vibex fails promptly after this window with
+/// `ANTIGRAVITY_EXECUTION_ERROR_CODE`. When live post-error activity is
+/// observed, the probe window extends up to
+/// [`ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE`] (bounded by
+/// [`ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW`]).
 #[cfg(not(test))]
-const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_secs(4);
+const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_secs(6);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_millis(250);
+/// Sliding grace window granted during unconfirmed probing when post-error
+/// trajectory activity (active step, DB/WAL/transcript writes, or new
+/// `gen_metadata` rows) is observed before continuation confirms.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE: Duration = Duration::from_millis(400);
+/// Hard upper bound on the unconfirmed probe phase even under repeated file
+/// activity without step confirmation.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW: Duration = Duration::from_secs(45);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW: Duration = Duration::from_millis(800);
+/// Faster poll cadence during the initial unconfirmed probe phase so brief
+/// compaction (`CHECKPOINT`) or active `PLANNER_RESPONSE` transitions are
+/// captured promptly.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(not(test))]
 const ANTIGRAVITY_CONTINUATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -297,12 +323,21 @@ const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_se
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_millis(160);
 /// Maximum time a detected background continuation may remain at the same
-/// non-terminal step with zero active steps in SQLite before being treated as
-/// stalled instead of waiting until `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
+/// non-terminal non-compaction/non-planner step with zero active steps and no
+/// trajectory activity before being treated as stalled instead of waiting until
+/// `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
 #[cfg(not(test))]
 const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Extended idle stall timeout when a confirmed continuation sits on a
+/// compaction (`CHECKPOINT`) or non-final `PLANNER_RESPONSE` (thinking /
+/// tool-call / awaiting text), where the follow-up high/xhigh-thinking model
+/// call may legitimately take tens of seconds before opening the next step row.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 /// Grace window to wait for `transcript_full.jsonl` to flush a truncated
 /// terminal `PLANNER_RESPONSE` step before falling back to the compact
 /// `transcript.jsonl` content.
@@ -2847,6 +2882,7 @@ async fn wait_for_antigravity_orphaned_task_completion(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum AntigravityContinuationWaitOutcome {
     NotContinuing,
     Recovered(AntigravityBackgroundContinuationResult),
@@ -2863,80 +2899,229 @@ enum AntigravityContinuationWaitOutcome {
     },
 }
 
-async fn wait_for_antigravity_background_continuation(
-    payload: Arc<AcpSessionAttachment>,
-    gemini_home: PathBuf,
-    native_session_id: String,
-    baseline: AntigravityTurnBaseline,
-) -> AntigravityContinuationWaitOutcome {
-    let started_at = Instant::now();
-    let mut continuation_detected = false;
-    let mut initial_observed_step_idx: Option<i64> = None;
-    let mut last_error_step_idx = baseline.turn_max_step_idx;
-    let mut last_step_idx = baseline.turn_max_step_idx;
-    let mut error_stall_since: Option<Instant> = None;
-    let mut idle_stall_since: Option<Instant> = None;
-    let mut full_transcript_wait_since: Option<(i64, Instant)> = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AntigravityContinuationProbeConfig {
+    silent_probe_window: Duration,
+    active_probe_grace: Duration,
+    max_probe_window: Duration,
+    probe_poll_interval: Duration,
+    poll_interval: Duration,
+    error_stall_timeout: Duration,
+    idle_stall_timeout: Duration,
+    thinking_or_compaction_idle_timeout: Duration,
+    full_transcript_grace: Duration,
+    max_wait: Duration,
+}
 
-    loop {
-        if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled {
-                continuation_detected,
-            };
+impl AntigravityContinuationProbeConfig {
+    const fn runtime_default() -> Self {
+        Self {
+            silent_probe_window: ANTIGRAVITY_CONTINUATION_PROBE_WINDOW,
+            active_probe_grace: ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE,
+            max_probe_window: ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW,
+            probe_poll_interval: ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL,
+            poll_interval: ANTIGRAVITY_CONTINUATION_POLL_INTERVAL,
+            error_stall_timeout: ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT,
+            idle_stall_timeout: ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT,
+            thinking_or_compaction_idle_timeout:
+                ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT,
+            full_transcript_grace: ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE,
+            max_wait: ANTIGRAVITY_CONTINUATION_MAX_WAIT,
         }
+    }
 
-        let status = tokio::task::spawn_blocking({
-            let gemini_home = gemini_home.clone();
-            let native_session_id = native_session_id.clone();
-            move || {
-                inspect_antigravity_background_continuation(
-                    &gemini_home,
-                    &native_session_id,
-                    baseline,
-                )
+    #[cfg(test)]
+    const fn production_defaults() -> Self {
+        Self {
+            silent_probe_window: Duration::from_secs(6),
+            active_probe_grace: Duration::from_secs(20),
+            max_probe_window: Duration::from_secs(45),
+            probe_poll_interval: Duration::from_millis(250),
+            poll_interval: Duration::from_millis(500),
+            error_stall_timeout: Duration::from_secs(8),
+            idle_stall_timeout: Duration::from_secs(15),
+            thinking_or_compaction_idle_timeout: Duration::from_secs(60),
+            full_transcript_grace: Duration::from_secs(3),
+            max_wait: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AntigravityContinuationStepDecision {
+    Continue {
+        emit_continuing_notice: bool,
+        poll_interval: Duration,
+    },
+    Finish(AntigravityContinuationWaitOutcome),
+}
+
+/// Pure, clock-injectable state machine governing Antigravity background
+/// continuation probing, active-thinking / compaction grace, and stall
+/// convergence.
+struct AntigravityContinuationWaitMachine {
+    config: AntigravityContinuationProbeConfig,
+    continuation_detected: bool,
+    emitted_continuing_notice: bool,
+    initial_observed_step_idx: Option<i64>,
+    observed_error_step_idx: Option<i64>,
+    error_flushed_to_transcript: bool,
+    last_error_step_idx: i64,
+    last_step_idx: i64,
+    last_activity: Option<AntigravityTrajectoryActivity>,
+    last_probe_activity_elapsed: Option<Duration>,
+    saw_in_turn_active_step_during_probe: bool,
+    error_stall_since: Option<Duration>,
+    idle_stall_since: Option<Duration>,
+    full_transcript_wait_since: Option<(i64, Duration)>,
+}
+
+impl AntigravityContinuationWaitMachine {
+    fn new(baseline: AntigravityTurnBaseline, config: AntigravityContinuationProbeConfig) -> Self {
+        Self {
+            config,
+            continuation_detected: false,
+            emitted_continuing_notice: false,
+            initial_observed_step_idx: None,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            last_error_step_idx: baseline.turn_max_step_idx,
+            last_step_idx: baseline.turn_max_step_idx,
+            last_activity: None,
+            last_probe_activity_elapsed: None,
+            saw_in_turn_active_step_during_probe: false,
+            error_stall_since: None,
+            idle_stall_since: None,
+            full_transcript_wait_since: None,
+        }
+    }
+
+    fn continuation_detected(&self) -> bool {
+        self.continuation_detected
+    }
+
+    fn probe_deadline(&self) -> Duration {
+        let mut deadline = self.config.silent_probe_window;
+        if self.saw_in_turn_active_step_during_probe {
+            deadline = deadline.max(self.config.active_probe_grace);
+        }
+        if let Some(last_activity) = self.last_probe_activity_elapsed {
+            deadline = deadline.max(last_activity.saturating_add(self.config.active_probe_grace));
+        }
+        deadline.min(self.config.max_probe_window)
+    }
+
+    fn step(
+        &mut self,
+        elapsed: Duration,
+        snapshot: AntigravityBackgroundContinuationSnapshot,
+    ) -> AntigravityContinuationStepDecision {
+        let is_no_trajectory = matches!(
+            snapshot.status,
+            AntigravityBackgroundContinuationStatus::NoTrajectory
+        );
+        let error_just_appeared = match (
+            self.observed_error_step_idx,
+            snapshot.observed_error_step_idx,
+        ) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(curr)) if curr > prev => true,
+            _ => false,
+        };
+        let error_just_flushed_to_transcript =
+            !self.error_flushed_to_transcript && snapshot.error_flushed_to_transcript;
+
+        if let Some(err_idx) = snapshot.observed_error_step_idx {
+            self.observed_error_step_idx = Some(
+                self.observed_error_step_idx
+                    .map_or(err_idx, |cur| cur.max(err_idx)),
+            );
+        }
+        self.error_flushed_to_transcript |= snapshot.error_flushed_to_transcript;
+
+        let activity_progressed = if is_no_trajectory {
+            false
+        } else {
+            match self.last_activity {
+                None => false,
+                Some(prev) => {
+                    if error_just_appeared {
+                        // Re-baseline when the ERROR_MESSAGE step itself lands in SQLite
+                        // so its own write never masquerades as continuation activity.
+                        false
+                    } else if error_just_flushed_to_transcript {
+                        // Ignore the file growth caused by flushing ERROR_MESSAGE itself,
+                        // while still catching a brand-new `gen_metadata` LLM call.
+                        snapshot.activity.has_gen_activity_since(&prev)
+                    } else {
+                        snapshot.activity.has_progress_since(&prev)
+                    }
+                }
             }
-        })
-        .await
-        .unwrap_or(AntigravityBackgroundContinuationStatus::NoTrajectory);
-
-        if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled {
-                continuation_detected,
-            };
+        };
+        if !is_no_trajectory {
+            self.last_activity = Some(snapshot.activity);
         }
 
-        match status {
+        if !self.continuation_detected {
+            if activity_progressed {
+                self.last_probe_activity_elapsed = Some(elapsed);
+            }
+            if snapshot.activity.turn_active_step_count > 0 {
+                self.saw_in_turn_active_step_during_probe = true;
+            }
+        }
+
+        let mut emit_continuing_notice = false;
+        match snapshot.status {
             AntigravityBackgroundContinuationStatus::NoTrajectory => {
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
                 } else {
-                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                        return AntigravityContinuationWaitOutcome::Stalled {
-                            error_step_idx: last_error_step_idx,
-                            latest_step_idx: last_step_idx,
-                        };
+                    let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx: self.last_error_step_idx,
+                                latest_step_idx: self.last_step_idx,
+                            },
+                        );
                     }
                 }
             }
             AntigravityBackgroundContinuationStatus::NoContinuation => {
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                if let Some(err_idx) = snapshot.observed_error_step_idx {
+                    // Seed the initial observed step index once the error step is
+                    // visible so any post-error step appearing on a later poll
+                    // (even a fast `DONE` compaction or tool step) counts as
+                    // forward progress.
+                    self.initial_observed_step_idx.get_or_insert(err_idx);
+                }
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
+                } else if activity_progressed {
+                    self.error_stall_since = None;
                 } else {
-                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                        return AntigravityContinuationWaitOutcome::Stalled {
-                            error_step_idx: last_error_step_idx,
-                            latest_step_idx: last_step_idx,
-                        };
+                    let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx: self.last_error_step_idx,
+                                latest_step_idx: self.last_step_idx,
+                            },
+                        );
                     }
                 }
             }
@@ -2945,36 +3130,53 @@ async fn wait_for_antigravity_background_continuation(
                 latest_step_idx,
                 active_step_count,
             } => {
-                let advanced_from_initial =
-                    initial_observed_step_idx.is_some_and(|initial| latest_step_idx > initial);
-                initial_observed_step_idx.get_or_insert(latest_step_idx);
-                let prev_step_idx = last_step_idx;
-                last_error_step_idx = error_step_idx;
-                last_step_idx = latest_step_idx;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if active_step_count > 0 || advanced_from_initial {
-                        continuation_detected = true;
-                        error_stall_since = None;
-                        idle_stall_since = None;
-                        payload.emit_turn_event(AcpEvent::SystemNotice {
-                            level: SystemNoticeLevel::Info,
-                            message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
-                        });
-                    } else if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                let advanced_from_initial = self
+                    .initial_observed_step_idx
+                    .is_some_and(|initial| latest_step_idx > initial);
+                self.initial_observed_step_idx
+                    .get_or_insert(latest_step_idx);
+                let prev_step_idx = self.last_step_idx;
+                self.last_error_step_idx = error_step_idx;
+                self.last_step_idx = latest_step_idx;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    let confirms_continuation = active_step_count > 0
+                        || advanced_from_initial
+                        || snapshot.latest_step_is_compaction_or_planner;
+                    if confirms_continuation {
+                        self.continuation_detected = true;
+                        self.error_stall_since = None;
+                        self.idle_stall_since = None;
+                        if !self.emitted_continuing_notice {
+                            self.emitted_continuing_notice = true;
+                            emit_continuing_notice = true;
+                        }
+                    } else if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
                 } else {
-                    error_stall_since = None;
-                    if active_step_count > 0 || latest_step_idx > prev_step_idx {
-                        idle_stall_since = None;
+                    self.error_stall_since = None;
+                    if active_step_count > 0
+                        || latest_step_idx > prev_step_idx
+                        || activity_progressed
+                    {
+                        self.idle_stall_since = None;
                     } else {
-                        let idle_started = *idle_stall_since.get_or_insert_with(Instant::now);
-                        if idle_started.elapsed() >= ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT {
-                            return AntigravityContinuationWaitOutcome::Stalled {
-                                error_step_idx,
-                                latest_step_idx,
-                            };
+                        let idle_started = *self.idle_stall_since.get_or_insert(elapsed);
+                        let idle_timeout = if snapshot.latest_step_is_compaction_or_planner {
+                            self.config.thinking_or_compaction_idle_timeout
+                        } else {
+                            self.config.idle_stall_timeout
+                        };
+                        if elapsed.saturating_sub(idle_started) >= idle_timeout {
+                            return AntigravityContinuationStepDecision::Finish(
+                                AntigravityContinuationWaitOutcome::Stalled {
+                                    error_step_idx,
+                                    latest_step_idx,
+                                },
+                            );
                         }
                     }
                 }
@@ -2983,60 +3185,138 @@ async fn wait_for_antigravity_background_continuation(
                 error_step_idx,
                 latest_step_idx,
             } => {
-                let progressed = latest_step_idx > last_step_idx;
-                last_error_step_idx = error_step_idx;
-                last_step_idx = latest_step_idx;
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
+                let progressed = latest_step_idx > self.last_step_idx;
+                self.last_error_step_idx = error_step_idx;
+                self.last_step_idx = latest_step_idx;
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
                 if progressed {
-                    error_stall_since = None;
+                    self.error_stall_since = None;
                 }
-                if !continuation_detected {
-                    continuation_detected = true;
+                if !self.continuation_detected {
+                    self.continuation_detected = true;
                 }
-                let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                    return AntigravityContinuationWaitOutcome::Stalled {
-                        error_step_idx,
-                        latest_step_idx,
-                    };
+                let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                    return AntigravityContinuationStepDecision::Finish(
+                        AntigravityContinuationWaitOutcome::Stalled {
+                            error_step_idx,
+                            latest_step_idx,
+                        },
+                    );
                 }
             }
             AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(fallback) => {
-                last_error_step_idx = fallback.error_step_idx;
-                last_step_idx = fallback.final_step_idx;
-                error_stall_since = None;
-                idle_stall_since = None;
-                if !continuation_detected {
-                    continuation_detected = true;
+                self.last_error_step_idx = fallback.error_step_idx;
+                self.last_step_idx = fallback.final_step_idx;
+                self.error_stall_since = None;
+                self.idle_stall_since = None;
+                if !self.continuation_detected {
+                    self.continuation_detected = true;
                 }
-                let wait_started = match full_transcript_wait_since {
+                let wait_started = match self.full_transcript_wait_since {
                     Some((step_idx, started)) if step_idx == fallback.final_step_idx => started,
                     _ => {
-                        let now = Instant::now();
-                        full_transcript_wait_since = Some((fallback.final_step_idx, now));
-                        now
+                        self.full_transcript_wait_since = Some((fallback.final_step_idx, elapsed));
+                        elapsed
                     }
                 };
-                if wait_started.elapsed() >= ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE {
-                    return AntigravityContinuationWaitOutcome::Recovered(fallback);
+                if elapsed.saturating_sub(wait_started) >= self.config.full_transcript_grace {
+                    return AntigravityContinuationStepDecision::Finish(
+                        AntigravityContinuationWaitOutcome::Recovered(fallback),
+                    );
                 }
             }
             AntigravityBackgroundContinuationStatus::Completed(result) => {
-                return AntigravityContinuationWaitOutcome::Recovered(result);
+                return AntigravityContinuationStepDecision::Finish(
+                    AntigravityContinuationWaitOutcome::Recovered(result),
+                );
             }
         }
 
-        if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_MAX_WAIT {
-            return if continuation_detected {
+        if elapsed >= self.config.max_wait {
+            return AntigravityContinuationStepDecision::Finish(if self.continuation_detected {
                 AntigravityContinuationWaitOutcome::TimedOut {
-                    error_step_idx: last_error_step_idx,
-                    latest_step_idx: last_step_idx,
+                    error_step_idx: self.last_error_step_idx,
+                    latest_step_idx: self.last_step_idx,
                 }
             } else {
                 AntigravityContinuationWaitOutcome::NotContinuing
+            });
+        }
+
+        let poll_interval = if self.continuation_detected {
+            self.config.poll_interval
+        } else {
+            self.config.probe_poll_interval
+        };
+        AntigravityContinuationStepDecision::Continue {
+            emit_continuing_notice,
+            poll_interval,
+        }
+    }
+}
+
+async fn wait_for_antigravity_background_continuation(
+    payload: Arc<AcpSessionAttachment>,
+    gemini_home: PathBuf,
+    native_session_id: String,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityContinuationWaitOutcome {
+    let started_at = Instant::now();
+    let mut machine = AntigravityContinuationWaitMachine::new(
+        baseline,
+        AntigravityContinuationProbeConfig::runtime_default(),
+    );
+
+    loop {
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected: machine.continuation_detected(),
             };
         }
+
+        let snapshot = tokio::task::spawn_blocking({
+            let gemini_home = gemini_home.clone();
+            let native_session_id = native_session_id.clone();
+            move || {
+                inspect_antigravity_background_continuation_snapshot(
+                    &gemini_home,
+                    &native_session_id,
+                    baseline,
+                )
+            }
+        })
+        .await
+        .unwrap_or_else(|_| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        });
+
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected: machine.continuation_detected(),
+            };
+        }
+
+        let poll_interval = match machine.step(started_at.elapsed(), snapshot) {
+            AntigravityContinuationStepDecision::Finish(outcome) => return outcome,
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice,
+                poll_interval,
+            } => {
+                if emit_continuing_notice {
+                    payload.emit_turn_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
+                    });
+                }
+                poll_interval
+            }
+        };
 
         if let Some(cancel_notify) = payload.turn_cancel_notify() {
             let notified = cancel_notify.notified();
@@ -3044,21 +3324,21 @@ async fn wait_for_antigravity_background_continuation(
             notified.as_mut().enable();
             if payload.turn_cancel_requested() {
                 return AntigravityContinuationWaitOutcome::Cancelled {
-                    continuation_detected,
+                    continuation_detected: machine.continuation_detected(),
                 };
             }
             tokio::select! {
                 _ = &mut notified => {
                     if payload.turn_cancel_requested() {
                         return AntigravityContinuationWaitOutcome::Cancelled {
-                            continuation_detected,
+                            continuation_detected: machine.continuation_detected(),
                         };
                     }
                 }
-                _ = sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL) => {}
+                _ = sleep(poll_interval) => {}
             }
         } else {
-            sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL).await;
+            sleep(poll_interval).await;
         }
     }
 }
@@ -45808,6 +46088,684 @@ for line in sys.stdin:
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_recovers_high_thinking_beyond_original_4s_probe_window() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 4,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+
+        let base_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 5,
+            turn_active_step_count: 0,
+            transcript_bytes: 256,
+            transcript_mtime_ns: 1_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            wal_bytes: 4096,
+            wal_mtime_ns: 1_000,
+        };
+        let no_cont = |activity| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
+
+        // Initial poll at t=0s uses faster probe cadence.
+        assert_eq!(
+            machine.step(Duration::ZERO, no_cont(base_activity)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+
+        // At t=3s and t=7s (past the legacy 4s cutoff), WAL & gen_metadata grow
+        // while high-thinking / retry preparation has not yet inserted step 13.
+        let mut wal_growing = base_activity;
+        wal_growing.wal_bytes = 8192;
+        wal_growing.wal_mtime_ns = 3_000;
+        assert_eq!(
+            machine.step(Duration::from_secs(3), no_cont(wal_growing)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut gen_advanced = wal_growing;
+        gen_advanced.max_gen_idx = 6;
+        assert_eq!(
+            machine.step(Duration::from_secs(7), no_cont(gen_advanced)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+
+        // At t=12s, PLANNER_RESPONSE starts actively thinking (active_step_count = 1).
+        let active_thinking = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: gen_advanced,
+        };
+        assert_eq!(
+            machine.step(Duration::from_secs(12), active_thinking.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert!(machine.continuation_detected());
+
+        // Still actively thinking at t=45s with no final text yet -> must stay alive
+        // and must not re-emit the Info notice.
+        assert_eq!(
+            machine.step(Duration::from_secs(45), active_thinking),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+
+        // Completes at t=50s -> recovers the first-pass reply intact.
+        let expected = AntigravityBackgroundContinuationResult {
+            error_step_idx: 12,
+            final_step_idx: 13,
+            final_text: "First-pass high-thinking answer.".to_string(),
+            read_from_full_transcript: false,
+        };
+        let completed = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::Completed(expected.clone()),
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: gen_advanced,
+        };
+        assert_eq!(
+            machine.step(Duration::from_secs(50), completed),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(expected)
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_recovers_compaction_checkpoint_and_long_thinking_gap() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 100,
+            turn_max_step_idx: 100,
+            turn_max_gen_idx: 10,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. CHECKPOINT compaction step (status = DONE, active_step_count = 0)
+        //    is already present on Poll 1, followed by a 35s high-thinking gap
+        //    (longer than both the old 4s probe window and generic 15s idle stall).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let checkpoint_snapshot = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 102,
+                latest_step_idx: 103,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(102),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert_eq!(
+            machine.step(Duration::ZERO, checkpoint_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert!(machine.continuation_detected());
+        // Still thinking silently at t=5s and t=35s -> must NOT abort or stall.
+        assert_eq!(
+            machine.step(Duration::from_secs(5), checkpoint_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(35), checkpoint_snapshot),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+        let expected = AntigravityBackgroundContinuationResult {
+            error_step_idx: 102,
+            final_step_idx: 104,
+            final_text: "Post-compaction final reply.".to_string(),
+            read_from_full_transcript: true,
+        };
+        assert_eq!(
+            machine.step(
+                Duration::from_secs(42),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::Completed(expected.clone()),
+                    observed_error_step_idx: Some(102),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: true,
+                    activity: AntigravityTrajectoryActivity::default(),
+                }
+            ),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(expected)
+            )
+        );
+
+        // 2. Poll 1 observes NoContinuation at error step 102, then Poll 2 observes
+        //    a fast DONE post-error step 103 (active_step_count = 0) -> seeding
+        //    initial_observed_step_idx on NoContinuation recognizes 103 > 102.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(102),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: AntigravityTrajectoryActivity::default(),
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let fast_done_step = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 102,
+                latest_step_idx: 103,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(102),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(500), fast_done_step.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        // Past the 6s silent probe window (t=8s), still waiting cleanly for step 104.
+        assert_eq!(
+            machine.step(Duration::from_secs(8), fast_done_step),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_fails_fast_when_backend_truly_stops_silent() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. Error already flushed on Poll 1, completely silent afterwards ->
+        //    converges promptly at silent_probe_window (6s) with NotContinuing.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let static_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            transcript_bytes: 512,
+            transcript_mtime_ns: 10_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 8192,
+            db_mtime_ns: 10_000,
+            wal_bytes: 4096,
+            wal_mtime_ns: 10_000,
+        };
+        let quiet_snapshot = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: static_activity,
+        };
+        assert_eq!(
+            machine.step(Duration::ZERO, quiet_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_millis(5_750), quiet_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), quiet_snapshot),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+        assert!(!machine.continuation_detected());
+
+        // 2. ERROR_MESSAGE lands in SQLite at t=250ms and flushes to transcript
+        //    at t=500ms (bumping DB/transcript sizes), then backend stays dead ->
+        //    must re-baseline on the error flush and still fail fast at 6s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let pre_error = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            transcript_bytes: 200,
+            transcript_mtime_ns: 1_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            wal_bytes: 0,
+            wal_mtime_ns: 0,
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: None,
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: pre_error,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut sqlite_error_written = pre_error;
+        sqlite_error_written.db_bytes = 8192;
+        sqlite_error_written.wal_bytes = 4096;
+        assert_eq!(
+            machine.step(
+                Duration::from_millis(250),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(12),
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: sqlite_error_written,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut transcript_error_written = sqlite_error_written;
+        transcript_error_written.transcript_bytes = 420;
+        transcript_error_written.transcript_mtime_ns = 2_000;
+        let settled_dead = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: transcript_error_written,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(500), settled_dead.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), settled_dead),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_bounds_dead_probe_activity_and_stalled_continuations() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. One post-error WAL write at t=1s then total silence -> bounded by
+        //    active_probe_grace (1s + 20s = 21s), never hangs.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let mut activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            wal_bytes: 4096,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        let snap = |act| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: act,
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        activity.wal_bytes = 8192;
+        assert!(matches!(
+            machine.step(Duration::from_secs(1), snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(20), snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            machine.step(Duration::from_secs(21), snap(activity)),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 2. Repeated file writes without any post-error step confirmation hit
+        //    the hard cap max_probe_window (45s).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let mut activity = AntigravityTrajectoryActivity {
+            wal_bytes: 1000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        for sec in [10u64, 20, 30, 40] {
+            activity.wal_bytes += 1024;
+            assert!(matches!(
+                machine.step(Duration::from_secs(sec), snap(activity)),
+                AntigravityContinuationStepDecision::Continue { .. }
+            ));
+        }
+        activity.wal_bytes += 1024;
+        assert_eq!(
+            machine.step(Duration::from_secs(45), snap(activity)),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 3. Confirmed continuation that stalls on a non-compaction/non-planner
+        //    step (RUN_COMMAND DONE) stalls promptly at idle_stall_timeout (15s),
+        //    while a compaction/planner step stalls at thinking_or_compaction_idle_timeout (60s).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let running_tool = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, running_tool),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                ..
+            }
+        ));
+        let done_tool = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            machine.step(Duration::from_secs(2), done_tool.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(16), done_tool.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            machine.step(Duration::from_secs(17), done_tool),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Stalled {
+                    error_step_idx: 12,
+                    latest_step_idx: 13,
+                }
+            )
+        );
+
+        let mut compaction_machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let done_checkpoint = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            compaction_machine.step(Duration::ZERO, done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compaction_machine.step(Duration::from_secs(5), done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            compaction_machine.step(Duration::from_secs(64), done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            compaction_machine.step(Duration::from_secs(65), done_checkpoint),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Stalled {
+                    error_step_idx: 12,
+                    latest_step_idx: 13,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_with_real_trajectory_files_recovers_thinking_and_compaction()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "deterministic-fs-thinking-compaction";
+        let (db_path, transcript_path, transcript_full_path) = init_antigravity_test_trajectory(
+            dir.path(),
+            session_id,
+            &[(0, 14, 3), (1, 15, 3), (2, 14, 3), (3, 17, 7)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"earlier answer"}"#,
+                r#"{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"solve complex task"}"#,
+                r#"{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (1, X'00')", [])
+            .unwrap();
+
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 1,
+            turn_max_step_idx: 1,
+            turn_max_gen_idx: 0,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+
+        // t=0s: Only ERROR_MESSAGE exists.
+        let snap0 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap0),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=3.5s: Background compaction LLM call records gen_metadata row 2 before
+        // any new step row is inserted -> extends probe window past 4s/6s.
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (2, X'01')", [])
+            .unwrap();
+        let snap1 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(matches!(
+            machine.step(Duration::from_millis(3_500), snap1),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=7.5s: Transcript receives active high-thinking PLANNER_RESPONSE ahead
+        // of SQLite steps commit -> confirms continuation immediately.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"Evaluating compaction summary..."}}"#
+            )
+            .unwrap();
+        }
+        let snap2 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            machine.step(Duration::from_millis(7_500), snap2),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+
+        // t=20s: SQLite commits step 4 as completed CHECKPOINT (compaction) with
+        // active_step_count = 0, followed by a 28s high-thinking gap (t=48s).
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (4, 99, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"CHECKPOINT","status":"DONE","content":"Compacted conversation."}}"#
+            )
+            .unwrap();
+        }
+        let snap3 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(snap3.latest_step_is_compaction_or_planner);
+        assert!(matches!(
+            machine.step(Duration::from_secs(20), snap3.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(48), snap3),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=52s: Final PLANNER_RESPONSE flushes to full & compact transcripts and SQLite.
+        std::fs::write(
+            &transcript_full_path,
+            "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Complete high-thinking answer after compaction.\"}\n",
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Complete high-thinking...","truncated_fields":["content"]}}"#
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (5, 15, 3)",
+            [],
+        )
+        .unwrap();
+        let snap4 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            machine.step(Duration::from_secs(52), snap4),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(
+                    AntigravityBackgroundContinuationResult {
+                        error_step_idx: 3,
+                        final_step_idx: 5,
+                        final_text: "Complete high-thinking answer after compaction.".to_string(),
+                        read_from_full_transcript: true,
+                    }
+                )
+            )
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
