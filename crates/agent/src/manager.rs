@@ -5587,7 +5587,7 @@ impl AgentManager {
                     return Err(err);
                 }
             };
-            let default_title = format!("{} session", session.agent_id);
+            let default_title = seed_default_title_for_session(&conn, &session);
             // The title is the message the reader composed, pictures included:
             // a session whose first message is only a pasted screenshot has no
             // text to name it, and the label the client drew in the composer is
@@ -8667,7 +8667,7 @@ impl AgentManager {
         // between the two for as long as snapshots carried the provider's copy.
         // That placeholder is never a name worth showing, so it is not applied.
         let known_placeholder = SessionRepository::get(&conn, session_id)?
-            .is_some_and(|session| *title.trim() == format!("{} session", session.agent_id));
+            .is_some_and(|session| is_known_session_title_placeholder(&conn, &session, title));
         if known_placeholder {
             return Ok(false);
         }
@@ -8735,7 +8735,7 @@ impl AgentManager {
         let current = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
-        if normalized == format!("{} session", current.agent_id) {
+        if is_known_session_title_placeholder(&conn, &current, &normalized) {
             return Err(VibexError::validation(
                 "vibex_use_request_invalid",
                 "title must not be the generic session placeholder",
@@ -9856,6 +9856,35 @@ fn title_echoes_injected_context(title: &str, injected: &str) -> bool {
     title.chars().count() >= MIN_LIFTED_CHARS && injected.contains(&title)
 }
 
+fn bot_direct_topic_placeholder_title(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+) -> Option<String> {
+    vibex_db::BotSessionRepository::direct_topic_placeholder_title(conn, session_id)
+        .ok()
+        .flatten()
+}
+
+fn seed_default_title_for_session(conn: &DbConnection, session: &AgentSession) -> String {
+    bot_direct_topic_placeholder_title(conn, &session.id)
+        .filter(|placeholder| session.title == *placeholder)
+        .unwrap_or_else(|| format!("{} session", session.agent_id))
+}
+
+fn is_known_session_title_placeholder(
+    conn: &DbConnection,
+    session: &AgentSession,
+    candidate: &str,
+) -> bool {
+    let normalized = normalize_agent_session_title(candidate);
+    let trimmed = normalized.as_deref().unwrap_or_else(|| candidate.trim());
+    if trimmed == format!("{} session", session.agent_id) {
+        return true;
+    }
+    bot_direct_topic_placeholder_title(conn, &session.id)
+        .is_some_and(|placeholder| trimmed == placeholder)
+}
+
 /// Builds the credential-free runtime summary shown for one task.
 ///
 /// Nothing here is a secret: the auth source is reported by kind, and a
@@ -10789,6 +10818,197 @@ mod tests {
             }
             other => panic!("expected Locked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bot_direct_topic_auto_title_seeds_placeholder_and_rejects_placeholder_echoes() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-bot-direct-topic-title-{}",
+            RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let conn = manager.open_migrated().unwrap();
+
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &dir, WorkspaceMode::CurrentCheckout).unwrap();
+        let bot_id = vibex_core::BotId::new();
+        let home_sid = VibexSessionId::new();
+        let direct_topic_sid = VibexSessionId::new();
+        let plain_sid = VibexSessionId::new();
+
+        vibex_db::BotRepository::insert(
+            &conn,
+            &vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "nova".to_string(),
+                name: "Nova".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: vibex_core::BotAvatar::default(),
+                reply_style: vibex_core::BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: false,
+                default_runtime: None,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: workspace.id.clone(),
+                home_session_id: Some(home_sid.clone()),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                accepted_offers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                archived_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        let make_session = |id: &VibexSessionId, title: &str| AgentSession {
+            id: id.clone(),
+            title: title.to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("claude").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let home_session = make_session(&home_sid, "Nova Home");
+        let direct_topic = make_session(&direct_topic_sid, "Nova Topic");
+        let plain_session = make_session(&plain_sid, "claude session");
+
+        SessionRepository::insert(&conn, &home_session).unwrap();
+        SessionRepository::lock_title(&conn, &home_sid).unwrap();
+        SessionRepository::insert(&conn, &direct_topic).unwrap();
+        SessionRepository::insert(&conn, &plain_session).unwrap();
+
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: home_sid.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: direct_topic_sid.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        // 1. seed_default_title_for_session recognizes "{bot.name} Topic" on unlocked Bot direct topic.
+        let seed_default = seed_default_title_for_session(&conn, &direct_topic);
+        assert_eq!(seed_default, "Nova Topic");
+        let seeded = SessionRepository::seed_auto_title(
+            &conn,
+            &direct_topic_sid,
+            "Investigate flaky CI run",
+            &seed_default,
+        )
+        .unwrap()
+        .expect("unlocked Bot direct topic with placeholder title must seed on first turn");
+        assert_eq!(seeded.title, "Investigate flaky CI run");
+        assert!(
+            !SessionRepository::is_title_locked(&conn, &direct_topic_sid).unwrap(),
+            "seeding first-turn title must leave title unlocked for per-turn updates"
+        );
+
+        // Home topic remains locked and refuses seeding.
+        assert_eq!(
+            seed_default_title_for_session(&conn, &home_session),
+            "claude session"
+        );
+        assert!(
+            SessionRepository::seed_auto_title(&conn, &home_sid, "Ignored", "Nova Home")
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+
+        // 2. apply_agent_session_title rejects "{bot.name} Topic" placeholder echoes (including whitespace variants).
+        let echo_err = manager
+            .apply_agent_session_title(&direct_topic_sid, "  Nova   Topic\n")
+            .unwrap_err();
+        assert_eq!(echo_err.code, "vibex_use_request_invalid");
+
+        // 3. Provider-reported placeholder echo is ignored without overwriting the seeded title.
+        assert!(
+            !manager
+                .apply_auto_session_title(&direct_topic_sid, "Nova Topic")
+                .unwrap()
+        );
+        let conn = manager.open_migrated().unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &direct_topic_sid)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Investigate flaky CI run"
+        );
+        assert!(!SessionRepository::is_title_locked(&conn, &direct_topic_sid).unwrap());
+        drop(conn);
+
+        // 4. Per-turn Agent title updates succeed and stay unlocked for subsequent turns.
+        match manager
+            .apply_agent_session_title(&direct_topic_sid, "Fix flaky CI timeout")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Fix flaky CI timeout");
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        match manager
+            .apply_agent_session_title(&direct_topic_sid, "Verify retry backoff")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Verify retry backoff");
+            }
+            other => panic!("expected second Updated, got {other:?}"),
+        }
+
+        // 5. Unrelated non-Bot sessions are not blocked from using "{bot.name} Topic".
+        match manager
+            .apply_agent_session_title(&plain_sid, "Nova Topic")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Nova Topic");
+            }
+            other => panic!("expected Updated on non-bot session, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct TestProvider {

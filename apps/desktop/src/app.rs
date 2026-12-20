@@ -52288,6 +52288,8 @@ impl VibexWorkbench {
                         existing.state != session.state
                             || existing.updated_at_ms != session.updated_at_ms
                     });
+                let bot_topic_changed =
+                    !hidden && self.bot_shell.sync_home_session_snapshot(&session);
                 // A terminal turn that ended while the reader was elsewhere
                 // raises the unread mark here: this snapshot is the only place
                 // the CLI's own completion reaches the workbench. The row is
@@ -52358,6 +52360,7 @@ impl VibexWorkbench {
                     self.refresh_last_timeline_size();
                 }
                 (self.bot_shell.bot_mode && (changed || control_cleared))
+                    || bot_topic_changed
                     || session_update_should_repaint(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,

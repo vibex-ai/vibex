@@ -997,10 +997,7 @@ impl VibexWorkbench {
                 .projected_home_sessions_for(&bot.id, bot.home_session_id.as_ref());
             for topic in &mut topics {
                 if let Some(session) = self.registered_session(topic.session_id.as_str()) {
-                    topic.state = session.state;
-                    topic.updated_at_ms = topic
-                        .updated_at_ms
-                        .max(session.last_message_at_ms.max(session.updated_at_ms));
+                    sync_bot_topic_projection_from_session(topic, session);
                 }
                 topic.unread_count = self
                     .bot_shell
@@ -2774,8 +2771,11 @@ impl VibexWorkbench {
         if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(bot_id)
             && let Some(topic) = topics.iter_mut().find(|t| t.session_id == session.id)
         {
+            if !session.title.is_empty() {
+                topic.title = session.title.clone();
+            }
             topic.state = session.state;
-            topic.updated_at_ms = session.updated_at_ms;
+            topic.updated_at_ms = topic.updated_at_ms.max(session.updated_at_ms);
         }
         if let Some(topic) = self
             .bot_shell
@@ -2783,8 +2783,11 @@ impl VibexWorkbench {
             .iter_mut()
             .find(|t| t.session_id == session.id)
         {
+            if !session.title.is_empty() {
+                topic.title = session.title.clone();
+            }
             topic.state = session.state;
-            topic.updated_at_ms = session.updated_at_ms;
+            topic.updated_at_ms = topic.updated_at_ms.max(session.updated_at_ms);
         }
         if self.view_session_id.as_ref() == Some(&session.id)
             && !matches!(
@@ -6023,6 +6026,19 @@ impl VibexWorkbench {
     }
 }
 
+fn sync_bot_topic_projection_from_session(
+    topic: &mut vibex_core::BotHomeSessionSummary,
+    session: &AgentSession,
+) {
+    if !session.title.is_empty() {
+        topic.title = session.title.clone();
+    }
+    topic.state = session.state;
+    topic.updated_at_ms = topic
+        .updated_at_ms
+        .max(session.last_message_at_ms.max(session.updated_at_ms));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7214,5 +7230,49 @@ mod tests {
             .as_deref(),
             Some(expected_win_localhost)
         );
+    }
+
+    #[test]
+    fn sync_bot_topic_projection_from_session_updates_title_state_and_timestamp() {
+        let session_id = VibexSessionId::new();
+        let mut topic = vibex_core::BotHomeSessionSummary {
+            bot_id: BotId::new(),
+            session_id: session_id.clone(),
+            title: "Nova Topic".to_string(),
+            is_home: false,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 0,
+            preview: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        };
+        let session = AgentSession {
+            id: session_id,
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/bot-home".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("claude").unwrap(),
+            title: "Fix retry backoff".to_string(),
+            state: AgentSessionState::Running,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 240,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        sync_bot_topic_projection_from_session(&mut topic, &session);
+        assert_eq!(topic.title, "Fix retry backoff");
+        assert_eq!(topic.state, AgentSessionState::Running);
+        assert_eq!(topic.updated_at_ms, 240);
     }
 }

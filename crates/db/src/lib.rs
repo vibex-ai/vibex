@@ -117,7 +117,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 107;
+pub const CURRENT_SCHEMA_VERSION: i64 = 108;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2840,6 +2840,29 @@ impl SessionRepository {
             .map_err(storage_err(
                 "session_title_lock_failed",
                 "failed to lock session title",
+            ))?;
+        if changed_rows == 0 {
+            return Err(VibexError::validation(
+                "session_not_found",
+                "Agent session was not found",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn unlock_title(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<()> {
+        let changed_rows = conn
+            .execute(
+                "
+                UPDATE agent_sessions
+                SET title_locked = 0, updated_at_ms = ?2
+                WHERE session_id = ?1 AND deleted_at_ms IS NULL
+                ",
+                params![session_id.as_str(), unix_timestamp_ms()],
+            )
+            .map_err(storage_err(
+                "session_title_unlock_failed",
+                "failed to unlock session title",
             ))?;
         if changed_rows == 0 {
             return Err(VibexError::validation(
@@ -13614,6 +13637,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     compute_jobs::apply_compute_jobs(conn, &mut applied)?;
     apply_bot_cross_instance_orchestration(conn, &mut applied)?;
     apply_session_side_chats(conn, &mut applied)?;
+    bot::apply_unlock_bot_direct_topic_placeholder_titles(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -21169,6 +21193,7 @@ mod tests {
                 "105:compute_jobs",
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
+                "108:unlock_bot_direct_topic_placeholder_titles",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21360,6 +21385,7 @@ mod tests {
                 "105:compute_jobs",
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
+                "108:unlock_bot_direct_topic_placeholder_titles",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21536,6 +21562,7 @@ mod tests {
                 "105:compute_jobs",
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
+                "108:unlock_bot_direct_topic_placeholder_titles",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21746,6 +21773,7 @@ mod tests {
                 "105:compute_jobs",
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
+                "108:unlock_bot_direct_topic_placeholder_titles",
             ]
         );
         assert_eq!(
@@ -23284,6 +23312,7 @@ mod tests {
                 "105:compute_jobs",
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
+                "108:unlock_bot_direct_topic_placeholder_titles",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -25213,6 +25242,18 @@ mod tests {
                 .unwrap()
                 .title,
             "User label"
+        );
+
+        SessionRepository::unlock_title(&conn, &session.id).unwrap();
+        assert!(!SessionRepository::is_title_locked(&conn, &session.id).unwrap());
+        let unlocked_refresh =
+            SessionRepository::refresh_auto_title(&conn, &session.id, "Unlocked auto title")
+                .unwrap()
+                .unwrap();
+        assert_eq!(unlocked_refresh.title, "Unlocked auto title");
+        assert!(
+            SessionRepository::unlock_title(&conn, &VibexSessionId::new()).is_err(),
+            "unlocking a nonexistent session must fail with session_not_found"
         );
 
         cleanup_db(temp);
