@@ -282,6 +282,90 @@ pub(crate) enum AntigravityBackgroundContinuationStatus {
     Completed(AntigravityBackgroundContinuationResult),
 }
 
+/// Lightweight read-only activity metrics captured on each Antigravity
+/// continuation probe so the wait state machine can distinguish active
+/// high-thinking or compaction work from a silent stopped backend even before
+/// a new SQLite `steps` row or final reply text is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AntigravityTrajectoryActivity {
+    /// Highest `gen_metadata.idx` observed in the trajectory DB (`-1` if absent).
+    pub max_gen_idx: i64,
+    /// Number of non-terminal steps in the current turn (`idx > baseline.turn_max_step_idx`).
+    pub turn_active_step_count: i64,
+    pub transcript_bytes: u64,
+    pub transcript_mtime_ns: u128,
+    pub full_transcript_bytes: u64,
+    pub full_transcript_mtime_ns: u128,
+    pub db_bytes: u64,
+    pub db_mtime_ns: u128,
+    pub wal_bytes: u64,
+    pub wal_mtime_ns: u128,
+}
+
+impl Default for AntigravityTrajectoryActivity {
+    fn default() -> Self {
+        Self {
+            max_gen_idx: -1,
+            turn_active_step_count: 0,
+            transcript_bytes: 0,
+            transcript_mtime_ns: 0,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 0,
+            db_mtime_ns: 0,
+            wal_bytes: 0,
+            wal_mtime_ns: 0,
+        }
+    }
+}
+
+impl AntigravityTrajectoryActivity {
+    /// Returns `true` when `gen_metadata` recorded at least one new LLM call
+    /// since `previous`.
+    pub(crate) fn has_gen_activity_since(&self, previous: &Self) -> bool {
+        self.max_gen_idx > previous.max_gen_idx
+    }
+
+    /// Returns `true` when any trajectory DB, WAL, or transcript file grew or
+    /// advanced its modification timestamp since `previous`.
+    ///
+    /// Uses monotonic `>` checks rather than `!=` so a transient missing/empty
+    /// stat result (e.g. during `NoTrajectory` or WAL truncation) is never
+    /// mistaken for forward writer progress.
+    pub(crate) fn has_file_activity_since(&self, previous: &Self) -> bool {
+        self.transcript_bytes > previous.transcript_bytes
+            || self.transcript_mtime_ns > previous.transcript_mtime_ns
+            || self.full_transcript_bytes > previous.full_transcript_bytes
+            || self.full_transcript_mtime_ns > previous.full_transcript_mtime_ns
+            || self.db_bytes > previous.db_bytes
+            || self.db_mtime_ns > previous.db_mtime_ns
+            || self.wal_bytes > previous.wal_bytes
+            || self.wal_mtime_ns > previous.wal_mtime_ns
+    }
+
+    /// Returns `true` when either `gen_metadata` or on-disk trajectory files
+    /// advanced since `previous`.
+    pub(crate) fn has_progress_since(&self, previous: &Self) -> bool {
+        self.has_gen_activity_since(previous) || self.has_file_activity_since(previous)
+    }
+}
+
+/// Complete read-only continuation probe snapshot combining step status,
+/// compaction/planner classification, error flush state, and disk/DB activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityBackgroundContinuationSnapshot {
+    pub status: AntigravityBackgroundContinuationStatus,
+    /// Highest non-tool `ERROR_MESSAGE` step index observed in this turn.
+    pub observed_error_step_idx: Option<i64>,
+    /// Whether an in-turn non-tool `ERROR_MESSAGE` has flushed to `transcript.jsonl`.
+    pub error_flushed_to_transcript: bool,
+    /// Whether the latest post-error step is a compaction (`CHECKPOINT` /
+    /// `*COMPACT*`) step, a non-error `PLANNER_RESPONSE` (thinking, tool call,
+    /// or awaiting text), or carries explicit thinking content.
+    pub latest_step_is_compaction_or_planner: bool,
+    pub activity: AntigravityTrajectoryActivity,
+}
+
 /// Resolves Antigravity's `<GEMINI_HOME>` directory using the same precedence
 /// as `agy_acp_server`'s `paths.gemini_home()`:
 /// 1. `GEMINI_HOME` in the child launch environment overlays (if non-empty)
@@ -489,6 +573,114 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
     })
 }
 
+#[derive(Debug, Default)]
+struct TranscriptStepSummary {
+    step_type: Option<String>,
+    status: Option<String>,
+    has_thinking: bool,
+}
+
+impl TranscriptStepSummary {
+    fn is_terminal_error_or_canceled(&self) -> bool {
+        self.status.as_deref().is_some_and(|status| {
+            matches!(
+                status.to_ascii_uppercase().as_str(),
+                "ERROR" | "CANCELED" | "CANCELLED"
+            )
+        })
+    }
+
+    fn is_non_terminal(&self) -> bool {
+        self.status.as_deref().is_some_and(|status| {
+            !matches!(
+                status.to_ascii_uppercase().as_str(),
+                "DONE" | "CLEARED" | "CANCELED" | "CANCELLED" | "ERROR"
+            )
+        })
+    }
+
+    fn is_compaction_or_planner(&self) -> bool {
+        if self.is_terminal_error_or_canceled() {
+            return false;
+        }
+        is_compaction_transcript_step_type(self.step_type.as_deref())
+            || is_planner_transcript_step_type(self.step_type.as_deref())
+            || self.has_thinking
+    }
+}
+
+fn sqlite_wal_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn file_activity_fingerprint(path: &Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_nanos());
+    (len, mtime_ns)
+}
+
+fn capture_file_activity(
+    db_path: Option<&Path>,
+    transcript_path: Option<&Path>,
+    full_transcript_path: Option<&Path>,
+) -> AntigravityTrajectoryActivity {
+    let (transcript_bytes, transcript_mtime_ns) = transcript_path
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    let (full_transcript_bytes, full_transcript_mtime_ns) = full_transcript_path
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    let (db_bytes, db_mtime_ns) = db_path.map(file_activity_fingerprint).unwrap_or((0, 0));
+    let (wal_bytes, wal_mtime_ns) = db_path
+        .map(sqlite_wal_path)
+        .as_deref()
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    AntigravityTrajectoryActivity {
+        max_gen_idx: -1,
+        turn_active_step_count: 0,
+        transcript_bytes,
+        transcript_mtime_ns,
+        full_transcript_bytes,
+        full_transcript_mtime_ns,
+        db_bytes,
+        db_mtime_ns,
+        wal_bytes,
+        wal_mtime_ns,
+    }
+}
+
+fn is_compaction_transcript_step_type(step_type: Option<&str>) -> bool {
+    step_type.is_some_and(|kind| {
+        let upper = kind.to_ascii_uppercase();
+        upper == "CHECKPOINT" || upper.contains("COMPACT")
+    })
+}
+
+fn is_planner_transcript_step_type(step_type: Option<&str>) -> bool {
+    step_type.is_some_and(|kind| kind.eq_ignore_ascii_case("PLANNER_RESPONSE"))
+}
+
+fn entry_has_non_empty_thinking(entry: &Value) -> bool {
+    for key in ["thinking", "thought", "thoughts"] {
+        match entry.get(key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => return true,
+            Some(Value::Array(items)) if !items.is_empty() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Inspects Antigravity's native SQLite trajectory database and JSONL
 /// transcripts strictly read-only to determine whether `localharness_external`
 /// auto-continued in the background after `agy_acp_server` returned an early
@@ -498,17 +690,60 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
 /// are strictly ignored. When the final `PLANNER_RESPONSE` in `transcript.jsonl`
 /// marks `"content"` in `truncated_fields`, this function reads the full
 /// untruncated content for that `step_index` from sibling `transcript_full.jsonl`.
-pub(crate) fn inspect_antigravity_background_continuation(
+pub(crate) fn inspect_antigravity_background_continuation_snapshot(
     gemini_home: &Path,
     native_session_id: &str,
     baseline: AntigravityTurnBaseline,
-) -> AntigravityBackgroundContinuationStatus {
-    let Some(db_path) = trajectory_db_path(gemini_home, native_session_id) else {
-        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+) -> AntigravityBackgroundContinuationSnapshot {
+    let db_path = trajectory_db_path(gemini_home, native_session_id);
+    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
+    let full_transcript_path = transcript_full_jsonl_path(gemini_home, native_session_id);
+    let mut activity = capture_file_activity(
+        db_path.as_deref(),
+        transcript_path.as_deref(),
+        full_transcript_path.as_deref(),
+    );
+
+    let Some(db_path) = db_path else {
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
     let Ok(conn) = open_trajectory_readonly(&db_path) else {
-        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
+
+    activity.max_gen_idx = conn
+        .query_row("SELECT MAX(idx) FROM gen_metadata", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+    activity.turn_active_step_count = conn
+        .query_row(
+            "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                baseline.turn_max_step_idx,
+                ANTIGRAVITY_STEP_STATUS_DONE,
+                ANTIGRAVITY_STEP_STATUS_CLEARED,
+                ANTIGRAVITY_STEP_STATUS_CANCELED,
+                ANTIGRAVITY_STEP_STATUS_ERROR,
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .unwrap_or(0);
 
     let Ok(Some((latest_idx, latest_step_type, latest_status))) = conn
         .query_row(
@@ -524,20 +759,33 @@ pub(crate) fn inspect_antigravity_background_continuation(
         )
         .optional()
     else {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
 
     if latest_idx <= baseline.turn_max_step_idx {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     }
 
-    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
     let tail_lines = transcript_path
         .as_deref()
         .and_then(read_transcript_tail_lines);
     let mut ignored_tool_error_indices = HashSet::new();
     let mut min_error_idx: Option<i64> = None;
     let mut max_error_idx: Option<i64> = None;
+    let mut error_flushed_to_transcript = false;
+    let mut latest_transcript_by_step: HashMap<i64, TranscriptStepSummary> = HashMap::new();
     if let Some(lines) = tail_lines.as_deref() {
         for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
             let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -549,10 +797,26 @@ pub(crate) fn inspect_antigravity_background_continuation(
             if step_idx <= baseline.turn_max_step_idx {
                 continue;
             }
-            if entry.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE") {
+            let step_type = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            latest_transcript_by_step
+                .entry(step_idx)
+                .or_insert_with(|| TranscriptStepSummary {
+                    step_type: step_type.clone(),
+                    status,
+                    has_thinking: entry_has_non_empty_thinking(&entry),
+                });
+            if step_type.as_deref() == Some("ERROR_MESSAGE") {
                 if is_tool_execution_error_transcript_entry(&entry) {
                     ignored_tool_error_indices.insert(step_idx);
                 } else {
+                    error_flushed_to_transcript = true;
                     min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
                     max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
                 }
@@ -580,11 +844,27 @@ pub(crate) fn inspect_antigravity_background_continuation(
     }
 
     let Some(error_step_idx) = max_error_idx else {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
     let first_error_step_idx = min_error_idx.unwrap_or(error_step_idx);
 
-    if latest_idx <= error_step_idx {
+    let transcript_latest_post_error_idx = latest_transcript_by_step
+        .iter()
+        .filter(|(step_idx, summary)| {
+            **step_idx > error_step_idx && summary.step_type.as_deref() != Some("ERROR_MESSAGE")
+        })
+        .map(|(step_idx, _)| *step_idx)
+        .max();
+    let effective_latest_idx =
+        latest_idx.max(transcript_latest_post_error_idx.unwrap_or(latest_idx));
+
+    if effective_latest_idx <= error_step_idx {
         let has_progress_between_errors = error_step_idx > first_error_step_idx
             && conn
                 .query_row(
@@ -597,7 +877,7 @@ pub(crate) fn inspect_antigravity_background_continuation(
                     |row| row.get::<_, bool>(0),
                 )
                 .unwrap_or(false);
-        return if has_progress_between_errors {
+        let status = if has_progress_between_errors {
             AntigravityBackgroundContinuationStatus::StalledOnError {
                 error_step_idx,
                 latest_step_idx: latest_idx,
@@ -605,9 +885,16 @@ pub(crate) fn inspect_antigravity_background_continuation(
         } else {
             AntigravityBackgroundContinuationStatus::NoContinuation
         };
+        return AntigravityBackgroundContinuationSnapshot {
+            status,
+            observed_error_step_idx: Some(error_step_idx),
+            error_flushed_to_transcript,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     }
 
-    let active_step_count: i64 = conn
+    let sqlite_active_step_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
             rusqlite::params![
@@ -621,13 +908,52 @@ pub(crate) fn inspect_antigravity_background_continuation(
         )
         .ok()
         .unwrap_or(1);
+    let transcript_only_active_count = latest_transcript_by_step
+        .iter()
+        .filter(|(step_idx, summary)| {
+            **step_idx > latest_idx && **step_idx > error_step_idx && summary.is_non_terminal()
+        })
+        .count() as i64;
+    let active_step_count = sqlite_active_step_count.saturating_add(transcript_only_active_count);
+
+    let latest_step_is_compaction_or_planner = if effective_latest_idx > latest_idx {
+        latest_transcript_by_step
+            .get(&effective_latest_idx)
+            .is_some_and(TranscriptStepSummary::is_compaction_or_planner)
+    } else {
+        let sqlite_is_planner = latest_step_type == ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
+            && !matches!(
+                latest_status,
+                ANTIGRAVITY_STEP_STATUS_ERROR | ANTIGRAVITY_STEP_STATUS_CANCELED
+            );
+        sqlite_is_planner
+            || latest_transcript_by_step
+                .get(&latest_idx)
+                .is_some_and(TranscriptStepSummary::is_compaction_or_planner)
+    };
+
+    let make_snapshot = |status| AntigravityBackgroundContinuationSnapshot {
+        status,
+        observed_error_step_idx: Some(error_step_idx),
+        error_flushed_to_transcript,
+        latest_step_is_compaction_or_planner,
+        activity,
+    };
 
     if active_step_count > 0 {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
-            latest_step_idx: latest_idx,
+            latest_step_idx: effective_latest_idx,
             active_step_count,
-        };
+        });
+    }
+
+    if effective_latest_idx > latest_idx {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: effective_latest_idx,
+            active_step_count: 0,
+        });
     }
 
     if latest_step_type == ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
@@ -636,37 +962,37 @@ pub(crate) fn inspect_antigravity_background_continuation(
             ANTIGRAVITY_STEP_STATUS_ERROR | ANTIGRAVITY_STEP_STATUS_CANCELED
         )
     {
-        return AntigravityBackgroundContinuationStatus::StalledOnError {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::StalledOnError {
             error_step_idx,
             latest_step_idx: latest_idx,
-        };
+        });
     }
 
     if latest_step_type != ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
         || latest_status != ANTIGRAVITY_STEP_STATUS_DONE
     {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     }
 
     let Some(lines) = tail_lines.as_deref() else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
     let Some(entry) = extract_final_planner_response_from_transcript_lines(lines, latest_idx)
     else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
     let compact_content = entry
@@ -676,8 +1002,7 @@ pub(crate) fn inspect_antigravity_background_continuation(
         .filter(|text| !text.trim().is_empty());
 
     let (final_text, read_from_full_transcript) = if entry_has_truncated_field(&entry, "content") {
-        let full_path = transcript_full_jsonl_path(gemini_home, native_session_id);
-        if let Some(full_content) = full_path
+        if let Some(full_content) = full_transcript_path
             .as_deref()
             .and_then(|path| {
                 read_transcript_step_entry(path, latest_idx, TRANSCRIPT_FULL_TAIL_MAX_BYTES)
@@ -691,13 +1016,13 @@ pub(crate) fn inspect_antigravity_background_continuation(
             .filter(|text| !text.trim().is_empty())
         {
             (Some(full_content), true)
-        } else if full_path.as_deref().is_some_and(Path::exists) {
+        } else if full_transcript_path.as_deref().is_some_and(Path::exists) {
             // `transcript_full.jsonl` exists on disk but has not flushed
             // `latest_idx` yet; keep polling briefly, with the compact text
             // available as a bounded-grace fallback if the full file never
             // receives this step.
             return match compact_content {
-                Some(fallback_text) => {
+                Some(fallback_text) => make_snapshot(
                     AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(
                         AntigravityBackgroundContinuationResult {
                             error_step_idx,
@@ -705,13 +1030,13 @@ pub(crate) fn inspect_antigravity_background_continuation(
                             final_text: fallback_text,
                             read_from_full_transcript: false,
                         },
-                    )
-                }
-                None => AntigravityBackgroundContinuationStatus::InProgress {
+                    ),
+                ),
+                None => make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
                     error_step_idx,
                     latest_step_idx: latest_idx,
                     active_step_count: 0,
-                },
+                }),
             };
         } else {
             (compact_content, false)
@@ -721,19 +1046,31 @@ pub(crate) fn inspect_antigravity_background_continuation(
     };
 
     let Some(final_text) = final_text else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
-    AntigravityBackgroundContinuationStatus::Completed(AntigravityBackgroundContinuationResult {
-        error_step_idx,
-        final_step_idx: latest_idx,
-        final_text,
-        read_from_full_transcript,
-    })
+    make_snapshot(AntigravityBackgroundContinuationStatus::Completed(
+        AntigravityBackgroundContinuationResult {
+            error_step_idx,
+            final_step_idx: latest_idx,
+            final_text,
+            read_from_full_transcript,
+        },
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_antigravity_background_continuation(
+    gemini_home: &Path,
+    native_session_id: &str,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityBackgroundContinuationStatus {
+    inspect_antigravity_background_continuation_snapshot(gemini_home, native_session_id, baseline)
+        .status
 }
 
 /// Recent trajectory rows scanned when a live Antigravity `toolCallId` is a
@@ -3409,6 +3746,230 @@ mod tests {
             .pragma_query_value(None, "query_only", |row| row.get(0))
             .unwrap();
         assert_eq!(query_only, 1);
+    }
+
+    #[test]
+    fn background_continuation_snapshot_classifies_compaction_thinking_and_transcript_ahead_steps()
+    {
+        let dir = TempDir::new().unwrap();
+        let session_id = "compaction-thinking-snapshot";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let initial =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            initial.status,
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+        assert_eq!(initial.observed_error_step_idx, Some(12));
+        assert!(initial.error_flushed_to_transcript);
+        assert!(!initial.latest_step_is_compaction_or_planner);
+
+        // 1. Transcript flushes a RUNNING high-thinking PLANNER_RESPONSE before
+        //    SQLite commits step 13 -> must be detected as active InProgress.
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"Deep reasoning over compacted context..."}}"#
+            )
+            .unwrap();
+        }
+        let transcript_ahead =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            transcript_ahead.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            }
+        );
+        assert!(transcript_ahead.latest_step_is_compaction_or_planner);
+        assert!(
+            transcript_ahead
+                .activity
+                .has_file_activity_since(&initial.activity)
+        );
+
+        // 2. SQLite commits step 13 as a completed CHECKPOINT (compaction) with
+        //    zero active steps -> must classify as compaction/planner continuation.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (13, 99, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"CHECKPOINT","status":"DONE","content":"Compacted history."}}"#
+            )
+            .unwrap();
+        }
+        let checkpoint_done =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            checkpoint_done.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            }
+        );
+        assert!(checkpoint_done.latest_step_is_compaction_or_planner);
+
+        // 3. Thinking-only PLANNER_RESPONSE (DONE with empty content) remains
+        //    InProgress and classified as compaction/planner.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (14, 15, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":14,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Still planning","content":""}}"#
+            )
+            .unwrap();
+        }
+        let thinking_only =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            thinking_only.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 14,
+                active_step_count: 0,
+            }
+        );
+        assert!(thinking_only.latest_step_is_compaction_or_planner);
+
+        // 4. Plain DONE RUN_COMMAND step does NOT set compaction/planner flag.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (15, 21, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":15,"type":"RUN_COMMAND","status":"DONE","content":"ok"}}"#
+            )
+            .unwrap();
+        }
+        let plain_tool =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            plain_tool.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 15,
+                active_step_count: 0,
+            }
+        );
+        assert!(!plain_tool.latest_step_is_compaction_or_planner);
+    }
+
+    #[test]
+    fn background_continuation_snapshot_tracks_gen_metadata_and_quiet_stability() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "gen-metadata-activity";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    1,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    2,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    3,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (7, X'00')", [])
+            .unwrap();
+
+        let baseline = baseline_at(1);
+        let first =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        let second =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(first.activity.max_gen_idx, 7);
+        assert!(
+            !second.activity.has_progress_since(&first.activity),
+            "reading a quiet stopped trajectory must not synthesize fake progress"
+        );
+
+        // A new gen_metadata row (e.g. compaction or retry LLM call) advances activity.
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (8, X'01')", [])
+            .unwrap();
+        let third =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(third.activity.max_gen_idx, 8);
+        assert!(third.activity.has_gen_activity_since(&second.activity));
+        assert!(third.activity.has_progress_since(&second.activity));
     }
 
     #[test]
