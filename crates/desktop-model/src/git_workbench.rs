@@ -1273,18 +1273,24 @@ impl GitWorkbenchState {
     pub fn replace_stashes(&mut self, entries: Vec<GitStashEntry>) {
         self.stashes = entries;
         self.stashes_loaded = true;
-        let valid_ids = self
+        let fresh_by_id = self
             .stashes
             .iter()
-            .map(|entry| entry.stable_id().to_string())
-            .collect::<BTreeSet<_>>();
-        self.stash_documents.retain(|id, _| valid_ids.contains(id));
+            .map(|entry| (entry.stable_id().to_string(), entry.clone()))
+            .collect::<BTreeMap<_, _>>();
+        self.stash_documents
+            .retain(|id, _| fresh_by_id.contains_key(id));
+        for (id, document) in &mut self.stash_documents {
+            if let Some(fresh_entry) = fresh_by_id.get(id) {
+                document.detail.entry = fresh_entry.clone();
+            }
+        }
         self.stash_document_epochs
-            .retain(|id, _| valid_ids.contains(id));
+            .retain(|id, _| fresh_by_id.contains_key(id));
         if self
             .selected_stash_id
             .as_ref()
-            .is_some_and(|id| !valid_ids.contains(id))
+            .is_some_and(|id| !fresh_by_id.contains_key(id))
         {
             self.selected_stash_id = None;
             self.stash_detail = None;
@@ -3347,6 +3353,24 @@ mod tests {
         let parked = state.presentation_snapshot();
         assert_eq!(parked.mode, GitWorkbenchMode::Stashes);
         assert_eq!(parked.selected_stash_id.as_deref(), Some("oid-aaa"));
+
+        // Pushing a newer stash shifts oid-aaa to stash@{1}; cached detail must follow.
+        let entry_c = GitStashEntry {
+            reference: "stash@{0}".into(),
+            oid: Some("oid-ccc".into()),
+            summary: "On main: stash c".into(),
+            branch: Some("main".into()),
+            created_at_ms: Some(1_701_000_000_000),
+        };
+        let mut shifted_a = state.stash_by_id("oid-aaa").unwrap().clone();
+        shifted_a.reference = "stash@{1}".into();
+        state.replace_stashes(vec![entry_c, shifted_a, entry_b.clone()]);
+        assert_eq!(
+            state
+                .stash_detail_for("oid-aaa")
+                .map(|detail| detail.entry.reference.as_str()),
+            Some("stash@{1}")
+        );
 
         // Dropping oid-aaa removes its cached detail and clears selection.
         state.replace_stashes(vec![entry_b]);

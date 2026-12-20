@@ -155,8 +155,11 @@ struct StashPushDialogBody {
     message_input: Entity<InputState>,
     selected_count: usize,
     total_count: usize,
+    has_untracked_selected: bool,
+    has_untracked_any: bool,
     scope_selected_only: bool,
     include_untracked: bool,
+    untracked_touched: bool,
     _subscription: Subscription,
 }
 
@@ -173,8 +176,8 @@ impl StashPushDialogBody {
         let message_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(locale::text(
                 "Optional message (e.g. WIP: auth refactor)",
-                "可选说明（例如：WIP: 切换分支前暂存登录重构）",
-                "可選說明（例如：WIP: 切換分支前暫存登入重構）",
+                "可选说明（例如：WIP: 切换分支前储藏登录重构）",
+                "可選說明（例如：WIP: 切換分支前儲藏登入重構）",
             ))
         });
         let scope_selected_only = selected_count > 0 && selected_count < total_count;
@@ -198,8 +201,11 @@ impl StashPushDialogBody {
             message_input,
             selected_count,
             total_count,
+            has_untracked_selected,
+            has_untracked_any,
             scope_selected_only,
             include_untracked,
+            untracked_touched: false,
             _subscription: subscription,
         }
     }
@@ -285,6 +291,9 @@ impl Render for StashPushDialogBody {
                                 .label(selected_label.clone())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.scope_selected_only = true;
+                                    if !this.untracked_touched {
+                                        this.include_untracked = this.has_untracked_selected;
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -310,6 +319,9 @@ impl Render for StashPushDialogBody {
                                 .label(all_label.clone())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.scope_selected_only = false;
+                                    if !this.untracked_touched {
+                                        this.include_untracked = this.has_untracked_any;
+                                    }
                                     cx.notify();
                                 })),
                         ),
@@ -334,6 +346,7 @@ impl Render for StashPushDialogBody {
                     ))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.include_untracked = *checked;
+                        this.untracked_touched = true;
                         cx.notify();
                     })),
             )
@@ -915,10 +928,20 @@ impl CodeRightRail {
                                 CODE_WORKBENCH_MAX_EAGER_ROWS,
                             );
                             range
-                                .filter_map(|index| filtered_rows.get(index).cloned())
-                                .map(|entry| {
+                                .filter_map(|index| {
+                                    let entry = filtered_rows.get(index)?.clone();
+                                    let prev_entry = index
+                                        .checked_sub(1)
+                                        .and_then(|i| filtered_rows.get(i))
+                                        .cloned();
+                                    let next_entry = filtered_rows.get(index + 1).cloned();
+                                    Some((entry, prev_entry, next_entry))
+                                })
+                                .map(|(entry, prev_entry, next_entry)| {
                                     this.render_git_stash_row(
                                         entry,
+                                        prev_entry,
+                                        next_entry,
                                         selected_for_rows.as_deref(),
                                         current_branch_for_rows.as_deref(),
                                         mutate_available,
@@ -988,9 +1011,12 @@ impl CodeRightRail {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_git_stash_row(
         &mut self,
         entry: GitStashEntry,
+        prev_entry: Option<GitStashEntry>,
+        next_entry: Option<GitStashEntry>,
         selected_id: Option<&str>,
         current_branch: Option<&str>,
         mutate_available: bool,
@@ -1164,6 +1190,29 @@ impl CodeRightRail {
                                 let _ = key_wb.update(cx, |workbench, cx| {
                                     workbench.request_preview_panel(cx);
                                     workbench.open_stash(entry, cx);
+                                });
+                                cx.stop_propagation();
+                            }
+                            "up" => {
+                                if let Some(prev) = prev_entry.clone() {
+                                    let _ = key_wb.update(cx, |workbench, cx| {
+                                        workbench.open_stash(prev, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            }
+                            "down" => {
+                                if let Some(next) = next_entry.clone() {
+                                    let _ = key_wb.update(cx, |workbench, cx| {
+                                        workbench.open_stash(next, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                            }
+                            "escape" if selected => {
+                                let _ = key_wb.update(cx, |workbench, cx| {
+                                    workbench.git.clear_stash_selection();
+                                    cx.notify();
                                 });
                                 cx.stop_propagation();
                             }

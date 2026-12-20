@@ -1775,6 +1775,12 @@ pub fn stash(
     }
 
     let _mutation = GitMutationGuard::claim(&root)?;
+    let before_top_oid = if request.action == GitStashAction::Push {
+        run_git_optional(&root, &["rev-parse", "--verify", "--quiet", "refs/stash"])?
+            .map(|value| value.trim().to_string())
+    } else {
+        None
+    };
     let mut args = vec!["stash".to_string()];
     match request.action {
         GitStashAction::List => unreachable!(),
@@ -1889,6 +1895,14 @@ pub fn stash(
     }
 
     let entries = stash_list_entries(&root)?;
+    if request.action == GitStashAction::Push
+        && entries.first().and_then(|entry| entry.oid.as_deref()) == before_top_oid.as_deref()
+    {
+        return Err(VibexError::validation(
+            "git_stash_nothing_to_save",
+            "No local changes to stash. Enable include untracked files to stash untracked changes.",
+        ));
+    }
     let status_after = status(workspace_id.clone(), &root).ok();
     Ok(GitStashResult {
         workspace_id,
@@ -6033,7 +6047,7 @@ mod tests {
             ws.clone(),
             &dir,
             &GitStashRequest {
-                workspace_id: ws,
+                workspace_id: ws.clone(),
                 action: GitStashAction::Clear,
                 message: None,
                 include_untracked: false,
@@ -6045,6 +6059,64 @@ mod tests {
         )
         .unwrap();
         assert!(cleared.entries.is_empty());
+
+        // Untracked-only file without include_untracked must report git_stash_nothing_to_save.
+        run_raw(&dir, &["reset", "--hard", "HEAD"]).unwrap();
+        let _ = std::fs::remove_file(dir.join("c.txt"));
+        std::fs::write(dir.join("only_untracked.txt"), "brand new\n").unwrap();
+        let nothing_err = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("should fail without -u".to_string()),
+                include_untracked: false,
+                stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(nothing_err.code, "git_stash_nothing_to_save");
+
+        // With include_untracked, untracked-only stash succeeds and stash_detail inspects it.
+        let untracked_pushed = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("only untracked".to_string()),
+                include_untracked: true,
+                stash_ref: None,
+                expected_oid: None,
+                paths: vec!["only_untracked.txt".to_string()],
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(untracked_pushed.entries.len(), 1);
+        let untracked_detail = stash_detail(
+            &dir,
+            &GitStashDetailRequest {
+                workspace_id: ws,
+                stash_ref: "stash@{0}".to_string(),
+                expected_oid: untracked_pushed.entries[0].oid.clone(),
+                include_patch: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(untracked_detail.files.len(), 1);
+        assert_eq!(untracked_detail.files[0].path, "only_untracked.txt");
+        assert!(
+            untracked_detail
+                .patch
+                .as_deref()
+                .unwrap_or_default()
+                .contains("brand new")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

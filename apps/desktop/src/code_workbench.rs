@@ -1045,6 +1045,7 @@ struct PanelPresentationState {
     file_tree_selected_directory: Option<String>,
     file_scroll: Option<(f32, f32)>,
     git_scroll: Option<(f32, f32)>,
+    stash_scroll: Option<(f32, f32)>,
     preview_tab_scrolls: BTreeMap<String, ScrollHandle>,
     markdown_previews: BTreeMap<String, MarkdownPreviewState>,
 }
@@ -1060,6 +1061,7 @@ impl PanelPresentationState {
             && self.file_tree_selected_directory.is_none()
             && self.file_scroll.is_none()
             && self.git_scroll.is_none()
+            && self.stash_scroll.is_none()
             && self.preview_tab_scrolls.is_empty()
             && self.markdown_previews.is_empty()
     }
@@ -4199,6 +4201,7 @@ impl CodeWorkbench {
                 .map(str::to_string),
             file_scroll: scroll_offset(&self.file_scroll),
             git_scroll: scroll_offset(&self.git_scroll),
+            stash_scroll: scroll_offset(&self.stash_scroll),
             preview_tab_scrolls: std::mem::take(&mut self.preview_tab_scrolls),
             markdown_previews: std::mem::take(&mut self.markdown_previews),
         }
@@ -4206,10 +4209,13 @@ impl CodeWorkbench {
 
     /// Install a parked integrated panel.
     ///
-    /// Returns the commit whose detail has to be re-read for the restored
-    /// selection. Everything else is presentation state the loaded workspace
-    /// data reconciles with on its next refresh.
-    fn apply_panel_presentation(&mut self, panel: PanelPresentationState) -> Option<String> {
+    /// Returns the commit hash and stash id whose details have to be re-read
+    /// for the restored selection. Everything else is presentation state the
+    /// loaded workspace data reconciles with on its next refresh.
+    fn apply_panel_presentation(
+        &mut self,
+        panel: PanelPresentationState,
+    ) -> (Option<String>, Option<String>) {
         self.selected_file_path = panel.selected_file_path;
         self.selected_git_path = panel.selected_git_path;
         self.selected_terminal_id = panel.selected_terminal_id;
@@ -4224,12 +4230,19 @@ impl CodeWorkbench {
         if let Some((x, y)) = panel.git_scroll {
             set_scroll_offset(&self.git_scroll, x, y);
         }
+        if let Some((x, y)) = panel.stash_scroll {
+            set_scroll_offset(&self.stash_scroll, x, y);
+        }
         self.preview_tab_scrolls = panel.preview_tab_scrolls;
         self.markdown_previews = panel.markdown_previews;
-        self.git
-            .presentation_snapshot()
+        let snapshot = self.git.presentation_snapshot();
+        let restored_commit = snapshot
             .selected_commit_hash
-            .filter(|hash| !self.git.commit_patch_ready(hash))
+            .filter(|hash| !self.git.commit_patch_ready(hash));
+        let restored_stash = snapshot
+            .selected_stash_id
+            .filter(|id| !self.git.stash_patch_ready(id));
+        (restored_commit, restored_stash)
     }
 
     /// Park the live right-hand column under its scope, or drop it when no
@@ -4339,9 +4352,14 @@ impl CodeWorkbench {
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.reset_preview_surface_state();
         self.clear_pending_feedback();
-        let commit = self.apply_panel_presentation(panel);
+        let (commit, stash_id) = self.apply_panel_presentation(panel);
         if let Some(hash) = commit {
             self.load_commit_detail(hash, cx);
+        }
+        if let Some(id) = stash_id
+            && let Some(entry) = self.git.stash_by_id(&id).cloned()
+        {
+            self.load_stash_detail(id, entry.reference, cx);
         }
         self.restore_hydration_scheduled = false;
         self.persist(cx);
@@ -4988,7 +5006,9 @@ impl CodeWorkbench {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let restored_commit = adopted_panel.and_then(|panel| self.apply_panel_presentation(panel));
+        let (restored_commit, restored_stash) = adopted_panel
+            .map(|panel| self.apply_panel_presentation(panel))
+            .unwrap_or((None, None));
         self.load_tree(cx);
         // A restored expansion needs its own listing; the root load only walks
         // the first few levels.
@@ -4998,6 +5018,11 @@ impl CodeWorkbench {
         self.refresh_git(cx);
         if let Some(hash) = restored_commit {
             self.load_commit_detail(hash, cx);
+        }
+        if let Some(id) = restored_stash
+            && let Some(entry) = self.git.stash_by_id(&id).cloned()
+        {
+            self.load_stash_detail(id, entry.reference, cx);
         }
         self.load_workspace_terminals(backend, cx);
         self.start_workspace_polling(cx);
@@ -5606,6 +5631,12 @@ impl CodeWorkbench {
                         {
                             this.load_git_status(cx);
                             this.load_worktree_lifecycle(cx);
+                            if !this.stashes_loading
+                                && this.git_stash_read_available()
+                                && this.git.pending_mutation.is_none()
+                            {
+                                this.load_stashes(cx);
+                            }
                         }
                         // The right-rail Git entry badge renders the current
                         // branch sync (ahead) count, so branch data must stay
@@ -7508,12 +7539,13 @@ impl CodeWorkbench {
                 this.stashes_loading = false;
                 match outcome {
                     Ok(Ok(result)) => {
-                        if this.git.apply_stashes(&ticket, result.entries)
-                            && let Some(selected) = this.git.selected_stash().cloned()
-                        {
-                            let oid = selected.stable_id().to_string();
-                            if !this.git.stash_patch_ready(&oid) {
-                                this.load_stash_detail(oid, selected.reference, cx);
+                        if this.git.apply_stashes(&ticket, result.entries) {
+                            this.reconcile_stash_preview_tabs(cx);
+                            if let Some(selected) = this.git.selected_stash().cloned() {
+                                let oid = selected.stable_id().to_string();
+                                if !this.git.stash_patch_ready(&oid) {
+                                    this.load_stash_detail(oid, selected.reference, cx);
+                                }
                             }
                         }
                     }
@@ -14636,6 +14668,36 @@ impl CodeWorkbench {
         self.preview_stash_focus_requests.remove(tab_id);
     }
 
+    /// Keep open `PreviewTarget::GitStash` tabs in sync with the authoritative
+    /// stash list: close tabs whose stash no longer exists (dropped/popped/
+    /// cleared) and refresh `stash_ref` when reflog indices shift.
+    fn reconcile_stash_preview_tabs(&mut self, cx: &mut Context<Self>) {
+        if !self.git.stashes_loaded {
+            return;
+        }
+        let fresh_refs = self
+            .git
+            .stashes
+            .iter()
+            .map(|entry| (entry.stable_id().to_string(), entry.reference.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let mut stale_tab_ids = Vec::new();
+        for tab in self.preview.tabs.values_mut() {
+            if let PreviewTarget::GitStash { oid, stash_ref, .. } = &mut tab.target {
+                if let Some(next_ref) = fresh_refs.get(oid) {
+                    if stash_ref != next_ref {
+                        *stash_ref = next_ref.clone();
+                    }
+                } else {
+                    stale_tab_ids.push(tab.id.clone());
+                }
+            }
+        }
+        for tab_id in stale_tab_ids {
+            self.close_tab(tab_id, true, cx);
+        }
+    }
+
     pub(crate) fn open_stash(&mut self, entry: GitStashEntry, cx: &mut Context<Self>) {
         if self.backend.is_none() || self.workspace.is_none() {
             return;
@@ -15666,6 +15728,7 @@ impl CodeWorkbench {
                         this.git.finish_mutation(&operation_id, status.clone());
                         if let Some(entries) = outcome.stashes {
                             this.git.replace_stashes(entries);
+                            this.reconcile_stash_preview_tabs(cx);
                         }
                         this.sync_git_status_snapshot();
                         if reset_commit_form {
@@ -23113,7 +23176,11 @@ impl CodeRightRail {
         }
         if git_history_drawer_should_close(self.history_drawer_height) {
             self.update_workbench(cx, |workbench, cx| {
-                workbench.git.clear_commit_selection();
+                match workbench.git.mode {
+                    GitWorkbenchMode::Stashes => workbench.git.clear_stash_selection(),
+                    GitWorkbenchMode::History => workbench.git.clear_commit_selection(),
+                    GitWorkbenchMode::Changes => {}
+                }
                 cx.notify();
             });
         }
@@ -27946,12 +28013,20 @@ impl CodeRightRail {
                                     .rounded_none()
                                     .h_full()
                                     .w_full()
+                                    .px_1()
                                     .font_semibold()
                                     .child(
                                         h_flex()
+                                            .min_w_0()
                                             .items_center()
+                                            .justify_center()
                                             .gap_1()
-                                            .child(locale::text("Changes", "更改", "變更"))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(locale::text("Changes", "更改", "變更")),
+                                            )
                                             .when(pull_count > 0, |this| {
                                                 this.child(git_sync_badge(
                                                     pull_count,
@@ -27997,8 +28072,14 @@ impl CodeRightRail {
                                     .rounded_none()
                                     .h_full()
                                     .w_full()
+                                    .px_1()
                                     .font_semibold()
-                                    .label(locale::text("Commits", "提交", "提交"))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(locale::text("Commits", "提交", "提交")),
+                                    )
                                     .text_color(if history_active {
                                         cx.theme().sidebar_foreground
                                     } else {
