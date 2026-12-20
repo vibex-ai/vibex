@@ -483,9 +483,7 @@ fn render_agents_overview(
         let enabled_only = active_tab == 1;
         let updates_only = category == AgentCategoryFilter::Updates;
 
-        if agents_for_grid.loading
-            && (agents_for_grid.items.is_empty() || !agents_for_grid.details_ready)
-        {
+        if agents_for_grid.loading && agents_for_grid.items.is_empty() {
             return render_agents_grid_skeleton(columns, theme);
         }
 

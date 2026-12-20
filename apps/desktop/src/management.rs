@@ -1223,14 +1223,18 @@ impl ManagementCenter {
         }
     }
 
-    /// Clears cached data from the previous authority and enters an immediate
-    /// loading state so switching instances never lingers on stale UI.
+    /// Clears cached data from the previous authority so switching instances
+    /// never lingers on stale UI before the next refresh starts.
     fn reset_for_instance_switch(&mut self, cx: &mut Context<Self>) {
         self.generation = self.generation.saturating_add(1);
         self.refresh_pending = false;
         self.refresh_stage = ManagementRefreshStage::Idle;
         self.refresh_full_after_content = false;
-        self.loading = true;
+        // Leave `loading = false` here so the immediately following `refresh(cx)`
+        // enters `start_agent_refresh(cx)` instead of mistaking this reset for an
+        // in-flight load. `start_agent_refresh(cx)` sets `loading = true` and
+        // notifies synchronously on the same tick.
+        self.loading = false;
         self.details_ready = false;
         self.refresh_task = None;
         self.mutation = None;
@@ -3541,7 +3545,7 @@ impl ManagementCenter {
             }
             return;
         }
-        if self.loading {
+        if self.loading && self.refresh_task.is_some() {
             self.refresh_pending = true;
             return;
         }
@@ -3619,6 +3623,7 @@ impl ManagementCenter {
                 }
             });
         }));
+        cx.notify();
     }
 
     /// Returns a failed refresh to idle and runs the request that arrived while
@@ -3722,6 +3727,7 @@ impl ManagementCenter {
                 }
             });
         }));
+        cx.notify();
     }
 
     fn start_full_refresh(&mut self, cx: &mut Context<Self>) {
@@ -18682,6 +18688,25 @@ mod auto_include_tests {
             assert_eq!(modal.note, "work");
             assert_eq!(modal.base_url, "https://api.example.com/v1");
             assert!(modal.secret_configured);
+        });
+    }
+
+    #[gpui::test]
+    fn reset_for_instance_switch_does_not_deadlock_following_refresh(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            center.details_ready = true;
+            center.reset_for_instance_switch(cx);
+            assert!(
+                !center.loading,
+                "reset_for_instance_switch must leave loading=false so the immediate refresh(cx) call actually starts loading instead of returning early"
+            );
+            assert!(!center.details_ready);
+            assert!(center.refresh_task.is_none());
         });
     }
 }
