@@ -1962,6 +1962,8 @@ struct GitMutationOutcome {
 pub(crate) type SharedGitStatusSnapshot =
     std::rc::Rc<std::cell::RefCell<Option<std::sync::Arc<GitStatusSummary>>>>;
 
+pub(crate) type SharedActiveSideChatSessionIds = std::rc::Rc<std::cell::RefCell<BTreeSet<String>>>;
+
 pub struct CodeWorkbench {
     parent: Option<WeakEntity<VibexWorkbench>>,
     backend: Option<BackendFacade>,
@@ -2103,6 +2105,11 @@ pub struct CodeWorkbench {
     /// `code_workbench.read(cx)` (which would add `CodeWorkbench` to
     /// `ComposerView::own_dependencies`).
     git_status_snapshot: SharedGitStatusSnapshot,
+    /// Shared read-only mirror of active Side Chat tab session IDs so
+    /// `VibexWorkbench::render_right_rail_activity_bar` can highlight the
+    /// active Side Chat button without calling `code_workbench.read(cx)`
+    /// (which would pull `CodeWorkbench` into `VibexWorkbench::own_dependencies`).
+    active_side_chat_session_ids: SharedActiveSideChatSessionIds,
     active_browser_surface_ids: BTreeSet<String>,
     selected_file_path: Option<String>,
     selected_git_path: Option<String>,
@@ -2395,6 +2402,7 @@ impl CodeWorkbench {
             browser_surfaces: BTreeMap::new(),
             browser_texture_orphans: OrphanTextures::default(),
             git_status_snapshot: SharedGitStatusSnapshot::default(),
+            active_side_chat_session_ids: SharedActiveSideChatSessionIds::default(),
             active_browser_surface_ids: BTreeSet::new(),
             selected_file_path,
             selected_git_path,
@@ -4908,6 +4916,7 @@ impl CodeWorkbench {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_side_chat_session_ids(cx);
         let state = self.persisted_state();
         self.send_persisted_state(state, cx);
     }
@@ -5940,12 +5949,38 @@ impl CodeWorkbench {
         self.request_parent_lifecycle_refresh(cx);
     }
 
-    pub(crate) fn git_status(&self) -> Option<&GitStatusSummary> {
-        self.git.status.as_ref()
-    }
-
     pub(crate) fn git_status_snapshot(&self) -> SharedGitStatusSnapshot {
         self.git_status_snapshot.clone()
+    }
+
+    pub(crate) fn active_side_chat_session_ids(&self) -> SharedActiveSideChatSessionIds {
+        self.active_side_chat_session_ids.clone()
+    }
+
+    fn sync_active_side_chat_session_ids(&self, cx: &mut Context<Self>) {
+        let mut next = BTreeSet::new();
+        for pane_id in self.preview.pane_ids() {
+            if let Some(tab_id) = self.preview.active_tab_id(pane_id)
+                && let Some(tab) = self.preview.tabs.get(tab_id)
+                && let PreviewTarget::SideChat { session_id } = &tab.target
+            {
+                next.insert(session_id.clone());
+            }
+        }
+        let changed = {
+            let mut current = self.active_side_chat_session_ids.borrow_mut();
+            if *current == next {
+                false
+            } else {
+                *current = next;
+                true
+            }
+        };
+        if changed && let Some(parent) = self.parent.clone() {
+            cx.defer(move |cx| {
+                let _ = parent.update(cx, |_, cx| cx.notify());
+            });
+        }
     }
 
     fn sync_git_status_snapshot(&self) {
@@ -21134,6 +21169,10 @@ impl CodeWorkbench {
 
 impl Render for CodeWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the parent's read-only active Side Chat tab mirror aligned
+        // whenever tabs open, switch, split, or close without requiring
+        // `VibexWorkbench::render` to read `CodeWorkbench`.
+        self.sync_active_side_chat_session_ids(cx);
         // Release every texture a closed browser tab left behind. The sprite
         // atlas has no eviction, so an image whose surface is gone still holds
         // its tile until the window is told to drop it.

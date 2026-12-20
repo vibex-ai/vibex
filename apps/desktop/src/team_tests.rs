@@ -3436,6 +3436,40 @@ fn team_root_page_never_files_a_navigation_root_as_a_delegated_child(cx: &mut Te
             !workbench.delegated_roots_dirty,
             "a row a mutation took off the sidebar is not a stale list"
         );
+
+        // A side-chat session is deliberately routed into
+        // `side_chat_sessions_by_id` rather than `self.sessions`, so seeing it
+        // as an ownership root on the delegated tree page must update its
+        // cached snapshot without marking `delegated_roots_dirty` (otherwise
+        // local runtimes enter an infinite delegated-tree -> overview reload
+        // loop).
+        let side_chat = session(9);
+        workbench.ui_state.session.side_chat_sessions.insert(
+            session(0).id.to_string(),
+            side_chat.id.to_string(),
+        );
+        workbench.delegated_roots_dirty = false;
+        workbench.apply_delegated_page(
+            None,
+            false,
+            SessionTreePage {
+                nodes: vec![node(9, None, 0)],
+                registry: vec![side_chat.clone()],
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(
+            !workbench.delegated_roots_dirty,
+            "a side-chat root must not mark delegated_roots_dirty or trigger an overview reload spin loop"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_chat.id.as_str()),
+            Some(&side_chat),
+            "side-chat snapshot metadata should still be refreshed in side_chat_sessions_by_id"
+        );
     });
 }
 

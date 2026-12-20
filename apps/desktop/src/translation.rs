@@ -714,6 +714,10 @@ impl TranslationHoverState {
         self.popover_bounds = Some(bounds);
     }
 
+    pub fn has_visual(&self) -> bool {
+        self.active_entry_id.is_some() || self.rendered_entry_id.is_some()
+    }
+
     fn set_hovered(
         &mut self,
         entry_id: u64,

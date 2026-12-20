@@ -115,6 +115,10 @@ impl SelectionMenuController {
         self.active.is_some()
     }
 
+    pub fn has_visual(&self) -> bool {
+        self.active.is_some() || self.rendered.is_some()
+    }
+
     pub fn active(&self) -> Option<&SelectionMenuSnapshot> {
         self.active.as_ref()
     }

@@ -38,7 +38,7 @@ mod remote_read_pacing;
 mod session_clone;
 #[path = "session_features.rs"]
 mod session_features;
-pub(crate) use session_features::SideChatPaneView;
+pub(crate) use session_features::{SelectionTranslationOverlayView, SideChatPaneView};
 #[path = "session_images.rs"]
 mod session_images;
 use remote_read_pacing::{
@@ -13503,6 +13503,9 @@ impl Render for TimelineSurfaceView {
             .flex_col()
             .child(motion::with_hover_owner(owner, || {
                 workbench.update(cx, |this, cx| {
+                    if this.selection_menu.is_open() {
+                        this.schedule_selection_translation_overlay_sync(window);
+                    }
                     this.with_session_view_for_render(session_id.as_ref(), |this| {
                         this.render_timeline_surface(cx)
                     })
@@ -15052,6 +15055,10 @@ pub struct VibexWorkbench {
     /// so `ComposerView::render_agent_generation_status` does not read
     /// `Entity<CodeWorkbench>` into `ComposerView::own_dependencies`.
     code_git_status_snapshot: crate::code_workbench::SharedGitStatusSnapshot,
+    /// Shared read-only mirror of active Side Chat tab session IDs in
+    /// `code_workbench` so `VibexWorkbench::render_right_rail_activity_bar`
+    /// never calls `code_workbench.read(cx)`.
+    code_active_side_chat_session_ids: crate::code_workbench::SharedActiveSideChatSessionIds,
     /// Tracks pointer-down window drag state for the client-decorated title bar
     /// without creating a `window.use_state` entity observed by the workbench.
     title_bar_drag_move: Rc<Cell<bool>>,
@@ -15438,6 +15445,12 @@ pub struct VibexWorkbench {
     translation_state: crate::translation::ConversationTranslationState,
     /// Grace-period timer before dismissing the hovered translation popover.
     translation_leave_task: Option<Task<()>>,
+    /// Dedicated retained render boundary for the floating selection toolbar
+    /// and underlined-selection translation hover popover.
+    selection_translation_overlay_view: Option<Entity<SelectionTranslationOverlayView>>,
+    /// Cheap active flag gating `SelectionTranslationOverlayView::render` so
+    /// idle frames do not read `VibexWorkbench`.
+    selection_translation_overlay_active: Rc<Cell<bool>>,
     /// Markdown surfaces the render in progress has painted.
     ///
     /// A retained unit view clears this before it renders and observes what it
@@ -16994,6 +17007,8 @@ impl VibexWorkbench {
         });
         let browser_texture_orphans = code_workbench.read(cx).browser_texture_orphans();
         let code_git_status_snapshot = code_workbench.read(cx).git_status_snapshot();
+        let code_active_side_chat_session_ids =
+            code_workbench.read(cx).active_side_chat_session_ids();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
@@ -17555,6 +17570,7 @@ impl VibexWorkbench {
             session_companion_lane_mirror,
             browser_texture_orphans,
             code_git_status_snapshot,
+            code_active_side_chat_session_ids,
             title_bar_drag_move: Rc::new(Cell::new(false)),
             new_session_worktree_name_input,
             new_session_worktree_path_input,
@@ -17709,6 +17725,8 @@ impl VibexWorkbench {
             selection_menu_settle_task: None,
             translation_state: crate::translation::ConversationTranslationState::default(),
             translation_leave_task: None,
+            selection_translation_overlay_view: None,
+            selection_translation_overlay_active: Rc::new(Cell::new(false)),
             timeline_painted_markdown_surfaces: BTreeSet::new(),
             #[cfg(test)]
             markdown_surfaces_built: 0,
@@ -30140,6 +30158,7 @@ impl VibexWorkbench {
         self.selection_menu_settle_task = None;
         self.translation_state = crate::translation::ConversationTranslationState::default();
         self.translation_leave_task = None;
+        self.notify_selection_translation_overlay(cx);
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
@@ -37505,17 +37524,13 @@ impl VibexWorkbench {
 
     /// Refreshes the workspace contexts an overview made stale.
     ///
-    /// The embedded runtime keeps re-reading them all. A paired runtime pays
-    /// a git round trip per read and runs `git status` for each, so only the
-    /// workspaces that changed — a new or edited record, a missing context, or
-    /// a session active inside since the last read — are read, no closer
-    /// together than [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`].
-    /// The workspace list itself comes from the overview that just landed.
+    /// Only the workspaces that changed — a new or edited record, a missing
+    /// context, or a session active inside since the last read — are read, and
+    /// an in-flight refresh coalesces follow-ups instead of stacking overlapping
+    /// git probes. Against a paired runtime, passes are additionally spaced by
+    /// [`remote_read_pacing::WORKSPACE_CONTEXT_REMOTE_MIN_INTERVAL`]. The
+    /// workspace list itself comes from the overview that just landed.
     fn refresh_workspace_contexts_after_overview(&mut self, cx: &mut Context<Self>) {
-        if self.remote_reads.route.is_none() {
-            self.refresh_workspace_contexts(cx);
-            return;
-        }
         let newest = remote_read_pacing::newest_session_update_by_workspace(
             self.sessions.iter().chain(self.delegated_sessions.values()),
         );
@@ -37527,10 +37542,13 @@ impl VibexWorkbench {
         if stale.is_empty() {
             return;
         }
-        let wait = self
-            .remote_reads
-            .workspace_contexts
-            .wait(cx.background_executor().now());
+        let wait = if self.remote_reads.route.is_some() {
+            self.remote_reads
+                .workspace_contexts
+                .wait(cx.background_executor().now())
+        } else {
+            Duration::ZERO
+        };
         if self.remote_reads.workspace_contexts.in_flight() || !wait.is_zero() {
             self.remote_reads.workspace_contexts.mark_pending();
             self.schedule_trailing_workspace_context_refresh(wait, cx);
@@ -37612,19 +37630,24 @@ impl VibexWorkbench {
                 .map(|(project, workspace)| {
                     let backend = backend.clone();
                     async move {
-                        let eligibility = if can_read_worktrees {
+                        // `git_worktree_snapshot` already carries the full
+                        // `GitProjectEligibility` snapshot; only fall back to
+                        // `git_worktree_eligibility` when snapshot reading fails.
+                        let lifecycle = if can_read_worktrees {
                             backend
                                 .git()
-                                .git_worktree_eligibility(workspace.id.clone())
+                                .git_worktree_snapshot(workspace.id.clone())
                                 .await
                                 .ok()
                         } else {
                             None
                         };
-                        let lifecycle = if can_read_worktrees {
+                        let eligibility = if let Some(snapshot) = lifecycle.as_ref() {
+                            Some(snapshot.eligibility.clone())
+                        } else if can_read_worktrees {
                             backend
                                 .git()
-                                .git_worktree_snapshot(workspace.id.clone())
+                                .git_worktree_eligibility(workspace.id.clone())
                                 .await
                                 .ok()
                         } else {
@@ -37735,11 +37758,9 @@ impl VibexWorkbench {
                             .iter()
                             .any(|(_, workspace)| workspace.id.as_str() == id)
                     });
-                    // Workspaces that went stale while this read was on the
-                    // wire are read next, once the interval allows.
-                    if this.remote_reads.route.is_some()
-                        && this.remote_reads.workspace_contexts.take_pending()
-                    {
+                    // Workspaces that went stale while this read was in flight
+                    // are read next, once the interval allows.
+                    if this.remote_reads.workspace_contexts.take_pending() {
                         this.refresh_workspace_contexts_after_overview(cx);
                     }
                     cx.notify();
@@ -41072,7 +41093,8 @@ impl VibexWorkbench {
                 // answer of its own, so it keeps the classification the
                 // workbench already had rather than being read as a root.
                 Some(true) | None => {
-                    if self.registered_session(session.id.as_str()).is_none()
+                    if !self.is_side_chat_session_id(session.id.as_str())
+                        && self.registered_session(session.id.as_str()).is_none()
                         && !self.session_hidden_from_sidebar(session.id.as_str())
                     {
                         sidebar_changed = true;
@@ -41089,10 +41111,15 @@ impl VibexWorkbench {
                 // stale and the pass is woken, exactly as an announced session
                 // the workbench cannot place marks it.
                 Some(false) => {
-                    if self.session_hidden_from_sidebar(session.id.as_str()) {
-                        // A mutation in flight took this row off the sidebar,
-                        // and the read that answers it filters the row back
-                        // out — not a reason to re-read anything.
+                    if self.session_hidden_from_sidebar(session.id.as_str())
+                        || self
+                            .optimistically_removed_project_ids
+                            .contains(session.project_id.as_str())
+                        || !session_belongs_on_sidebar(&session)
+                    {
+                        // A mutation in flight or archived/deleted status took
+                        // this row off the sidebar, and the overview filters it
+                        // back out — not a reason to re-read anything.
                         continue;
                     }
                     // Whatever parked the snapshot — an announcement it could
@@ -41105,7 +41132,15 @@ impl VibexWorkbench {
                     {
                         page_changed = true;
                     }
-                    if !self.sessions.iter().any(|root| root.id == session.id) {
+                    if self.is_side_chat_session_id(session.id.as_str()) {
+                        // Side-chat sessions are deliberately routed into
+                        // `side_chat_sessions_by_id` rather than `self.sessions`
+                        // so they stay off the main sidebar; treating their
+                        // absence from `self.sessions` as stale triggers an
+                        // unbounded delegated-tree -> overview -> workspace-git
+                        // reload spin loop. Fall through to `upsert_session_snapshot`
+                        // to keep their metadata fresh.
+                    } else if !self.sessions.iter().any(|root| root.id == session.id) {
                         self.delegated_roots_dirty = true;
                         self.delegated_refresh_wake.notify_one();
                         continue;
@@ -48711,6 +48746,7 @@ impl VibexWorkbench {
             // previous parent's child session visible after navigation.
             self.clear_child_agent_context();
             self.selection_menu.close(motion::reduced_motion(cx));
+            self.notify_selection_translation_overlay(cx);
             self.ui_surface_inline_loading.clear();
             let keep_side_chat_id = self.side_chat_session_id_for(session_id.as_str());
             self.code_workbench.update(cx, |workbench, cx| {
@@ -50770,7 +50806,9 @@ impl VibexWorkbench {
                     self.publish_sidebar_invalidation();
                 }
                 if changed {
-                    if unknown {
+                    if self.is_side_chat_session_id(session.id.as_str()) {
+                        self.upsert_session_snapshot(session);
+                    } else if unknown {
                         let session = self.reconcile_pending_new_session_title(session);
                         self.delegated_sessions
                             .insert(session_id.as_str().to_string(), session);
@@ -71740,9 +71778,11 @@ impl VibexWorkbench {
             || !self.child_agent_tabs.is_empty();
         let side_chat_session_id = self.selected_session_side_chat_id();
         let side_chat_active = preview_open
-            && side_chat_session_id
-                .as_deref()
-                .is_some_and(|id| self.code_workbench.read(cx).is_side_chat_tab_active(id));
+            && side_chat_session_id.as_deref().is_some_and(|id| {
+                self.code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(id)
+            });
         // The insertion line only draws while a drag is in flight, so a
         // finished or cancelled drag cannot leave one behind.
         let drop_target = cx
@@ -97327,13 +97367,11 @@ impl VibexWorkbench {
         if summary.files.is_empty() {
             return None;
         }
-        if is_latest_turn {
-            let code_workbench = self.code_workbench.read(cx);
-            if let Some(status) = code_workbench.git_status()
-                && status.workspace_id == session.workspace_id
-            {
-                apply_git_status_to_turn_file_changes(&mut summary, status);
-            }
+        if is_latest_turn
+            && let Some(status) = self.code_git_status_snapshot.borrow().as_deref()
+            && status.workspace_id == session.workspace_id
+        {
+            apply_git_status_to_turn_file_changes(&mut summary, status);
         }
 
         let expanded = self
@@ -131388,12 +131426,8 @@ impl Render for VibexWorkbench {
             .flatten();
         let composer_suggestion_overlay =
             suggestion_target.map(|target| self.render_composer_suggestions(target, window, cx));
-        let selection_floating_menu_overlay = (!opaque_cover_active)
-            .then(|| self.render_selection_floating_menu_overlay(window, cx))
-            .flatten();
-        let translation_hover_overlay = (!opaque_cover_active)
-            .then(|| self.render_translation_hover_overlay(window, cx))
-            .flatten();
+        let selection_translation_overlay =
+            (!opaque_cover_active).then(|| self.ensure_selection_translation_overlay_view(cx));
         let attachment_image_preview = (!opaque_cover_active)
             .then(|| self.render_attachment_image_preview(window, cx))
             .flatten();
@@ -131549,7 +131583,7 @@ impl Render for VibexWorkbench {
                         .selection_menu
                         .dismiss_current(motion::reduced_motion(cx))
                 {
-                    cx.notify();
+                    this.notify_selection_translation_overlay(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -131718,7 +131752,11 @@ impl Render for VibexWorkbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    let was_open = this.selection_menu.is_open();
                     this.selection_menu.begin_drag(motion::reduced_motion(cx));
+                    if was_open {
+                        this.notify_selection_translation_overlay(cx);
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
@@ -131797,11 +131835,8 @@ impl Render for VibexWorkbench {
                 .absolute()
                 .size_0()
             })
-            .when_some(translation_hover_overlay, |this, overlay| {
-                this.child(overlay)
-            })
-            .when_some(selection_floating_menu_overlay, |this, overlay| {
-                this.child(overlay)
+            .when_some(selection_translation_overlay, |this, overlay| {
+                this.child(div().absolute().inset_0().child(overlay))
             })
             .when_some(attachment_image_preview, |this, preview| {
                 this.child(preview)
@@ -179991,5 +180026,58 @@ mod route_picker_tests {
                 "explicit scoped project override must clear stale origin_workspace_id"
             );
         });
+    }
+
+    #[test]
+    fn side_chat_activity_and_selection_overlays_stay_isolated_from_root_workbench() {
+        let app_source = include_str!("app.rs");
+        let activity_bar = app_source
+            .split_once("    fn render_right_rail_activity_bar(&mut self, cx: &mut Context<Self>)")
+            .and_then(|(_, tail)| tail.split_once("\n        let drop_target = cx"))
+            .map(|(body, _)| body)
+            .expect("render_right_rail_activity_bar should remain inspectable");
+        assert!(
+            !activity_bar.contains("code_workbench.read(cx)"),
+            "render_right_rail_activity_bar must read the mirrored active side-chat set instead of code_workbench.read(cx)"
+        );
+        assert!(activity_bar.contains("code_active_side_chat_session_ids"));
+
+        let render_fn = app_source
+            .split_once("impl Render for VibexWorkbench {")
+            .and_then(|(_, tail)| tail.split_once("\nimpl VibexWorkbench {"))
+            .map(|(body, _)| body)
+            .expect("VibexWorkbench::render should remain inspectable");
+        assert!(
+            render_fn.contains("ensure_selection_translation_overlay_view(cx)"),
+            "selection and translation overlays must mount behind a dedicated retained view"
+        );
+        assert!(
+            !render_fn.contains("self.render_selection_floating_menu_overlay("),
+            "VibexWorkbench::render must not invoke render_selection_floating_menu_overlay inline"
+        );
+        assert!(
+            !render_fn.contains("self.render_translation_hover_overlay("),
+            "VibexWorkbench::render must not invoke render_translation_hover_overlay inline"
+        );
+
+        let features_source = include_str!("session_features.rs");
+        let menu_overlay = features_source
+            .split_once("    fn render_selection_floating_menu_overlay(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn find_markdown_surface_entry("))
+            .map(|(body, _)| body)
+            .expect("render_selection_floating_menu_overlay should remain inspectable");
+        assert!(
+            menu_overlay.contains("overlay_weak.update(cx, |_, cx| cx.notify())"),
+            "selection menu animation frames must notify only SelectionTranslationOverlayView"
+        );
+
+        let hover_overlay = features_source
+            .split_once("    fn render_translation_hover_overlay(")
+            .map(|(_, tail)| tail)
+            .expect("render_translation_hover_overlay should remain inspectable");
+        assert!(
+            hover_overlay.contains("overlay_weak.update(cx, |_, cx| cx.notify())"),
+            "translation hover animation frames must notify only SelectionTranslationOverlayView"
+        );
     }
 }

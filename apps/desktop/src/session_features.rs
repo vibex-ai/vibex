@@ -51,11 +51,64 @@ impl Render for SideChatPaneView {
         let session_id = self.session_id.clone();
         let element = motion::with_hover_owner(owner, || {
             workbench.update(cx, |this, cx| {
+                if this.selection_menu.is_open() {
+                    this.schedule_selection_translation_overlay_sync(window);
+                }
                 this.render_side_chat_pane(&session_id, window, cx)
             })
         });
         motion::schedule_hover_frames_for(owner, window);
         element
+    }
+}
+
+/// Dedicated render boundary for the floating selection toolbar and
+/// underlined-selection translation hover popover.
+///
+/// Isolates `TextViewState::read(cx)` anchor tracking, pointer-hover enter/leave
+/// transitions, and 60fps enter/exit `on_next_frame` animation ticks away from
+/// root [`VibexWorkbench`] so none of them dirty the shell, sidebar, timeline,
+/// composer, or right rail.
+pub(crate) struct SelectionTranslationOverlayView {
+    workbench: WeakEntity<VibexWorkbench>,
+    active: Rc<Cell<bool>>,
+}
+
+impl SelectionTranslationOverlayView {
+    fn new(workbench: &Entity<VibexWorkbench>, active: Rc<Cell<bool>>) -> Self {
+        Self {
+            workbench: workbench.downgrade(),
+            active,
+        }
+    }
+}
+
+impl Render for SelectionTranslationOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.active.get() {
+            return Empty.into_any_element();
+        }
+        let Some(workbench) = self.workbench.upgrade() else {
+            self.active.set(false);
+            return Empty.into_any_element();
+        };
+        let overlay_weak = cx.weak_entity();
+        let (translation_hover, selection_menu) = workbench.update(cx, |this, cx| {
+            let translation =
+                this.render_translation_hover_overlay(overlay_weak.clone(), window, cx);
+            let selection = this.render_selection_floating_menu_overlay(overlay_weak, window, cx);
+            (translation, selection)
+        });
+        if translation_hover.is_none() && selection_menu.is_none() {
+            self.active.set(false);
+            return Empty.into_any_element();
+        }
+        div()
+            .size_full()
+            .relative()
+            .when_some(translation_hover, |this, overlay| this.child(overlay))
+            .when_some(selection_menu, |this, overlay| this.child(overlay))
+            .into_any_element()
     }
 }
 
@@ -572,6 +625,7 @@ impl VibexWorkbench {
         self.side_chat_pane_views.remove(&sid_owned);
         self.deleted_session_ids.insert(sid_owned.clone());
         self.translation_state.clear_session(&sid_owned, reduced);
+        self.notify_selection_translation_overlay(cx);
         self.forget_session_view(&sid_owned);
         self.composer_drafts.consume(&sid_owned);
         self.composer_queue
@@ -754,8 +808,50 @@ impl VibexWorkbench {
     }
 
     // -----------------------------------------------------------------------
-    // Selection Floating Menu
+    // Selection Floating Menu & Translation Overlay Isolation
     // -----------------------------------------------------------------------
+
+    pub(super) fn ensure_selection_translation_overlay_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Entity<SelectionTranslationOverlayView> {
+        let active = self.selection_menu.has_visual() || self.translation_state.hover.has_visual();
+        self.selection_translation_overlay_active.set(active);
+        if let Some(existing) = self.selection_translation_overlay_view.as_ref() {
+            return existing.clone();
+        }
+        let workbench = cx.entity();
+        let flag = self.selection_translation_overlay_active.clone();
+        let view = cx.new(|_| SelectionTranslationOverlayView::new(&workbench, flag));
+        self.selection_translation_overlay_view = Some(view.clone());
+        view
+    }
+
+    pub(super) fn notify_selection_translation_overlay(&self, cx: &mut Context<Self>) {
+        let active = self.selection_menu.has_visual() || self.translation_state.hover.has_visual();
+        self.selection_translation_overlay_active.set(active);
+        if let Some(view) = self.selection_translation_overlay_view.as_ref() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    pub(super) fn schedule_selection_translation_overlay_sync(&self, window: &mut Window) {
+        let Some(view) = self.selection_translation_overlay_view.as_ref() else {
+            return;
+        };
+        let weak = view.downgrade();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn notify_translation_surface_views(&self, session_id: &str, cx: &mut Context<Self>) {
+        if let Some(side_chat_view) = self.side_chat_pane_views.get(session_id) {
+            side_chat_view.update(cx, |_, cx| cx.notify());
+        } else {
+            self.notify_timeline_surface_views_only(cx);
+        }
+    }
 
     /// Called whenever `TextSelection` changes in the window.
     pub(super) fn on_window_text_selection_changed(
@@ -768,7 +864,7 @@ impl VibexWorkbench {
             self.selection_menu_settle_task = None;
             if self.selection_menu.is_open() {
                 self.selection_menu.close(reduced);
-                cx.notify();
+                self.notify_selection_translation_overlay(cx);
             }
             return;
         }
@@ -815,7 +911,7 @@ impl VibexWorkbench {
         {
             if self.selection_menu.is_open() {
                 self.selection_menu.close(reduced);
-                cx.notify();
+                self.notify_selection_translation_overlay(cx);
             }
             return;
         }
@@ -823,7 +919,7 @@ impl VibexWorkbench {
         if !TextSelection::has_selection(window, cx) {
             if self.selection_menu.is_open() {
                 self.selection_menu.close(reduced);
-                cx.notify();
+                self.notify_selection_translation_overlay(cx);
             }
             return;
         }
@@ -833,7 +929,7 @@ impl VibexWorkbench {
         if trimmed.is_empty() {
             if self.selection_menu.is_open() {
                 self.selection_menu.close(reduced);
-                cx.notify();
+                self.notify_selection_translation_overlay(cx);
             }
             return;
         }
@@ -841,14 +937,14 @@ impl VibexWorkbench {
         let Some(snapshot) = self.capture_timeline_selection_snapshot(trimmed, window, cx) else {
             if self.selection_menu.is_open() {
                 self.selection_menu.close(reduced);
-                cx.notify();
+                self.notify_selection_translation_overlay(cx);
             }
             return;
         };
 
         self.selection_menu
             .set_settled_selection(Some(snapshot), reduced);
-        cx.notify();
+        self.notify_selection_translation_overlay(cx);
     }
 
     /// Locates the conversation message surface owning the current selection
@@ -980,6 +1076,7 @@ impl VibexWorkbench {
         let reduced = motion::reduced_motion(cx);
         TextSelection::clear(window, cx);
         self.selection_menu.close(reduced);
+        self.notify_selection_translation_overlay(cx);
 
         match action {
             SelectionMenuAction::Copy => {
@@ -1009,13 +1106,14 @@ impl VibexWorkbench {
                 self.open_side_chat_for_selected(Some(quote_text), None, window, cx);
             }
         }
-        cx.notify();
     }
 
-    /// Renders the animated floating selection pill above the shell, tracking
-    /// scroll updates and scheduling animation frames while entering/exiting.
-    pub(super) fn render_selection_floating_menu_overlay(
+    /// Renders the animated floating selection pill inside
+    /// [`SelectionTranslationOverlayView`], tracking scroll updates and
+    /// scheduling animation frames solely on that overlay boundary.
+    fn render_selection_floating_menu_overlay(
         &mut self,
+        overlay_weak: WeakEntity<SelectionTranslationOverlayView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1041,9 +1139,8 @@ impl VibexWorkbench {
 
         let (snapshot, progress, animating) = self.selection_menu.sample_and_advance()?;
         if animating {
-            let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
+                let _ = overlay_weak.update(cx, |_, cx| cx.notify());
             });
         }
 
@@ -1157,6 +1254,7 @@ impl VibexWorkbench {
             return;
         };
 
+        let translation_session_id = snapshot.session_id.clone();
         let entry_id = self.translation_state.insert_selection_loading(
             snapshot.session_id.clone(),
             snapshot.surface_key.clone(),
@@ -1164,8 +1262,8 @@ impl VibexWorkbench {
             snapshot.text.clone(),
             target_locale,
         );
-        self.notify_timeline_surface_views_only(cx);
-        cx.notify();
+        self.notify_translation_surface_views(&translation_session_id, cx);
+        self.notify_selection_translation_overlay(cx);
 
         let original_text = snapshot.text.clone();
         let authority_generation = self.authority_generation;
@@ -1233,8 +1331,8 @@ impl VibexWorkbench {
                         );
                     }
                 }
-                this.notify_timeline_surface_views_only(cx);
-                cx.notify();
+                this.notify_translation_surface_views(&translation_session_id, cx);
+                this.notify_selection_translation_overlay(cx);
             });
         })
         .detach();
@@ -1549,7 +1647,7 @@ impl VibexWorkbench {
             .translation_state
             .handle_pointer_move(position, reduced);
         if changed {
-            cx.notify();
+            self.notify_selection_translation_overlay(cx);
         }
         if needs_leave_timer {
             self.translation_leave_task = Some(cx.spawn_in(window, async move |entity, cx| {
@@ -1560,7 +1658,7 @@ impl VibexWorkbench {
                     this.translation_leave_task = None;
                     let reduced = motion::reduced_motion(cx);
                     if this.translation_state.flush_pending_leave(reduced) {
-                        cx.notify();
+                        this.notify_selection_translation_overlay(cx);
                     }
                 });
             }));
@@ -1568,18 +1666,19 @@ impl VibexWorkbench {
     }
 
     /// Renders the floating hover popover for an underlined selection
-    /// translation when the pointer hovers over the underline or popover.
-    pub(super) fn render_translation_hover_overlay(
+    /// translation inside [`SelectionTranslationOverlayView`], scheduling
+    /// animation frames solely on that overlay boundary.
+    fn render_translation_hover_overlay(
         &mut self,
+        overlay_weak: WeakEntity<SelectionTranslationOverlayView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (entry_id, anchor_rect, progress, animating) =
             self.translation_state.hover.sample_and_advance()?;
         if animating {
-            let weak = cx.weak_entity();
             window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
+                let _ = overlay_weak.update(cx, |_, cx| cx.notify());
             });
         }
         let entry = self
@@ -1587,6 +1686,7 @@ impl VibexWorkbench {
             .selection_entries
             .get(&entry_id)?
             .clone();
+        let dismiss_session_id = entry.session_id.clone();
         let viewport = window.viewport_size();
         let bounds_entity = cx.weak_entity();
         let dismiss_entity = cx.weak_entity();
@@ -1601,11 +1701,12 @@ impl VibexWorkbench {
                 });
             },
             move |id, _window, cx| {
+                let session_id = dismiss_session_id.clone();
                 let _ = dismiss_entity.update(cx, |this, cx| {
                     let reduced = motion::reduced_motion(cx);
                     this.translation_state.remove_selection(id, reduced);
-                    this.notify_timeline_surface_views_only(cx);
-                    cx.notify();
+                    this.notify_translation_surface_views(&session_id, cx);
+                    this.notify_selection_translation_overlay(cx);
                 });
             },
             cx,

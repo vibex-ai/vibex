@@ -2064,7 +2064,16 @@ impl GitBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime.git().diff(&request).map_err(Into::into)
+            let git = runtime.git();
+            tokio::task::spawn_blocking(move || git.diff(&request))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_diff_task_failed",
+                        "the git diff task did not complete",
+                    )
+                })?
+                .map_err(Into::into)
         })
     }
 
@@ -2075,9 +2084,18 @@ impl GitBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .git()
-                .project_git_eligibility(&workspace_id)
+            let git = runtime.git();
+            // `project_git_eligibility` opens SQLite and spawns `git`
+            // subprocesses; running it on `spawn_blocking` keeps Tokio async
+            // workers responsive for event streams and UI pumps.
+            tokio::task::spawn_blocking(move || git.project_git_eligibility(&workspace_id))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_worktree_eligibility_task_failed",
+                        "the git worktree eligibility task did not complete",
+                    )
+                })?
                 .map_err(Into::into)
         })
     }
@@ -2089,9 +2107,17 @@ impl GitBackend for NativeBackend {
         let runtime = self.runtime.clone();
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
-            runtime
-                .git()
-                .worktree_snapshot(&workspace_id)
+            let git = runtime.git();
+            // `worktree_snapshot` opens SQLite and probes `git` worktree state;
+            // keep it off async worker threads.
+            tokio::task::spawn_blocking(move || git.worktree_snapshot(&workspace_id))
+                .await
+                .map_err(|_| {
+                    BackendError::failed(
+                        "git_worktree_snapshot_task_failed",
+                        "the git worktree snapshot task did not complete",
+                    )
+                })?
                 .map_err(Into::into)
         })
     }
