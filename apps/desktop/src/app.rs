@@ -8616,6 +8616,24 @@ pub struct SessionView {
     inline_user_message_edit: Option<InlineUserMessageEdit>,
     turn_preview_rail_visible: bool,
     turn_preview_active_index: Option<usize>,
+    /// The session's user-turn index, which is what the conversation rail
+    /// numbers its slots from. `None` until the read lands, and the rail falls
+    /// back to the loaded window while it is missing. Kept per session view so
+    /// concurrently mounted panes (such as a side chat or split group) never
+    /// reset each other's index into a reload loop.
+    rail_turn_index: Option<Rc<RailTurnIndex>>,
+    /// Whether a turn-index read is travelling for this session.
+    rail_turn_index_loading: bool,
+    /// The session whose turn-index read the authority declined.
+    rail_turn_index_failed: Option<VibexSessionId>,
+    /// Prompt texts read back for rail cards of turns the window does not
+    /// hold, keyed by the turn's user-row sequence.
+    rail_turn_preview_text: HashMap<i64, String>,
+    /// Turns whose prompt text is already travelling for this session.
+    rail_turn_preview_in_flight: BTreeSet<i64>,
+    /// The turn a rail click asked for in this session, while history pages
+    /// toward it.
+    pending_rail_turn_jump: Option<RailTurnJump>,
     timeline_item_index: RefCell<TimelineItemIndex>,
     timeline_follow: TimelineFollowState,
     /// The transcript's own scroll position and row layout.
@@ -8980,6 +8998,12 @@ impl SessionView {
             inline_user_message_edit: None,
             turn_preview_rail_visible: false,
             turn_preview_active_index: None,
+            rail_turn_index: None,
+            rail_turn_index_loading: false,
+            rail_turn_index_failed: None,
+            rail_turn_preview_text: HashMap::new(),
+            rail_turn_preview_in_flight: BTreeSet::new(),
+            pending_rail_turn_jump: None,
             timeline_item_index: RefCell::new(TimelineItemIndex::default()),
             timeline_follow: TimelineFollowState::default(),
             timeline_scroll: gpui::ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
@@ -15633,28 +15657,6 @@ pub struct VibexWorkbench {
     session_search_scan_generation: u64,
     session_search_scan_task: Option<Task<()>>,
     pending_session_search_jump: Option<SessionSearchTarget>,
-    /// The session's user-turn index, which is what the conversation rail
-    /// numbers its slots from. `None` until the read lands, and the rail falls
-    /// back to the loaded window while it is missing.
-    rail_turn_index: Option<Rc<RailTurnIndex>>,
-    /// Whether a turn-index read is travelling. One at a time: a second read
-    /// for the same session would answer the same page.
-    rail_turn_index_loading: bool,
-    /// The session whose turn-index read the authority declined.
-    ///
-    /// A backend that does not serve the read would answer the same refusal on
-    /// every frame, so the rail stops asking for that session and stays on the
-    /// turns the window holds. Keyed by session so the next conversation, or
-    /// the real id of a session first shown optimistically, asks again.
-    rail_turn_index_failed: Option<VibexSessionId>,
-    /// Prompt texts read back for rail cards of turns the window does not
-    /// hold, keyed by the turn's user-row sequence.
-    rail_turn_preview_text: HashMap<i64, String>,
-    /// Turns whose prompt text is already travelling, so a pointer moving
-    /// across a slot does not ask twice.
-    rail_turn_preview_in_flight: BTreeSet<i64>,
-    /// The turn a rail click asked for, while history pages toward it.
-    pending_rail_turn_jump: Option<RailTurnJump>,
     session_search_highlight_item_id: Option<String>,
     session_search_highlight_query: Option<String>,
     /// Which occurrence inside the active row the find bar is on, so stepping
@@ -16694,19 +16696,25 @@ impl VibexWorkbench {
                         generation,
                         outcome,
                     );
-                    // A rail jump asked for this page; its completion is what
-                    // moves the chase one step closer to the clicked turn.
-                    if merged {
-                        this.advance_rail_turn_jump(cx);
-                    } else if this
-                        .pending_rail_turn_jump
-                        .as_ref()
-                        .is_some_and(|jump| jump.session_id == session_id)
-                    {
-                        // The page did not land — a cursor the authority does
-                        // not understand, or a read that failed — so the chase
-                        // ends instead of reading the same page forever.
-                        this.pending_rail_turn_jump = None;
+                    let has_view = this.view_session_id.as_ref() == Some(&session_id)
+                        || this.session_views.contains_key(session_id.as_str());
+                    if has_view {
+                        this.with_session_view_for_render(Some(&session_id), |this| {
+                            // A rail jump asked for this page; its completion is what
+                            // moves the chase one step closer to the clicked turn.
+                            if merged {
+                                this.advance_rail_turn_jump(cx);
+                            } else if this
+                                .pending_rail_turn_jump
+                                .as_ref()
+                                .is_some_and(|jump| jump.session_id == session_id)
+                            {
+                                // The page did not land — a cursor the authority does
+                                // not understand, or a read that failed — so the chase
+                                // ends instead of reading the same page forever.
+                                this.pending_rail_turn_jump = None;
+                            }
+                        });
                     }
                     cx.notify();
                 });
@@ -18226,12 +18234,6 @@ impl VibexWorkbench {
             session_search_scan_generation: 0,
             session_search_scan_task: None,
             pending_session_search_jump: None,
-            rail_turn_index: None,
-            rail_turn_index_loading: false,
-            rail_turn_index_failed: None,
-            rail_turn_preview_text: HashMap::new(),
-            rail_turn_preview_in_flight: BTreeSet::new(),
-            pending_rail_turn_jump: None,
             session_search_highlight_item_id: None,
             session_search_highlight_query: None,
             conversation_find_active_match_ordinal: 0,
@@ -49468,10 +49470,9 @@ impl VibexWorkbench {
             });
         }
         self.session_generation = self.session_generation.saturating_add(1);
-        // The rail's index, its card texts and a pending jump all describe the
-        // session that was on screen; a sequence from it must never address a
-        // turn in the next one.
-        self.reset_rail_turn_index();
+        // Cancel any history-paging rail jump on the outgoing session view;
+        // each session view retains its own turn index and preview text cache.
+        self.pending_rail_turn_jump = None;
         let generation = self.session_generation;
         let previous_session_id = self.selected_session_id.clone();
         self.selected_session_id = Some(session_id.clone());
@@ -74795,6 +74796,10 @@ impl VibexWorkbench {
         if !enabled {
             self.turn_preview_rail_visible = false;
             self.turn_preview_active_index = None;
+            for view in self.session_views.values_mut() {
+                view.turn_preview_rail_visible = false;
+                view.turn_preview_active_index = None;
+            }
         }
         self.queue_ui_state();
         cx.notify();
@@ -93483,7 +93488,8 @@ impl VibexWorkbench {
     fn show_turn_preview_rail(&mut self, cx: &mut Context<Self>) {
         if !self.turn_preview_rail_visible {
             self.turn_preview_rail_visible = true;
-            self.notify_turn_preview_rail_views(cx);
+            let session_id = self.timeline.session_id.clone();
+            self.notify_turn_preview_rail_view_for(session_id.as_ref(), cx);
         }
     }
 
@@ -93492,7 +93498,8 @@ impl VibexWorkbench {
         {
             self.turn_preview_rail_visible = false;
             self.turn_preview_active_index = None;
-            self.notify_turn_preview_rail_views(cx);
+            let session_id = self.timeline.session_id.clone();
+            self.notify_turn_preview_rail_view_for(session_id.as_ref(), cx);
         }
     }
 
@@ -93511,7 +93518,8 @@ impl VibexWorkbench {
         };
         if self.turn_preview_active_index != next {
             self.turn_preview_active_index = next;
-            self.notify_turn_preview_rail_views(cx);
+            let session_id = self.timeline.session_id.clone();
+            self.notify_turn_preview_rail_view_for(session_id.as_ref(), cx);
         }
     }
 
@@ -93539,6 +93547,7 @@ impl VibexWorkbench {
         pinned: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let rail_session_id = self.timeline.session_id.clone();
         let locale = self.resolved_locale();
         let reduced_motion = self.ui_state.appearance.reduced_motion;
         let foreground = cx.theme().foreground;
@@ -93812,6 +93821,8 @@ impl VibexWorkbench {
                             .child(div().relative().top(px(card_anchor_y)).child(card))
                     });
 
+                    let hover_session_id = rail_session_id.clone();
+                    let click_session_id = rail_session_id.clone();
                     h_flex()
                         .id(format!("turn-preview-{preview_index}"))
                         .relative()
@@ -93832,13 +93843,27 @@ impl VibexWorkbench {
                         .aria_label(aria_label)
                         .focus_visible(move |style| style.bg(ring.opacity(0.08)))
                         .on_hover(cx.listener(move |this, hovered, _, cx| {
-                            this.set_turn_preview_active_index(preview_index, *hovered, cx);
-                            if *hovered && !loaded {
-                                this.request_rail_turn_preview_text(sequence, cx);
-                            }
+                            this.with_session_view_for_render(
+                                hover_session_id.as_ref(),
+                                |this| {
+                                    this.set_turn_preview_active_index(
+                                        preview_index,
+                                        *hovered,
+                                        cx,
+                                    );
+                                    if *hovered && !loaded {
+                                        this.request_rail_turn_preview_text(sequence, cx);
+                                    }
+                                },
+                            );
                         }))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.activate_rail_turn(sequence, cx);
+                            this.with_session_view_for_render(
+                                click_session_id.as_ref(),
+                                |this| {
+                                    this.activate_rail_turn(sequence, cx);
+                                },
+                            );
                         }))
                         .child(
                             div()
@@ -93887,6 +93912,8 @@ impl VibexWorkbench {
             _ => "Conversation turn preview",
         };
 
+        let rail_hover_session_id = rail_session_id.clone();
+        let trigger_hover_session_id = rail_session_id;
         div()
             .id("agent-turn-preview-rail")
             .debug_selector(|| "agent-turn-preview-rail".to_string())
@@ -93897,15 +93924,16 @@ impl VibexWorkbench {
             .w(px(AGENT_TURN_PREVIEW_RAIL_WIDTH))
             .role(Role::Navigation)
             .aria_label(navigation_label)
-            .on_hover(
-                cx.listener(|this, hovered, _, cx| {
-                    this.handle_turn_preview_rail_hover(*hovered, cx)
-                }),
-            )
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                this.with_session_view_for_render(rail_hover_session_id.as_ref(), |this| {
+                    this.handle_turn_preview_rail_hover(*hovered, cx);
+                });
+            }))
             // The edge trigger is the hover reveal's own affordance. A pinned
             // rail is already up, so the strip would only add a dead hover
             // target over the content's gutter.
             .when(!pinned, |this| {
+                let trigger_hover_session_id = trigger_hover_session_id.clone();
                 this.child(
                     div()
                         .id("agent-turn-preview-edge-trigger")
@@ -93914,9 +93942,14 @@ impl VibexWorkbench {
                         .bottom_0()
                         .left_0()
                         .w(px(AGENT_TURN_PREVIEW_EDGE_TRIGGER_WIDTH))
-                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                        .on_hover(cx.listener(move |this, hovered, _, cx| {
                             if *hovered {
-                                this.show_turn_preview_rail(cx);
+                                this.with_session_view_for_render(
+                                    trigger_hover_session_id.as_ref(),
+                                    |this| {
+                                        this.show_turn_preview_rail(cx);
+                                    },
+                                );
                             }
                         })),
                 )
@@ -94946,7 +94979,6 @@ impl VibexWorkbench {
         if runtime.is_none() && backend.is_none() {
             return;
         }
-        let generation = self.session_generation;
         let request_session_id = session_id.clone();
         self.rail_turn_index_loading = true;
         let page_budget = if refresh_only {
@@ -95018,31 +95050,43 @@ impl VibexWorkbench {
                     )),
                 };
                 let _ = entity.update(cx, |this, cx| {
-                    this.rail_turn_index_loading = false;
-                    if this.session_generation != generation
-                        || this.timeline.session_id.as_ref() != Some(&session_id)
-                    {
+                    let has_view = this.view_session_id.as_ref() == Some(&session_id)
+                        || this.session_views.contains_key(session_id.as_str());
+                    if !has_view {
                         return;
                     }
-                    // A read that failed leaves the rail on what it has and
-                    // stops it from asking again this session: the authority
-                    // that refused once will refuse every frame.
-                    let Ok(page) = outcome else {
-                        this.rail_turn_index_failed = Some(session_id);
-                        return;
-                    };
-                    let mut index = this
-                        .rail_turn_index
-                        .take()
-                        .map(Rc::unwrap_or_clone)
-                        .unwrap_or_else(|| RailTurnIndex {
-                            session_id: session_id.clone(),
-                            entries: Vec::new(),
-                            total_turns: 0,
+                    let updated = this.with_session_view_for_render(Some(&session_id), |this| {
+                        this.rail_turn_index_loading = false;
+                        if this.timeline.session_id.as_ref() != Some(&session_id) {
+                            return false;
+                        }
+                        // A read that failed leaves the rail on what it has and
+                        // stops it from asking again this session: the authority
+                        // that refused once will refuse every frame.
+                        let Ok(page) = outcome else {
+                            this.rail_turn_index_failed = Some(session_id.clone());
+                            return false;
+                        };
+                        let previous = this.rail_turn_index.clone();
+                        let mut index = this
+                            .rail_turn_index
+                            .take()
+                            .map(Rc::unwrap_or_clone)
+                            .unwrap_or_else(|| RailTurnIndex {
+                                session_id: session_id.clone(),
+                                entries: Vec::new(),
+                                total_turns: 0,
+                            });
+                        index.merge_page(page);
+                        let changed = previous.as_ref().is_none_or(|prev| {
+                            prev.total_turns != index.total_turns || prev.entries != index.entries
                         });
-                    index.merge_page(page);
-                    this.rail_turn_index = Some(Rc::new(index));
-                    cx.notify();
+                        this.rail_turn_index = Some(Rc::new(index));
+                        changed
+                    });
+                    if updated {
+                        this.notify_turn_preview_rail_view_for(Some(&session_id), cx);
+                    }
                 });
             },
         )
@@ -95070,7 +95114,6 @@ impl VibexWorkbench {
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
-        let generation = self.session_generation;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             match runtime {
                 Some(runtime) => runtime.agent().fetch_timeline_item(request).await,
@@ -95099,26 +95142,38 @@ impl VibexWorkbench {
                     )),
                 };
                 let _ = entity.update(cx, |this, cx| {
-                    this.rail_turn_preview_in_flight.remove(&sequence);
-                    if this.session_generation != generation
-                        || this.timeline.session_id.as_ref() != Some(&session_id)
-                    {
+                    let has_view = this.view_session_id.as_ref() == Some(&session_id)
+                        || this.session_views.contains_key(session_id.as_str());
+                    if !has_view {
                         return;
                     }
-                    let Ok(item) = outcome else {
-                        return;
-                    };
-                    let vibex_core::TimelinePayload::UserMessage(payload) = &item.payload else {
-                        return;
-                    };
-                    if this.rail_turn_preview_text.len() >= AGENT_RAIL_PREVIEW_TEXT_CACHE {
-                        this.rail_turn_preview_text.clear();
+                    let updated = this.with_session_view_for_render(Some(&session_id), |this| {
+                        this.rail_turn_preview_in_flight.remove(&sequence);
+                        if this.timeline.session_id.as_ref() != Some(&session_id) {
+                            return false;
+                        }
+                        let Ok(item) = outcome else {
+                            return false;
+                        };
+                        let vibex_core::TimelinePayload::UserMessage(payload) = &item.payload
+                        else {
+                            return false;
+                        };
+                        if this.rail_turn_preview_text.len() >= AGENT_RAIL_PREVIEW_TEXT_CACHE {
+                            this.rail_turn_preview_text.clear();
+                        }
+                        this.rail_turn_preview_text.insert(
+                            sequence,
+                            vibex_core::user_message_display_text(
+                                &payload.text,
+                                &payload.attachments,
+                            ),
+                        );
+                        true
+                    });
+                    if updated {
+                        this.notify_turn_preview_rail_view_for(Some(&session_id), cx);
                     }
-                    this.rail_turn_preview_text.insert(
-                        sequence,
-                        vibex_core::user_message_display_text(&payload.text, &payload.attachments),
-                    );
-                    cx.notify();
                 });
             },
         )
@@ -95179,9 +95234,7 @@ impl VibexWorkbench {
         let session_id = jump.session_id.clone();
         let sequence = jump.sequence;
         let steps = jump.steps;
-        if self.timeline.session_id.as_ref() != Some(&session_id)
-            || self.selected_session_id.as_ref() != Some(&session_id)
-        {
+        if self.timeline.session_id.as_ref() != Some(&session_id) {
             self.pending_rail_turn_jump = None;
             return false;
         }
@@ -114081,6 +114134,23 @@ impl VibexWorkbench {
                 .cached(StyleRefinement::default().w_full().h(row_height))
                 .into_any_element(),
         )
+    }
+
+    /// Repaints only the turn preview rail view belonging to `session_id`
+    /// (falling back to all mounted rail views if no session id is known, or
+    /// the workbench when no rail view exists yet).
+    fn notify_turn_preview_rail_view_for(
+        &self,
+        session_id: Option<&VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session_id) = session_id
+            && let Some(view) = self.turn_preview_rail_views.get(session_id.as_str())
+        {
+            view.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        self.notify_turn_preview_rail_views(cx);
     }
 
     /// Repaints only the mounted turn preview rail views (falling back to the
@@ -167745,6 +167815,47 @@ Intro paragraph.
             renderer.contains("agent-turn-preview-rail-open"),
             "the rail reveal stays the card's only entrance"
         );
+    }
+
+    #[test]
+    fn turn_preview_rail_state_is_isolated_per_session_view() {
+        let source = include_str!("app.rs");
+        let session_view = source
+            .split_once("pub struct SessionView {")
+            .and_then(|(_, tail)| tail.split_once("\nimpl SessionView {"))
+            .map(|(body, _)| body)
+            .expect("SessionView struct should remain inspectable");
+        assert!(session_view.contains("rail_turn_index: Option<Rc<RailTurnIndex>>"));
+        assert!(session_view.contains("rail_turn_index_loading: bool"));
+        assert!(session_view.contains("rail_turn_preview_text: HashMap<i64, String>"));
+        assert!(session_view.contains("pending_rail_turn_jump: Option<RailTurnJump>"));
+
+        let workbench_struct = source
+            .split_once("pub struct VibexWorkbench {")
+            .and_then(|(_, tail)| tail.split_once("\nimpl std::ops::Deref for VibexWorkbench {"))
+            .map(|(body, _)| body)
+            .expect("VibexWorkbench struct should remain inspectable");
+        assert!(!workbench_struct.contains("rail_turn_index:"));
+        assert!(!workbench_struct.contains("rail_turn_index_loading:"));
+
+        let renderer = source
+            .split_once("    fn render_agent_turn_preview_rail(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_workbench("))
+            .map(|(body, _)| body)
+            .expect("turn preview renderer should remain inspectable");
+        assert!(renderer.contains("let rail_session_id = self.timeline.session_id.clone();"));
+        assert!(
+            renderer.matches("with_session_view_for_render(").count() >= 4,
+            "all rail hover/click listeners must route to the rail's owning session view"
+        );
+
+        let loader = source
+            .split_once("    fn load_rail_turn_index(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Reads the prompt behind a rail card"))
+            .map(|(body, _)| body)
+            .expect("rail turn index loader should remain inspectable");
+        assert!(loader.contains("with_session_view_for_render(Some(&session_id)"));
+        assert!(loader.contains("notify_turn_preview_rail_view_for(Some(&session_id), cx)"));
     }
 
     #[test]
