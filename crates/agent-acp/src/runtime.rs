@@ -3028,8 +3028,12 @@ impl AntigravityContinuationWaitMachine {
             (Some(prev), Some(curr)) if curr > prev => true,
             _ => false,
         };
-        let error_just_flushed_to_transcript =
-            !self.error_flushed_to_transcript && snapshot.error_flushed_to_transcript;
+        if error_just_appeared {
+            self.error_flushed_to_transcript = snapshot.error_flushed_to_transcript;
+        }
+        let error_just_flushed_to_transcript = !error_just_appeared
+            && !self.error_flushed_to_transcript
+            && snapshot.error_flushed_to_transcript;
 
         if let Some(err_idx) = snapshot.observed_error_step_idx {
             self.observed_error_step_idx = Some(
@@ -3037,7 +3041,9 @@ impl AntigravityContinuationWaitMachine {
                     .map_or(err_idx, |cur| cur.max(err_idx)),
             );
         }
-        self.error_flushed_to_transcript |= snapshot.error_flushed_to_transcript;
+        if !error_just_appeared {
+            self.error_flushed_to_transcript |= snapshot.error_flushed_to_transcript;
+        }
 
         let activity_progressed = if is_no_trajectory {
             false
@@ -3064,6 +3070,12 @@ impl AntigravityContinuationWaitMachine {
         }
 
         if !self.continuation_detected {
+            if error_just_appeared {
+                // Re-evaluate probe-phase active step grace against post-error
+                // activity so an abandoned pre-error RUNNING step never extends
+                // the probe window after the error step lands.
+                self.saw_in_turn_active_step_during_probe = false;
+            }
             if activity_progressed {
                 self.last_probe_activity_elapsed = Some(elapsed);
             }
@@ -46444,6 +46456,146 @@ for line in sys.stdin:
         );
         assert_eq!(
             machine.step(Duration::from_secs(6), settled_dead),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_rebaselines_pre_error_active_step_and_second_error_flush() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. A pre-error abandoned RUNNING step is visible before ERROR_MESSAGE
+        //    lands on Poll 1, then ERROR_MESSAGE lands on Poll 2 with zero
+        //    post-error active steps -> probe must re-baseline and fail fast at 6s
+        //    instead of stretching to 20s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let pre_error_with_orphan = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 1,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: None,
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: pre_error_with_orphan,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let post_error_quiet = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            db_bytes: 8192,
+            db_mtime_ns: 2_000,
+            transcript_bytes: 400,
+            transcript_mtime_ns: 2_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        let dead_after_error = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: post_error_quiet,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(250), dead_after_error.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), dead_after_error),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 2. A second ERROR_MESSAGE (step 13) appears in SQLite after step 12
+        //    was already flushed, then step 13 flushes to transcript.jsonl ->
+        //    the second error's own flush must not extend the probe to 20s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let first_error_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            transcript_bytes: 256,
+            transcript_mtime_ns: 1_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(12),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: first_error_activity,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut second_error_sqlite = first_error_activity;
+        second_error_sqlite.db_bytes = 8192;
+        second_error_sqlite.db_mtime_ns = 2_000;
+        assert_eq!(
+            machine.step(
+                Duration::from_millis(500),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(13),
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: second_error_sqlite,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut second_error_transcript = second_error_sqlite;
+        second_error_transcript.transcript_bytes = 512;
+        second_error_transcript.transcript_mtime_ns = 3_000;
+        let second_error_dead = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(13),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: second_error_transcript,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(750), second_error_dead.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), second_error_dead),
             AntigravityContinuationStepDecision::Finish(
                 AntigravityContinuationWaitOutcome::NotContinuing
             )

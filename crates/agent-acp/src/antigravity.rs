@@ -290,7 +290,9 @@ pub(crate) enum AntigravityBackgroundContinuationStatus {
 pub(crate) struct AntigravityTrajectoryActivity {
     /// Highest `gen_metadata.idx` observed in the trajectory DB (`-1` if absent).
     pub max_gen_idx: i64,
-    /// Number of non-terminal steps in the current turn (`idx > baseline.turn_max_step_idx`).
+    /// Number of non-terminal steps in the current turn (`idx > error_step_idx`
+    /// once an in-turn error step is observed, or `idx > baseline.turn_max_step_idx`
+    /// before one appears).
     pub turn_active_step_count: i64,
     pub transcript_bytes: u64,
     pub transcript_mtime_ns: u128,
@@ -590,6 +592,11 @@ impl TranscriptStepSummary {
         })
     }
 
+    fn is_terminal_planner_error_or_canceled(&self) -> bool {
+        is_planner_transcript_step_type(self.step_type.as_deref())
+            && self.is_terminal_error_or_canceled()
+    }
+
     fn is_non_terminal(&self) -> bool {
         self.status.as_deref().is_some_and(|status| {
             !matches!(
@@ -782,9 +789,9 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
         .as_deref()
         .and_then(read_transcript_tail_lines);
     let mut ignored_tool_error_indices = HashSet::new();
+    let mut transcript_error_indices = HashSet::new();
     let mut min_error_idx: Option<i64> = None;
     let mut max_error_idx: Option<i64> = None;
-    let mut error_flushed_to_transcript = false;
     let mut latest_transcript_by_step: HashMap<i64, TranscriptStepSummary> = HashMap::new();
     if let Some(lines) = tail_lines.as_deref() {
         for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
@@ -816,7 +823,7 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
                 if is_tool_execution_error_transcript_entry(&entry) {
                     ignored_tool_error_indices.insert(step_idx);
                 } else {
-                    error_flushed_to_transcript = true;
+                    transcript_error_indices.insert(step_idx);
                     min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
                     max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
                 }
@@ -853,6 +860,7 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
         };
     };
     let first_error_step_idx = min_error_idx.unwrap_or(error_step_idx);
+    let error_flushed_to_transcript = transcript_error_indices.contains(&error_step_idx);
 
     let transcript_latest_post_error_idx = latest_transcript_by_step
         .iter()
@@ -865,6 +873,9 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
         latest_idx.max(transcript_latest_post_error_idx.unwrap_or(latest_idx));
 
     if effective_latest_idx <= error_step_idx {
+        // Once an in-turn error step is observed, pre-error abandoned RUNNING
+        // steps must not keep extending the post-error probe window.
+        activity.turn_active_step_count = 0;
         let has_progress_between_errors = error_step_idx > first_error_step_idx
             && conn
                 .query_row(
@@ -915,6 +926,7 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
         })
         .count() as i64;
     let active_step_count = sqlite_active_step_count.saturating_add(transcript_only_active_count);
+    activity.turn_active_step_count = active_step_count;
 
     let latest_step_is_compaction_or_planner = if effective_latest_idx > latest_idx {
         latest_transcript_by_step
@@ -949,6 +961,15 @@ pub(crate) fn inspect_antigravity_background_continuation_snapshot(
     }
 
     if effective_latest_idx > latest_idx {
+        if latest_transcript_by_step
+            .get(&effective_latest_idx)
+            .is_some_and(TranscriptStepSummary::is_terminal_planner_error_or_canceled)
+        {
+            return make_snapshot(AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx,
+                latest_step_idx: effective_latest_idx,
+            });
+        }
         return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: effective_latest_idx,
@@ -3970,6 +3991,191 @@ mod tests {
         assert_eq!(third.activity.max_gen_idx, 8);
         assert!(third.activity.has_gen_activity_since(&second.activity));
         assert!(third.activity.has_progress_since(&second.activity));
+    }
+
+    #[test]
+    fn background_continuation_snapshot_classifies_transcript_ahead_terminal_planner_error_as_stalled()
+     {
+        let dir = TempDir::new().unwrap();
+        let session_id = "transcript-ahead-terminal-planner-error";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+
+        // Transcript-ahead failed PLANNER_RESPONSE must map to StalledOnError,
+        // not InProgress.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"PLANNER_RESPONSE","status":"ERROR","content":""}}"#
+            )
+            .unwrap();
+        }
+        let planner_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            planner_error.status,
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+            }
+        );
+        assert!(!planner_error.latest_step_is_compaction_or_planner);
+
+        // Transcript-ahead canceled PLANNER_RESPONSE also maps to StalledOnError.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":14,"type":"PLANNER_RESPONSE","status":"CANCELED","content":""}}"#
+            )
+            .unwrap();
+        }
+        let planner_canceled =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            planner_canceled.status,
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 12,
+                latest_step_idx: 14,
+            }
+        );
+
+        // A failed tool step (RUN_COMMAND ERROR) ahead of SQLite remains
+        // InProgress because the planner may recover from tool failures.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":15,"type":"RUN_COMMAND","status":"ERROR","content":"exit 1"}}"#
+            )
+            .unwrap();
+        }
+        let tool_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            tool_error.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 15,
+                active_step_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn background_continuation_snapshot_scopes_active_steps_and_error_flush_to_latest_error() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "scoped-active-steps-and-second-error";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_RUN_COMMAND,
+                    ANTIGRAVITY_STEP_STATUS_RUNNING,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let first_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            first_error.status,
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+        assert_eq!(first_error.observed_error_step_idx, Some(12));
+        assert!(first_error.error_flushed_to_transcript);
+        assert_eq!(
+            first_error.activity.turn_active_step_count, 0,
+            "pre-error RUNNING step 11 must not count as post-error active work"
+        );
+
+        // A second ERROR_MESSAGE lands in SQLite (step 13) before flushing to
+        // transcript.jsonl -> error_flushed_to_transcript must be false for step 13
+        // even though earlier step 12 is already present in transcript.jsonl.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (13, 17, 7)",
+            [],
+        )
+        .unwrap();
+        let second_error_sqlite_only =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(second_error_sqlite_only.observed_error_step_idx, Some(13));
+        assert!(
+            !second_error_sqlite_only.error_flushed_to_transcript,
+            "earlier error step 12 in transcript must not mark newer error step 13 as flushed"
+        );
+        assert_eq!(second_error_sqlite_only.activity.turn_active_step_count, 0);
+
+        // Once step 13 itself flushes to transcript.jsonl, error_flushed_to_transcript becomes true.
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+        }
+        let second_error_flushed =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(second_error_flushed.observed_error_step_idx, Some(13));
+        assert!(second_error_flushed.error_flushed_to_transcript);
     }
 
     #[test]
