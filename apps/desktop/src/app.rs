@@ -78379,9 +78379,6 @@ impl VibexWorkbench {
     ) -> (AnyElement, Option<AnyElement>) {
         let strings = self.strings();
         let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
-        let is_aggregated = !bot_mode
-            && !self.runtime_registry.runtimes.is_empty()
-            && self.ui_state.sidebar.runtime_scope.is_aggregated();
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let forge_selected =
@@ -78391,152 +78388,93 @@ impl VibexWorkbench {
         } else {
             strings.sidebar_new_session
         };
-        let new_session_targets: Vec<(String, String)> = if is_aggregated {
-            let mut targets = vec![(LOCAL_RUNTIME_ID.to_string(), self.local_runtime_label())];
-            for rt in &self.runtime_registry.runtimes {
-                targets.push((rt.id.clone(), rt.display_label()));
-            }
-            targets
-        } else {
-            Vec::new()
-        };
-        let new_session_target_entity = cx.weak_entity();
-        let top_nav = v_flex()
-            .flex_none()
-            .gap_1()
-            .px_4()
-            .pt_3()
-            .child(
-                div()
-                    .mb_1()
-                    .child(self.render_sidebar_instance_switcher(window, cx)),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Button::new("sidebar-new-session")
-                                .small()
-                                .ghost()
-                                .w_full()
-                                .h(px(32.0))
-                                .justify_start()
-                                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                                .icon(Icon::new(IconName::Plus).mr_2())
-                                .label(top_action_label)
-                                .child(div().flex_1())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.ui_state.developer.vibex_bot_beta
-                                        && this.bot_shell.bot_mode
-                                    {
-                                        this.open_create_bot_home(cx);
-                                    } else {
-                                        this.open_new_session(None, window, cx);
-                                    }
-                                })),
-                        ),
-                    )
-                    .when(is_aggregated && new_session_targets.len() > 1, |this| {
-                        this.child(
-                            Button::new("sidebar-new-session-target-menu")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .size(px(30.0))
-                                .px_0()
-                                .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                                .icon(IconName::ChevronDown)
-                                .tooltip(locale::text(
-                                    "Select target instance",
-                                    "选择目标实例",
-                                    "選擇目標執行個體",
-                                ))
-                                .dropdown_menu(move |mut menu, _window, _cx| {
-                                    for (rt_id, rt_name) in &new_session_targets {
-                                        let target_entity = new_session_target_entity.clone();
-                                        let target_id = rt_id.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(rt_name.clone()).on_click(
-                                                move |_, window, cx| {
-                                                    let _ = target_entity.update(cx, |this, cx| {
-                                                        this.open_new_session_on_runtime(
-                                                            target_id.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
-                                        );
-                                    }
-                                    menu
-                                })
-                                .anchor(gpui::Anchor::TopRight),
-                        )
-                    }),
-            )
-            .child(
-                Button::new("sidebar-config-center")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(32.0))
-                    .justify_start()
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .selected(management_selected)
-                    .icon(Icon::new(IconName::Settings).mr_2())
-                    .label(strings.sidebar_providers)
-                    .child(div().flex_1())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
-            )
-            .child(
-                Button::new("sidebar-usage-statistics")
-                    .small()
-                    .ghost()
-                    .w_full()
-                    .h(px(32.0))
-                    .justify_start()
-                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                    .selected(usage_selected)
-                    .icon(
-                        Icon::default()
-                            .path("icons/vibex/activity.svg")
-                            .size(px(16.0))
-                            .mr_2(),
-                    )
-                    .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
-                    .child(div().flex_1())
-                    .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
-            )
-            .when(repo_hub_beta, |this| {
-                this.child(
-                    Button::new("sidebar-repo-hub")
+        let top_nav =
+            v_flex()
+                .flex_none()
+                .gap_1()
+                .px_4()
+                .pt_3()
+                .child(
+                    div()
+                        .mb_1()
+                        .child(self.render_sidebar_instance_switcher(window, cx)),
+                )
+                .child(
+                    Button::new("sidebar-new-session")
                         .small()
                         .ghost()
                         .w_full()
                         .h(px(32.0))
                         .justify_start()
                         .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(forge_selected)
+                        .icon(Icon::new(IconName::Plus).mr_2())
+                        .label(top_action_label)
+                        .child(div().flex_1())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
+                                this.open_create_bot_home(cx);
+                            } else {
+                                this.open_new_session(None, window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    Button::new("sidebar-config-center")
+                        .small()
+                        .ghost()
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(management_selected)
+                        .icon(Icon::new(IconName::Settings).mr_2())
+                        .label(strings.sidebar_providers)
+                        .child(div().flex_1())
+                        .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
+                )
+                .child(
+                    Button::new("sidebar-usage-statistics")
+                        .small()
+                        .ghost()
+                        .w_full()
+                        .h(px(32.0))
+                        .justify_start()
+                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                        .selected(usage_selected)
                         .icon(
                             Icon::default()
-                                .path("icons/vibex/git-branch.svg")
+                                .path("icons/vibex/activity.svg")
                                 .size(px(16.0))
                                 .mr_2(),
                         )
-                        .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                        .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
                         .child(div().flex_1())
-                        .on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.open_forge_hub(None, None, false, cx)
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
                 )
-            })
-            .into_any_element();
+                .when(repo_hub_beta, |this| {
+                    this.child(
+                        Button::new("sidebar-repo-hub")
+                            .small()
+                            .ghost()
+                            .w_full()
+                            .h(px(32.0))
+                            .justify_start()
+                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                            .selected(forge_selected)
+                            .icon(
+                                Icon::default()
+                                    .path("icons/vibex/git-branch.svg")
+                                    .size(px(16.0))
+                                    .mr_2(),
+                            )
+                            .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                            .child(div().flex_1())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_forge_hub(None, None, false, cx)
+                            })),
+                    )
+                })
+                .into_any_element();
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
                 .flex_none()
@@ -168060,6 +167998,10 @@ Intro paragraph.
         assert!(
             switcher_pos < new_session_pos,
             "the instance switcher belongs above New Session at the top of the sidebar"
+        );
+        assert!(
+            !sidebar.contains("sidebar-new-session-target-menu"),
+            "the sidebar New Session row must not keep a duplicate target-instance dropdown"
         );
 
         let switcher = source
