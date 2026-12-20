@@ -5534,10 +5534,12 @@ fn only_pane_tab_drops_compare_the_drags_host() {
     assert!(sidebar.contains("match drag.host.group_id()"));
 }
 
-/// The ad-hoc layout is window-local and not part of `DesktopUiStateV1`, so
-/// changing it queues no ui-state write; a group's layout change still does.
+/// The ad-hoc layout is saved in `DesktopUiStateV1::session_split` under the
+/// runtime authority on screen, and nowhere else: a change queues a ui-state
+/// write and leaves the sidebar organization — what remote clients sync —
+/// exactly as it was. Merging the split forgets the saved copy.
 #[gpui::test]
-fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
+fn an_ad_hoc_layout_change_is_saved_under_its_authority(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("tempdir should exist");
     let (workbench, cx, _receiver) = fixture(cx, 3);
     workbench.update(cx, |workbench, cx| {
@@ -5551,6 +5553,9 @@ fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
                 .as_ref()
                 .is_some_and(ThrottledUiStateWriter::has_pending_write)
         };
+        let authority = SidebarUiState::LOCAL_AUTHORITY;
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        let revision = workbench.sidebar_organization_view().revision;
         let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
         let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
         workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(main, &ids));
@@ -5564,19 +5569,425 @@ fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert!(pending(workbench), "the ad-hoc split is saved");
+        assert_eq!(
+            workbench.ui_state.session_split.get(authority),
+            workbench.ad_hoc_pane_layout.as_ref()
+        );
+        assert_eq!(workbench.ui_state.session_split.len(), 1);
+        // Local only: the sidebar organization and its revision are untouched.
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert_eq!(workbench.sidebar_organization_view().revision, revision);
+
         workbench.merge_session_group_panes(&PaneHostKey::AdHoc, cx);
         assert!(workbench.ad_hoc_pane_layout.is_none());
-        assert!(!pending(workbench), "the ad-hoc split is never saved");
+        assert!(
+            workbench.ui_state.session_split.is_empty(),
+            "a merged split is forgotten"
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+    });
+}
 
-        group(workbench, 3);
-        workbench.drop_session_group_tab(
-            &PaneHostKey::Group("team".into()),
+/// A split saved by an earlier run comes back once the authority's sessions
+/// have loaded. Panes whose sessions no longer exist are dropped, and a split
+/// left with nothing to split is forgotten rather than restored.
+#[gpui::test]
+fn a_saved_ad_hoc_split_is_restored_without_its_missing_sessions(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    workbench.update(cx, |workbench, _| {
+        let authority = SidebarUiState::LOCAL_AUTHORITY.to_string();
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let mut saved = PaneLayout::single_pane(
             main,
-            &ids[2],
-            SessionGroupPaneDropRegion::Bottom,
+            &[session(0).id.to_string(), session(1).id.to_string()],
+        );
+        let second = saved
+            .split_with_new_session(
+                main,
+                session(1).id.as_str(),
+                vibex_desktop_model::SplitDirection::Horizontal,
+                "pane-2",
+                "split-1",
+            )
+            .unwrap();
+        saved
+            .split_with_new_session(
+                &second,
+                "session_team_gone",
+                vibex_desktop_model::SplitDirection::Vertical,
+                "pane-3",
+                "split-2",
+            )
+            .unwrap();
+        assert_eq!(saved.tree.pane_count(), 3);
+        workbench
+            .ui_state
+            .session_split
+            .insert(authority.clone(), saved);
+
+        // Nothing is restored before the session list is known.
+        workbench.sessions_loaded = false;
+        workbench.restore_ad_hoc_pane_layout();
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+
+        workbench.sessions_loaded = true;
+        workbench.reconcile_sidebar_state();
+        let restored = workbench
+            .ad_hoc_pane_layout
+            .clone()
+            .expect("the saved split is restored");
+        assert_eq!(restored.tree.pane_ids(), [main, "pane-2"]);
+        assert_eq!(
+            restored.tree.ordered_session_ids(),
+            [session(0).id.to_string(), session(1).id.to_string()]
+        );
+        assert_eq!(
+            workbench.ui_state.session_split.get(&authority),
+            Some(&restored),
+            "the saved copy no longer names the missing session"
+        );
+        // The selected session is in the split, so the split is in front with
+        // its pane holding the keyboard.
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert_eq!(
+            restored.focused_session_id().as_deref(),
+            Some(session(0).id.as_str())
+        );
+
+        // A saved split that would come back as the plain view is forgotten.
+        workbench.park_ad_hoc_pane_layout();
+        workbench.ui_state.session_split.insert(
+            authority.clone(),
+            PaneLayout::single_pane(
+                main,
+                &[session(0).id.to_string(), "session_team_gone".to_string()],
+            ),
+        );
+        workbench.reconcile_sidebar_state();
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.ui_state.session_split.is_empty());
+    });
+}
+
+/// Switching runtime authority parks the split instead of forgetting it: the
+/// saved copy stays under the authority it belongs to.
+#[gpui::test]
+fn an_authority_switch_parks_the_ad_hoc_split(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let saved = workbench.ad_hoc_pane_layout.clone();
+        assert!(saved.is_some());
+        workbench.reset_authority_state(cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.new_session_pane_target.is_none());
+        assert_eq!(
+            workbench
+                .ui_state
+                .session_split
+                .get(SidebarUiState::LOCAL_AUTHORITY),
+            saved.as_ref()
+        );
+    });
+}
+
+/// Registers `index` as a session of another project and Worktree.
+fn register_foreign_session(workbench: &mut VibexWorkbench, index: usize) -> AgentSession {
+    let mut foreign = session(index);
+    foreign.project_id = ProjectId::parse("project_other").unwrap();
+    foreign.workspace_id = WorkspaceId::parse("workspace_other").unwrap();
+    foreign.workspace_root = "/other-test".into();
+    workbench
+        .delegated_sessions
+        .insert(foreign.id.to_string(), foreign.clone());
+    foreign
+}
+
+/// An ad-hoc split holds sessions of different projects and Worktrees side by
+/// side. In group scope the right-hand column of a session the split shows is
+/// keyed by its own Worktree — even when the session is also a group member —
+/// because preview tabs and file paths only mean something in one checkout.
+#[gpui::test]
+fn an_ad_hoc_split_keeps_each_worktrees_column_apart_in_group_scope(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.workspace_state_scope = WorkspaceStateScope::Group;
+        group(workbench, 2);
+        let foreign = register_foreign_session(workbench, 2);
+        assert_eq!(
+            workbench.workspace_state_owner(&session(0)),
+            "group:team",
+            "a group member keeps its group's column outside a split"
+        );
+
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert_eq!(workbench.workspace_state_owner(&foreign), "workspace_other");
+        assert_eq!(
+            workbench.workspace_state_owner(&session(0)),
+            "workspace_team",
+            "the split, not the group, shows this member"
+        );
+        // A member the split does not hold still shares its group's column.
+        assert_eq!(workbench.workspace_state_owner(&session(1)), "group:team");
+    });
+}
+
+/// "New chat here" in an empty ad-hoc pane starts a draft in the Worktree of
+/// the session beside it, and the session the draft creates lands in that
+/// pane and takes the keyboard.
+#[gpui::test]
+fn new_chat_here_fills_the_empty_ad_hoc_pane_it_was_started_from(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+    let empty_pane = workbench.update(cx, |workbench, cx| {
+        let foreign = register_foreign_session(workbench, 1);
+        workbench.workspaces.push((
+            ProjectRecord {
+                id: foreign.project_id.clone(),
+                name: "Other project".into(),
+                root_path: "/other-test".into(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            WorkspaceRecord {
+                id: foreign.workspace_id.clone(),
+                project_id: foreign.project_id.clone(),
+                root_path: "/other-test".into(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+        ));
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let foreign_pane = workbench
+            .ad_hoc_pane_layout
+            .as_ref()
+            .and_then(|layout| layout.tree.pane_containing_session(foreign.id.as_str()))
+            .unwrap();
+        let layout = workbench.ad_hoc_pane_layout.as_mut().unwrap();
+        let empty_pane = layout
+            .tree
+            .split_open_pane(
+                &foreign_pane,
+                vibex_desktop_model::SplitDirection::Vertical,
+                "pane-empty",
+                "split-empty",
+                SessionGroupSplitPosition::After,
+            )
+            .unwrap();
+        workbench.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        empty_pane
+    });
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.open_new_session_in_pane(&PaneHostKey::AdHoc, &empty_pane, window, cx);
+        })
+    });
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.new_session_open);
+        assert_eq!(
+            workbench.new_session_pane_target,
+            Some((PaneHostKey::AdHoc, empty_pane.clone()))
+        );
+        assert_eq!(
+            workbench
+                .new_session_workspace
+                .project_id
+                .as_ref()
+                .map(ProjectId::as_str),
+            Some("project_other"),
+            "the draft targets the pane's neighbour, not the selected session"
+        );
+
+        let mut created = session(5);
+        created.project_id = ProjectId::parse("project_other").unwrap();
+        created.workspace_id = WorkspaceId::parse("workspace_other").unwrap();
+        workbench.open_pending_new_session(
+            created.clone(),
+            selection("worker-model"),
+            None,
+            false,
+            watch::channel(false).0,
             cx,
         );
-        assert!(pending(workbench), "a group's layout is saved");
+        assert!(workbench.new_session_pane_target.is_none());
+        let layout = workbench.ad_hoc_pane_layout.as_ref().unwrap();
+        assert_eq!(
+            layout.tree.pane_containing_session(created.id.as_str()),
+            Some(empty_pane.clone())
+        );
+        assert_eq!(layout.focused_pane_id, empty_pane);
+        assert_eq!(workbench.selected_session_id, Some(created.id));
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert!(layout.tree.contains_pane(main));
+    });
+}
+
+/// "New chat here" in a group's empty pane starts the draft in the group,
+/// and the session it creates joins the group in that pane.
+#[gpui::test]
+fn new_chat_here_fills_the_empty_group_pane_it_was_started_from(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+    let empty_pane = workbench.update(cx, |workbench, _| {
+        group(workbench, 2);
+        let group = workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group_mut("team")
+            .unwrap();
+        group
+            .pane_layout
+            .tree
+            .split_open_pane(
+                main,
+                vibex_desktop_model::SplitDirection::Horizontal,
+                "pane-empty",
+                "split-empty",
+                SessionGroupSplitPosition::After,
+            )
+            .unwrap()
+    });
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let host = PaneHostKey::Group("team".into());
+            workbench.open_new_session_in_pane(&host, &empty_pane, window, cx);
+        })
+    });
+    workbench.update(cx, |workbench, cx| {
+        assert_eq!(workbench.new_session_group_id.as_deref(), Some("team"));
+        let created = session(5);
+        workbench.open_pending_new_session(
+            created.clone(),
+            selection("worker-model"),
+            None,
+            false,
+            watch::channel(false).0,
+            cx,
+        );
+        let group = workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group("team")
+            .unwrap();
+        assert!(group.contains(created.id.as_str()));
+        assert_eq!(
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session(created.id.as_str()),
+            Some(empty_pane.clone())
+        );
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+    });
+}
+
+/// "Save as group" turns a single-Worktree split into a session group that
+/// keeps the split's arrangement; the split and its saved copy go, and the
+/// group is what shows those sessions from then on.
+#[gpui::test]
+fn saving_an_ad_hoc_split_as_a_group_keeps_its_arrangement(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    let split = workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Vertical,
+            cx,
+        ));
+        assert!(matches!(
+            workbench.save_split_as_group_availability(),
+            SaveSplitAsGroupAvailability::Available { .. }
+        ));
+        workbench.ad_hoc_pane_layout.clone().unwrap()
+    });
+    let saved = cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.save_ad_hoc_split_as_group(window, cx)
+        })
+    });
+    assert!(saved);
+    workbench.update(cx, |workbench, _| {
+        let organization = &workbench.ui_state.sidebar.organization;
+        let group_id = organization
+            .group_of_session(session(0).id.as_str())
+            .expect("the split's sessions form a group")
+            .to_string();
+        let group = organization.group(&group_id).unwrap();
+        assert_eq!(group.workspace_id, "workspace_team");
+        assert_eq!(group.member_count(), 3);
+        assert_eq!(group.pane_layout.tree, split.tree);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.ui_state.session_split.is_empty());
+        assert_eq!(
+            workbench.active_pane_host(),
+            Some(PaneHostKey::Group(group_id))
+        );
+    });
+}
+
+/// "Save as group" stays disabled, with its reason, for a split that spans
+/// Worktrees or holds a session another group already has.
+#[gpui::test]
+fn save_as_group_is_refused_for_mixed_worktrees_and_grouped_sessions(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 4);
+    workbench.update(cx, |workbench, cx| {
+        let foreign = register_foreign_session(workbench, 3);
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let availability = workbench.save_split_as_group_availability();
+        assert_eq!(availability, SaveSplitAsGroupAvailability::MixedWorktrees);
+        assert!(availability.disabled_reason().is_some());
+
+        workbench.dissolve_ad_hoc_pane_layout();
+        workbench.select_session(session(0).id, cx);
+        group(workbench, 2);
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert_eq!(
+            workbench.save_split_as_group_availability(),
+            SaveSplitAsGroupAvailability::AlreadyGrouped
+        );
+    });
+    let organization = workbench.update(cx, |workbench, _| {
+        workbench.ui_state.sidebar.organization.clone()
+    });
+    let saved = cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.save_ad_hoc_split_as_group(window, cx)
+        })
+    });
+    assert!(!saved);
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(workbench.ad_hoc_pane_layout.is_some());
     });
 }
 

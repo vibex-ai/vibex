@@ -13353,8 +13353,9 @@ enum PaneHostKey {
     Group(String),
     /// An ad-hoc split opened on the plain session view (Alt-click, "Open in
     /// split", a drop on the view's edge), held in
-    /// [`VibexWorkbench::ad_hoc_pane_layout`]. Its sessions need share no group
-    /// or project. It is local to this window: never synced to mobile or remote
+    /// [`VibexWorkbench::ad_hoc_pane_layout`]. Its sessions need share no
+    /// group, project or Worktree. It is local to this desktop: saved in
+    /// `DesktopUiStateV1::session_split`, never synced to mobile or remote
     /// clients and never written into the sidebar organization.
     AdHoc,
 }
@@ -14593,6 +14594,55 @@ enum OpenInSplitAvailability {
     /// The split in front already has `SESSION_GROUP_PANE_LIMIT` panes. The
     /// gesture is refused in place: the reader stays on the split.
     PaneLimitReached,
+}
+
+/// Whether the ad-hoc split on screen can become a session group, and why not
+/// when it cannot.
+///
+/// A group is single-Worktree — `RemoteSessionGroup.workspace_id` and the
+/// mobile Worktree cards depend on it — so only a split whose every session
+/// shares one Worktree qualifies, even though the split itself may mix them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SaveSplitAsGroupAvailability {
+    /// Every session shares `workspace_id` of `project_id`; `session_ids` are
+    /// the split's sessions in reading order.
+    Available {
+        project_id: String,
+        workspace_id: String,
+        session_ids: Vec<String>,
+    },
+    /// The split holds fewer than two sessions; a group of one is not a
+    /// workspace.
+    TooFewSessions,
+    /// The split's sessions span more than one Worktree.
+    MixedWorktrees,
+    /// One of the split's sessions already belongs to a session group, which
+    /// a session can only do once.
+    AlreadyGrouped,
+}
+
+impl SaveSplitAsGroupAvailability {
+    /// The reason the action is disabled, for its tooltip.
+    fn disabled_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Available { .. } => None,
+            Self::TooFewSessions => Some(locale::text(
+                "Save as group needs at least two sessions in the split.",
+                "至少需要两个会话才能存为会话组。",
+                "至少需要兩個會話才能存為會話組。",
+            )),
+            Self::MixedWorktrees => Some(locale::text(
+                "Save as group needs every pane in one Worktree.",
+                "所有面板都在同一个 Worktree 下时才能存为会话组。",
+                "所有面板都在同一個 Worktree 下時才能存為會話組。",
+            )),
+            Self::AlreadyGrouped => Some(locale::text(
+                "A session in this split already belongs to a session group.",
+                "此分屏中有会话已属于某个会话组。",
+                "此分割中有會話已屬於某個會話組。",
+            )),
+        }
+    }
 }
 
 /// Which tab of which pane a dragged session tab would land next to.
@@ -16213,8 +16263,10 @@ pub struct VibexWorkbench {
     /// pane id alone, opening a second group reused the first group's view,
     /// which kept rendering that group, or nothing once it was dissolved.
     session_group_pane_views: BTreeMap<(PaneHostKey, String), Entity<SessionGroupPaneView>>,
-    /// The ad-hoc split, when one is open. Local to this window and in memory
-    /// only: it is never written to the sidebar organization and never synced.
+    /// The ad-hoc split, when one is open. Local to this desktop: it is never
+    /// written to the sidebar organization and never synced. It is saved per
+    /// runtime authority in `DesktopUiStateV1::session_split` and restored
+    /// once that authority's sessions have loaded.
     ///
     /// It outlives the selection: selecting a session it does not hold leaves
     /// split view, and selecting one it holds brings the split back. It exists
@@ -16257,6 +16309,9 @@ pub struct VibexWorkbench {
     /// draft creates joins that group. A draft is filed under a folder or a
     /// group, never both: the two setters clear each other.
     new_session_group_id: Option<String>,
+    /// The split pane whose "New chat here" opened the draft: the host and the
+    /// pane id. The session the draft creates is placed in that pane.
+    new_session_pane_target: Option<(PaneHostKey, String)>,
     new_session_open: bool,
     new_session_draft_initialized: bool,
     new_session_project_menu_open: bool,
@@ -18701,6 +18756,7 @@ impl VibexWorkbench {
             pending_initial_turn_interrupt_locks: BTreeSet::new(),
             new_session_folder_id: None,
             new_session_group_id: None,
+            new_session_pane_target: None,
             new_session_open: false,
             new_session_draft_initialized: false,
             new_session_project_menu_open: false,
@@ -31472,9 +31528,10 @@ impl VibexWorkbench {
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
-        // The ad-hoc split holds the previous authority's sessions, and it is
-        // in memory only, so it ends with that authority.
-        self.dissolve_ad_hoc_pane_layout();
+        // The ad-hoc split holds the previous authority's sessions. It stays
+        // saved under that authority and comes back when its sessions do.
+        self.park_ad_hoc_pane_layout();
+        self.new_session_pane_target = None;
         self.pending_new_session = None;
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
@@ -39417,6 +39474,7 @@ impl VibexWorkbench {
         valid_session_ids.extend(self.pending_session_restore_ids.iter().cloned());
         valid_session_ids.extend(self.auto_continue_session_ids.iter().cloned());
         valid_session_ids.retain(|id| !self.session_hidden_from_sidebar(id));
+        self.restore_ad_hoc_pane_layout();
         self.prune_ad_hoc_pane_layout();
         let mut seen = BTreeSet::new();
         self.sidebar_state
@@ -63894,10 +63952,11 @@ impl VibexWorkbench {
         // previous draft left behind.
         self.new_session_expanded = false;
         // A draft that is re-opened starts unowned again; only a folder or
-        // group row's new-chat action re-aims it, and it does so after this
-        // call.
+        // group row's new-chat action, or a pane's "New chat here", re-aims
+        // it, and it does so after this call.
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
+        self.new_session_pane_target = None;
         self.sync_agent_streaming_surface_visibility();
         self.new_session_instance_menu_open = false;
         self.new_session_runtime_menu_open = false;
@@ -63986,6 +64045,7 @@ impl VibexWorkbench {
     fn clear_submitted_new_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_new_session_message_draft(window, cx);
         self.new_session_draft_initialized = false;
+        self.new_session_pane_target = None;
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
         self.new_session_workspace.reset_after_success();
@@ -64088,6 +64148,7 @@ impl VibexWorkbench {
         self.file_new_session_in_folder(&session_id);
         self.drain_remote_sidebar_mutations(cx);
         self.file_new_session_in_group(&session_id, cx);
+        self.place_new_session_in_pane(&session_id);
         self.reconcile_sidebar_state();
         self.publish_sidebar_invalidation();
         self.optimistic_runtime_selections
@@ -64849,6 +64910,90 @@ impl VibexWorkbench {
         );
     }
 
+    /// Opens the new-session page from an empty pane's "New chat here".
+    ///
+    /// The draft targets the pane's own place: a group pane starts in the
+    /// group's Worktree and joins the group, exactly like the group row's
+    /// new-chat action. An ad-hoc pane has no Worktree of its own, so it
+    /// starts in the Worktree of the session beside it
+    /// ([`PaneLayout::draft_anchor_session`]) — the split holds Worktrees and
+    /// projects side by side, so that is what "here" means. The session the
+    /// draft creates lands in this pane either way.
+    fn open_new_session_in_pane(
+        &mut self,
+        host: &PaneHostKey,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pane_layout(host)
+            .is_some_and(|layout| layout.tree.contains_pane(pane_id))
+        {
+            return;
+        }
+        match host {
+            PaneHostKey::Group(group_id) => {
+                self.open_new_session_in_group(group_id.clone(), window, cx);
+                if self.new_session_group_id.as_deref() != Some(group_id.as_str()) {
+                    return;
+                }
+            }
+            PaneHostKey::AdHoc => {
+                let target = self
+                    .ad_hoc_pane_layout
+                    .as_ref()
+                    .and_then(|layout| layout.draft_anchor_session(pane_id))
+                    .and_then(|anchor| self.registered_session(&anchor))
+                    .map(|session| {
+                        let workspace_known = self
+                            .workspaces
+                            .iter()
+                            .any(|(_, workspace)| workspace.id == session.workspace_id);
+                        if workspace_known {
+                            NewSessionOpenTarget::Workspace(session.workspace_id.clone())
+                        } else {
+                            NewSessionOpenTarget::Project(session.project_id.clone())
+                        }
+                    });
+                self.open_new_session(target, window, cx);
+            }
+        }
+        self.new_session_pane_target = Some((host.clone(), pane_id.to_string()));
+        cx.notify();
+    }
+
+    /// Puts a session created from a pane's "New chat here" into that pane.
+    ///
+    /// The pane may have gone while the draft was open — the split was merged
+    /// or dissolved, or the group lost it — and then the session simply stays
+    /// where the sidebar places it. A group pane only takes a session that
+    /// joined the group: a draft moved to another Worktree did not.
+    fn place_new_session_in_pane(&mut self, session_id: &VibexSessionId) {
+        let Some((host, pane_id)) = self.new_session_pane_target.take() else {
+            return;
+        };
+        let admissible = match &host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .is_some_and(|group| group.contains(session_id.as_str())),
+            PaneHostKey::AdHoc => self.session_can_join_ad_hoc_split(session_id.as_str()),
+        };
+        if !admissible {
+            return;
+        }
+        let placed = self.pane_layout_mut(&host).is_some_and(|layout| {
+            layout.tree.contains_pane(&pane_id)
+                && layout.add_session_to_pane(&pane_id, session_id.as_str())
+        });
+        if placed {
+            self.commit_pane_layout_change(&host);
+        }
+    }
+
     fn probe_new_session_eligibility(
         &mut self,
         ticket: NewSessionProjectTicket,
@@ -65577,6 +65722,7 @@ impl VibexWorkbench {
                         this.file_new_session_in_folder(&session_id);
                         this.drain_remote_sidebar_mutations(cx);
                         this.file_new_session_in_group(&session_id, cx);
+                        this.place_new_session_in_pane(&session_id);
                         this.reconcile_sidebar_state();
                         this.selected_session_id = Some(session_id.clone());
                         this.sync_session_group_focus(&session_id);
@@ -71477,13 +71623,25 @@ impl VibexWorkbench {
     ///
     /// In project scope the key is the session's project checkout, so every
     /// session looking at the same files shares one right-hand column; in
-    /// session scope the key is the session itself.
+    /// session scope the key is the session itself; in group scope it is the
+    /// session's group, unless the ad-hoc split is the host showing it.
     fn workspace_state_owner(&self, session: &AgentSession) -> String {
         let scope = self.ui_state.workbench.workspace_state_scope;
         if scope.is_session() {
             return session.id.as_str().to_string();
         }
+        // A session the ad-hoc split holds is shown by the split, not by its
+        // group (see `active_pane_host`), and the split may put Worktrees
+        // side by side. Preview tabs and file-tree paths are relative to one
+        // checkout, so such a session keeps its own Worktree's column.
+        let shown_by_ad_hoc_split = self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+            layout
+                .tree
+                .pane_containing_session(session.id.as_str())
+                .is_some()
+        });
         if scope.is_group()
+            && !shown_by_ad_hoc_split
             && let Some(group_id) = self
                 .ui_state
                 .sidebar
@@ -78334,6 +78492,26 @@ impl VibexWorkbench {
                             this.merge_session_group_panes(&PaneHostKey::AdHoc, cx)
                         })),
                 )
+                .child({
+                    let availability = self.save_split_as_group_availability();
+                    let reason = availability.disabled_reason();
+                    Button::new("title-ad-hoc-split-save-group")
+                        .xsmall()
+                        .ghost()
+                        .compact()
+                        .size(px(24.0))
+                        .px_0()
+                        .icon(sidebar_icon("icons/vibex/layers.svg"))
+                        .tooltip(reason.unwrap_or(locale::text(
+                            "Save as group",
+                            "存为会话组",
+                            "存為會話組",
+                        )))
+                        .disabled(reason.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_ad_hoc_split_as_group(window, cx);
+                        }))
+                })
                 .child(
                     Button::new("title-ad-hoc-split-close-pane")
                         .xsmall()
@@ -82802,11 +82980,11 @@ impl VibexWorkbench {
     ///
     /// A group's layout is part of the user's group: the change is synced to
     /// the runtime, queues a window-state save, and the sidebar's observers
-    /// are told. An ad-hoc layout lives on this window, not in
-    /// `DesktopUiStateV1`, so it is never synced or published and a change to
-    /// it has nothing to save — queueing one would only rewrite the file with
-    /// the state it already holds. It is only settled, which dissolves a split
-    /// that has nothing left to split.
+    /// are told. An ad-hoc layout is local to this desktop: it is settled,
+    /// which dissolves a split that has nothing left to split, and saved
+    /// under the runtime authority on screen in `DesktopUiStateV1::session_split`
+    /// — never synced, never published, and never part of the sidebar
+    /// organization, so it cannot move the sidebar revision.
     fn commit_pane_layout_change(&mut self, host: &PaneHostKey) {
         match host {
             PaneHostKey::Group(group_id) => {
@@ -82814,7 +82992,70 @@ impl VibexWorkbench {
                 self.queue_ui_state();
                 self.publish_sidebar_invalidation();
             }
-            PaneHostKey::AdHoc => self.settle_ad_hoc_pane_layout(),
+            PaneHostKey::AdHoc => {
+                self.settle_ad_hoc_pane_layout();
+                self.store_ad_hoc_pane_layout();
+            }
+        }
+    }
+
+    /// Writes the ad-hoc split on screen into `DesktopUiStateV1::session_split`
+    /// under the active runtime authority, or removes that authority's entry
+    /// once the split is gone. A save is queued only when the stored layout
+    /// actually changed.
+    fn store_ad_hoc_pane_layout(&mut self) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let next = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .filter(|layout| !layout.has_nothing_to_split())
+            .cloned();
+        if self.ui_state.session_split.get(&authority) == next.as_ref() {
+            return;
+        }
+        match next {
+            Some(layout) => {
+                self.ui_state.session_split.insert(authority, layout);
+            }
+            None => {
+                self.ui_state.session_split.remove(&authority);
+            }
+        }
+        self.queue_ui_state();
+    }
+
+    /// Brings back the ad-hoc split saved for the active runtime authority.
+    ///
+    /// It runs once that authority's session list has loaded, so a session
+    /// that no longer exists — deleted, archived, or never seen again — can be
+    /// told apart from one that is still on its way. Panes left with none of
+    /// their sessions are dropped, the layout is held to
+    /// `SESSION_GROUP_PANE_LIMIT`, and a split with nothing left to split is
+    /// forgotten instead of restored. Nothing loads until the split is on
+    /// screen: its panes fetch their timelines when they are painted, exactly
+    /// as a group's do.
+    fn restore_ad_hoc_pane_layout(&mut self) {
+        if !self.sessions_loaded || self.ad_hoc_pane_layout.is_some() {
+            return;
+        }
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let Some(mut layout) = self.ui_state.session_split.get(&authority).cloned() else {
+            return;
+        };
+        let known: BTreeSet<String> = layout
+            .tree
+            .ordered_session_ids()
+            .into_iter()
+            .filter(|id| self.session_can_join_ad_hoc_split(id))
+            .collect();
+        layout.normalize_persisted();
+        layout.normalize_free(&known);
+        if !layout.has_nothing_to_split() {
+            self.ad_hoc_pane_layout = Some(layout);
+        }
+        self.store_ad_hoc_pane_layout();
+        if let Some(selected) = self.selected_session_id.clone() {
+            self.sync_session_group_focus(&selected);
         }
     }
 
@@ -82857,12 +83098,22 @@ impl VibexWorkbench {
             layout.normalize_free(&known);
         }
         self.settle_ad_hoc_pane_layout();
+        self.store_ad_hoc_pane_layout();
         self.release_group_session_views(&gone);
     }
 
-    /// Drops the ad-hoc split and the pane views it owned. The sessions it held
-    /// stay where they are; only their split goes.
+    /// Drops the ad-hoc split and the pane views it owned, and forgets the
+    /// saved copy. The sessions it held stay where they are; only their split
+    /// goes.
     fn dissolve_ad_hoc_pane_layout(&mut self) {
+        self.park_ad_hoc_pane_layout();
+        self.store_ad_hoc_pane_layout();
+    }
+
+    /// Takes the ad-hoc split off this window and releases its pane views,
+    /// leaving the copy saved under its runtime authority alone. Switching
+    /// authority parks the split this way, and coming back restores it.
+    fn park_ad_hoc_pane_layout(&mut self) {
         let Some(layout) = self.ad_hoc_pane_layout.take() else {
             return;
         };
@@ -83074,6 +83325,99 @@ impl VibexWorkbench {
         {
             self.select_session(next, cx);
         }
+        cx.notify();
+        true
+    }
+
+    /// Whether the ad-hoc split can be saved as a session group. See
+    /// [`SaveSplitAsGroupAvailability`].
+    fn save_split_as_group_availability(&self) -> SaveSplitAsGroupAvailability {
+        let session_ids = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .map(|layout| layout.tree.ordered_session_ids())
+            .unwrap_or_default();
+        if session_ids.len() < 2 {
+            return SaveSplitAsGroupAvailability::TooFewSessions;
+        }
+        let mut scope: Option<(String, String)> = None;
+        for session_id in &session_ids {
+            let Some(session) = self.registered_session(session_id) else {
+                return SaveSplitAsGroupAvailability::MixedWorktrees;
+            };
+            let candidate = (
+                session.project_id.as_str().to_string(),
+                session.workspace_id.as_str().to_string(),
+            );
+            match scope.as_ref() {
+                Some(existing) if *existing != candidate => {
+                    return SaveSplitAsGroupAvailability::MixedWorktrees;
+                }
+                Some(_) => {}
+                None => scope = Some(candidate),
+            }
+        }
+        if session_ids.iter().any(|session_id| {
+            self.ui_state
+                .sidebar
+                .organization
+                .group_of_session(session_id)
+                .is_some()
+        }) {
+            return SaveSplitAsGroupAvailability::AlreadyGrouped;
+        }
+        let Some((project_id, workspace_id)) = scope else {
+            return SaveSplitAsGroupAvailability::TooFewSessions;
+        };
+        SaveSplitAsGroupAvailability::Available {
+            project_id,
+            workspace_id,
+            session_ids,
+        }
+    }
+
+    /// Turns the ad-hoc split on screen into a session group ("Save as
+    /// group").
+    ///
+    /// The group is created through the same path a sidebar selection uses,
+    /// so it is named, placed, synced and offered for renaming exactly like
+    /// one; it then takes the split's arrangement as its own layout. The split
+    /// itself is dissolved and its saved copy forgotten: the group is what
+    /// shows these sessions from now on.
+    fn save_ad_hoc_split_as_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.ad_hoc_split_on_screen() {
+            return false;
+        }
+        let SaveSplitAsGroupAvailability::Available {
+            project_id,
+            workspace_id,
+            session_ids,
+        } = self.save_split_as_group_availability()
+        else {
+            return false;
+        };
+        let Some(layout) = self.ad_hoc_pane_layout.clone() else {
+            return false;
+        };
+        self.create_session_group(&project_id, &workspace_id, &session_ids, window, cx);
+        let Some(group_id) = session_ids.first().and_then(|session_id| {
+            self.ui_state
+                .sidebar
+                .organization
+                .group_of_session(session_id)
+                .map(str::to_string)
+        }) else {
+            return false;
+        };
+        if let Some(group) = self.ui_state.sidebar.organization.group_mut(&group_id) {
+            group.pane_layout = layout;
+            group.normalize();
+        }
+        self.dissolve_ad_hoc_pane_layout();
+        if let Some(selected) = self.selected_session_id.clone() {
+            self.sync_session_group_focus(&selected);
+        }
+        self.commit_pane_layout_change(&PaneHostKey::Group(group_id));
         cx.notify();
         true
     }
@@ -84018,12 +84362,14 @@ impl VibexWorkbench {
             Some(session_id) => {
                 self.render_session_group_pane_content(session_id, focused, window, cx)
             }
-            None => div()
+            // An empty pane offers the two ways to fill it: drop a session on
+            // it, or start one here in the pane's own place.
+            None => v_flex()
                 .flex_1()
                 .min_h_0()
-                .flex()
                 .items_center()
                 .justify_center()
+                .gap_2()
                 .px_3()
                 .text_xs()
                 .text_center()
@@ -84033,6 +84379,24 @@ impl VibexWorkbench {
                     "将会话拖到这里",
                     "將會話拖到這裡",
                 ))
+                .child(
+                    Button::new(format!("session-group-pane-new-chat-{pane_id}"))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label(locale::text(
+                            "New chat here",
+                            "在这里新建会话",
+                            "在這裡建立會話",
+                        ))
+                        .on_click(cx.listener({
+                            let host = host.clone();
+                            let pane_id = pane_id.clone();
+                            move |this, _, window, cx| {
+                                this.open_new_session_in_pane(&host, &pane_id, window, cx);
+                            }
+                        })),
+                )
                 .into_any_element(),
         };
 
@@ -84585,7 +84949,16 @@ impl VibexWorkbench {
         if layout.maximized_pane_id.is_some() {
             layout.maximized_pane_id = Some(pane_id);
         }
-        if host != PaneHostKey::AdHoc {
+        self.save_pane_focus_change(&host);
+    }
+
+    /// Saves a focus change on a host's layout. A group's is saved with the
+    /// window state. The ad-hoc split's is not: a restored split takes its
+    /// focus from the selected session (`restore_ad_hoc_pane_layout`), so a
+    /// click between its panes stays disk-free. Neither is a layout edit, so
+    /// nothing is synced or published.
+    fn save_pane_focus_change(&mut self, host: &PaneHostKey) {
+        if host.group_id().is_some() {
             self.queue_ui_state();
         }
     }
@@ -84620,8 +84993,8 @@ impl VibexWorkbench {
         let changed = self
             .pane_layout_mut(host)
             .is_some_and(|layout| layout.focus_pane(pane_id));
-        if changed && *host != PaneHostKey::AdHoc {
-            self.queue_ui_state();
+        if changed {
+            self.save_pane_focus_change(host);
         }
         if changed && let Some(session_id) = active.as_deref() {
             self.request_session_group_pane_keyboard(session_id);
@@ -84656,8 +85029,8 @@ impl VibexWorkbench {
         let changed = self.pane_layout_mut(host).is_some_and(|layout| {
             layout.focus_pane(pane_id) | layout.tree.focus_session(pane_id, session_id)
         });
-        if changed && *host != PaneHostKey::AdHoc {
-            self.queue_ui_state();
+        if changed {
+            self.save_pane_focus_change(host);
         }
         if changed {
             self.request_session_group_pane_keyboard(session_id);
