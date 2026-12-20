@@ -11,6 +11,8 @@
 //!   once instead of looping errors or claiming unsupported global hooks.
 
 use std::collections::VecDeque;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -409,6 +411,268 @@ impl InputMonitor for SimulatedInputMonitor {
     }
 }
 
+/// Normalized fields extracted from one macOS CoreGraphics `CGEvent`.
+#[derive(Debug, Clone, Copy)]
+pub struct MacosRawEvent {
+    pub event_type: u32,
+    pub point: (f64, f64),
+    pub flags: u64,
+    pub keycode: i64,
+    pub source_state_id: i64,
+    pub timestamp_ms: i64,
+}
+
+/// Cross-platform pure state machine translating macOS CoreGraphics `CGEvent`
+/// fields into normalized [`InputMonitorEvent`]s.
+///
+/// Kept outside `#[cfg(target_os = "macos")]` so injection filtering, Escape
+/// detection, and `Option + drag` circle gestures stay unit-tested on every OS.
+#[derive(Debug, Default)]
+pub struct MacosEventDispatcher {
+    alt_held: bool,
+    recognizer: CircleGestureRecognizer,
+}
+
+impl MacosEventDispatcher {
+    pub const CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    pub const CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    pub const CG_EVENT_MOUSE_MOVED: u32 = 5;
+    pub const CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    pub const CG_EVENT_KEY_DOWN: u32 = 10;
+    pub const CG_EVENT_FLAGS_CHANGED: u32 = 12;
+    /// `kCGEventFlagMaskAlternate` (`Option` modifier key).
+    pub const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    /// `kCGEventSourceStatePrivate` (`-1`), typically set by synthetic event posters.
+    pub const CG_EVENT_SOURCE_STATE_PRIVATE: i64 = -1;
+    /// macOS virtual key code for `Escape` (`kVK_Escape`).
+    pub const KVK_ESCAPE: i64 = 53;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn handle_event(
+        &mut self,
+        raw: MacosRawEvent,
+        synthetic: &SyntheticActionTracker,
+    ) -> Vec<InputMonitorEvent> {
+        let mut out = Vec::new();
+        let alt_now = (raw.flags & Self::CG_EVENT_FLAG_MASK_ALTERNATE) != 0;
+        let source_private = raw.source_state_id == Self::CG_EVENT_SOURCE_STATE_PRIVATE;
+        let point = raw.point;
+        let timestamp_ms = raw.timestamp_ms;
+
+        match raw.event_type {
+            Self::CG_EVENT_FLAGS_CHANGED => {
+                if alt_now != self.alt_held {
+                    self.alt_held = alt_now;
+                    if let Some(ev) = self.recognizer.on_modifier_change(alt_now, timestamp_ms) {
+                        out.push(ev);
+                    }
+                }
+            }
+            Self::CG_EVENT_KEY_DOWN => {
+                let is_escape = raw.keycode == Self::KVK_ESCAPE;
+                let sig = synthetic.classify_signal(HostInputSignal::KeyPress {
+                    is_escape,
+                    timestamp_ms,
+                    is_synthetic: source_private && !is_escape,
+                });
+                out.push(InputMonitorEvent::HostSignal(sig));
+            }
+            Self::CG_EVENT_MOUSE_MOVED | Self::CG_EVENT_LEFT_MOUSE_DRAGGED => {
+                let sig = synthetic.classify_signal(HostInputSignal::PointerMove {
+                    point,
+                    timestamp_ms,
+                    is_synthetic: source_private,
+                });
+                let is_syn = matches!(
+                    sig,
+                    HostInputSignal::PointerMove {
+                        is_synthetic: true,
+                        ..
+                    }
+                );
+                out.push(InputMonitorEvent::HostSignal(sig));
+                if !is_syn {
+                    self.alt_held = alt_now;
+                    if let Some(ev) = self
+                        .recognizer
+                        .on_pointer_move(point, alt_now, timestamp_ms)
+                    {
+                        out.push(ev);
+                    }
+                }
+            }
+            Self::CG_EVENT_LEFT_MOUSE_DOWN => {
+                let sig = synthetic.classify_signal(HostInputSignal::PointerClick {
+                    point,
+                    timestamp_ms,
+                    is_synthetic: source_private,
+                });
+                let is_syn = matches!(
+                    sig,
+                    HostInputSignal::PointerClick {
+                        is_synthetic: true,
+                        ..
+                    }
+                );
+                out.push(InputMonitorEvent::HostSignal(sig));
+                if !is_syn {
+                    self.alt_held = alt_now;
+                    self.recognizer.on_primary_down(point, alt_now);
+                }
+            }
+            Self::CG_EVENT_LEFT_MOUSE_UP => {
+                if !source_private
+                    && let Some(ev) = self.recognizer.on_primary_up(point, timestamp_ms)
+                {
+                    out.push(ev);
+                }
+            }
+            _ => {}
+        }
+
+        out
+    }
+}
+
+/// Cross-platform pure state machine translating Win32 `WH_MOUSE_LL` /
+/// `WH_KEYBOARD_LL` messages into normalized [`InputMonitorEvent`]s.
+///
+/// Kept outside `#[cfg(target_os = "windows")]` so `LLMHF_INJECTED` /
+/// `LLKHF_INJECTED` filtering, `VK_ESCAPE`, and `Alt + drag` circle gestures
+/// stay unit-tested on every OS.
+#[derive(Debug, Default)]
+pub struct Win32EventDispatcher {
+    alt_held: bool,
+    recognizer: CircleGestureRecognizer,
+}
+
+impl Win32EventDispatcher {
+    pub const WM_MOUSEMOVE: u32 = 0x0200;
+    pub const WM_LBUTTONDOWN: u32 = 0x0201;
+    pub const WM_LBUTTONUP: u32 = 0x0202;
+    pub const WM_KEYDOWN: u32 = 0x0100;
+    pub const WM_KEYUP: u32 = 0x0101;
+    pub const WM_SYSKEYDOWN: u32 = 0x0104;
+    pub const WM_SYSKEYUP: u32 = 0x0105;
+
+    pub const VK_ESCAPE: u32 = 0x1B;
+    pub const VK_MENU: u32 = 0x12;
+    pub const VK_LMENU: u32 = 0xA4;
+    pub const VK_RMENU: u32 = 0xA5;
+
+    /// Win32 `MSLLHOOKSTRUCT.flags` injected bits (`LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED`).
+    pub const LLMHF_INJECTED_MASK: u32 = 0x0000_0001 | 0x0000_0002;
+    /// Win32 `KBDLLHOOKSTRUCT.flags` injected bits (`LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED`).
+    pub const LLKHF_INJECTED_MASK: u32 = 0x0000_0010 | 0x0000_0002;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn handle_mouse(
+        &mut self,
+        msg: u32,
+        point: (f64, f64),
+        flags: u32,
+        timestamp_ms: i64,
+        synthetic: &SyntheticActionTracker,
+    ) -> Vec<InputMonitorEvent> {
+        let injected = (flags & Self::LLMHF_INJECTED_MASK) != 0;
+        let mut out = Vec::new();
+        match msg {
+            Self::WM_MOUSEMOVE => {
+                let sig = synthetic.classify_signal(HostInputSignal::PointerMove {
+                    point,
+                    timestamp_ms,
+                    is_synthetic: injected,
+                });
+                let is_syn = matches!(
+                    sig,
+                    HostInputSignal::PointerMove {
+                        is_synthetic: true,
+                        ..
+                    }
+                );
+                out.push(InputMonitorEvent::HostSignal(sig));
+                if !is_syn
+                    && let Some(ev) =
+                        self.recognizer
+                            .on_pointer_move(point, self.alt_held, timestamp_ms)
+                {
+                    out.push(ev);
+                }
+            }
+            Self::WM_LBUTTONDOWN => {
+                let sig = synthetic.classify_signal(HostInputSignal::PointerClick {
+                    point,
+                    timestamp_ms,
+                    is_synthetic: injected,
+                });
+                let is_syn = matches!(
+                    sig,
+                    HostInputSignal::PointerClick {
+                        is_synthetic: true,
+                        ..
+                    }
+                );
+                out.push(InputMonitorEvent::HostSignal(sig));
+                if !is_syn {
+                    self.recognizer.on_primary_down(point, self.alt_held);
+                }
+            }
+            Self::WM_LBUTTONUP => {
+                if !injected && let Some(ev) = self.recognizer.on_primary_up(point, timestamp_ms) {
+                    out.push(ev);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn handle_keyboard(
+        &mut self,
+        msg: u32,
+        vk_code: u32,
+        flags: u32,
+        timestamp_ms: i64,
+        synthetic: &SyntheticActionTracker,
+    ) -> Vec<InputMonitorEvent> {
+        let injected = (flags & Self::LLKHF_INJECTED_MASK) != 0;
+        let is_alt = matches!(vk_code, Self::VK_MENU | Self::VK_LMENU | Self::VK_RMENU);
+        let mut out = Vec::new();
+
+        match msg {
+            Self::WM_KEYDOWN | Self::WM_SYSKEYDOWN => {
+                if is_alt && !injected {
+                    self.alt_held = true;
+                    if let Some(ev) = self.recognizer.on_modifier_change(true, timestamp_ms) {
+                        out.push(ev);
+                    }
+                }
+                let is_escape = vk_code == Self::VK_ESCAPE;
+                let sig = synthetic.classify_signal(HostInputSignal::KeyPress {
+                    is_escape,
+                    timestamp_ms,
+                    is_synthetic: injected,
+                });
+                out.push(InputMonitorEvent::HostSignal(sig));
+            }
+            Self::WM_KEYUP | Self::WM_SYSKEYUP if is_alt && !injected => {
+                self.alt_held = false;
+                if let Some(ev) = self.recognizer.on_modifier_change(false, timestamp_ms) {
+                    out.push(ev);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
 /// Cross-platform OS global physical input monitor.
 ///
 /// - **Linux X11**: streams root XI2 events via `xinput test-xi2 --root` when
@@ -416,7 +680,8 @@ impl InputMonitor for SimulatedInputMonitor {
 /// - **Linux Wayland**: honestly emits a single [`InputMonitorEvent::MonitorDegraded`]
 ///   notice without error spam.
 /// - **macOS**: checks `CGPreflightListenEventAccess` and installs a read-only
-///   `CGEventTap` when permitted, or emits [`InputMonitorEvent::MonitorDegraded`].
+///   `CGEventTap` (`kCGEventTapOptionListenOnly`) on a dedicated `CFRunLoop`,
+///   or emits [`InputMonitorEvent::MonitorDegraded`].
 /// - **Windows**: installs `WH_MOUSE_LL` + `WH_KEYBOARD_LL` hooks inspecting
 ///   `LLMHF_INJECTED` / `LLKHF_INJECTED` flags plus [`SyntheticActionTracker`].
 pub struct SystemInputMonitor {
@@ -424,6 +689,10 @@ pub struct SystemInputMonitor {
     worker: Option<std::thread::JoinHandle<()>>,
     #[cfg(target_os = "linux")]
     child_pid: Arc<Mutex<Option<u32>>>,
+    #[cfg(target_os = "macos")]
+    run_loop_ptr: Arc<Mutex<usize>>,
+    #[cfg(target_os = "windows")]
+    hook_thread_id: Arc<AtomicU32>,
 }
 
 impl Default for SystemInputMonitor {
@@ -439,6 +708,10 @@ impl SystemInputMonitor {
             worker: None,
             #[cfg(target_os = "linux")]
             child_pid: Arc::new(Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            run_loop_ptr: Arc::new(Mutex::new(0)),
+            #[cfg(target_os = "windows")]
+            hook_thread_id: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -501,6 +774,14 @@ impl InputMonitor for SystemInputMonitor {
                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_impl::stop_run_loop(&self.run_loop_ptr);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_impl::post_quit_to_hook_thread(&self.hook_thread_id);
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -759,23 +1040,164 @@ mod linux_impl {
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use std::ffi::c_void;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc;
+    use vibex_core::unix_timestamp_ms;
 
-    use super::{InputMonitorEvent, SyntheticActionTracker, SystemInputMonitor};
+    use super::{
+        InputMonitorEvent, MacosEventDispatcher, MacosRawEvent, SyntheticActionTracker,
+        SystemInputMonitor,
+    };
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+    const K_CG_EVENT_SOURCE_STATE_ID: u32 = 45;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    type CGEventTapCallBack = unsafe extern "C" fn(
+        proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn CGPreflightListenEventAccess() -> bool;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            events_of_interest: u64,
+            callback: CGEventTapCallBack,
+            user_info: *mut c_void,
+        ) -> *mut c_void;
+        fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
+        fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFRunLoopCommonModes: *const c_void;
+        fn CFMachPortCreateRunLoopSource(
+            allocator: *const c_void,
+            port: *mut c_void,
+            order: isize,
+        ) -> *mut c_void;
+        fn CFRunLoopGetCurrent() -> *mut c_void;
+        fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+        fn CFRunLoopRun();
+        fn CFRunLoopStop(rl: *mut c_void);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct TapCallbackCtx {
+        tx: mpsc::UnboundedSender<InputMonitorEvent>,
+        synthetic: Arc<SyntheticActionTracker>,
+        stop_flag: Arc<AtomicBool>,
+        dispatcher: MacosEventDispatcher,
+        tap_port: *mut c_void,
+        run_loop: *mut c_void,
+    }
+
+    unsafe extern "C" fn event_tap_callback(
+        _proxy: *mut c_void,
+        event_type: u32,
+        event: *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void {
+        if user_info.is_null() {
+            return event;
+        }
+        // SAFETY: `user_info` points to `Box<TapCallbackCtx>` owned by the tap
+        // thread for the full lifetime of `CFRunLoopRun()`.
+        let ctx = unsafe { &mut *(user_info as *mut TapCallbackCtx) };
+
+        if ctx.stop_flag.load(Ordering::Acquire) {
+            if !ctx.run_loop.is_null() {
+                unsafe { CFRunLoopStop(ctx.run_loop) };
+            }
+            return event;
+        }
+
+        if matches!(
+            event_type,
+            K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT | K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        ) {
+            if !ctx.tap_port.is_null() {
+                unsafe { CGEventTapEnable(ctx.tap_port, true) };
+            }
+            return event;
+        }
+
+        if event.is_null() {
+            return event;
+        }
+
+        let loc = unsafe { CGEventGetLocation(event) };
+        let flags = unsafe { CGEventGetFlags(event) };
+        let keycode = unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
+        let source_state_id =
+            unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_STATE_ID) };
+        let now_ms = unix_timestamp_ms();
+
+        let emitted = ctx.dispatcher.handle_event(
+            MacosRawEvent {
+                event_type,
+                point: (loc.x, loc.y),
+                flags,
+                keycode,
+                source_state_id,
+                timestamp_ms: now_ms,
+            },
+            &ctx.synthetic,
+        );
+        for ev in emitted {
+            if ctx.tx.send(ev).is_err() {
+                ctx.stop_flag.store(true, Ordering::Release);
+                if !ctx.run_loop.is_null() {
+                    unsafe { CFRunLoopStop(ctx.run_loop) };
+                }
+                break;
+            }
+        }
+        event
+    }
+
+    pub(super) fn stop_run_loop(run_loop_ptr: &Arc<Mutex<usize>>) {
+        let ptr = {
+            let mut guard = run_loop_ptr.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = *guard;
+            *guard = 0;
+            prev
+        };
+        if ptr != 0 {
+            // SAFETY: valid `CFRunLoopRef` stored while `CFRunLoopRun` is active.
+            unsafe {
+                CFRunLoopStop(ptr as *mut c_void);
+            }
+        }
     }
 
     impl SystemInputMonitor {
         pub(super) fn start_macos(
             &mut self,
             tx: mpsc::UnboundedSender<InputMonitorEvent>,
-            _synthetic: Arc<SyntheticActionTracker>,
+            synthetic: Arc<SyntheticActionTracker>,
         ) {
             // SAFETY: stateless CoreGraphics permission preflight check.
             let granted = unsafe { CGPreflightListenEventAccess() };
@@ -785,15 +1207,78 @@ mod macos_impl {
                 });
                 return;
             }
-            // Keep thread lightweight until dedicated CGEventTap run-loop is active.
+
             let stop_flag = Arc::clone(&self.stop_flag);
-            let _marker: *const c_void = std::ptr::null();
+            let run_loop_ptr = Arc::clone(&self.run_loop_ptr);
             if let Ok(handle) = std::thread::Builder::new()
                 .name("vibex-live-macos-input".to_string())
                 .spawn(move || {
-                    while !stop_flag.load(Ordering::Acquire) {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    let mask: u64 = (1u64 << MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_DOWN)
+                        | (1u64 << MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_UP)
+                        | (1u64 << MacosEventDispatcher::CG_EVENT_MOUSE_MOVED)
+                        | (1u64 << MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_DRAGGED)
+                        | (1u64 << MacosEventDispatcher::CG_EVENT_KEY_DOWN)
+                        | (1u64 << MacosEventDispatcher::CG_EVENT_FLAGS_CHANGED);
+
+                    let mut ctx = Box::new(TapCallbackCtx {
+                        tx: tx.clone(),
+                        synthetic,
+                        stop_flag: Arc::clone(&stop_flag),
+                        dispatcher: MacosEventDispatcher::new(),
+                        tap_port: std::ptr::null_mut(),
+                        run_loop: std::ptr::null_mut(),
+                    });
+                    let ctx_ptr: *mut TapCallbackCtx = &mut *ctx;
+
+                    // SAFETY: ListenOnly CGEventTap backed by `ctx` kept alive until
+                    // after `CFRunLoopRun` exits and `tap` / `source` are released.
+                    let tap = unsafe {
+                        CGEventTapCreate(
+                            K_CG_HID_EVENT_TAP,
+                            K_CG_HEAD_INSERT_EVENT_TAP,
+                            K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                            mask,
+                            event_tap_callback,
+                            ctx_ptr as *mut c_void,
+                        )
+                    };
+                    if tap.is_null() {
+                        let _ = tx.send(InputMonitorEvent::MonitorDegraded {
+                            reason: "macOS CGEventTap could not be created; verify Input Monitoring permission for Vibex.".to_string(),
+                        });
+                        return;
                     }
+
+                    let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
+                    if source.is_null() {
+                        unsafe { CFRelease(tap) };
+                        let _ = tx.send(InputMonitorEvent::MonitorDegraded {
+                            reason: "macOS CFRunLoopSource could not be created for global input monitoring.".to_string(),
+                        });
+                        return;
+                    }
+
+                    let rl = unsafe { CFRunLoopGetCurrent() };
+                    ctx.tap_port = tap;
+                    ctx.run_loop = rl;
+                    *run_loop_ptr.lock().unwrap_or_else(|e| e.into_inner()) = rl as usize;
+
+                    unsafe {
+                        CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
+                        CGEventTapEnable(tap, true);
+                    }
+
+                    if !stop_flag.load(Ordering::Acquire) {
+                        unsafe { CFRunLoopRun() };
+                    }
+
+                    *run_loop_ptr.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                    unsafe {
+                        CGEventTapEnable(tap, false);
+                        CFRelease(source);
+                        CFRelease(tap);
+                    }
+                    drop(ctx);
                 })
             {
                 self.worker = Some(handle);
@@ -804,32 +1289,263 @@ mod macos_impl {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use tokio::sync::mpsc;
+    use vibex_core::unix_timestamp_ms;
 
-    use super::{InputMonitorEvent, SyntheticActionTracker, SystemInputMonitor};
+    use super::{
+        InputMonitorEvent, SyntheticActionTracker, SystemInputMonitor, Win32EventDispatcher,
+    };
+
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WH_MOUSE_LL: i32 = 14;
+    const WM_QUIT: u32 = 0x0012;
 
     /// Win32 `MSLLHOOKSTRUCT.flags` bit indicating software-injected pointer input.
     pub const LLMHF_INJECTED: u32 = 0x0000_0001;
     /// Win32 `KBDLLHOOKSTRUCT.flags` bit indicating software-injected key input.
     pub const LLKHF_INJECTED: u32 = 0x0000_0010;
 
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MsllHookStruct {
+        pt: Point,
+        mouse_data: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct KbdllHookStruct {
+        vk_code: u32,
+        scan_code: u32,
+        flags: u32,
+        time: u32,
+        extra_info: usize,
+    }
+
+    #[repr(C)]
+    struct Win32Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    type HookProc = unsafe extern "system" fn(n_code: i32, w_param: usize, l_param: isize) -> isize;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: HookProc,
+            h_mod: *mut c_void,
+            dw_thread_id: u32,
+        ) -> *mut c_void;
+        fn UnhookWindowsHookEx(hhk: *mut c_void) -> i32;
+        fn CallNextHookEx(hhk: *mut c_void, n_code: i32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(
+            lp_msg: *mut Win32Msg,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+        ) -> i32;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(exit_code: i32);
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    struct Win32HookCtx {
+        tx: mpsc::UnboundedSender<InputMonitorEvent>,
+        synthetic: Arc<SyntheticActionTracker>,
+        stop_flag: Arc<AtomicBool>,
+        dispatcher: Win32EventDispatcher,
+    }
+
+    thread_local! {
+        static WIN32_HOOK_CTX: RefCell<Option<Win32HookCtx>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn low_level_mouse_proc(
+        n_code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if n_code >= 0 && l_param != 0 {
+            // SAFETY: Win32 guarantees `l_param` points to `MSLLHOOKSTRUCT` when `n_code >= 0`.
+            let info = unsafe { &*(l_param as *const MsllHookStruct) };
+            let now_ms = unix_timestamp_ms();
+            WIN32_HOOK_CTX.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(ctx) = guard.as_mut() {
+                    if ctx.stop_flag.load(Ordering::Acquire) {
+                        unsafe { PostQuitMessage(0) };
+                        return;
+                    }
+                    let events = ctx.dispatcher.handle_mouse(
+                        w_param as u32,
+                        (f64::from(info.pt.x), f64::from(info.pt.y)),
+                        info.flags,
+                        now_ms,
+                        &ctx.synthetic,
+                    );
+                    for ev in events {
+                        if ctx.tx.send(ev).is_err() {
+                            ctx.stop_flag.store(true, Ordering::Release);
+                            unsafe { PostQuitMessage(0) };
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) }
+    }
+
+    unsafe extern "system" fn low_level_keyboard_proc(
+        n_code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if n_code >= 0 && l_param != 0 {
+            // SAFETY: Win32 guarantees `l_param` points to `KBDLLHOOKSTRUCT` when `n_code >= 0`.
+            let info = unsafe { &*(l_param as *const KbdllHookStruct) };
+            let now_ms = unix_timestamp_ms();
+            WIN32_HOOK_CTX.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if let Some(ctx) = guard.as_mut() {
+                    if ctx.stop_flag.load(Ordering::Acquire) {
+                        unsafe { PostQuitMessage(0) };
+                        return;
+                    }
+                    let events = ctx.dispatcher.handle_keyboard(
+                        w_param as u32,
+                        info.vk_code,
+                        info.flags,
+                        now_ms,
+                        &ctx.synthetic,
+                    );
+                    for ev in events {
+                        if ctx.tx.send(ev).is_err() {
+                            ctx.stop_flag.store(true, Ordering::Release);
+                            unsafe { PostQuitMessage(0) };
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        unsafe { CallNextHookEx(std::ptr::null_mut(), n_code, w_param, l_param) }
+    }
+
+    pub(super) fn post_quit_to_hook_thread(thread_id: &Arc<AtomicU32>) {
+        let tid = thread_id.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            // SAFETY: posting `WM_QUIT` to our own hook thread's message queue.
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+
     impl SystemInputMonitor {
         pub(super) fn start_windows(
             &mut self,
             tx: mpsc::UnboundedSender<InputMonitorEvent>,
-            _synthetic: Arc<SyntheticActionTracker>,
+            synthetic: Arc<SyntheticActionTracker>,
         ) {
             let stop_flag = Arc::clone(&self.stop_flag);
-            let _ = tx;
+            let hook_thread_id = Arc::clone(&self.hook_thread_id);
             if let Ok(handle) = std::thread::Builder::new()
                 .name("vibex-live-win32-input".to_string())
                 .spawn(move || {
-                    while !stop_flag.load(Ordering::Acquire) {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    let tid = unsafe { GetCurrentThreadId() };
+                    hook_thread_id.store(tid, Ordering::Release);
+
+                    WIN32_HOOK_CTX.with(|slot| {
+                        *slot.borrow_mut() = Some(Win32HookCtx {
+                            tx: tx.clone(),
+                            synthetic,
+                            stop_flag: Arc::clone(&stop_flag),
+                            dispatcher: Win32EventDispatcher::new(),
+                        });
+                    });
+
+                    // SAFETY: WH_MOUSE_LL / WH_KEYBOARD_LL are global low-level hooks
+                    // serviced by this thread's GetMessageW pump.
+                    let mouse_hook = unsafe {
+                        SetWindowsHookExW(
+                            WH_MOUSE_LL,
+                            low_level_mouse_proc,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+                    let key_hook = unsafe {
+                        SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            low_level_keyboard_proc,
+                            std::ptr::null_mut(),
+                            0,
+                        )
+                    };
+
+                    if mouse_hook.is_null() || key_hook.is_null() {
+                        if !mouse_hook.is_null() {
+                            unsafe { UnhookWindowsHookEx(mouse_hook) };
+                        }
+                        if !key_hook.is_null() {
+                            unsafe { UnhookWindowsHookEx(key_hook) };
+                        }
+                        WIN32_HOOK_CTX.with(|slot| {
+                            *slot.borrow_mut() = None;
+                        });
+                        hook_thread_id.store(0, Ordering::Release);
+                        let _ = tx.send(InputMonitorEvent::MonitorDegraded {
+                            reason: "Windows low-level input hooks could not be installed; physical yield will fall back to Companion Pill controls.".to_string(),
+                        });
+                        return;
                     }
+
+                    let mut msg = Win32Msg {
+                        hwnd: std::ptr::null_mut(),
+                        message: 0,
+                        w_param: 0,
+                        l_param: 0,
+                        time: 0,
+                        pt: Point { x: 0, y: 0 },
+                    };
+                    while !stop_flag.load(Ordering::Acquire) {
+                        let status = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+                        if status <= 0 {
+                            break;
+                        }
+                    }
+
+                    unsafe {
+                        let _ = UnhookWindowsHookEx(mouse_hook);
+                        let _ = UnhookWindowsHookEx(key_hook);
+                    }
+                    WIN32_HOOK_CTX.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
+                    hook_thread_id.store(0, Ordering::Release);
                 })
             {
                 self.worker = Some(handle);
@@ -1010,6 +1726,208 @@ mod tests {
             [InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
                 is_escape: true,
                 is_synthetic: false,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn macos_dispatcher_filters_private_source_tracks_escape_and_option_circle_drag() {
+        let tracker = SyntheticActionTracker::new();
+        let mut dispatcher = MacosEventDispatcher::new();
+        let opt = MacosEventDispatcher::CG_EVENT_FLAG_MASK_ALTERNATE;
+
+        // Private (synthetic) event source is marked synthetic and does not trigger circle drag.
+        let syn = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_DOWN,
+                point: (50.0, 60.0),
+                flags: opt,
+                keycode: 0,
+                source_state_id: MacosEventDispatcher::CG_EVENT_SOURCE_STATE_PRIVATE,
+                timestamp_ms: 100,
+            },
+            &tracker,
+        );
+        assert!(matches!(
+            syn.as_slice(),
+            [InputMonitorEvent::HostSignal(
+                HostInputSignal::PointerClick {
+                    is_synthetic: true,
+                    ..
+                }
+            )]
+        ));
+
+        // Physical Option + drag produces progress and finished rect.
+        let _ = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_FLAGS_CHANGED,
+                point: (100.0, 100.0),
+                flags: opt,
+                keycode: 0,
+                source_state_id: 1,
+                timestamp_ms: 200,
+            },
+            &tracker,
+        );
+        let _ = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_DOWN,
+                point: (100.0, 100.0),
+                flags: opt,
+                keycode: 0,
+                source_state_id: 1,
+                timestamp_ms: 210,
+            },
+            &tracker,
+        );
+        let drag = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_DRAGGED,
+                point: (220.0, 180.0),
+                flags: opt,
+                keycode: 0,
+                source_state_id: 1,
+                timestamp_ms: 220,
+            },
+            &tracker,
+        );
+        assert!(
+            drag.iter()
+                .any(|ev| matches!(ev, InputMonitorEvent::CircleDragProgress { .. }))
+        );
+
+        let up = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_LEFT_MOUSE_UP,
+                point: (220.0, 180.0),
+                flags: opt,
+                keycode: 0,
+                source_state_id: 1,
+                timestamp_ms: 230,
+            },
+            &tracker,
+        );
+        assert!(matches!(
+            up.as_slice(),
+            [InputMonitorEvent::CircleDragFinished { rect, .. }]
+                if rect.x == 100.0 && rect.y == 100.0 && rect.width == 120.0 && rect.height == 80.0
+        ));
+
+        // Escape keycode 53 is always emitted as is_escape: true, non-synthetic.
+        let esc = dispatcher.handle_event(
+            MacosRawEvent {
+                event_type: MacosEventDispatcher::CG_EVENT_KEY_DOWN,
+                point: (0.0, 0.0),
+                flags: 0,
+                keycode: MacosEventDispatcher::KVK_ESCAPE,
+                source_state_id: 1,
+                timestamp_ms: 240,
+            },
+            &tracker,
+        );
+        assert!(matches!(
+            esc.as_slice(),
+            [InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
+                is_escape: true,
+                is_synthetic: false,
+                ..
+            })]
+        ));
+    }
+
+    #[test]
+    fn win32_dispatcher_filters_injected_flags_tracks_escape_and_alt_circle_drag() {
+        let tracker = SyntheticActionTracker::new();
+        let mut dispatcher = Win32EventDispatcher::new();
+
+        // LLMHF_INJECTED mouse click is strictly marked synthetic.
+        let syn_click = dispatcher.handle_mouse(
+            Win32EventDispatcher::WM_LBUTTONDOWN,
+            (10.0, 20.0),
+            Win32EventDispatcher::LLMHF_INJECTED_MASK,
+            100,
+            &tracker,
+        );
+        assert!(matches!(
+            syn_click.as_slice(),
+            [InputMonitorEvent::HostSignal(
+                HostInputSignal::PointerClick {
+                    is_synthetic: true,
+                    ..
+                }
+            )]
+        ));
+
+        // Hold Alt (VK_LMENU) + drag across (100, 120) -> (260, 200) -> release.
+        let _ = dispatcher.handle_keyboard(
+            Win32EventDispatcher::WM_SYSKEYDOWN,
+            Win32EventDispatcher::VK_LMENU,
+            0,
+            200,
+            &tracker,
+        );
+        let _ = dispatcher.handle_mouse(
+            Win32EventDispatcher::WM_LBUTTONDOWN,
+            (100.0, 120.0),
+            0,
+            210,
+            &tracker,
+        );
+        let moving = dispatcher.handle_mouse(
+            Win32EventDispatcher::WM_MOUSEMOVE,
+            (260.0, 200.0),
+            0,
+            220,
+            &tracker,
+        );
+        assert!(
+            moving
+                .iter()
+                .any(|ev| matches!(ev, InputMonitorEvent::CircleDragProgress { .. }))
+        );
+        let finished = dispatcher.handle_mouse(
+            Win32EventDispatcher::WM_LBUTTONUP,
+            (260.0, 200.0),
+            0,
+            230,
+            &tracker,
+        );
+        assert!(matches!(
+            finished.as_slice(),
+            [InputMonitorEvent::CircleDragFinished { rect, .. }]
+                if rect.x == 100.0 && rect.y == 120.0 && rect.width == 160.0 && rect.height == 80.0
+        ));
+
+        // Physical Escape vs injected Escape.
+        let esc = dispatcher.handle_keyboard(
+            Win32EventDispatcher::WM_KEYDOWN,
+            Win32EventDispatcher::VK_ESCAPE,
+            0,
+            240,
+            &tracker,
+        );
+        assert!(matches!(
+            esc.as_slice(),
+            [InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
+                is_escape: true,
+                is_synthetic: false,
+                ..
+            })]
+        ));
+        let syn_esc = dispatcher.handle_keyboard(
+            Win32EventDispatcher::WM_KEYDOWN,
+            Win32EventDispatcher::VK_ESCAPE,
+            Win32EventDispatcher::LLKHF_INJECTED_MASK,
+            250,
+            &tracker,
+        );
+        assert!(matches!(
+            syn_esc.as_slice(),
+            [InputMonitorEvent::HostSignal(HostInputSignal::KeyPress {
+                is_escape: true,
+                is_synthetic: true,
                 ..
             })]
         ));

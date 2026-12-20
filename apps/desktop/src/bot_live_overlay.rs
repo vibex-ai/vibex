@@ -10,6 +10,12 @@
 //!    the target element and strictly clamped inside the display work area.
 //!
 //! Platform boundaries:
+//! - macOS applies `NSWindow::setIgnoresMouseEvents:` for click-through and
+//!   `NSWindow::setSharingType: NSWindowSharingNone` so `ScreenCaptureKit` /
+//!   `cua-driver` captures never include Vibex HUD surfaces.
+//! - Linux X11 applies X SHAPE `ShapeInput` click-through dynamically via
+//!   `libX11.so.6` + `libXext.so.6` (zero extra link dependencies; degrades
+//!   silently when absent).
 //! - Linux Wayland requests `WindowKind::LayerShell(Layer::Overlay)` with
 //!   `KeyboardInteractivity::None`; compositors lacking `zwlr_layer_shell_v1`
 //!   (such as stock GNOME Mutter) degrade gracefully without error spam.
@@ -100,13 +106,13 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
 pub fn exclude_window_from_capture(window: &Window) {
     #[cfg(target_os = "windows")]
     {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
         };
 
-        if let Ok(handle) = window.window_handle()
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
             let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
@@ -117,7 +123,12 @@ pub fn exclude_window_from_capture(window: &Window) {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::exclude_ns_window_from_capture(window);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = window;
     }
@@ -127,13 +138,13 @@ pub fn exclude_window_from_capture(window: &Window) {
 pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]
     {
-        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
         };
 
-        if let Ok(handle) = window.window_handle()
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
             let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
@@ -153,9 +164,207 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
         }
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::set_ns_window_ignores_mouse_events(window, click_through);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_x11_shape::apply_x11_input_click_through(window, click_through);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         let _ = (window, click_through);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::ffi::{c_char, c_void};
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe fn ns_window_from_gpui(window: &Window) -> Option<*mut c_void> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return None;
+        };
+        let ns_view = appkit.ns_view.as_ptr();
+        if ns_view.is_null() {
+            return None;
+        }
+        // SAFETY: exact non-variadic cast of `objc_msgSend` required on Apple Silicon & x86_64.
+        let sel = unsafe { sel_registerName(c"window".as_ptr()) };
+        let send: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let ns_window = unsafe { send(ns_view, sel) };
+        (!ns_window.is_null()).then_some(ns_window)
+    }
+
+    pub(super) fn exclude_ns_window_from_capture(window: &Window) {
+        // SAFETY: `NSWindowSharingNone = 0` prevents ScreenCaptureKit / CGWindowList capture.
+        unsafe {
+            let Some(ns_window) = ns_window_from_gpui(window) else {
+                return;
+            };
+            let sel = sel_registerName(c"setSharingType:".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, u64) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send(ns_window, sel, 0u64);
+        }
+    }
+
+    pub(super) fn set_ns_window_ignores_mouse_events(window: &Window, click_through: bool) {
+        // SAFETY: `setIgnoresMouseEvents:` takes Objective-C `BOOL` (`i8`).
+        unsafe {
+            let Some(ns_window) = ns_window_from_gpui(window) else {
+                return;
+            };
+            let sel = sel_registerName(c"setIgnoresMouseEvents:".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send(ns_window, sel, i8::from(click_through));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_x11_shape {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::sync::OnceLock;
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    const SHAPE_SET: c_int = 0;
+    const SHAPE_INPUT: c_int = 2;
+    const UNSORTED: c_int = 0;
+
+    type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type XShapeCombineRectanglesFn = unsafe extern "C" fn(
+        display: *mut c_void,
+        dest: c_ulong,
+        dest_kind: c_int,
+        x_off: c_int,
+        y_off: c_int,
+        rectangles: *const c_void,
+        n_rects: c_int,
+        op: c_int,
+        ordering: c_int,
+    );
+    type XShapeCombineMaskFn = unsafe extern "C" fn(
+        display: *mut c_void,
+        dest: c_ulong,
+        dest_kind: c_int,
+        x_off: c_int,
+        y_off: c_int,
+        src: c_ulong,
+        op: c_int,
+    );
+
+    struct X11ShapeApi {
+        open_display: XOpenDisplayFn,
+        flush: XFlushFn,
+        close_display: XCloseDisplayFn,
+        combine_rectangles: XShapeCombineRectanglesFn,
+        combine_mask: XShapeCombineMaskFn,
+    }
+
+    static X11_SHAPE_API: OnceLock<Option<X11ShapeApi>> = OnceLock::new();
+
+    fn load_x11_shape_api() -> Option<&'static X11ShapeApi> {
+        X11_SHAPE_API
+            .get_or_init(|| unsafe {
+                let flags = libc::RTLD_LAZY | libc::RTLD_LOCAL;
+                let lib_x11 = libc::dlopen(c"libX11.so.6".as_ptr(), flags);
+                let lib_xext = libc::dlopen(c"libXext.so.6".as_ptr(), flags);
+                if lib_x11.is_null() || lib_xext.is_null() {
+                    if !lib_x11.is_null() {
+                        libc::dlclose(lib_x11);
+                    }
+                    if !lib_xext.is_null() {
+                        libc::dlclose(lib_xext);
+                    }
+                    return None;
+                }
+
+                let open_ptr = libc::dlsym(lib_x11, c"XOpenDisplay".as_ptr());
+                let flush_ptr = libc::dlsym(lib_x11, c"XFlush".as_ptr());
+                let close_ptr = libc::dlsym(lib_x11, c"XCloseDisplay".as_ptr());
+                let rects_ptr = libc::dlsym(lib_xext, c"XShapeCombineRectangles".as_ptr());
+                let mask_ptr = libc::dlsym(lib_xext, c"XShapeCombineMask".as_ptr());
+                if open_ptr.is_null()
+                    || flush_ptr.is_null()
+                    || close_ptr.is_null()
+                    || rects_ptr.is_null()
+                    || mask_ptr.is_null()
+                {
+                    return None;
+                }
+
+                Some(X11ShapeApi {
+                    open_display: std::mem::transmute::<*mut c_void, XOpenDisplayFn>(open_ptr),
+                    flush: std::mem::transmute::<*mut c_void, XFlushFn>(flush_ptr),
+                    close_display: std::mem::transmute::<*mut c_void, XCloseDisplayFn>(close_ptr),
+                    combine_rectangles: std::mem::transmute::<
+                        *mut c_void,
+                        XShapeCombineRectanglesFn,
+                    >(rects_ptr),
+                    combine_mask: std::mem::transmute::<*mut c_void, XShapeCombineMaskFn>(mask_ptr),
+                })
+            })
+            .as_ref()
+    }
+
+    pub(super) fn apply_x11_input_click_through(window: &Window, click_through: bool) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let xid: c_ulong = match handle.as_raw() {
+            RawWindowHandle::Xcb(xcb) => c_ulong::from(xcb.window.get()),
+            RawWindowHandle::Xlib(xlib) => xlib.window as c_ulong,
+            _ => return,
+        };
+        let Some(api) = load_x11_shape_api() else {
+            return;
+        };
+        // SAFETY: opens a transient connection to the active X11 display and updates
+        // the server-side `ShapeInput` region of `xid` (empty = click-through,
+        // `None` mask = full window input).
+        unsafe {
+            let dpy = (api.open_display)(std::ptr::null());
+            if dpy.is_null() {
+                return;
+            }
+            if click_through {
+                (api.combine_rectangles)(
+                    dpy,
+                    xid,
+                    SHAPE_INPUT,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    SHAPE_SET,
+                    UNSORTED,
+                );
+            } else {
+                (api.combine_mask)(dpy, xid, SHAPE_INPUT, 0, 0, 0, SHAPE_SET);
+            }
+            let _ = (api.flush)(dpy);
+            let _ = (api.close_display)(dpy);
+        }
     }
 }
 

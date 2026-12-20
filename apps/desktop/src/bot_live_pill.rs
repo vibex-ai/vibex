@@ -92,6 +92,8 @@ impl BotLivePillSurface {
             pointer_gaze: None,
         };
 
+        crate::bot_live_overlay::exclude_window_from_capture(window);
+
         let (bridge, mut command_rx) = BotLivePillBridge::new(initial_snapshot.clone());
         let (nsh_view, nsh_env) = mount_nsh_view::<BotLivePillRoot, BotLivePillBridge, Self>(
             "vibex-bot-live-pill",

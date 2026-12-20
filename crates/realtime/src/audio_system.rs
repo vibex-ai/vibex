@@ -30,8 +30,17 @@ use crate::audio::{
 use crate::error::{RealtimeError, RealtimeResult};
 
 const CAPTURE_CHUNK_BYTES: usize = CAPTURE_CHUNK_SAMPLES * 2;
-const MAX_CAPTURE_RESTART_ATTEMPTS: u32 = 3;
-const CAPTURE_RESTART_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_CAPTURE_RESTART_ATTEMPTS: u32 = 5;
+const DEFAULT_RECOVERY_BASE_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_RECOVERY_BACKOFF: Duration = Duration::from_millis(2_000);
+
+/// Computes bounded exponential backoff (`base * 2^(attempt-1)`, capped at 2 s)
+/// for audio device-change / transient stream disconnect recovery.
+pub fn compute_recovery_backoff(base: Duration, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(MAX_RECOVERY_BACKOFF)
+}
 
 /// Resolved executable command + arguments for one audio direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +415,7 @@ struct ActivePlaybackProcess {
 pub struct SystemAudioBackend {
     capture_spec: Option<AudioCommandSpec>,
     playback_spec: Option<AudioCommandSpec>,
+    recovery_base_backoff: Duration,
     device_state: Arc<Mutex<VoiceDeviceState>>,
     capture_task: Option<JoinHandle<()>>,
     playback_proc: Option<ActivePlaybackProcess>,
@@ -423,6 +433,15 @@ impl SystemAudioBackend {
     pub fn with_commands(
         capture_spec: Option<AudioCommandSpec>,
         playback_spec: Option<AudioCommandSpec>,
+    ) -> Self {
+        Self::with_commands_and_backoff(capture_spec, playback_spec, DEFAULT_RECOVERY_BASE_BACKOFF)
+    }
+
+    /// Creates a backend with explicit command specs and recovery base backoff.
+    pub fn with_commands_and_backoff(
+        capture_spec: Option<AudioCommandSpec>,
+        playback_spec: Option<AudioCommandSpec>,
+        recovery_base_backoff: Duration,
     ) -> Self {
         let initial_state = match (&capture_spec, &playback_spec) {
             (Some(_), Some(_)) => VoiceDeviceState::Healthy,
@@ -442,6 +461,7 @@ impl SystemAudioBackend {
         Self {
             capture_spec,
             playback_spec,
+            recovery_base_backoff: recovery_base_backoff.max(Duration::from_millis(10)),
             device_state: Arc::new(Mutex::new(initial_state)),
             capture_task: None,
             playback_proc: None,
@@ -514,6 +534,7 @@ impl AudioBackend for SystemAudioBackend {
 
         let (tx, rx) = mpsc::channel::<Vec<i16>>(64);
         let state_ref = Arc::clone(&self.device_state);
+        let base_backoff = self.recovery_base_backoff;
 
         let handle = tokio::spawn(async move {
             let mut attempt: u32 = 0;
@@ -537,7 +558,7 @@ impl AudioBackend for SystemAudioBackend {
                         if let Ok(mut guard) = state_ref.lock() {
                             *guard = VoiceDeviceState::Recovering { attempt };
                         }
-                        tokio::time::sleep(CAPTURE_RESTART_BACKOFF).await;
+                        tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
                         continue;
                     }
                 };
@@ -614,7 +635,7 @@ impl AudioBackend for SystemAudioBackend {
                 if let Ok(mut guard) = state_ref.lock() {
                     *guard = VoiceDeviceState::Recovering { attempt };
                 }
-                tokio::time::sleep(CAPTURE_RESTART_BACKOFF).await;
+                tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
             }
         });
 
@@ -633,15 +654,38 @@ impl AudioBackend for SystemAudioBackend {
         for sample in pcm {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
+        let first_err = {
+            let proc = self.ensure_playback_process()?;
+            match proc.stdin.write_all(&bytes).await {
+                Ok(()) => {
+                    let _ = proc.stdin.flush().await;
+                    self.set_state(VoiceDeviceState::Healthy);
+                    return Ok(());
+                }
+                Err(err) => err,
+            }
+        };
+
+        // Device switch / daemon restart: attempt one bounded recovery respawn.
+        debug!(error = %first_err, "audio playback pipe interrupted; attempting single recovery respawn");
+        self.set_state(VoiceDeviceState::Recovering { attempt: 1 });
+        self.flush_playback().await?;
         let proc = self.ensure_playback_process()?;
-        if let Err(err) = proc.stdin.write_all(&bytes).await {
-            // Reset broken pipe cleanly for the next chunk.
-            self.flush_playback().await?;
-            return Err(RealtimeError::AudioUnavailable(format!(
-                "audio playback write failed: {err}"
-            )));
+        match proc.stdin.write_all(&bytes).await {
+            Ok(()) => {
+                let _ = proc.stdin.flush().await;
+                self.set_state(VoiceDeviceState::Healthy);
+                Ok(())
+            }
+            Err(retry_err) => {
+                self.flush_playback().await?;
+                let reason = format!("audio playback write failed after recovery: {retry_err}");
+                self.set_state(VoiceDeviceState::Degraded {
+                    reason: reason.clone(),
+                });
+                Err(RealtimeError::AudioUnavailable(reason))
+            }
         }
-        Ok(())
     }
 
     async fn flush_playback(&mut self) -> RealtimeResult<()> {
@@ -728,6 +772,119 @@ mod tests {
 
         let written = std::fs::read(&sink_file).unwrap();
         assert_eq!(written.len(), 240 * 2);
+
+        drop(rx);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_backoff_scales_exponentially_and_caps_at_two_seconds() {
+        let base = Duration::from_millis(200);
+        assert_eq!(
+            compute_recovery_backoff(base, 1),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            compute_recovery_backoff(base, 2),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            compute_recovery_backoff(base, 3),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            compute_recovery_backoff(base, 4),
+            Duration::from_millis(1_600)
+        );
+        assert_eq!(
+            compute_recovery_backoff(base, 5),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            compute_recovery_backoff(base, 9),
+            Duration::from_millis(2_000)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_and_playback_auto_recover_after_transient_device_disconnect() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-audio-recover-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap_marker = dir.join("cap_attempt");
+        let play_marker = dir.join("play_attempt");
+        let sink_file = dir.join("recovered.raw");
+
+        // Capture script fails once (simulating USB/Bluetooth unplug), then streams valid PCM16LE.
+        let cap_script = dir.join("flaky-cap.sh");
+        std::fs::write(
+            &cap_script,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{0}' ]; then\n  touch '{0}'\n  exit 1\nfi\npython3 -c 'import sys,time; sys.stdout.buffer.write(bytes([0x05,0x00])*320); sys.stdout.buffer.flush(); time.sleep(5)'\n",
+                cap_marker.display()
+            ),
+        )
+        .unwrap();
+
+        // Playback script exits immediately on first invocation (causing broken pipe), then records stdin.
+        let play_script = dir.join("flaky-play.sh");
+        std::fs::write(
+            &play_script,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{0}' ]; then\n  touch '{0}'\n  exit 0\nfi\ncat >> '{1}'\n",
+                play_marker.display(),
+                sink_file.display()
+            ),
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&cap_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&play_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut backend = SystemAudioBackend::with_commands_and_backoff(
+            Some(AudioCommandSpec::new(&cap_script, Vec::new(), "flaky-cap")),
+            Some(AudioCommandSpec::new(
+                &play_script,
+                Vec::new(),
+                "flaky-play",
+            )),
+            Duration::from_millis(20),
+        );
+
+        // 1. Capture automatically recovers from first-run exit and delivers 16 kHz PCM chunk.
+        let mut rx = backend.start_capture_16k().await.unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("capture recovered cleanly")
+            .expect("chunk received");
+        assert_eq!(chunk.len(), CAPTURE_CHUNK_SAMPLES);
+        assert!(chunk.iter().all(|&s| s == 5));
+        assert_eq!(backend.device_state(), VoiceDeviceState::Healthy);
+
+        // 2. Playback recovers cleanly even if the first playback child exits mid-stream.
+        let _ = backend.play_24k(PlaybackKey(1), vec![42i16; 120]).await;
+        // Give the first short-lived script a moment to exit so next write hits broken pipe / dead child.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend
+            .play_24k(PlaybackKey(2), vec![77i16; 240])
+            .await
+            .expect("second playback call recovers seamlessly");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backend.flush_playback().await.unwrap();
+        assert_eq!(backend.device_state(), VoiceDeviceState::Healthy);
+
+        let recorded = std::fs::read(&sink_file).unwrap();
+        assert!(
+            recorded.len() >= 240 * 2,
+            "recovered playback must persist audio bytes, got {}",
+            recorded.len()
+        );
 
         drop(rx);
         drop(backend);

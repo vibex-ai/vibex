@@ -32,7 +32,8 @@ pub use audio::{
     VoiceDeviceState, encode_pcm16_wav, pcm16_mean_square_power, pcm16_rms, resample_pcm16_mono,
 };
 pub use audio_system::{
-    AudioCommandSpec, SystemAudioBackend, SystemAudioProbe, probe_system_audio,
+    AudioCommandSpec, SystemAudioBackend, SystemAudioProbe, compute_recovery_backoff,
+    probe_system_audio,
 };
 pub use backend::{
     EncodedVisualFrame, LiveCortexBackend, LiveCortexEvent, LiveCortexEventStream, LiveCortexInit,
@@ -50,9 +51,10 @@ pub use floor::{
     POINTER_DWELL_THRESHOLD_MS, POINTER_HISTORY_WINDOW_MS,
 };
 pub use input_monitor::{
-    CIRCLE_MIN_EDGE_PX, CircleGestureRecognizer, InputMonitor, InputMonitorEvent, NullInputMonitor,
-    SYNTHETIC_ACTION_RADIUS_PX, SYNTHETIC_ACTION_WINDOW_MS, SimulatedInputHandle,
-    SimulatedInputMonitor, SyntheticActionTracker, SystemInputMonitor, normalized_circle_rect,
+    CIRCLE_MIN_EDGE_PX, CircleGestureRecognizer, InputMonitor, InputMonitorEvent,
+    MacosEventDispatcher, MacosRawEvent, NullInputMonitor, SYNTHETIC_ACTION_RADIUS_PX,
+    SYNTHETIC_ACTION_WINDOW_MS, SimulatedInputHandle, SimulatedInputMonitor,
+    SyntheticActionTracker, SystemInputMonitor, Win32EventDispatcher, normalized_circle_rect,
 };
 pub use native::{
     DEFAULT_REALTIME_HANDSHAKE_TIMEOUT, NativeRealtimeBackend, NativeRealtimeConfig,
