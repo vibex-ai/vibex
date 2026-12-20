@@ -1096,6 +1096,8 @@ mod tests {
                 summary: "stashed".to_string(),
                 entries: vec![],
                 status_after: None,
+                conflicted: false,
+                conflicts: vec![],
             })
         }
         async fn list_automations(

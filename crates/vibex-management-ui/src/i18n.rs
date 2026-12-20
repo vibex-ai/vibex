@@ -16,12 +16,12 @@ pub fn config_center_title(locale: NshLocale) -> &'static str {
     locale.tr("Config Center", "配置中心", "設定中心")
 }
 
-pub fn nav_agents_label(locale: NshLocale) -> &'static str {
-    locale.tr("Agents", "Agents", "Agents")
+pub fn nav_agents_label(_locale: NshLocale) -> &'static str {
+    "Agents"
 }
 
-pub fn nav_providers_label(locale: NshLocale) -> &'static str {
-    locale.tr("Providers", "供应商", "供應商")
+pub fn nav_providers_label(_locale: NshLocale) -> &'static str {
+    "Provider"
 }
 
 pub fn nav_mcp_label(_locale: NshLocale) -> &'static str {
@@ -32,8 +32,8 @@ pub fn nav_skills_label(_locale: NshLocale) -> &'static str {
     "Skills"
 }
 
-pub fn nav_prompts_label(locale: NshLocale) -> &'static str {
-    locale.tr("Prompts", "提示词", "提示詞")
+pub fn nav_prompts_label(_locale: NshLocale) -> &'static str {
+    "Prompt"
 }
 
 pub fn mcp_scope_label(scope: McpServerScopeKind, locale: NshLocale) -> &'static str {
@@ -51,6 +51,37 @@ pub fn mcp_transport_label(transport: McpServerTransportKind) -> &'static str {
         McpServerTransportKind::Http => "HTTP",
         McpServerTransportKind::Sse => "SSE",
     }
+}
+
+/// Descriptive localized runtime mode shown in MCP detail header cards
+/// (`Remote HTTP`, `Remote SSE`, `Local Stdio`).
+pub fn mcp_runtime_mode_label(
+    transport: McpServerTransportKind,
+    locale: NshLocale,
+) -> &'static str {
+    match transport {
+        McpServerTransportKind::Stdio => locale.tr("Local Stdio", "本地 Stdio", "本機 Stdio"),
+        McpServerTransportKind::Http => locale.tr("Remote HTTP", "远程 HTTP", "遠端 HTTP"),
+        McpServerTransportKind::Sse => locale.tr("Remote SSE", "远程 SSE", "遠端 SSE"),
+    }
+}
+
+/// Localized display label for an MCP registry package / distribution kind.
+pub fn mcp_package_kind_label(kind: &str, locale: NshLocale) -> Option<String> {
+    let trimmed = kind.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let label = match normalized.as_str() {
+        "remote" => locale.tr("Hosted", "远程托管", "遠端託管").to_string(),
+        "npm" => "npm".to_string(),
+        "pypi" => "PyPI".to_string(),
+        "oci" => "OCI".to_string(),
+        "mcpb" => "MCP Bundle".to_string(),
+        _ => trimmed.to_string(),
+    };
+    Some(label)
 }
 
 pub fn mcp_status_label(status: McpServerStatus, locale: NshLocale) -> &'static str {

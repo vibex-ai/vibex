@@ -26,7 +26,7 @@ use vibex_core::{
 };
 use vibex_desktop_model::{ComposerAttachment, TimelineRow};
 use vibex_ui::{
-    ResolvedUiSurface, UiSurfaceFormState, build_ui_surface_quote_reference, pinned_ui_surfaces,
+    ResolvedUiSurface, UiSurfaceFormState, build_ui_surface_quote_reference,
     resolve_session_ui_surfaces,
 };
 
@@ -68,26 +68,62 @@ impl VibexWorkbench {
         format!("{surface_id}:{state_key}")
     }
 
-    pub(super) fn ui_surface_for_row(&self, row: &TimelineRow) -> Option<ResolvedUiSurface> {
-        let items = &self.active_timeline().items;
-        let resolved = resolve_session_ui_surfaces(items);
+    pub(super) fn resolved_ui_surfaces_cached(
+        &self,
+    ) -> std::rc::Rc<std::collections::BTreeMap<vibex_core::UiSurfaceId, ResolvedUiSurface>> {
+        let timeline = self.active_timeline();
+        let revision = timeline.revision;
+        let item_count = timeline.items.len();
+        if let Some(entry) = self.timeline_resolved_ui_surfaces_cache.borrow().as_ref()
+            && entry.session_id == timeline.session_id
+            && entry.revision == revision
+            && entry.item_count == item_count
+        {
+            return entry.surfaces.clone();
+        }
+        let surfaces = std::rc::Rc::new(resolve_session_ui_surfaces(&timeline.items));
+        *self.timeline_resolved_ui_surfaces_cache.borrow_mut() =
+            Some(super::ResolvedUiSurfacesCacheEntry {
+                session_id: timeline.session_id.clone(),
+                revision,
+                item_count,
+                surfaces: surfaces.clone(),
+            });
+        surfaces
+    }
+
+    pub(super) fn ui_surface_in_resolved<'a>(
+        &self,
+        resolved: &'a std::collections::BTreeMap<vibex_core::UiSurfaceId, ResolvedUiSurface>,
+        row: &TimelineRow,
+    ) -> Option<&'a ResolvedUiSurface> {
         if let Some(surface_id_str) = row.id.strip_prefix("ui-surface:")
             && let Ok(surface_id) = vibex_core::UiSurfaceId::parse(surface_id_str.to_string())
             && let Some(entry) = resolved.get(&surface_id)
         {
+            return Some(entry);
+        }
+        let item = self.timeline_row_latest_item(row)?;
+        let TimelinePayload::UiSurface(surface) = &item.payload else {
+            return None;
+        };
+        resolved.get(&surface.surface_id)
+    }
+
+    pub(super) fn ui_surface_for_row(&self, row: &TimelineRow) -> Option<ResolvedUiSurface> {
+        let resolved = self.resolved_ui_surfaces_cached();
+        if let Some(entry) = self.ui_surface_in_resolved(&resolved, row) {
             return Some(entry.clone());
         }
         let item = self.timeline_row_latest_item(row)?;
         let TimelinePayload::UiSurface(surface) = &item.payload else {
             return None;
         };
-        resolved.get(&surface.surface_id).cloned().or_else(|| {
-            Some(ResolvedUiSurface {
-                effective_status: surface.status,
-                payload: surface.clone(),
-                action: None,
-                latest_sequence: item.sequence,
-            })
+        Some(ResolvedUiSurface {
+            effective_status: surface.status,
+            payload: surface.clone(),
+            action: None,
+            latest_sequence: item.sequence,
         })
     }
 
@@ -762,10 +798,16 @@ impl VibexWorkbench {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let pinned = pinned_ui_surfaces(&self.active_timeline().items);
+        let resolved = self.resolved_ui_surfaces_cached();
+        let mut pinned: Vec<ResolvedUiSurface> = resolved
+            .values()
+            .filter(|surface| surface.payload.pinned)
+            .cloned()
+            .collect();
         if pinned.is_empty() {
             return None;
         }
+        pinned.sort_by_key(|surface| surface.latest_sequence);
         Some(
             h_flex()
                 .id("pinned-ui-surfaces-strip")

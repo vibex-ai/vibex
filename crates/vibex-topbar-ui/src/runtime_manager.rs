@@ -15,7 +15,8 @@ use std::sync::{
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{geometry::Points, prelude::*};
+use vibex_nsh_ui::HoverHighlightState;
 
 use crate::{
     controls::{
@@ -453,23 +454,30 @@ pub fn RuntimeManagerRoot() -> impl IntoElement {
         }
     });
 
+    let list_hover = HoverHighlightState::new();
     let b_render = bridge.clone();
     dynamic(move || {
         let snap = snapshot.get();
         let theme = TopbarTheme::from_optional(snap.theme_palette, snap.dark_mode);
         let stage_view = match (snap.stage, snap.detail.as_ref()) {
-            (RuntimeManagerStageKind::Detail, Some(detail)) => render_detail_stage(
-                &snap,
-                detail,
-                theme,
-                tech_expanded,
-                inline_mode,
-                rename_draft,
-                uninstall_remove_home,
-                copied_key,
-                b_render.clone(),
-            ),
-            _ => render_list_stage(&snap, theme, list_filter, b_render.clone()),
+            (RuntimeManagerStageKind::Detail, Some(detail)) => {
+                list_hover.reset();
+                render_detail_stage(
+                    &snap,
+                    detail,
+                    theme,
+                    tech_expanded,
+                    inline_mode,
+                    rename_draft,
+                    uninstall_remove_home,
+                    copied_key,
+                    b_render.clone(),
+                )
+            }
+            _ => {
+                list_hover.clear_layouts();
+                render_list_stage(&snap, theme, list_filter, list_hover, b_render.clone())
+            }
         };
 
         let root = view()
@@ -527,6 +535,7 @@ fn render_list_stage(
     snap: &RuntimeManagerSnapshot,
     theme: TopbarTheme,
     list_filter: Signal<String>,
+    hover_highlight: HoverHighlightState,
     bridge: Arc<RuntimeManagerBridge>,
 ) -> View {
     let locale = snap.locale;
@@ -653,12 +662,20 @@ fn render_list_stage(
     };
 
     // Body
+    let row_hover_fill = mix_hsla(
+        theme.shell_bg(),
+        theme.fg,
+        if theme.dark { 0.055 } else { 0.04 },
+    );
     let mut body = view()
+        .relative()
         .flex_col()
         .w_full()
         .px(px(8.0))
         .py(px(6.0))
-        .gap(px(4.0));
+        .gap(px(4.0))
+        .on_mouse_leave(move |_: &MouseEvent| hover_highlight.leave())
+        .child(hover_highlight.indicator(8.0, 9.0, row_hover_fill));
 
     // In-flight progress strip (non-error progress only; errors live in hint_layer)
     if let Some(note) = snap
@@ -681,8 +698,14 @@ fn render_list_stage(
         .flex_col()
         .w_full()
         .gap(px(4.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            hover_highlight.record_group_layout(0, bounds);
+        })
         .child(render_runtime_row(
             &snap.local_runtime,
+            0,
+            Some(0),
+            hover_highlight,
             locale,
             snap.switch_pending,
             theme,
@@ -694,6 +717,7 @@ fn render_list_stage(
         let hosted_label = format!("{} · {owner}", locale.tr("Hosted by", "托管方", "託管方"));
         local_block = local_block.child(
             view()
+                .on_mouse_enter(move |_: &MouseEvent| hover_highlight.leave())
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -728,6 +752,7 @@ fn render_list_stage(
     // list_filter-tracking dynamic block so keystrokes never rebuild or blur it).
     if snap.remotes.len() > 3 {
         let filter_bar = view()
+            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.leave())
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -786,6 +811,7 @@ fn render_list_stage(
         let switch_pending = snap.switch_pending;
         let b_remotes = bridge.clone();
         body = body.child(dynamic(move || {
+            hover_highlight.clear_group_rows(1);
             let query = list_filter.get().trim().to_lowercase();
             let filtered_remotes: Vec<&RuntimeListItem> = remotes
                 .iter()
@@ -802,7 +828,11 @@ fn render_list_stage(
                 })
                 .collect();
 
-            let mut section = view().flex_col().w_full().gap(px(3.0));
+            let mut section = view().flex_col().w_full().gap(px(3.0)).on_layout(
+                move |bounds: &Bounds<Points>| {
+                    hover_highlight.record_group_layout(1, bounds);
+                },
+            );
             if filtered_remotes.is_empty() {
                 section = section.child(empty_state(
                     icons::search(),
@@ -815,9 +845,12 @@ fn render_list_stage(
                     theme,
                 ));
             } else {
-                for item in filtered_remotes {
+                for (idx, item) in filtered_remotes.into_iter().enumerate() {
                     section = section.child(render_runtime_row(
                         item,
+                        1 + idx as u32,
+                        Some(1),
+                        hover_highlight,
                         locale,
                         switch_pending,
                         theme,
@@ -913,8 +946,12 @@ fn render_list_stage(
         .child(footer)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_runtime_row(
     item: &RuntimeListItem,
+    row_key: u32,
+    group_key: Option<u32>,
+    hover_highlight: HoverHighlightState,
     locale: TopbarLocale,
     switch_pending: bool,
     theme: TopbarTheme,
@@ -925,9 +962,8 @@ fn render_runtime_row(
         && matches!(item.state_tone, RuntimeTone::Muted | RuntimeTone::Danger)
         && !item.switching;
 
-    // Neutral tonal elevation for active & hover rows so monochrome dark themes
-    // never wash out into harsh high-contrast slabs, and wrap the entire row
-    // (including trailing action icons) in one continuous rounded highlight.
+    // Neutral tonal elevation for active rows while the shared sliding hover
+    // highlight provides the hover wash behind inactive rows.
     let row_bg = if item.active {
         mix_hsla(
             theme.shell_bg(),
@@ -936,19 +972,6 @@ fn render_runtime_row(
         )
     } else {
         rgba(0x00000000).into()
-    };
-    let row_hover_bg = if item.active {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.115 } else { 0.075 },
-        )
-    } else {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.055 } else { 0.04 },
-        )
     };
 
     let icon_color = if item.active {
@@ -1181,16 +1204,17 @@ fn render_runtime_row(
         );
     }
 
+    let is_active = item.active;
     view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            hover_highlight.record_row_layout(row_key, group_key, bounds);
+        })
+        .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_key, is_active))
         .flex_row()
         .items_center()
         .w_full()
         .rounded(px(9.0))
         .bg(row_bg)
-        .transition_all()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(row_hover_bg))
         .child(main_btn)
         .child(trailing)
 }

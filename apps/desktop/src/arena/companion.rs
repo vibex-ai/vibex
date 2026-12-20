@@ -18,10 +18,10 @@ use super::{
     scene::{Geometry, PreviewSample, PreviewViewport},
 };
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Render, Style, Styled as _, Subscription, Window, div, fill,
-    point, prelude::*, px, size,
+    AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Render, Style, StyleRefinement, Styled as _, Subscription, Window, div, fill, point,
+    prelude::*, px, size,
 };
 use gpui_component::{ElementExt as _, InteractiveElementExt as _, WindowExt as _, v_flex};
 use std::{
@@ -87,6 +87,74 @@ impl Motion {
 }
 
 /// The unlocked guardian that rides above one Agent session's composer.
+#[derive(Clone)]
+struct CompanionLaneMirrorState {
+    guardian: Option<Guardian>,
+    stage_idle: bool,
+    stage_roaming: bool,
+    battle_active: bool,
+    best_ms: Option<u64>,
+    composer_focus: Option<FocusHandle>,
+}
+
+impl Default for CompanionLaneMirrorState {
+    fn default() -> Self {
+        Self {
+            guardian: None,
+            stage_idle: true,
+            stage_roaming: false,
+            battle_active: false,
+            best_ms: None,
+            composer_focus: None,
+        }
+    }
+}
+
+/// Shared mirror of [`Companion`]'s lane-mounting inputs and visibility state.
+///
+/// Reading this mirror from `ComposerView::render` keeps the 30fps
+/// `Entity<Companion>` out of `ComposerView::own_dependencies` so roaming
+/// animation ticks splice in place inside the cached companion view without
+/// rebuilding the 1,000-line composer tree on every frame.
+#[derive(Clone, Default)]
+pub(crate) struct CompanionLaneMirror(Rc<RefCell<CompanionLaneMirrorState>>);
+
+impl CompanionLaneMirror {
+    pub(crate) fn matches_render_inputs(
+        &self,
+        reward: Option<&str>,
+        active: bool,
+        best_ms: Option<u64>,
+        focus: Option<&FocusHandle>,
+    ) -> bool {
+        let mirror = self.0.borrow();
+        let guardian = reward.and_then(Guardian::from_agent);
+        if mirror.guardian != guardian
+            || mirror.best_ms != best_ms
+            || mirror.composer_focus.as_ref() != focus
+        {
+            return false;
+        }
+        match (active, mirror.stage_idle, mirror.stage_roaming) {
+            (true, _, true) => true,
+            (true, true, false) => guardian.is_none(),
+            (false, true, false) | (false, false, false) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn visible_lane_height(&self, reduced: bool) -> Option<f32> {
+        if reduced {
+            return None;
+        }
+        let mirror = self.0.borrow();
+        if mirror.battle_active || mirror.stage_idle {
+            return None;
+        }
+        mirror.guardian.map(|guardian| fit(guardian).lane())
+    }
+}
+
 pub(crate) struct Companion {
     guardian: Option<Guardian>,
     stage: Stage,
@@ -106,6 +174,11 @@ pub(crate) struct Companion {
     /// session page reads persisted state and hands it down with the lane.
     best_ms: Option<u64>,
     battle: Option<Entity<ArenaView>>,
+    /// Mirrors `battle.is_some()` so callers such as `VibexWorkbench` can skip
+    /// calling `session_companion.read(cx)` on ordinary frames without adding
+    /// this 30fps view to their `gpui-fast` dependency set.
+    battle_active: Rc<Cell<bool>>,
+    lane_mirror: CompanionLaneMirror,
     dismissal: Option<Subscription>,
 }
 impl EventEmitter<Awakened> for Companion {}
@@ -122,8 +195,44 @@ impl Companion {
             composer_focus: None,
             best_ms: None,
             battle: None,
+            battle_active: Rc::new(Cell::new(false)),
+            lane_mirror: CompanionLaneMirror::default(),
             dismissal: None,
         }
+    }
+
+    pub(crate) fn battle_active_flag(&self) -> Rc<Cell<bool>> {
+        self.battle_active.clone()
+    }
+
+    pub(crate) fn lane_mirror(&self) -> CompanionLaneMirror {
+        self.lane_mirror.clone()
+    }
+
+    fn sync_lane_mirror(&self) {
+        let mut mirror = self.lane_mirror.0.borrow_mut();
+        mirror.guardian = self.guardian;
+        mirror.stage_idle = self.stage == Stage::Idle;
+        mirror.stage_roaming = matches!(self.stage, Stage::Roaming { .. });
+        mirror.battle_active = self.battle.is_some();
+        mirror.best_ms = self.best_ms;
+        mirror.composer_focus = self.composer_focus.clone();
+    }
+
+    #[cfg(test)]
+    fn needs_track(
+        &self,
+        reward: Option<&str>,
+        running: bool,
+        best_ms: Option<u64>,
+        focus: Option<&FocusHandle>,
+    ) -> bool {
+        if self.stage != Stage::Idle || running {
+            return true;
+        }
+        self.best_ms != best_ms
+            || self.composer_focus.as_ref() != focus
+            || reward.and_then(Guardian::from_agent) != self.guardian
     }
     /// Follows the composer being rendered: which Agent it belongs to, whether
     /// its turn is running, and where the keyboard sits.
@@ -159,6 +268,7 @@ impl Companion {
                 },
                 _ => Stage::Idle,
             };
+            self.sync_lane_mirror();
             self.note_surface(riding, cx);
             return;
         }
@@ -175,6 +285,7 @@ impl Companion {
             }
             (false, Stage::Roaming { .. }) => self.leave(cx),
         }
+        self.sync_lane_mirror();
         self.note_surface(riding, cx);
     }
     /// Tells the page when the lane itself appeared or left.
@@ -192,6 +303,8 @@ impl Companion {
         let Some(battle) = self.battle.take() else {
             return;
         };
+        self.battle_active.set(false);
+        self.sync_lane_mirror();
         self.dismissal = None;
         battle.update(cx, |view, cx| view.close(cx));
         cx.notify();
@@ -219,6 +332,7 @@ impl Companion {
                 if companion.generation == generation {
                     companion.stage = Stage::Idle;
                     companion.sample.set(None);
+                    companion.sync_lane_mirror();
                     cx.notify();
                     cx.emit(SurfaceChanged);
                 }
@@ -255,6 +369,8 @@ impl Companion {
                     });
                 }
                 this.battle = None;
+                this.battle_active.set(false);
+                this.sync_lane_mirror();
                 this.dismissal = None;
                 this.sample.set(None);
                 if let Some(focus) = focus.as_ref() {
@@ -266,6 +382,8 @@ impl Companion {
         ));
         let initial_focus = battle.downgrade();
         self.battle = Some(battle);
+        self.battle_active.set(true);
+        self.sync_lane_mirror();
         window.on_next_frame(move |window, cx| {
             let _ = initial_focus.update(cx, |view, cx| view.resume(window, cx));
         });
@@ -352,6 +470,7 @@ fn placement(shot: &Shot, lane_width: f32, badge_width: f32, lane_height: f32) -
 /// The session page owns UI state, so it passes the record down rather than
 /// letting the arena read it: a duel opened over a session must show the same
 /// pace to beat as one opened from the home page.
+#[cfg(test)]
 pub(crate) fn lane_with_best(
     state: &Entity<Companion>,
     reward: Option<&str>,
@@ -364,15 +483,55 @@ pub(crate) fn lane_with_best(
     // Reduced motion drops the effect entirely — the setting asks for a still
     // workbench, and a roaming model is exactly the motion it turns off. The
     // companion is still told the turn ended, so nothing is left half-gone.
-    state.update(cx, |companion, cx| {
-        companion.best_ms = best_ms;
-        companion.track(reward, running && !reduced, focus, cx)
-    });
+    let active = running && !reduced;
+    let needs_update = state
+        .read(cx)
+        .needs_track(reward, active, best_ms, focus.as_ref());
+    if needs_update {
+        state.update(cx, |companion, cx| {
+            companion.best_ms = best_ms;
+            companion.track(reward, active, focus, cx)
+        });
+    }
     let companion = state.read(cx);
     if reduced || companion.battle().is_some() || companion.stage == Stage::Idle {
         return None;
     }
     Some(state.clone().into_any_element())
+}
+
+/// Mirror-backed companion lane mount for `ComposerView`.
+///
+/// Checks [`CompanionLaneMirror`] before touching `Entity<Companion>`, so
+/// steady-state roaming frames never call `state.read(cx)` or `state.update(cx)`
+/// and never add the 30fps companion to `ComposerView::own_dependencies`. The
+/// mounted lane is wrapped in `.cached(w_full().h(px(lane_height)))` to isolate
+/// every 30fps pose repaint inside `gpui-fast`'s splice boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lane_with_mirror(
+    state: &Entity<Companion>,
+    mirror: &CompanionLaneMirror,
+    reward: Option<&str>,
+    best_ms: Option<u64>,
+    running: bool,
+    focus: Option<FocusHandle>,
+    reduced: bool,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let active = running && !reduced;
+    if !mirror.matches_render_inputs(reward, active, best_ms, focus.as_ref()) {
+        state.update(cx, |companion, cx| {
+            companion.best_ms = best_ms;
+            companion.track(reward, active, focus, cx)
+        });
+    }
+    let lane_height = mirror.visible_lane_height(reduced)?;
+    Some(
+        state
+            .clone()
+            .cached(StyleRefinement::default().w_full().h(px(lane_height)))
+            .into_any_element(),
+    )
 }
 
 impl Render for Companion {
@@ -442,10 +601,9 @@ impl Render for Companion {
             // The animation is only the frame ticker: the pose and the place
             // both come from the pose's own monotonic clock, so the authored
             // loop closes on itself and never cuts back to its first frame in
-            // the middle of the lane.
-            Animation::new(Duration::from_secs(60))
-                .repeat()
-                .with_max_fps(30.0),
+            // the middle of the lane. Locking ticks onto the shared 30Hz grid
+            // prevents out-of-phase beating with sidebar/timeline indicators.
+            crate::motion::synced_repeating_animation(Duration::from_secs(60), 30.0),
             move |this, _| {
                 let time = seconds(executor.now(), clock);
                 let shot = motion.shot(guardian, time);
@@ -481,9 +639,7 @@ pub(crate) fn session_surface(
     } else {
         page.with_animation(
             "composer-companion-veil",
-            Animation::new(Duration::from_secs(60))
-                .repeat()
-                .with_max_fps(30.0),
+            crate::motion::synced_repeating_animation(Duration::from_secs(60), 30.0),
             move |this, _| {
                 let opacity = opacity.get();
                 this.opacity(opacity)

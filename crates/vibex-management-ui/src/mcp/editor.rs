@@ -6,8 +6,8 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{McpServerScopeKind, McpServerTransportKind};
 use vibex_nsh_ui::{
-    NshTheme, SegmentItem, breadcrumb_header, callout_banner, centered_stage, icons,
-    multiline_field, primary_btn, secondary_btn, section_card, segmented_control, text_field,
+    NshTheme, SegmentItem, accent_cta_btn, callout_banner, centered_stage, icons, multiline_field,
+    secondary_btn, section_card, segmented_control, text_field, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -56,28 +56,16 @@ pub fn render_mcp_editor(
     };
 
     let b_back = bridge.clone();
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .pt(px(20.0))
-        .pb(px(12.0))
-        .child(centered_stage(
-            DETAIL_STAGE_MAX_WIDTH,
-            STAGE_HORIZONTAL_PADDING,
-            breadcrumb_header(
-                vec![
-                    format!("← {}", locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器")),
-                    title.to_string(),
-                ],
-                None,
-                theme,
-                move |idx| {
-                    if idx == 0 {
-                        b_back.send(ManagementCommand::CloseMcpEditor);
-                    }
-                },
-            ),
-        ));
+    let header = workbench_breadcrumb_bar(
+        locale.tr("MCP Servers", "MCP 服务器", "MCP 伺服器"),
+        title,
+        None,
+        Vec::new(),
+        DETAIL_STAGE_MAX_WIDTH,
+        STAGE_HORIZONTAL_PADDING,
+        theme,
+        move || b_back.send(ManagementCommand::CloseMcpEditor),
+    );
 
     let error_slot = dynamic(move || {
         if let Some(err) = local.draft_error.get() {
@@ -366,7 +354,7 @@ pub fn render_mcp_editor(
                     theme,
                     move || b_cancel.send(ManagementCommand::CloseMcpEditor),
                 ))
-                .child(primary_btn(
+                .child(accent_cta_btn(
                     locale.tr("Save", "保存", "儲存"),
                     None,
                     snap.mcp.busy_action.is_some(),

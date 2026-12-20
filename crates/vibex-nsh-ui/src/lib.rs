@@ -19,19 +19,21 @@ pub mod theme;
 
 pub use bridge::{NshBridge, use_bridge_snapshot};
 pub use controls::{
-    DropdownOption, FilterChipItem, SegmentItem, SegmentedSlideState, SortDirection, TableColumn,
-    UnderlineTabItem, agent_capsule, anchored_menu_overlay, attach_one_shot_reveal,
-    begin_page_render, bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner,
-    card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
-    clear_pending_segment_slide, danger_btn, empty_state, filter_chip_bar, ghost_btn, icon_btn,
-    icon_tile, inline_confirm_strip, keycap, kv_row, markdown_view, modal_dialog,
+    DropdownOption, FactItem, FilterChipItem, HoverHighlightState, SegmentItem,
+    SegmentedSlideState, SortDirection, TableColumn, UnderlineTabItem, accent_cta_btn,
+    agent_capsule, anchored_menu_overlay, attach_one_shot_reveal, begin_page_render,
+    bottom_sheet_drawer, brand_mark_slot, breadcrumb_header, callout_banner, card_block, card_grid,
+    card_grid_columns, centered_stage, clamp_card_summary, clear_pending_segment_slide, danger_btn,
+    empty_state, facts_strip, filter_chip_bar, ghost_btn, grouped_list_card, icon_btn, icon_tile,
+    inline_confirm_strip, keycap, kv_row, markdown_view, modal_dialog, modal_dialog_custom,
     multi_select_chips, multiline_field, muted_pill, nav_rail_item, number_stepper,
-    outline_action_btn, pagination_bar, primary_btn, reorder_controls, search_bar, secondary_btn,
-    secret_field, section_card, segment_labels_fingerprint, segmented_control, select_dropdown,
+    outline_action_btn, pagination_bar, pill_filter_bar, primary_btn, quiet_back_btn,
+    reorder_controls, search_bar, search_bar_submit, secondary_btn, secret_field, section_card,
+    section_heading, see_all_btn, segment_labels_fingerprint, segmented_control, select_dropdown,
     setting_row, side_drawer, skeleton_bar, slider_control, sortable_table_header,
     spinning_icon_btn, status_badge, status_pill, text_field, text_field_interactive,
-    toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs, workbench_card,
-    workbench_underline_tabs,
+    toggle_switch, tonal_card, tonal_tile, tonal_tooltip, underline_tabs, workbench_breadcrumb_bar,
+    workbench_card, workbench_underline_tabs,
 };
 pub use format::{
     format_bytes, format_compact_number, format_duration_ms, format_latency_ms,
@@ -39,9 +41,13 @@ pub use format::{
 };
 pub use locale::NshLocale;
 pub use motion::{
-    bottom_sheet_enter_motion_spec, modal_card_motion_spec, modal_scrim_motion_spec,
-    page_enter_motion_spec, popover_enter_motion_spec, segmented_thumb_motion_spec,
-    side_drawer_enter_motion_spec,
+    CardGridReveal, HOVER_HIGHLIGHT_FADE_MS, HOVER_HIGHLIGHT_MOVE_MS,
+    HOVER_HIGHLIGHT_SPRING_RESPONSE_MS, STAGGERED_REVEAL_SLOTS, STAGGERED_REVEAL_STEP_MS,
+    StaggeredReveal, bottom_sheet_enter_motion_spec, hover_highlight_spring,
+    hover_highlight_transition, modal_card_motion_spec, modal_scrim_motion_spec,
+    page_enter_motion_spec, page_reveal_motion_spec, play_motion_from_start,
+    popover_enter_motion_spec, segmented_thumb_motion_spec, side_drawer_enter_motion_spec,
+    staggered_rise_motion_spec,
 };
 pub use theme::{
     NshTheme, NshThemePalette, NshUiAppearance, ThemeRgba, apply_ui_font, contrast_fg, mix_hsla,
@@ -69,7 +75,7 @@ mod tests {
             luminance(dark.tile_surface) > luminance(dark.card_surface) + 0.015,
             "dark tile surface must lift distinctly above card surface"
         );
-        assert!(dark.card_border.a > 0.05 && dark.card_border.a <= 0.16);
+        assert!(dark.card_border.a > 0.03 && dark.card_border.a <= 0.12);
         assert!(dark.card_hover_border.a > dark.card_border.a);
         assert!(dark.tile_border.a >= dark.card_border.a);
 
@@ -78,7 +84,7 @@ mod tests {
             luminance(light.tile_surface) < luminance(light.card_surface) - 0.01,
             "light tile surface must separate cleanly from card surface"
         );
-        assert!(light.card_border.a > 0.05 && light.card_border.a <= 0.16);
+        assert!(light.card_border.a > 0.04 && light.card_border.a <= 0.14);
         assert!(light.card_hover_border.a > light.card_border.a);
         assert!(light.divider_border.a > 0.04 && light.divider_border.a <= 0.14);
     }

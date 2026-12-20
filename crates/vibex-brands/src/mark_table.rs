@@ -5,36 +5,61 @@
 
 /// The catalogue marks, tested in order after the inline brands.
 const CATALOG_AGENT_BRANDS: &[(&str, Mark)] = &[
+    ("aider", mark!("agents/aider.svg", true)),
     ("antigravity", mark!("agents/antigravity.svg", false)),
     ("amp-acp", mark!("agents/amp-acp.svg", false)),
     ("auggie", mark!("agents/auggie.svg", true)),
+    ("autodev", mark!("agents/autodev.svg", true)),
+    ("autohand", mark!("agents/autohand.svg", true)),
+    ("blackbox", mark!("agents/blackbox.svg", true)),
+    ("bob", mark!("agents/bob.svg", true)),
+    ("cagent", mark!("agents/cagent.svg", true)),
     ("cline", mark!("agents/cline.svg", true)),
     ("codebuddy-code", mark!("agents/codebuddy-code.svg", false)),
     ("codewhale", mark!("agents/codewhale.svg", false)),
+    ("command-code", mark!("agents/command-code.svg", true)),
+    ("cortex-code", mark!("agents/cortex-code.svg", true)),
+    ("corust-agent", mark!("agents/corust-agent.svg", true)),
     ("crow-cli", mark!("agents/crow-cli.svg", false)),
+    ("crush", mark!("agents/crush.svg", true)),
     ("cursor", mark!("agents/cursor.svg", true)),
     ("deepagents", mark!("agents/deepagents.svg", true)),
-    ("deepseek-harness", mark!("agents/deepseek-harness.svg", false)),
+    (
+        "deepseek-harness",
+        mark!("agents/deepseek-harness.svg", false),
+    ),
     ("devin", mark!("agents/devin.svg", true)),
     ("dimcode", mark!("agents/dimcode.svg", false)),
     ("dirac", mark!("agents/dirac.svg", true)),
     ("factory-droid", mark!("agents/factory-droid.svg", true)),
+    ("fast-agent", mark!("agents/fast-agent.svg", true)),
+    ("gitlab-duo", mark!("agents/gitlab-duo.svg", true)),
     ("glm-acp-agent", mark!("agents/glm-acp-agent.svg", true)),
     ("zcode", mark!("agents/glm-acp-agent.svg", true)),
     ("goose", mark!("agents/goose.svg", true)),
     ("grok", mark!("agents/grok.svg", true)),
+    ("harn", mark!("agents/harn.svg", true)),
     ("hermes", mark!("agents/hermes.svg", true)),
     ("junie", mark!("agents/junie.svg", false)),
     ("kilo", mark!("agents/kilo.svg", true)),
+    ("kimchi", mark!("agents/kimchi.svg", true)),
     ("kiro", mark!("agents/kiro.svg", false)),
     ("kimi", mark!("agents/kimi.svg", false)),
+    ("minimax-code", mark!("agents/minimax-code.svg", true)),
     ("minion-code", mark!("agents/minion-code.svg", true)),
     ("mistral-vibe", mark!("agents/mistral-vibe.svg", false)),
+    ("muse-code", mark!("agents/muse-code.svg", true)),
     ("nova", mark!("agents/nova.svg", true)),
+    ("omp", mark!("agents/omp.svg", true)),
+    ("openclaw", mark!("agents/openclaw.svg", true)),
+    ("openhands", mark!("agents/openhands.svg", true)),
     ("pi", mark!("agents/pi.svg", true)),
     ("poolside", mark!("agents/poolside.svg", true)),
+    ("qoder-cn", mark!("agents/qoder.svg", false)),
     ("qoder", mark!("agents/qoder.svg", false)),
+    ("sigit", mark!("agents/sigit.svg", true)),
     ("stakpak", mark!("agents/stakpak.svg", true)),
+    ("trae", mark!("agents/trae.svg", true)),
     ("vtcode", mark!("agents/vtcode.svg", true)),
 ];
 
@@ -44,40 +69,232 @@ const CATALOG_AGENT_BRANDS: &[(&str, Mark)] = &[
 /// the two clients must draw the same mark, and a second copy on disk is a
 /// second copy to drift. `crates/vibex-mobile-ui` bundles them the same way.
 const MARK_ASSETS: &[(&str, &[u8])] = &[
-    ("agents/antigravity.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/antigravity.svg")),
-    ("agents/amp-acp.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/amp-acp.svg")),
-    ("agents/auggie.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/auggie.svg")),
-    ("agents/cline.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/cline.svg")),
-    ("agents/codebuddy-code.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/codebuddy-code.svg")),
-    ("agents/codewhale.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/codewhale.svg")),
-    ("agents/crow-cli.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/crow-cli.svg")),
-    ("agents/cursor.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/cursor.svg")),
-    ("agents/deepagents.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/deepagents.svg")),
-    ("agents/deepseek-harness.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/deepseek-harness.svg")),
-    ("agents/devin.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/devin.svg")),
-    ("agents/dimcode.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/dimcode.svg")),
-    ("agents/dirac.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/dirac.svg")),
-    ("agents/factory-droid.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/factory-droid.svg")),
-    ("agents/glm-acp-agent.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/glm-acp-agent.svg")),
-    ("agents/goose.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/goose.svg")),
-    ("agents/grok.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/grok.svg")),
-    ("agents/hermes.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/hermes.svg")),
-    ("agents/junie.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/junie.svg")),
-    ("agents/kilo.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/kilo.svg")),
-    ("agents/kiro.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/kiro.svg")),
-    ("agents/kimi.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/kimi.svg")),
-    ("agents/minion-code.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/minion-code.svg")),
-    ("agents/mistral-vibe.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/mistral-vibe.svg")),
-    ("agents/nova.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/nova.svg")),
-    ("agents/pi.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/pi.svg")),
-    ("agents/poolside.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/poolside.svg")),
-    ("agents/qoder.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/qoder.svg")),
-    ("agents/stakpak.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/stakpak.svg")),
-    ("agents/vtcode.svg", include_bytes!("../../../apps/desktop/assets/icons/agents/vtcode.svg")),
-    ("opencode.svg", include_bytes!("../../../apps/desktop/assets/icons/opencode.svg")),
-    ("gemini.svg", include_bytes!("../../../apps/desktop/assets/icons/gemini.svg")),
-    ("qwen.svg", include_bytes!("../../../apps/desktop/assets/icons/qwen.svg")),
-    ("copilot.svg", include_bytes!("../../../apps/desktop/assets/icons/copilot.svg")),
-    ("claude.svg", include_bytes!("../../../apps/desktop/assets/icons/claude.svg")),
-    ("openai.svg", include_bytes!("../../../apps/desktop/assets/icons/openai.svg")),
+    (
+        "agents/aider.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/aider.svg"),
+    ),
+    (
+        "agents/antigravity.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/antigravity.svg"),
+    ),
+    (
+        "agents/amp-acp.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/amp-acp.svg"),
+    ),
+    (
+        "agents/auggie.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/auggie.svg"),
+    ),
+    (
+        "agents/autodev.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/autodev.svg"),
+    ),
+    (
+        "agents/autohand.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/autohand.svg"),
+    ),
+    (
+        "agents/blackbox.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/blackbox.svg"),
+    ),
+    (
+        "agents/bob.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/bob.svg"),
+    ),
+    (
+        "agents/cagent.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/cagent.svg"),
+    ),
+    (
+        "agents/cline.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/cline.svg"),
+    ),
+    (
+        "agents/codebuddy-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/codebuddy-code.svg"),
+    ),
+    (
+        "agents/codewhale.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/codewhale.svg"),
+    ),
+    (
+        "agents/command-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/command-code.svg"),
+    ),
+    (
+        "agents/cortex-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/cortex-code.svg"),
+    ),
+    (
+        "agents/corust-agent.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/corust-agent.svg"),
+    ),
+    (
+        "agents/crow-cli.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/crow-cli.svg"),
+    ),
+    (
+        "agents/crush.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/crush.svg"),
+    ),
+    (
+        "agents/cursor.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/cursor.svg"),
+    ),
+    (
+        "agents/deepagents.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/deepagents.svg"),
+    ),
+    (
+        "agents/deepseek-harness.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/deepseek-harness.svg"),
+    ),
+    (
+        "agents/devin.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/devin.svg"),
+    ),
+    (
+        "agents/dimcode.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/dimcode.svg"),
+    ),
+    (
+        "agents/dirac.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/dirac.svg"),
+    ),
+    (
+        "agents/factory-droid.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/factory-droid.svg"),
+    ),
+    (
+        "agents/fast-agent.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/fast-agent.svg"),
+    ),
+    (
+        "agents/gitlab-duo.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/gitlab-duo.svg"),
+    ),
+    (
+        "agents/glm-acp-agent.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/glm-acp-agent.svg"),
+    ),
+    (
+        "agents/goose.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/goose.svg"),
+    ),
+    (
+        "agents/grok.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/grok.svg"),
+    ),
+    (
+        "agents/harn.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/harn.svg"),
+    ),
+    (
+        "agents/hermes.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/hermes.svg"),
+    ),
+    (
+        "agents/junie.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/junie.svg"),
+    ),
+    (
+        "agents/kilo.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/kilo.svg"),
+    ),
+    (
+        "agents/kimchi.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/kimchi.svg"),
+    ),
+    (
+        "agents/kiro.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/kiro.svg"),
+    ),
+    (
+        "agents/kimi.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/kimi.svg"),
+    ),
+    (
+        "agents/minimax-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/minimax-code.svg"),
+    ),
+    (
+        "agents/minion-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/minion-code.svg"),
+    ),
+    (
+        "agents/mistral-vibe.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/mistral-vibe.svg"),
+    ),
+    (
+        "agents/muse-code.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/muse-code.svg"),
+    ),
+    (
+        "agents/nova.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/nova.svg"),
+    ),
+    (
+        "agents/omp.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/omp.svg"),
+    ),
+    (
+        "agents/openclaw.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/openclaw.svg"),
+    ),
+    (
+        "agents/openhands.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/openhands.svg"),
+    ),
+    (
+        "agents/pi.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/pi.svg"),
+    ),
+    (
+        "agents/poolside.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/poolside.svg"),
+    ),
+    (
+        "agents/qoder.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/qoder.svg"),
+    ),
+    (
+        "agents/sigit.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/sigit.svg"),
+    ),
+    (
+        "agents/stakpak.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/stakpak.svg"),
+    ),
+    (
+        "agents/trae.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/trae.svg"),
+    ),
+    (
+        "agents/vtcode.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/agents/vtcode.svg"),
+    ),
+    (
+        "opencode.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/opencode.svg"),
+    ),
+    (
+        "gemini.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/gemini.svg"),
+    ),
+    (
+        "qwen.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/qwen.svg"),
+    ),
+    (
+        "copilot.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/copilot.svg"),
+    ),
+    (
+        "claude.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/claude.svg"),
+    ),
+    (
+        "openai.svg",
+        include_bytes!("../../../apps/desktop/assets/icons/openai.svg"),
+    ),
 ];

@@ -1,8 +1,10 @@
-//! Two-step Add Provider flow inside the 1160px centered workbench stage:
-//! - Step 1: Preset Gallery (multi-select Vendors / Relays / Local + Templates,
-//!   Custom tile, Import configuration, user-template delete & restore).
-//! - Step 2: Connection & Models form (Preset banner, Region selector, unified
-//!   `ProviderForm`, 550ms debounced auto-fetch models, sticky footer).
+//! Two-step Add Provider flow:
+//! - Step 1: Categorized compact horizontal preset gallery (Custom top tile +
+//!   Vendors / Relays / Local / Templates sections, responsive equal-width grid,
+//!   single-row category pills & live search).
+//! - Step 2: Connection & Models form inside the 1120px centered workbench
+//!   stage (Preset banner, Region selector, unified `ProviderForm`, 550ms
+//!   debounced auto-fetch models, sticky footer).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +12,9 @@ use std::time::Duration;
 use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, callout_banner, centered_stage, ghost_btn, icon_btn, icons, muted_pill,
-    primary_btn, search_bar, secondary_btn, status_badge, tonal_card, with_alpha,
+    FilterChipItem, NshLocale, NshTheme, accent_cta_btn, callout_banner, centered_stage, ghost_btn,
+    icon_btn, icons, muted_pill, pill_filter_bar, search_bar, secondary_btn, tonal_card,
+    tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -23,10 +26,62 @@ use crate::{
     providers::{
         ProvidersLocalState,
         provider_form::{build_provider_form_submit, render_provider_form_sections},
-        ws_bare_provider_mark,
+        ws_bare_provider_mark, ws_bare_provider_mark_named,
     },
-    shared::PROVIDERS_STAGE_MAX_WIDTH,
+    shared::{PROVIDERS_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING},
 };
+
+/// Wider stage cap for the dense horizontal preset gallery so 4–6 compact
+/// provider tiles breathe comfortably across desktop viewports.
+pub const PRESET_GALLERY_STAGE_MAX_WIDTH: f32 = 1360.0;
+
+const PRESET_GRID_GAP: f32 = 10.0;
+
+/// Compute responsive column count (1..=6) for compact horizontal preset tiles
+/// so tile widths stay readable (~220–265px) without clipping provider names.
+pub fn preset_gallery_columns(inner_width: f32) -> usize {
+    if !inner_width.is_finite() || inner_width < 460.0 {
+        return 1;
+    }
+    let cols = ((inner_width + PRESET_GRID_GAP) / (220.0 + PRESET_GRID_GAP)).floor() as usize;
+    cols.clamp(2, 6)
+}
+
+/// Extract a clean compact host/domain label (e.g. `openai.com`,
+/// `platform.moonshot.cn`) from a preset's website or endpoint URL.
+pub fn compact_preset_host(preset: &ProviderPresetView) -> String {
+    let raw = preset
+        .website
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let url = preset.base_url.trim();
+            (!url.is_empty()).then_some(url)
+        })
+        .or_else(|| {
+            preset
+                .endpoints
+                .iter()
+                .map(|(_, url)| url.as_str())
+                .find(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|h| !h.is_empty())
+        .unwrap_or(without_scheme)
+        .to_string()
+}
 
 pub fn render_create_provider(
     snap: ManagementSnapshot,
@@ -35,19 +90,58 @@ pub fn render_create_provider(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    render_create_provider_with_width(snap, local, confirm_modal, 1280.0, theme, bridge)
+}
+
+pub fn render_create_provider_with_width(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
     if local.create_step_two.get() {
         render_step_two(snap, local, theme, bridge)
     } else {
-        render_step_one(snap, local, confirm_modal, theme, bridge)
+        render_step_one(snap, local, confirm_modal, workbench_width, theme)
     }
 }
 
 fn category_label(cat: PresetCategoryKind, locale: NshLocale) -> &'static str {
     match cat {
-        PresetCategoryKind::Vendor => locale.tr("Vendors", "模型厂商", "模型廠商"),
-        PresetCategoryKind::Relay => locale.tr("Relays", "中转与聚合", "中轉與聚合"),
-        PresetCategoryKind::Local => locale.tr("Local", "本地运行", "本機執行"),
-        PresetCategoryKind::UserDefined => locale.tr("Templates", "自定义模板", "自訂範本"),
+        PresetCategoryKind::Vendor => locale.tr("Providers", "供应商", "供應商"),
+        PresetCategoryKind::Relay => locale.tr("Relays", "中转", "中轉"),
+        PresetCategoryKind::Local => locale.tr("Local", "本机", "本機"),
+        PresetCategoryKind::UserDefined => locale.tr("Templates", "模板", "範本"),
+    }
+}
+
+fn category_icon(cat: PresetCategoryKind) -> nsh_core::element::ImageSrc {
+    match cat {
+        PresetCategoryKind::Vendor => icons::network(),
+        PresetCategoryKind::Relay => icons::route(),
+        PresetCategoryKind::Local => icons::server(),
+        PresetCategoryKind::UserDefined => icons::sparkles(),
+    }
+}
+
+fn category_id(cat: PresetCategoryKind) -> &'static str {
+    match cat {
+        PresetCategoryKind::Vendor => "vendor",
+        PresetCategoryKind::Relay => "relay",
+        PresetCategoryKind::Local => "local",
+        PresetCategoryKind::UserDefined => "template",
+    }
+}
+
+fn category_from_id(id: &str) -> Option<PresetCategoryKind> {
+    match id {
+        "vendor" => Some(PresetCategoryKind::Vendor),
+        "relay" => Some(PresetCategoryKind::Relay),
+        "local" => Some(PresetCategoryKind::Local),
+        "template" => Some(PresetCategoryKind::UserDefined),
+        _ => None,
     }
 }
 
@@ -103,341 +197,302 @@ fn render_step_one(
     snap: ManagementSnapshot,
     local: ProvidersLocalState,
     confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
     theme: NshTheme,
-    bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
     let p = snap.providers_section.clone();
     let query = local.preset_search.get();
-    let active_cats = local.preset_categories.get();
-    let has_user_presets = p.presets.iter().any(|pr| pr.is_user_defined);
+    let active_cat = local.preset_category_filter.get();
 
-    let header = view()
-        .w_full()
-        .flex_shrink_0()
-        .bg(theme.canvas_bg)
-        .border_b_1()
-        .border_color(theme.divider_border)
-        .child(centered_stage(
-            PROVIDERS_STAGE_MAX_WIDTH,
-            24.0,
-            view()
-                .w_full()
-                .pt(px(20.0))
-                .pb(px(14.0))
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(locale.tr("New Provider", "新建供应商", "新增供應商"))
-                        .text_size(px(18.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                )
-                .child(
-                    text(locale.tr(
-                        "Pick a preset to fill endpoints and defaults, start from Custom, or import existing configuration.",
-                        "选择一个预设以自动填入地址与默认模型，也可以从自定义开始或导入已有配置。",
-                        "選擇一個預設以自動填入位址與預設模型，也可以從自訂開始或匯入既有設定。",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                ),
-        ));
+    let inner_width = (workbench_width.min(PRESET_GALLERY_STAGE_MAX_WIDTH)
+        - STAGE_HORIZONTAL_PADDING * 2.0)
+        .max(0.0);
+    let columns = preset_gallery_columns(inner_width);
 
-    // Search + multi-select category chips (Vendors / Relays / Local [+ Templates])
-    let mut cat_list = vec![
+    let canonical_order = [
         PresetCategoryKind::Vendor,
         PresetCategoryKind::Relay,
         PresetCategoryKind::Local,
+        PresetCategoryKind::UserDefined,
     ];
-    if has_user_presets {
-        cat_list.push(PresetCategoryKind::UserDefined);
-    }
 
-    let mut chips_row = view().flex_row().items_center().flex_wrap().gap(px(6.0));
-    for cat in cat_list {
-        let selected = active_cats.contains(&cat);
-        let bg = if selected {
-            with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
-        } else {
-            theme.surface_card
-        };
-        let fg = if selected {
-            theme.primary
-        } else {
-            theme.fg_secondary
-        };
-        chips_row = chips_row.child(
-            button()
-                .on_press(move || {
-                    let mut next = local.preset_categories.get_untracked();
-                    if next.contains(&cat) {
-                        if next.len() > 1 {
-                            next.remove(&cat);
-                        }
-                    } else {
-                        next.insert(cat);
-                    }
-                    local.preset_categories.set(next);
-                })
-                .h(px(28.0))
-                .px(px(10.0))
-                .rounded_full()
-                .bg(bg)
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .children(selected.then(|| svg(icons::check()).size(px(11.0)).text_color(fg)))
-                .child(
-                    text(category_label(cat, locale))
-                        .text_size(px(11.5))
-                        .font_weight(if selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(fg),
-                ),
+    // Count presets matching search per category so filter pills reflect live results.
+    let search_matched: Vec<&ProviderPresetView> = p
+        .presets
+        .iter()
+        .filter(|pr| preset_matches_search(pr, &query))
+        .collect();
+
+    let count_for = |cat: PresetCategoryKind| -> usize {
+        search_matched
+            .iter()
+            .filter(|pr| pr.category == cat)
+            .count()
+    };
+
+    let has_user_presets = p.presets.iter().any(|pr| pr.is_user_defined);
+    let mut filter_chips = vec![FilterChipItem::new("all", locale.tr("All", "全部", "全部"))];
+    for cat in [
+        PresetCategoryKind::Vendor,
+        PresetCategoryKind::Relay,
+        PresetCategoryKind::Local,
+    ] {
+        filter_chips.push(
+            FilterChipItem::new(category_id(cat), category_label(cat, locale))
+                .with_count(count_for(cat)),
+        );
+    }
+    if has_user_presets {
+        filter_chips.push(
+            FilterChipItem::new(
+                category_id(PresetCategoryKind::UserDefined),
+                category_label(PresetCategoryKind::UserDefined, locale),
+            )
+            .with_count(count_for(PresetCategoryKind::UserDefined)),
         );
     }
 
-    let restore_btn = (p.dismissed_user_presets_count > 0).then(|| {
-        let b_res = bridge.clone();
-        ghost_btn(
-            locale.tr(
-                "Restore removed templates",
-                "恢复已移除模板",
-                "還原已移除範本",
-            ),
-            Some(icons::rotate_ccw()),
-            false,
-            false,
-            28.0,
-            theme,
-            move || b_res.send(ManagementCommand::RestoreDismissedPresets),
-        )
-    });
+    let selected_filter_id = active_cat.map(category_id).unwrap_or("all");
 
     let toolbar = view()
         .w_full()
-        .flex_col()
-        .gap(px(10.0))
-        .child(search_bar(
-            local.preset_search,
-            locale.tr(
-                "Search presets by name, host, or model",
-                "按名称、域名或模型搜索预设",
-                "依名稱、網域或模型搜尋預設",
-            ),
-            false,
-            34.0,
-            theme,
-            |_| {},
-        ))
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(chips_row)
-                .children(restore_btn),
-        );
-
-    // Quick-start tiles: Custom + Import configuration
-    let b_imp = bridge.clone();
-    let quick_row = view()
-        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
-        .gap(px(10.0))
-        .child(quick_action_tile(
-            icons::sliders(),
-            locale.tr("Custom", "自定义供应商", "自訂供應商"),
-            locale.tr(
-                "Enter your own API address, protocol, and model list.",
-                "手动填写 API 地址、协议类型与模型列表。",
-                "手動填寫 API 位址、協定類型與模型清單。",
-            ),
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(view().flex_shrink_0().child(pill_filter_bar(
+            filter_chips,
+            selected_filter_id,
             theme,
-            move || {
-                local.create_form.load_seed(&ProviderFormSeed::default());
-                local.create_api_key.set(String::new());
-                local.create_models.set(Vec::new());
-                local.create_default_model.set(String::new());
-                local.create_form_error.set(None);
-                local.create_step_two.set(true);
+            move |id| {
+                local.preset_category_filter.set(category_from_id(&id));
             },
-        ))
-        .child(quick_action_tile(
-            icons::import(),
-            locale.tr("Import configuration", "导入已有配置", "匯入既有設定"),
-            locale.tr(
-                "Detect existing API keys and endpoints from installed CLI tools.",
-                "从本机已安装的 CLI 工具中扫描现有密钥与配置。",
-                "從本機已安裝的 CLI 工具中掃描現有金鑰與設定。",
-            ),
-            theme,
-            move || b_imp.send(ManagementCommand::ImportSharedProviders),
-        ));
-
-    // Filtered presets in equal-width 3-column rows
-    let filtered: Vec<&ProviderPresetView> = p
-        .presets
-        .iter()
-        .filter(|pr| {
-            let cat_ok =
-                active_cats.contains(&pr.category) || (pr.is_user_defined && !has_user_presets);
-            cat_ok && preset_matches_search(pr, &query)
-        })
-        .collect();
-
-    let mut grid = view().w_full().flex_col().gap(px(10.0));
-    if filtered.is_empty() {
-        grid = grid.child(
-            tonal_card(theme).p(px(20.0)).child(
-                text(locale.tr(
-                    "No presets match your search.",
-                    "没有匹配的预设。",
-                    "沒有符合的預設。",
-                ))
-                .text_size(px(12.5))
-                .text_color(theme.fg_muted),
-            ),
+        )))
+        .child(
+            view()
+                .w(px(280.0))
+                .max_w(px(360.0))
+                .flex_shrink_0()
+                .child(search_bar(
+                    local.preset_search,
+                    locale.tr(
+                        "Search presets, hosts, or models",
+                        "搜索供应商、域名或模型",
+                        "搜尋供應商、網域或模型",
+                    ),
+                    false,
+                    32.0,
+                    theme,
+                    |_| {},
+                )),
         );
-    } else {
-        for chunk in filtered.chunks(3) {
-            let mut row = view().w_full().flex_row().gap(px(10.0));
+
+    // Top standalone Custom tile sized identically to preset tiles below via
+    // bare zero-padding flex cells so every column aligns to the pixel.
+    let custom_tile = render_custom_tile(locale, theme, move || {
+        local.create_form.load_seed(&ProviderFormSeed::default());
+        local.create_api_key.set(String::new());
+        local.create_models.set(Vec::new());
+        local.create_default_model.set(String::new());
+        local.create_form_error.set(None);
+        local.create_step_two.set(true);
+    });
+    let mut custom_row = view()
+        .w_full()
+        .flex_row()
+        .items_stretch()
+        .gap(px(PRESET_GRID_GAP))
+        .child(view().flex_1().min_w(px(0.0)).child(custom_tile));
+    for _ in 1..columns {
+        custom_row = custom_row.child(view().flex_1().min_w(px(0.0)));
+    }
+
+    // Categorized preset sections matching the compact multi-column layout.
+    let mut sections_col = view().w_full().flex_col().gap(px(20.0));
+    let mut any_rendered = false;
+
+    for cat in canonical_order {
+        if let Some(only) = active_cat
+            && only != cat
+        {
+            continue;
+        }
+        let items: Vec<&ProviderPresetView> = search_matched
+            .iter()
+            .copied()
+            .filter(|pr| pr.category == cat)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        any_rendered = true;
+
+        let heading = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                svg(category_icon(cat))
+                    .size(px(14.0))
+                    .text_color(theme.fg_muted)
+                    .flex_shrink_0(),
+            )
+            .child(
+                text(category_label(cat, locale))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg_secondary),
+            )
+            .child(
+                text(items.len().to_string())
+                    .text_size(px(11.5))
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+            );
+
+        let mut grid = view().w_full().flex_col().gap(px(PRESET_GRID_GAP));
+        for chunk in items.chunks(columns) {
+            let mut row = view()
+                .w_full()
+                .flex_row()
+                .items_stretch()
+                .gap(px(PRESET_GRID_GAP));
             for preset in chunk {
-                row = row.child(render_preset_tile(
+                row = row.child(view().flex_1().min_w(px(0.0)).child(render_preset_tile(
                     preset,
                     local,
                     confirm_modal,
                     locale,
                     theme,
-                ));
+                )));
             }
-            for _ in chunk.len()..3 {
+            for _ in chunk.len()..columns {
                 row = row.child(view().flex_1().min_w(px(0.0)));
             }
             grid = grid.child(row);
         }
-    }
 
-    let b_cancel = bridge;
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .bg(theme.card_surface)
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .child(centered_stage(
-            PROVIDERS_STAGE_MAX_WIDTH,
-            24.0,
+        sections_col = sections_col.child(
             view()
                 .w_full()
-                .py(px(12.0))
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    false,
-                    true,
-                    30.0,
-                    theme,
-                    move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
-                )),
-        ));
+                .flex_col()
+                .gap(px(10.0))
+                .child(heading)
+                .child(grid),
+        );
+    }
 
-    view()
-        .size_full()
+    if !any_rendered {
+        sections_col = sections_col.child(
+            tonal_card(theme).p(px(20.0)).child(
+                text(locale.tr(
+                    "No preset matches your search. Start from Custom above.",
+                    "没有匹配的预设，可点击上方「自定义」手动配置。",
+                    "沒有符合的預設，可點擊上方「自訂」手動設定。",
+                ))
+                .text_size(px(12.5))
+                .text_color(theme.fg_muted),
+            ),
+        );
+    }
+
+    let stage = view()
+        .w_full()
+        .pt(px(18.0))
+        .pb(px(40.0))
         .flex_col()
+        .gap(px(18.0))
+        .child(toolbar)
+        .child(custom_row)
+        .child(sections_col);
+
+    scroll()
+        .size_full()
         .min_h(px(0.0))
-        .min_w(px(0.0))
+        .w_full()
         .bg(theme.canvas_bg)
-        .child(header)
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(centered_stage(
-                    PROVIDERS_STAGE_MAX_WIDTH,
-                    24.0,
-                    view()
-                        .w_full()
-                        .pt(px(16.0))
-                        .pb(px(24.0))
-                        .flex_col()
-                        .gap(px(14.0))
-                        .child(toolbar)
-                        .child(quick_row)
-                        .child(grid),
-                )),
-        )
-        .child(footer)
+        .child(centered_stage(
+            PRESET_GALLERY_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            stage,
+        ))
         .into_element()
 }
 
-fn quick_action_tile(
-    icon: nsh_core::element::ImageSrc,
-    title: &'static str,
-    subtitle: &'static str,
+fn render_custom_tile(
+    locale: NshLocale,
     theme: NshTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let hover = theme.card_hover_bg;
+    let hover_bg = theme.card_hover_bg;
     let hover_border = theme.card_hover_border;
-    button()
-        .on_press(on_press)
-        .flex_1()
-        .min_w(px(220.0))
-        .p(px(14.0))
-        .rounded(px(12.0))
+    let title = locale.tr("Custom", "自定义", "自訂");
+    let subtitle = locale.tr(
+        "Any OpenAI- or Anthropic-compatible address",
+        "任意兼容 OpenAI 或 Anthropic 的地址",
+        "任意相容 OpenAI 或 Anthropic 的位址",
+    );
+
+    view()
+        .w_full()
+        .h_full()
+        .min_w(px(0.0))
+        .min_h(px(58.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
+        .overflow_hidden()
         .flex_row()
         .items_center()
-        .gap(px(12.0))
+        .gap(px(11.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover).border_color(hover_border))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .cursor_pointer()
+        .tooltip(tonal_tooltip(subtitle, theme))
+        .on_press(on_press)
         .child(
             view()
-                .size(px(34.0))
-                .rounded(px(9.0))
-                .bg(theme.tile_surface)
-                .border_1()
-                .border_color(theme.tile_border)
+                .size(px(30.0))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .child(svg(icon).size(px(16.0)).text_color(theme.primary)),
+                .child(
+                    svg(icons::sliders())
+                        .size(px(21.0))
+                        .text_color(theme.fg_secondary),
+                ),
         )
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .overflow_hidden()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     text(title)
+                        .w_full()
+                        .min_w(px(0.0))
                         .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.fg)
                         .truncate(),
                 )
                 .child(
                     text(subtitle)
-                        .text_size(px(11.0))
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
                         .text_color(theme.fg_muted)
                         .truncate(),
                 ),
@@ -452,120 +507,140 @@ fn render_preset_tile(
     locale: NshLocale,
     theme: NshTheme,
 ) -> AnyElement {
-    let hover = theme.card_hover_bg;
+    let hover_bg = theme.card_hover_bg;
     let hover_border = theme.card_hover_border;
     let preset_click = preset.clone();
 
-    // Spec (provider-workbench.md): each source tile carries one derived badge
-    // (Template / Plan / Region / Local / Official) instead of stacking chips.
-    let mut badges = view().flex_row().items_center().flex_wrap().gap(px(4.0));
-    if preset.is_user_defined {
-        badges = badges.child(status_badge(
-            locale.tr("Template", "模板", "範本"),
-            theme.info,
-        ));
+    // Only surface a single compact pill when it conveys a real distinction
+    // (Template / No Key / Plan) so ordinary vendor tiles stay clean & scannable.
+    let tag: Option<AnyElement> = if preset.is_user_defined {
+        Some(muted_pill(locale.tr("Template", "模板", "範本"), false, theme).into_element())
+    } else if preset.no_key {
+        Some(muted_pill(locale.tr("No Key", "无需 Key", "無需 Key"), false, theme).into_element())
     } else if preset.plan_note.is_some() {
-        badges = badges.child(muted_pill(locale.tr("Plan", "套餐", "方案"), false, theme));
-    } else if !preset.regions.is_empty() {
-        badges = badges.child(muted_pill(
-            locale.tr("Region", "多区域", "多區域"),
-            false,
-            theme,
-        ));
-    } else if preset.category == PresetCategoryKind::Local || preset.no_key {
-        badges = badges.child(status_badge(
-            locale.tr("Local", "本地", "本機"),
-            theme.success,
-        ));
+        Some(muted_pill(locale.tr("Plan", "套餐", "方案"), false, theme).into_element())
     } else {
-        badges = badges.child(muted_pill(
-            locale.tr("Official", "官方", "官方"),
-            false,
-            theme,
-        ));
+        None
+    };
+
+    let host = compact_preset_host(preset);
+    let subline = if !host.is_empty() {
+        host
+    } else {
+        preset.plan_note.clone().unwrap_or_default()
+    };
+
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(preset.display_name.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if let Some(pill) = tag {
+        title_row = title_row.child(view().flex_shrink_0().child(pill));
+    }
+
+    let mut text_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_col()
+        .gap(px(2.0))
+        .child(title_row);
+
+    if !subline.is_empty() {
+        text_col = text_col.child(
+            text(subline)
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
     }
 
     let delete_btn = preset.is_user_defined.then(|| {
         let pid = preset.id.clone();
         let pname = preset.display_name.clone();
-        icon_btn(
-            icons::trash(),
-            24.0,
-            12.0,
-            theme.fg_muted,
-            false,
-            theme,
-            move || {
-                confirm_modal.set(Some(ConfirmModalState::DismissUserPreset {
-                    preset_id: pid.clone(),
-                    name: pname.clone(),
-                }));
-            },
-        )
+        let remove_tip = locale.tr("Remove template", "移除该模板", "移除該範本");
+        view()
+            .flex_shrink_0()
+            .on_press(|_: &PressEvent| {})
+            .tooltip(tonal_tooltip(remove_tip, theme))
+            .child(icon_btn(
+                icons::trash(),
+                24.0,
+                12.0,
+                theme.fg_muted,
+                false,
+                theme,
+                move || {
+                    confirm_modal.set(Some(ConfirmModalState::DismissUserPreset {
+                        preset_id: pid.clone(),
+                        name: pname.clone(),
+                    }));
+                },
+            ))
     });
 
-    let subline = preset
-        .plan_note
-        .clone()
-        .or_else(|| preset.website.clone())
-        .unwrap_or_else(|| preset.base_url.clone());
-
-    view()
-        .flex_1()
+    let mut tile = view()
+        .w_full()
+        .h_full()
         .min_w(px(0.0))
-        .rounded(px(12.0))
+        .min_h(px(58.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(10.0))
         .bg(theme.card_surface)
         .border_1()
         .border_color(theme.card_border)
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(11.0))
         .transition_colors()
         .duration(110.0)
         .ease_out()
-        .hover(move |s| s.bg(hover).border_color(hover_border))
-        .flex_col()
-        .overflow_hidden()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .cursor_pointer()
+        .on_press(move || apply_preset_to_form(&preset_click, local))
         .child(
             view()
-                .w_full()
+                .size(px(30.0))
+                .flex_shrink_0()
                 .flex_row()
-                .items_start()
-                .justify_between()
-                .gap(px(4.0))
-                .p(px(12.0))
-                .child(
-                    button()
-                        .on_press(move || apply_preset_to_form(&preset_click, local))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .rounded(px(8.0))
-                        .p(px(2.0))
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(ws_bare_provider_mark(&preset.brand_identity, 20.0, theme))
-                                .child(
-                                    text(preset.display_name.clone())
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            text(subline)
-                                .text_size(px(11.0))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        )
-                        .child(badges),
-                )
-                .children(delete_btn),
+                .items_center()
+                .justify_center()
+                .child(ws_bare_provider_mark_named(
+                    &preset.brand_identity,
+                    &preset.display_name,
+                    26.0,
+                    theme,
+                )),
         )
-        .into_element()
+        .child(text_col)
+        .children(delete_btn);
+
+    if let Some(plan) = preset.plan_note.as_deref().filter(|s| !s.trim().is_empty()) {
+        tile = tile.tooltip(tonal_tooltip(
+            format!("{} · {plan}", preset.display_name),
+            theme,
+        ));
+    } else if preset.display_name.chars().count() >= 18 {
+        tile = tile.tooltip(tonal_tooltip(preset.display_name.clone(), theme));
+    }
+
+    tile.into_element()
 }
 
 fn render_step_two(
@@ -761,7 +836,6 @@ fn render_step_two(
     let err_banner = local
         .create_form_error
         .get()
-        .or(p.error.clone())
         .map(|msg| callout_banner(icons::alert_triangle(), msg, theme.danger, None, theme));
 
     let b_cancel = bridge.clone();
@@ -805,7 +879,7 @@ fn render_step_two(
                             theme,
                             move || b_cancel.send(ManagementCommand::CancelCreateProviderPage),
                         ))
-                        .child(primary_btn(
+                        .child(accent_cta_btn(
                             locale.tr("Create Provider", "创建供应商", "建立供應商"),
                             None,
                             p.busy,

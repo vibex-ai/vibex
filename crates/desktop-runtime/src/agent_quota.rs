@@ -504,6 +504,17 @@ async fn dispatch_agent_collector(
         "pi" => collect_pi(agent_id, home).await,
         "codebuddy-code" => collect_codebuddy(agent_id, home).await,
         "devin" => collect_devin(agent_id, home, managed_installs).await,
+        "qwen-code" => collect_qwen_code(agent_id, home).await,
+        "trae" => collect_trae(agent_id, home).await,
+        "omp" => collect_pi_family(agent_id, &home.join(".omp/agent"), "OMP").await,
+        "kimchi" => collect_pi_family(agent_id, &home.join(".kimchi"), "Kimchi").await,
+        "kilo" => collect_kilo(agent_id, home, managed_installs).await,
+        "cagent" => collect_cagent(agent_id, home).await,
+        "kiro" => collect_kiro(agent_id, home, managed_installs).await,
+        "goose" => collect_goose(agent_id, home).await,
+        "qoder" => collect_qoder(agent_id, home, false).await,
+        "qoder-cn" => collect_qoder(agent_id, home, true).await,
+        "factory-droid" => collect_factory_droid(agent_id, home).await,
         _ => empty_snapshot(
             agent_id,
             AgentQuotaStatus::Unavailable,
@@ -1594,12 +1605,21 @@ async fn collect_antigravity(
     let acp_business_token =
         read_json_file(&home.join(".gemini/antigravity-acp/acp_business_token.json"));
     let acp_settings = read_json_file(&home.join(".gemini/antigravity-acp/settings.json"));
+    let cli_acp_auth_state =
+        read_json_file(&home.join(".gemini/antigravity-cli/cache/acp-auth-state.json"));
     let acp_auth_type = non_empty_str(
         acp_settings
             .as_ref()
             .and_then(|v| v.get("auth"))
             .and_then(|v| v.get("type")),
-    );
+    )
+    .or_else(|| {
+        non_empty_str(
+            cli_acp_auth_state
+                .as_ref()
+                .and_then(|v| v.get("methodId").or_else(|| v.get("authMethod"))),
+        )
+    });
     let onboarding = read_json_file(&home.join(".gemini/antigravity-cli/cache/onboarding.json"));
     let google_accounts = read_json_file(&home.join(".gemini/google_accounts.json"));
     let google_active_email = non_empty_str(google_accounts.as_ref().and_then(|v| v.get("active")));
@@ -1618,9 +1638,10 @@ async fn collect_antigravity(
         || acp_business_token.is_some()
         || matches!(
             acp_auth_type.as_deref(),
-            Some("oauth-personal" | "oauth-business")
+            Some("oauth-personal" | "oauth-business" | "agent-platform")
         );
     let has_cli_login = has_cli_credential_scope
+        || cli_acp_auth_state.is_some()
         || onboarding
             .as_ref()
             .and_then(|v| v.get("onboardingComplete"))
@@ -1639,15 +1660,48 @@ async fn collect_antigravity(
         push_detail(&mut snapshot.details, "Project", pid);
     }
 
-    // 1. Prefer Vibex's managed Antigravity ACP server (`agy_acp_server`) via
-    //    standard ACP JSON-RPC (`/usage`). Vibex authenticates and runs
-    //    Antigravity through its managed ACP runtime (`~/.gemini/antigravity-acp`),
-    //    whose credentials are independent from an externally installed `agy` CLI.
+    // 1. Prefer Vibex's managed Antigravity runtime.
+    //    - Unified 1.5.x managed binaries (`antigravity` / `agy`) expose a
+    //      direct `usage --json` subcommand that returns structured quota
+    //      buckets without creating throwaway ACP conversations.
+    //    - Legacy `agy_acp_server` (`<= 1.5.2`), or a unified binary whose
+    //      `usage --json` returned no buckets, falls back to ACP `/usage`.
     let mut ran_acp_server = false;
-    if has_acp_oauth_login
+    let mut ran_managed_cli_program: Option<String> = None;
+    if (has_acp_oauth_login || has_cli_login)
         && let Some(command) =
             managed_installs.and_then(|installs| installs.managed_acp_command(agent_id))
     {
+        if is_unified_antigravity_cli_command(&command.command) {
+            let spec = CliLaunchSpec::from_path(PathBuf::from(&command.command));
+            if let Some((true, raw, _)) =
+                run_cli_spec_output(&spec, &["usage", "--json"], ANTIGRAVITY_CLI_TIMEOUT).await
+            {
+                ran_managed_cli_program = Some(command.command.clone());
+                if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
+                    parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
+                }
+                if !snapshot.windows.is_empty() {
+                    let (log_email, log_auth_method) = read_antigravity_cli_log_account(home);
+                    snapshot.account_label = log_email.or(google_active_email);
+                    snapshot.auth_mode = Some(
+                        acp_auth_type
+                            .as_deref()
+                            .map(format_antigravity_acp_auth_mode)
+                            .or_else(|| {
+                                log_auth_method
+                                    .as_deref()
+                                    .map(|m| format!("Google OAuth ({})", title_case_plan(m)))
+                            })
+                            .unwrap_or_else(|| "Google OAuth".to_string()),
+                    );
+                    snapshot.status = AgentQuotaStatus::Available;
+                    snapshot.source = "cli_command".to_string();
+                    snapshot.note = None;
+                    return snapshot;
+                }
+            }
+        }
         ran_acp_server = true;
         if let Some(acp_quota) = query_antigravity_acp_server_quota(&command, home).await {
             if snapshot.plan_label.is_none()
@@ -1657,7 +1711,8 @@ async fn collect_antigravity(
             }
             parse_antigravity_acp_usage_markdown(&acp_quota.usage_markdown, &mut snapshot);
             if !snapshot.windows.is_empty() {
-                snapshot.account_label = google_active_email;
+                let (log_email, _) = read_antigravity_cli_log_account(home);
+                snapshot.account_label = google_active_email.or(log_email);
                 snapshot.auth_mode = Some(
                     acp_auth_type
                         .as_deref()
@@ -1693,10 +1748,22 @@ async fn collect_antigravity(
         snapshot.auth_mode = Some("Google OAuth".to_string());
     }
 
-    let mut ran_official_cli = false;
-    for candidate in cli_launch_candidates(Some(agent_id), &["agy"], home, managed_installs) {
-        let Some((success, raw, _)) = run_cli_spec_output(
-            &candidate,
+    let mut ran_official_cli = ran_managed_cli_program.is_some();
+    for candidate in cli_launch_candidates(
+        Some(agent_id),
+        &["agy", "antigravity"],
+        home,
+        managed_installs,
+    ) {
+        if ran_managed_cli_program
+            .as_deref()
+            .is_some_and(|program| candidate.program == program && candidate.prefix_args.is_empty())
+        {
+            continue;
+        }
+        let mut candidate_succeeded = false;
+        for cli_args in [
+            &["usage", "--json"][..],
             &[
                 "--print",
                 "/quota",
@@ -1704,39 +1771,43 @@ async fn collect_antigravity(
                 "json",
                 "--print-timeout",
                 "12s",
-            ],
-            ANTIGRAVITY_CLI_TIMEOUT,
-        )
-        .await
-        else {
-            continue;
-        };
-        if !success {
-            continue;
-        }
-        ran_official_cli = true;
-        if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
-            parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
-        }
-        if !snapshot.windows.is_empty() {
-            let (fresh_email, fresh_method) = read_antigravity_cli_log_account(home);
-            if let Some(email) = fresh_email {
-                snapshot.account_label = Some(email);
+            ][..],
+        ] {
+            let Some((success, raw, _)) =
+                run_cli_spec_output(&candidate, cli_args, ANTIGRAVITY_CLI_TIMEOUT).await
+            else {
+                continue;
+            };
+            if !success {
+                continue;
             }
-            if snapshot.auth_mode.is_none() {
-                snapshot.auth_mode = Some(
-                    fresh_method
-                        .as_deref()
-                        .map(|m| format!("Google OAuth ({})", title_case_plan(m)))
-                        .unwrap_or_else(|| "Antigravity CLI".to_string()),
-                );
+            candidate_succeeded = true;
+            ran_official_cli = true;
+            if let Ok(payload) = serde_json::from_str::<Value>(&raw) {
+                parse_antigravity_cli_quota_payload(&payload, &mut snapshot);
             }
-            snapshot.status = AgentQuotaStatus::Available;
-            snapshot.source = "cli_command".to_string();
-            snapshot.note = None;
-            return snapshot;
+            if !snapshot.windows.is_empty() {
+                let (fresh_email, fresh_method) = read_antigravity_cli_log_account(home);
+                if let Some(email) = fresh_email {
+                    snapshot.account_label = Some(email);
+                }
+                if snapshot.auth_mode.is_none() {
+                    snapshot.auth_mode = Some(
+                        fresh_method
+                            .as_deref()
+                            .map(|m| format!("Google OAuth ({})", title_case_plan(m)))
+                            .unwrap_or_else(|| "Antigravity CLI".to_string()),
+                    );
+                }
+                snapshot.status = AgentQuotaStatus::Available;
+                snapshot.source = "cli_command".to_string();
+                snapshot.note = None;
+                return snapshot;
+            }
         }
-        break;
+        if candidate_succeeded {
+            break;
+        }
     }
 
     if has_local_login {
@@ -1755,11 +1826,26 @@ async fn collect_antigravity(
     snapshot
 }
 
+fn is_unified_antigravity_cli_command(command: &str) -> bool {
+    let name = Path::new(command.trim())
+        .file_name()
+        .and_then(|file| file.to_str())
+        .unwrap_or(command.trim())
+        .to_ascii_lowercase();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(&name);
+    matches!(stem, "agy" | "antigravity")
+}
+
 fn format_antigravity_acp_auth_mode(auth_type: &str) -> String {
     match auth_type.trim().to_ascii_lowercase().as_str() {
         "oauth-personal" => "Google OAuth (Personal)".to_string(),
         "oauth-business" => "Google OAuth (Business)".to_string(),
         "gemini-api-key" => "Gemini API Key".to_string(),
+        "agent-platform" => "Gemini Enterprise (Agent Platform)".to_string(),
         other => format!("Google OAuth ({})", title_case_plan(other)),
     }
 }
@@ -1938,11 +2024,28 @@ fn cleanup_antigravity_acp_probe_conversation(home: &Path, session_id: &str) {
     {
         return;
     }
-    let dir = home.join(".gemini/antigravity-acp/conversations");
-    for suffix in ["db", "db-shm", "db-wal", "meta"] {
-        let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
+    for subdir in [".gemini/antigravity-cli", ".gemini/antigravity-acp"] {
+        let base = home.join(subdir);
+        let dir = base.join("conversations");
+        for suffix in ["db", "db-shm", "db-wal", "meta"] {
+            let _ = std::fs::remove_file(dir.join(format!("{trimmed}.{suffix}")));
+        }
+        let _ = std::fs::remove_dir_all(base.join("brain").join(trimmed));
+        let summaries_db = base.join("conversation_summaries.db");
+        if summaries_db.is_file()
+            && let Ok(conn) = rusqlite::Connection::open_with_flags(
+                &summaries_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        {
+            let _ = conn.busy_timeout(Duration::from_millis(200));
+            let _ = conn.execute(
+                "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+                rusqlite::params![trimmed],
+            );
+        }
     }
-    let _ = std::fs::remove_dir_all(home.join(".gemini/antigravity-acp/brain").join(trimmed));
 }
 
 fn parse_antigravity_acp_reset_time(raw: &str) -> Option<i64> {
@@ -1978,7 +2081,8 @@ fn parse_antigravity_acp_usage_markdown(markdown: &str, snapshot: &mut AgentSubs
         }
         if let Some(heading) = trimmed.strip_prefix("###") {
             let heading = heading.trim();
-            if heading.eq_ignore_ascii_case("quota limits") {
+            if heading.eq_ignore_ascii_case("quota limits") || heading.eq_ignore_ascii_case("quota")
+            {
                 in_quota_section = true;
                 continue;
             }
@@ -2064,11 +2168,7 @@ fn parse_antigravity_acp_usage_markdown(markdown: &str, snapshot: &mut AgentSubs
     flush_group(&mut group_windows, snapshot);
 }
 
-fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<String>) {
-    let log_path = home.join(".gemini/antigravity-cli/cli.log");
-    let Some(content) = read_text_file(&log_path) else {
-        return (None, None);
-    };
+fn parse_antigravity_auth_result_log(content: &str) -> (Option<String>, Option<String>) {
     for line in content.lines().rev() {
         let Some(idx) = line.find("applyAuthResult:") else {
             continue;
@@ -2092,6 +2192,43 @@ fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<Stri
         }
         if email.is_some() || auth_method.is_some() {
             return (email, auth_method);
+        }
+    }
+    (None, None)
+}
+
+fn read_antigravity_cli_log_account(home: &Path) -> (Option<String>, Option<String>) {
+    let log_path = home.join(".gemini/antigravity-cli/cli.log");
+    if let Some(content) = read_text_file(&log_path) {
+        let parsed = parse_antigravity_auth_result_log(&content);
+        if parsed.0.is_some() || parsed.1.is_some() {
+            return parsed;
+        }
+    }
+    // Antigravity 1.5.x ACP server writes timestamped logs under
+    // `~/.gemini/antigravity-cli/log/acp-server-YYYYMMDD_HHMMSS-PID.log`.
+    let acp_log_dir = home.join(".gemini/antigravity-cli/log");
+    let Ok(entries) = std::fs::read_dir(&acp_log_dir) else {
+        return (None, None);
+    };
+    let mut acp_logs = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("acp-server-") && name.ends_with(".log"))
+        })
+        .collect::<Vec<_>>();
+    acp_logs.sort();
+    for path in acp_logs.into_iter().rev().take(3) {
+        if let Some(content) = read_text_file(&path) {
+            let parsed = parse_antigravity_auth_result_log(&content);
+            if parsed.0.is_some() || parsed.1.is_some() {
+                return parsed;
+            }
         }
     }
     (None, None)
@@ -3315,6 +3452,608 @@ async fn collect_devin(
     snapshot
 }
 
+// ============================================================================
+// 17. Qwen Code
+// ============================================================================
+
+async fn collect_qwen_code(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+    let dir = home.join(".qwen");
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(oauth) = read_json_file(&dir.join("oauth_creds.json")) {
+        snapshot.account_label = non_empty_str(
+            oauth
+                .get("email")
+                .or_else(|| oauth.get("account"))
+                .or_else(|| oauth.get("user")),
+        );
+        if oauth.get("access_token").is_some()
+            || oauth.get("refresh_token").is_some()
+            || snapshot.account_label.is_some()
+        {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("Qwen OAuth".to_string());
+            if let Some(resource) = non_empty_str(oauth.get("resource_url")) {
+                push_detail(&mut snapshot.details, "Endpoint", resource);
+            }
+        }
+    }
+
+    if let Some(settings) = read_json_file(&dir.join("settings.json")) {
+        if let Some(model) = non_empty_str(
+            settings
+                .pointer("/model/name")
+                .or_else(|| settings.get("model")),
+        ) {
+            push_detail(&mut snapshot.details, "Default model", model);
+        }
+        if let Some(auth_type) = non_empty_str(
+            settings
+                .pointer("/security/auth/selectedType")
+                .or_else(|| settings.get("selectedAuthType")),
+        ) {
+            push_detail(&mut snapshot.details, "Auth type", auth_type);
+        }
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && (std::env::var_os("DASHSCOPE_API_KEY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()))
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Qwen Code local auth detected; CLI does not expose a public quota API".to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 18. TRAE CLI
+// ============================================================================
+
+async fn collect_trae(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+    let dir = home.join(".trae");
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    for candidate in [dir.join("auth.json"), dir.join("credentials.json")] {
+        let Some(val) = read_json_file(&candidate) else {
+            continue;
+        };
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = non_empty_str(
+                val.get("email")
+                    .or_else(|| val.get("user"))
+                    .or_else(|| val.get("username"))
+                    .or_else(|| val.get("account")),
+            );
+        }
+        if snapshot.plan_label.is_none()
+            && let Some(plan) = non_empty_str(val.get("plan").or_else(|| val.get("tier")))
+        {
+            snapshot.plan_label = Some(title_case_plan(&plan));
+        }
+        if snapshot.account_label.is_some()
+            || val.get("access_token").is_some()
+            || val.get("token").is_some()
+        {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("TRAE Account".to_string());
+        }
+    }
+
+    if let Some(raw_toml) = read_text_file(&dir.join("traecli.toml")) {
+        for line in raw_toml.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((key, raw_val)) = trimmed.split_once('=') {
+                let key = key.trim();
+                let value = raw_val
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(['"', '\'']);
+                if value.is_empty() {
+                    continue;
+                }
+                if key == "model" {
+                    push_detail(&mut snapshot.details, "Default model", value.to_string());
+                } else if key == "provider" {
+                    push_detail(&mut snapshot.details, "Provider", value.to_string());
+                }
+            }
+        }
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && std::env::var_os("TRAE_API_KEY").is_some_and(|v| !v.is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "TRAE CLI local account state detected; live plan quota is shown in the TRAE dashboard"
+                .to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 19 & 20. OMP / Kimchi (Pi-family multi-provider auth)
+// ============================================================================
+
+async fn collect_pi_family(agent_id: &AgentId, dir: &Path, label: &str) -> AgentSubscriptionQuota {
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(Value::Object(map)) = read_json_file(&dir.join("auth.json")) {
+        let mut oauth = Vec::new();
+        let mut api = Vec::new();
+        for (provider, entry) in map {
+            let kind = non_empty_str(entry.get("type")).unwrap_or_default();
+            if kind.eq_ignore_ascii_case("oauth") {
+                oauth.push(provider);
+            } else {
+                api.push(provider);
+            }
+        }
+        oauth.sort();
+        api.sort();
+        if !oauth.is_empty() {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("OAuth".to_string());
+            snapshot.plan_label = Some(oauth.join(" · "));
+            push_detail(&mut snapshot.details, "OAuth providers", oauth.join(", "));
+        } else if !api.is_empty() {
+            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+            snapshot.auth_mode = Some("API Key".to_string());
+            snapshot.plan_label = Some(api.join(" · "));
+            push_detail(&mut snapshot.details, "API providers", api.join(", "));
+        }
+    }
+
+    if let Some(settings) = read_json_file(&dir.join("settings.json")) {
+        if let Some(provider) = non_empty_str(
+            settings
+                .get("defaultProvider")
+                .or_else(|| settings.get("provider")),
+        ) {
+            push_detail(&mut snapshot.details, "Default provider", provider);
+        }
+        if let Some(model) = non_empty_str(
+            settings
+                .get("defaultModel")
+                .or_else(|| settings.get("model")),
+        ) {
+            push_detail(&mut snapshot.details, "Default model", model);
+        }
+    }
+
+    if snapshot.status.has_account_presence() {
+        snapshot.note = Some(format!("Multi-provider {label} auth detected locally"));
+    }
+    snapshot
+}
+
+// ============================================================================
+// 21. Kilo CLI (OpenCode-family)
+// ============================================================================
+
+async fn collect_kilo(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(Value::Object(map)) = read_json_file(&home.join(".local/share/kilo/auth.json")) {
+        let mut oauth_providers = Vec::new();
+        let mut api_providers = Vec::new();
+        for (provider, entry) in map {
+            let kind = non_empty_str(entry.get("type")).unwrap_or_default();
+            if kind.eq_ignore_ascii_case("oauth") {
+                oauth_providers.push(provider);
+            } else {
+                api_providers.push(provider);
+            }
+        }
+        oauth_providers.sort();
+        api_providers.sort();
+        if !oauth_providers.is_empty() {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("OAuth".to_string());
+            snapshot.plan_label = Some(oauth_providers.join(" · "));
+            push_detail(
+                &mut snapshot.details,
+                "OAuth providers",
+                oauth_providers.join(", "),
+            );
+        } else if !api_providers.is_empty() {
+            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+            snapshot.auth_mode = Some("API Key".to_string());
+            snapshot.plan_label = Some(api_providers.join(" · "));
+            push_detail(
+                &mut snapshot.details,
+                "API providers",
+                api_providers.join(", "),
+            );
+        }
+    }
+
+    if let Some(cfg) = read_json_file(&home.join(".config/kilo/kilo.json"))
+        && let Some(model) = non_empty_str(cfg.get("model"))
+    {
+        push_detail(&mut snapshot.details, "Default model", model);
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && std::env::var_os("KILO_API_KEY").is_some_and(|v| !v.is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+    }
+
+    let kilo_candidates = cli_launch_candidates(Some(agent_id), &["kilo"], home, managed_installs);
+    if let Some(raw) =
+        run_cli_candidates_capture(&kilo_candidates, &["stats", "--days", "7"], CLI_TIMEOUT).await
+    {
+        parse_opencode_stats_text(&raw, &mut snapshot);
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Kilo routes through configured provider accounts without a unified quota API"
+                .to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 22. Docker Agent (cagent)
+// ============================================================================
+
+async fn collect_cagent(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+    let dir = home.join(".cagent");
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(docker_cfg) = read_json_file(&home.join(".docker/config.json"))
+        && docker_cfg
+            .get("auths")
+            .and_then(Value::as_object)
+            .is_some_and(|auths| !auths.is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Docker Auth".to_string());
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated {
+        let env_providers: Vec<&str> = [
+            ("OPENAI_API_KEY", "OpenAI"),
+            ("ANTHROPIC_API_KEY", "Anthropic"),
+            ("GEMINI_API_KEY", "Gemini"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+        .map(|(_, label)| label)
+        .collect();
+        if !env_providers.is_empty() {
+            snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+            snapshot.auth_mode = Some("API Key".to_string());
+            snapshot.plan_label = Some(env_providers.join(" · "));
+        }
+    }
+
+    // Surface cumulative local session token/cost stats from `~/.cagent/session.db`.
+    let db_path = dir.join("session.db");
+    if db_path.is_file()
+        && let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        && let Ok((sessions, input_tokens, output_tokens, total_cost)) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost), 0.0) FROM sessions",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, f64>(3)?,
+                ))
+            },
+        )
+        && sessions > 0
+    {
+        push_detail(
+            &mut snapshot.details,
+            "Local sessions",
+            sessions.to_string(),
+        );
+        if input_tokens > 0 || output_tokens > 0 {
+            push_detail(
+                &mut snapshot.details,
+                "Recorded tokens",
+                format!("{input_tokens} in / {output_tokens} out"),
+            );
+        }
+        if total_cost > 0.0 {
+            push_detail(
+                &mut snapshot.details,
+                "Recorded cost",
+                format!("${total_cost:.4}"),
+            );
+        }
+        if snapshot.status == AgentQuotaStatus::Unauthenticated {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("Local Session DB".to_string());
+        }
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Docker Agent uses configured model providers and local SQLite session telemetry"
+                .to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 23. Kiro CLI
+// ============================================================================
+
+async fn collect_kiro(
+    agent_id: &AgentId,
+    home: &Path,
+    managed_installs: Option<&crate::AgentInstallService>,
+) -> AgentSubscriptionQuota {
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(settings) = read_json_file(&home.join(".kiro/settings.json"))
+        && let Some(model) = non_empty_str(settings.get("model"))
+    {
+        push_detail(&mut snapshot.details, "Default model", model);
+    }
+
+    let kiro_candidates =
+        cli_launch_candidates(Some(agent_id), &["kiro-cli"], home, managed_installs);
+    if let Some(raw) = run_cli_candidates_capture(&kiro_candidates, &["whoami"], CLI_TIMEOUT).await
+    {
+        let first_line = raw
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.to_ascii_lowercase().contains("not logged in"));
+        if let Some(identity) = first_line {
+            snapshot.account_label = Some(identity.to_string());
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("Kiro Account".to_string());
+            snapshot.source = "cli".to_string();
+        }
+    }
+
+    if snapshot.status == AgentQuotaStatus::LocalOnly && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Signed in to Kiro CLI; credit usage is managed in the Kiro account portal".to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 24. Goose
+// ============================================================================
+
+async fn collect_goose(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+    let config_dir = home.join(".config/goose");
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    if let Some(raw_yaml) = read_text_file(&config_dir.join("config.yaml")) {
+        for line in raw_yaml.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("GOOSE_PROVIDER:") {
+                let value = rest.trim().trim_matches(['"', '\'']);
+                if !value.is_empty() {
+                    snapshot.plan_label = Some(title_case_plan(value));
+                    push_detail(&mut snapshot.details, "Provider", value.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("GOOSE_MODEL:") {
+                let value = rest.trim().trim_matches(['"', '\'']);
+                if !value.is_empty() {
+                    push_detail(&mut snapshot.details, "Default model", value.to_string());
+                }
+            }
+        }
+    }
+
+    if config_dir.join("secrets.yaml").is_file() || snapshot.plan_label.is_some() {
+        snapshot.status = AgentQuotaStatus::LocalOnly;
+        snapshot.auth_mode = Some("Goose Provider Config".to_string());
+        snapshot.note = Some(
+            "Goose routes through your configured LLM provider without a unified quota API"
+                .to_string(),
+        );
+    }
+    snapshot
+}
+
+// ============================================================================
+// 25 & 26. Qoder & Qoder CN
+// ============================================================================
+
+async fn collect_qoder(agent_id: &AgentId, home: &Path, is_cn: bool) -> AgentSubscriptionQuota {
+    let dir = if is_cn {
+        home.join(".qoder-cn")
+    } else {
+        home.join(".qoder")
+    };
+    let label = if is_cn { "Qoder CN" } else { "Qoder" };
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    for candidate in [dir.join("auth.json"), dir.join("credentials.json")] {
+        let Some(val) = read_json_file(&candidate) else {
+            continue;
+        };
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = non_empty_str(
+                val.get("email")
+                    .or_else(|| val.get("user"))
+                    .or_else(|| val.get("username"))
+                    .or_else(|| val.get("nickName")),
+            );
+        }
+        if snapshot.plan_label.is_none()
+            && let Some(plan) = non_empty_str(val.get("plan").or_else(|| val.get("tier")))
+        {
+            snapshot.plan_label = Some(title_case_plan(&plan));
+        }
+        if snapshot.account_label.is_some()
+            || val.get("access_token").is_some()
+            || val.get("token").is_some()
+        {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some(format!("{label} Account"));
+        }
+    }
+
+    if let Some(settings) = read_json_file(&dir.join("settings.json"))
+        && let Some(model) = non_empty_str(
+            settings
+                .get("model")
+                .or_else(|| settings.get("defaultModel")),
+        )
+    {
+        push_detail(&mut snapshot.details, "Default model", model);
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && std::env::var_os("QODER_API_KEY").is_some_and(|v| !v.is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(format!(
+            "{label} local account detected; CLI does not expose a public quota API"
+        ));
+    }
+    snapshot
+}
+
+// ============================================================================
+// 27. Factory Droid
+// ============================================================================
+
+async fn collect_factory_droid(agent_id: &AgentId, home: &Path) -> AgentSubscriptionQuota {
+    let dir = home.join(".factory");
+    let mut snapshot = empty_snapshot(
+        agent_id,
+        AgentQuotaStatus::Unauthenticated,
+        "local_state",
+        None,
+    );
+
+    for candidate in [dir.join("auth.json"), dir.join("credentials.json")] {
+        let Some(val) = read_json_file(&candidate) else {
+            continue;
+        };
+        if snapshot.account_label.is_none() {
+            snapshot.account_label = non_empty_str(
+                val.get("email")
+                    .or_else(|| val.get("user"))
+                    .or_else(|| val.get("account")),
+            );
+        }
+        if snapshot.plan_label.is_none()
+            && let Some(plan) = non_empty_str(val.get("plan").or_else(|| val.get("tier")))
+        {
+            snapshot.plan_label = Some(title_case_plan(&plan));
+        }
+        if snapshot.account_label.is_some()
+            || val.get("access_token").is_some()
+            || val.get("token").is_some()
+        {
+            snapshot.status = AgentQuotaStatus::LocalOnly;
+            snapshot.auth_mode = Some("Factory Account".to_string());
+        }
+    }
+
+    if let Some(settings) = read_json_file(&dir.join("settings.json"))
+        && let Some(model) = non_empty_str(
+            settings
+                .get("model")
+                .or_else(|| settings.get("defaultModel")),
+        )
+    {
+        push_detail(&mut snapshot.details, "Default model", model);
+    }
+
+    if snapshot.status == AgentQuotaStatus::Unauthenticated
+        && std::env::var_os("FACTORY_API_KEY").is_some_and(|v| !v.is_empty())
+    {
+        snapshot.status = AgentQuotaStatus::ApiKeyOnly;
+        snapshot.auth_mode = Some("API Key".to_string());
+    }
+
+    if snapshot.status.has_account_presence() && snapshot.note.is_none() {
+        snapshot.note = Some(
+            "Factory Droid local auth detected; token usage is shown in the Factory dashboard"
+                .to_string(),
+        );
+    }
+    snapshot
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3663,6 +4402,56 @@ mod tests {
                 .iter()
                 .any(|item| item.label == "Claude & GPT" && item.value.contains("Claude Opus 5.5"))
         );
+
+        // Antigravity 1.5.31+ renamed the heading from `### Quota Limits` to `### Quota`.
+        let modern_markdown = "\
+### Session
+- **Session total:** data not available yet
+
+### Quota
+- **Gemini Models**
+  *(Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen)*
+  - **Five Hour Limit Remaining:** 81% remaining (resets Dec 10, 2026, 05:00 UTC)
+";
+        let mut modern_snapshot = empty_snapshot(
+            &AgentId::parse("antigravity").unwrap(),
+            AgentQuotaStatus::Unauthenticated,
+            "acp_server",
+            None,
+        );
+        parse_antigravity_acp_usage_markdown(modern_markdown, &mut modern_snapshot);
+        assert_eq!(modern_snapshot.windows.len(), 1);
+        assert_eq!(modern_snapshot.windows[0].label, "Gemini · 5h");
+        assert_eq!(
+            modern_snapshot.windows[0].effective_remaining_percent(),
+            Some(81.0)
+        );
+        assert!(modern_snapshot.windows[0].resets_at_ms.is_some());
+    }
+
+    #[test]
+    fn antigravity_cli_log_reads_acp_server_logs_and_formats_agent_platform() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_dir = temp.path().join(".gemini/antigravity-cli/log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::write(
+            log_dir.join("acp-server-20261218_100000-100.log"),
+            "I1218 applyAuthResult: email=old@example.com, authMethod=oauth-personal\n",
+        )
+        .unwrap();
+        std::fs::write(
+            log_dir.join("acp-server-20261219_120000-200.log"),
+            "I1219 applyAuthResult: email=new@example.com, authMethod=agent-platform\n",
+        )
+        .unwrap();
+
+        let (email, method) = read_antigravity_cli_log_account(temp.path());
+        assert_eq!(email.as_deref(), Some("new@example.com"));
+        assert_eq!(method.as_deref(), Some("agent-platform"));
+        assert_eq!(
+            format_antigravity_acp_auth_mode("agent-platform"),
+            "Gemini Enterprise (Agent Platform)"
+        );
     }
 
     #[cfg(unix)]
@@ -3683,17 +4472,51 @@ mod tests {
 
         let conv_dir = temp.path().join(".gemini/antigravity-acp/conversations");
         let brain_dir = temp.path().join(".gemini/antigravity-acp/brain/probe-123");
+        let cli_conv_dir = temp.path().join(".gemini/antigravity-cli/conversations");
+        let cli_brain_dir = temp.path().join(".gemini/antigravity-cli/brain/probe-123");
         std::fs::create_dir_all(&conv_dir).unwrap();
         std::fs::create_dir_all(&brain_dir).unwrap();
+        std::fs::create_dir_all(&cli_conv_dir).unwrap();
+        std::fs::create_dir_all(&cli_brain_dir).unwrap();
         let db_file = conv_dir.join("probe-123.db");
         let meta_file = conv_dir.join("probe-123.meta");
+        let cli_db_file = cli_conv_dir.join("probe-123.db");
+        let cli_summaries_db = temp
+            .path()
+            .join(".gemini/antigravity-cli/conversation_summaries.db");
+        {
+            let conn = rusqlite::Connection::open(&cli_summaries_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT);
+                 INSERT INTO conversation_summaries (conversation_id, title) VALUES ('probe-123', 'Probe');
+                 INSERT INTO conversation_summaries (conversation_id, title) VALUES ('keep-456', 'Real Session');",
+            )
+            .unwrap();
+        }
         std::fs::write(&db_file, b"").unwrap();
         std::fs::write(&meta_file, b"{}").unwrap();
         std::fs::write(brain_dir.join("artifact.txt"), b"probe").unwrap();
+        std::fs::write(&cli_db_file, b"").unwrap();
+        std::fs::write(cli_brain_dir.join("artifact.txt"), b"probe").unwrap();
         cleanup_antigravity_acp_probe_conversation(temp.path(), "probe-123");
         assert!(!db_file.exists());
         assert!(!meta_file.exists());
         assert!(!brain_dir.exists());
+        assert!(!cli_db_file.exists());
+        assert!(!cli_brain_dir.exists());
+        {
+            let conn = rusqlite::Connection::open(&cli_summaries_db).unwrap();
+            let remaining: Vec<String> = conn
+                .prepare(
+                    "SELECT conversation_id FROM conversation_summaries ORDER BY conversation_id",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(remaining, vec!["keep-456".to_string()]);
+        }
 
         // Path traversal ids must be ignored.
         let outside = temp.path().join("outside.db");
@@ -3837,6 +4660,124 @@ done
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_antigravity_unified_binary_prefers_usage_json_over_acp_probe() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cli_cache = home.join(".gemini/antigravity-cli/cache");
+        let cli_log_dir = home.join(".gemini/antigravity-cli/log");
+        std::fs::create_dir_all(&cli_cache).unwrap();
+        std::fs::create_dir_all(&cli_log_dir).unwrap();
+        std::fs::write(
+            cli_cache.join("acp-auth-state.json"),
+            r#"{"methodId":"oauth-personal"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cli_log_dir.join("acp-server-20261219_120000-42.log"),
+            "I1219 applyAuthResult: email=tester@example.com, authMethod=oauth-personal\n",
+        )
+        .unwrap();
+
+        let acp_marker = temp.path().join("acp-invoked");
+        let db_path = temp.path().join("vibex.db");
+        let managed_root = temp.path().join("managed-agents");
+        let install_service = crate::AgentInstallService::new(
+            &db_path,
+            &managed_root,
+            vibex_config_switch::ProviderConfigService::new(&db_path),
+        )
+        .unwrap();
+        let install_root = managed_root.join("agents/antigravity/1.5.32-fixture");
+        std::fs::create_dir_all(&install_root).unwrap();
+        let unified_bin = install_root.join("antigravity");
+        let script = format!(
+            r####"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\n' '{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.91,"reset_time":"2026-12-20T05:00:00Z"}}]}}]}}}}}}'
+  exit 0
+fi
+touch '{}'
+exit 1
+"####,
+            acp_marker.display()
+        );
+        std::fs::write(&unified_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&unified_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&unified_bin, perms).unwrap();
+        std::fs::write(
+            install_root.join("vibex-install.json"),
+            serde_json::json!({
+                "registryAgentId": "antigravity-acp",
+                "version": "1.5.32",
+                "fingerprint": "fixture",
+                "distributionKind": "binary",
+                "launch": {
+                    "type": "binary",
+                    "command": "antigravity",
+                    "args": ["acp"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: AgentId::parse("antigravity").unwrap(),
+                    registry_agent_id: "antigravity-acp".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Binary),
+                        installed_version: Some("1.5.32".to_string()),
+                        available_version: Some("1.5.32".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(1),
+                    },
+                    install_root: Some(install_root.to_string_lossy().into_owned()),
+                    command: Some(vibex_core::AgentCommandConfig {
+                        command: unified_bin.to_string_lossy().into_owned(),
+                        args: vec!["acp".to_string()],
+                    }),
+                    updated_at_ms: 1,
+                },
+            )
+            .unwrap();
+        }
+
+        let agent_id = AgentId::parse("antigravity").unwrap();
+        let snapshot = collect_antigravity(&agent_id, &home, Some(&install_service)).await;
+        assert_eq!(snapshot.status, AgentQuotaStatus::Available);
+        assert_eq!(snapshot.source, "cli_command");
+        assert_eq!(
+            snapshot.account_label.as_deref(),
+            Some("tester@example.com")
+        );
+        assert_eq!(
+            snapshot.auth_mode.as_deref(),
+            Some("Google OAuth (Personal)")
+        );
+        assert_eq!(snapshot.windows.len(), 1);
+        assert_eq!(snapshot.windows[0].label, "Gemini · 5h");
+        assert_eq!(
+            snapshot.windows[0].effective_remaining_percent(),
+            Some(91.0)
+        );
+        assert!(
+            !acp_marker.exists(),
+            "unified 1.5.32 binary must use `usage --json` without spawning an ACP session"
+        );
+    }
+
     #[test]
     fn production_quota_probes_use_hidden_quota_command() {
         let source = include_str!("agent_quota.rs");
@@ -3971,5 +4912,122 @@ done
         assert_eq!(service.reset_transient_backoffs(), 0);
         // Keychain user-denial backoff must remain intact after sleep/wake reset.
         assert!(service.keychain_backoff.is_blocked("claude:oauth", 2_000));
+    }
+
+    #[tokio::test]
+    async fn new_high_frequency_agent_quota_collectors_read_local_state_honestly() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+
+        // Qwen Code OAuth + settings
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::write(
+            home.join(".qwen/oauth_creds.json"),
+            r#"{"email":"qwen@example.com","access_token":"secret"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            r#"{"model":{"name":"qwen3-coder-plus"}}"#,
+        )
+        .unwrap();
+        let qwen = collect_qwen_code(&AgentId::parse("qwen-code").unwrap(), home).await;
+        assert_eq!(qwen.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(qwen.account_label.as_deref(), Some("qwen@example.com"));
+        assert!(qwen.details.iter().any(|d| d.value == "qwen3-coder-plus"));
+
+        // TRAE CLI auth + traecli.toml
+        std::fs::create_dir_all(home.join(".trae")).unwrap();
+        std::fs::write(
+            home.join(".trae/auth.json"),
+            r#"{"email":"dev@trae.ai","plan":"pro"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".trae/traecli.toml"),
+            "provider = \"doubao\"\nmodel = \"doubao-seed-code\"\n",
+        )
+        .unwrap();
+        let trae = collect_trae(&AgentId::parse("trae").unwrap(), home).await;
+        assert_eq!(trae.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(trae.plan_label.as_deref(), Some("Pro"));
+        assert!(trae.details.iter().any(|d| d.value == "doubao-seed-code"));
+
+        // OMP multi-provider OAuth
+        std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+        std::fs::write(
+            home.join(".omp/agent/auth.json"),
+            r#"{"anthropic":{"type":"oauth"}}"#,
+        )
+        .unwrap();
+        let omp = collect_pi_family(
+            &AgentId::parse("omp").unwrap(),
+            &home.join(".omp/agent"),
+            "OMP",
+        )
+        .await;
+        assert_eq!(omp.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(omp.plan_label.as_deref(), Some("anthropic"));
+
+        // Docker Agent (cagent) SQLite session token + cost telemetry
+        std::fs::create_dir_all(home.join(".cagent")).unwrap();
+        {
+            let conn = rusqlite::Connection::open(home.join(".cagent/session.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, input_tokens INTEGER, output_tokens INTEGER, cost REAL);
+                 INSERT INTO sessions VALUES ('s1', 1200, 350, 0.0125);",
+            )
+            .unwrap();
+        }
+        let cagent = collect_cagent(&AgentId::parse("cagent").unwrap(), home).await;
+        assert!(matches!(
+            cagent.status,
+            AgentQuotaStatus::LocalOnly | AgentQuotaStatus::ApiKeyOnly
+        ));
+        assert!(
+            cagent
+                .details
+                .iter()
+                .any(|d| d.label == "Recorded tokens" && d.value == "1200 in / 350 out")
+        );
+        assert!(
+            cagent
+                .details
+                .iter()
+                .any(|d| d.label == "Recorded cost" && d.value == "$0.0125")
+        );
+
+        // Goose YAML config
+        std::fs::create_dir_all(home.join(".config/goose")).unwrap();
+        std::fs::write(
+            home.join(".config/goose/config.yaml"),
+            "GOOSE_PROVIDER: anthropic\nGOOSE_MODEL: claude-sonnet-4-6\n",
+        )
+        .unwrap();
+        let goose = collect_goose(&AgentId::parse("goose").unwrap(), home).await;
+        assert_eq!(goose.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(goose.plan_label.as_deref(), Some("Anthropic"));
+        assert!(goose.details.iter().any(|d| d.value == "claude-sonnet-4-6"));
+
+        // Qoder CN & Factory Droid
+        std::fs::create_dir_all(home.join(".qoder-cn")).unwrap();
+        std::fs::write(
+            home.join(".qoder-cn/auth.json"),
+            r#"{"nickName":"cn-dev","plan":"pro"}"#,
+        )
+        .unwrap();
+        let qoder_cn = collect_qoder(&AgentId::parse("qoder-cn").unwrap(), home, true).await;
+        assert_eq!(qoder_cn.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(qoder_cn.account_label.as_deref(), Some("cn-dev"));
+
+        std::fs::create_dir_all(home.join(".factory")).unwrap();
+        std::fs::write(
+            home.join(".factory/auth.json"),
+            r#"{"email":"droid@factory.ai","plan":"team"}"#,
+        )
+        .unwrap();
+        let droid = collect_factory_droid(&AgentId::parse("factory-droid").unwrap(), home).await;
+        assert_eq!(droid.status, AgentQuotaStatus::LocalOnly);
+        assert_eq!(droid.plan_label.as_deref(), Some("Team"));
     }
 }

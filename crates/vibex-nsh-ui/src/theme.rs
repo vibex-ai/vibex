@@ -303,20 +303,20 @@ impl NshTheme {
         let (card_surface, card_hover_bg, tile_surface) = if p.dark {
             (
                 mix_hsla(canvas_bg, fg, 0.048),
-                mix_hsla(canvas_bg, fg, 0.078),
-                mix_hsla(canvas_bg, fg, 0.095),
+                mix_hsla(canvas_bg, fg, 0.072),
+                mix_hsla(canvas_bg, fg, 0.088),
             )
         } else {
-            let card = mix_hsla(surface_tile, surface_card, 0.22);
-            (card, mix_hsla(card, fg, 0.022), mix_hsla(card, fg, 0.045))
+            let card = mix_hsla(surface_tile, surface_card, 0.14);
+            (card, mix_hsla(card, fg, 0.024), mix_hsla(card, fg, 0.048))
         };
 
-        let card_border = with_alpha(fg, if p.dark { 0.09 } else { 0.10 });
-        let card_hover_border = with_alpha(fg, if p.dark { 0.20 } else { 0.21 });
-        let tile_border = with_alpha(fg, if p.dark { 0.12 } else { 0.10 });
-        let divider_border = with_alpha(fg, 0.08);
-        let input_border = with_alpha(fg, if p.dark { 0.11 } else { 0.12 });
-        let control_border = with_alpha(fg, 0.12);
+        let card_border = with_alpha(fg, if p.dark { 0.040 } else { 0.060 });
+        let card_hover_border = with_alpha(fg, if p.dark { 0.105 } else { 0.135 });
+        let tile_border = with_alpha(fg, if p.dark { 0.055 } else { 0.070 });
+        let divider_border = with_alpha(fg, if p.dark { 0.052 } else { 0.062 });
+        let input_border = with_alpha(fg, if p.dark { 0.060 } else { 0.082 });
+        let control_border = with_alpha(fg, if p.dark { 0.065 } else { 0.088 });
 
         Self {
             dark: p.dark,
@@ -522,6 +522,80 @@ impl NshTheme {
         } else {
             rgba(0x0F172A55).into()
         }
+    }
+
+    /// Tinted accent fill for emphasized detail/hero commitment buttons.
+    #[inline]
+    pub fn accent_cta_bg(&self) -> Hsla {
+        mix_hsla(
+            self.canvas_bg,
+            self.info,
+            if self.dark { 0.20 } else { 0.11 },
+        )
+    }
+
+    /// Hover fill for tinted accent commitment buttons.
+    #[inline]
+    pub fn accent_cta_hover_bg(&self) -> Hsla {
+        mix_hsla(
+            self.canvas_bg,
+            self.info,
+            if self.dark { 0.28 } else { 0.17 },
+        )
+    }
+
+    /// Readable ink color paired with [`Self::accent_cta_bg`].
+    #[inline]
+    pub fn accent_cta_fg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.info, self.fg, 0.42)
+        } else {
+            self.info
+        }
+    }
+
+    /// Delicate hairline framing [`Self::accent_cta_bg`].
+    #[inline]
+    pub fn accent_cta_border(&self) -> Hsla {
+        with_alpha(self.info, if self.dark { 0.30 } else { 0.24 })
+    }
+
+    /// Tinted accent fill for active filter chips and quiet inline tabs.
+    #[inline]
+    pub fn chip_active_bg(&self) -> Hsla {
+        mix_hsla(
+            self.canvas_bg,
+            self.info,
+            if self.dark { 0.14 } else { 0.09 },
+        )
+    }
+
+    /// Subtle hairline framing [`Self::chip_active_bg`].
+    #[inline]
+    pub fn chip_active_border(&self) -> Hsla {
+        with_alpha(self.info, if self.dark { 0.20 } else { 0.18 })
+    }
+
+    /// Readable ink color paired with [`Self::chip_active_bg`].
+    #[inline]
+    pub fn chip_active_fg(&self) -> Hsla {
+        if self.dark {
+            mix_hsla(self.info, self.fg, 0.36)
+        } else {
+            self.info
+        }
+    }
+
+    /// High-contrast inverted pill fill for selected filter chips.
+    #[inline]
+    pub fn inverted_chip_bg(&self) -> Hsla {
+        self.fg
+    }
+
+    /// High-contrast ink paired with [`Self::inverted_chip_bg`].
+    #[inline]
+    pub fn inverted_chip_fg(&self) -> Hsla {
+        contrast_fg(self.fg)
     }
 }
 

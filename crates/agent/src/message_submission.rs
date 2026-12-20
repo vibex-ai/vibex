@@ -1180,6 +1180,8 @@ impl MessageSubmissionCoordinator {
                 continue;
             }
             if state.effective == current.desired_runtime_selection
+                && state.desired == current.desired_runtime_selection
+                && state.pending_switch_id.is_none()
                 && state.status == SessionRuntimeSelectionStatus::Ready
             {
                 let conn = self.open_connection()?;
@@ -1508,7 +1510,9 @@ impl MessageSubmissionCoordinator {
             .runtime_selection
             .get_selection_state(&record.session_id)?;
         if runtime_state.status != SessionRuntimeSelectionStatus::Ready
+            || runtime_state.desired != record.desired_runtime_selection
             || runtime_state.effective != record.desired_runtime_selection
+            || runtime_state.pending_switch_id.is_some()
         {
             let conn = self.open_connection()?;
             MessageSubmissionRepository::advance_status(
@@ -1566,6 +1570,45 @@ impl MessageSubmissionCoordinator {
             ),
             None => None,
         };
+        if _runtime_lease.is_some() {
+            // Materialization may drive an auth-source refresh or unrestorable
+            // binding recovery switch that settles optional controls (or yields
+            // to a concurrent selection change). Re-check the admission gate
+            // before entering `AboutToPrompt` so the submission normalizes or
+            // re-awaits instead of failing with `message_submission_runtime_gate_changed`.
+            let post_materialize_state = self
+                .runtime_selection
+                .get_selection_state(&record.session_id)?;
+            if post_materialize_state.status != SessionRuntimeSelectionStatus::Ready
+                || post_materialize_state.desired != record.desired_runtime_selection
+                || post_materialize_state.effective != record.desired_runtime_selection
+                || post_materialize_state.pending_switch_id.is_some()
+            {
+                let mut conn = self.open_connection()?;
+                MessageSubmissionRepository::advance_status(
+                    &conn,
+                    &record.submission_id,
+                    MessageSubmissionStatus::ReadyToDispatch,
+                    MessageSubmissionStatus::AwaitingRuntime,
+                )?;
+                if post_materialize_state.status == SessionRuntimeSelectionStatus::Ready
+                    && post_materialize_state.pending_switch_id.is_none()
+                    && post_materialize_state.desired == post_materialize_state.effective
+                    && settled_runtime_target(
+                        &record.desired_runtime_selection,
+                        &post_materialize_state.effective,
+                    )
+                {
+                    MessageSubmissionRepository::normalize_runtime_selection(
+                        &mut conn,
+                        &record.submission_id,
+                        &record.desired_runtime_selection,
+                        &post_materialize_state.effective,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         if dispatcher.has_blocking_active_turn(&record.session_id) {
             // A non-queued turn started while materializing the runtime lease.
             // Release the pause guard and stay in `ReadyToDispatch` so the
@@ -5124,6 +5167,139 @@ mod tests {
                 .status,
             MessageSubmissionStatus::Cancelled
         );
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn dispatch_re_awaits_and_normalizes_when_materialization_settles_optional_control() {
+        struct SettlingLifecycleBackend {
+            runtime: Arc<MockRuntimeSelection>,
+            settled_selection: SessionRuntimeSelection,
+            materialized_once: AtomicBool,
+            process_id: vibex_core::RuntimeProcessId,
+            binding_id: RuntimeBindingId,
+        }
+
+        impl SettlingLifecycleBackend {
+            fn attachment(&self) -> vibex_core::RuntimeAttachmentSnapshot {
+                vibex_core::RuntimeAttachmentSnapshot {
+                    binding_id: self.binding_id.clone(),
+                    process_id: self.process_id.clone(),
+                    activation_generation: 2,
+                    status: vibex_core::RuntimeAttachmentStatus::Ready,
+                    last_event_sequence: 0,
+                    current_model: None,
+                    current_mode: None,
+                    config_options: Vec::new(),
+                    active_message: None,
+                    active_tool_calls: Vec::new(),
+                    pending_permissions: Vec::new(),
+                    active_terminal_count: 0,
+                    active_background_work_count: 0,
+                    lease_counts: vibex_core::RuntimeLeaseRoleCounts::default(),
+                    usage: None,
+                }
+            }
+        }
+
+        #[async_trait]
+        impl crate::runtime_lifecycle::RuntimeLifecycleBackend for SettlingLifecycleBackend {
+            fn snapshot(
+                &self,
+                _session_id: &VibexSessionId,
+            ) -> VibexResult<crate::runtime_lifecycle::RuntimeBackendSnapshot> {
+                if self.materialized_once.load(Ordering::SeqCst) {
+                    Ok(crate::runtime_lifecycle::RuntimeBackendSnapshot {
+                        materialization_status: vibex_core::RuntimeMaterializationStatus::Available,
+                        attachment: Some(self.attachment()),
+                    })
+                } else {
+                    Ok(crate::runtime_lifecycle::RuntimeBackendSnapshot {
+                        materialization_status:
+                            vibex_core::RuntimeMaterializationStatus::NotMaterialized,
+                        attachment: None,
+                    })
+                }
+            }
+
+            fn process_snapshot(
+                &self,
+                _process_id: &vibex_core::RuntimeProcessId,
+            ) -> VibexResult<vibex_core::RuntimeProcessSnapshot> {
+                Err(VibexError::process(
+                    "runtime_process_snapshot_missing",
+                    "test process snapshot missing",
+                ))
+            }
+
+            async fn materialize_owner(
+                &self,
+                session_id: &VibexSessionId,
+            ) -> VibexResult<crate::runtime_lifecycle::RuntimeBackendSnapshot> {
+                self.materialized_once.store(true, Ordering::SeqCst);
+                let mut states = self.runtime.states.lock().unwrap();
+                let state = states.get_mut(session_id).unwrap();
+                state.desired = self.settled_selection.clone();
+                state.effective = self.settled_selection.clone();
+                state.status = SessionRuntimeSelectionStatus::Ready;
+                state.pending_switch_id = None;
+                state.activation_generation = 2;
+                Ok(crate::runtime_lifecycle::RuntimeBackendSnapshot {
+                    materialization_status: vibex_core::RuntimeMaterializationStatus::Available,
+                    attachment: Some(self.attachment()),
+                })
+            }
+
+            async fn sweep(
+                &self,
+                _now_ms: i64,
+                _protected_targets: &[crate::runtime_lifecycle::RuntimeLeaseTarget],
+            ) -> VibexResult<crate::runtime_lifecycle::RuntimeSweepReport> {
+                Ok(crate::runtime_lifecycle::RuntimeSweepReport::default())
+            }
+        }
+
+        let db_path = temp_db_path("materialize-settles-optional-control");
+        let mut initial = selection("gemini-4-neon");
+        initial.mode_id = Some("legacy-mode".to_string());
+        let settled = selection("gemini-4-neon");
+        let session_id = seed_session(&db_path, "materialize-settle", initial.clone());
+        let (coordinator, runtime, dispatcher) =
+            harness(&db_path, &session_id, initial.clone(), false);
+        let backend = Arc::new(SettlingLifecycleBackend {
+            runtime: runtime.clone(),
+            settled_selection: settled.clone(),
+            materialized_once: AtomicBool::new(false),
+            process_id: vibex_core::RuntimeProcessId::new(),
+            binding_id: RuntimeBindingId::new(),
+        });
+        let lifecycle = Arc::new(
+            crate::runtime_lifecycle::RuntimeLifecycleService::new(
+                backend,
+                crate::runtime_lifecycle::RuntimeLifecycleConfig::default(),
+            )
+            .unwrap(),
+        );
+        lifecycle.start(&tokio::runtime::Handle::current()).unwrap();
+        coordinator
+            .install_runtime_lifecycle(lifecycle.clone())
+            .unwrap();
+
+        let submission_id = coordinator
+            .prepare_submission(request(&session_id, "settle-after-materialize", initial))
+            .unwrap();
+        let items = coordinator
+            .wait_for_submission(&submission_id)
+            .await
+            .expect(
+                "submission must normalize and dispatch after materialization settles optional mode",
+            );
+        assert!(!items.is_empty());
+        assert_eq!(dispatcher.calls.load(Ordering::SeqCst), 1);
+        let state = coordinator.get_submission_by_id(&submission_id).unwrap();
+        assert_eq!(state.status, MessageSubmissionStatus::Completed);
+        assert_eq!(state.desired_runtime, settled);
+        lifecycle.stop().await.unwrap();
         cleanup_db(db_path);
     }
 }

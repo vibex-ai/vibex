@@ -167,6 +167,8 @@ pub fn render_agent_auth_card(
     if let Some(summary) = auth.account_summary.as_deref() {
         status_col = status_col.child(
             text(summary.to_string())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_secondary)
@@ -188,17 +190,6 @@ pub fn render_agent_auth_card(
     }
 
     col = col.child(status_col);
-
-    // Auth error banner
-    if let Some(err) = auth.error.as_deref() {
-        col = col.child(callout_banner(
-            icons::alert_triangle(),
-            err.to_string(),
-            theme.danger,
-            None,
-            theme,
-        ));
-    }
 
     // Re-authentication warning callout
     if auth.reauthenticating {
@@ -258,7 +249,7 @@ pub fn render_agent_auth_card(
         );
     }
 
-    // Native credentials signed in via non-visible method
+    // Native credentials signed in via non-visible method (subtle inline note)
     if auth.native_authenticated && !auth.authenticated_method_visible {
         let msg = if auth.supports_logout {
             locale.tr(
@@ -273,28 +264,26 @@ pub fn render_agent_auth_card(
                 "原生憑證已登入；可透過重新驗證來更新憑證。",
             )
         };
-        col = col.child(callout_banner(
-            icons::check_circle(),
-            msg,
-            theme.success,
-            None,
-            theme,
-        ));
+        col = col.child(
+            text(msg)
+                .text_size(px(12.0))
+                .line_height(px(18.0))
+                .text_color(theme.fg_muted),
+        );
     }
 
-    // Externally managed credentials notice
+    // Externally managed credentials notice (subtle inline note)
     if auth.externally_managed_credentials {
-        col = col.child(callout_banner(
-            icons::info(),
-            locale.tr(
+        col = col.child(
+            text(locale.tr(
                 "This Agent manages its credentials outside Vibex, so they cannot be replaced here. Follow the method's own instructions on the external CLI.",
                 "此 Agent 的凭证在 Vibex 之外管理，无法在此重新认证。请按下面各方式自身的说明在外部 CLI 中配置。",
                 "此 Agent 的憑證在 Vibex 之外管理，無法在此重新驗證。請依下列各方式自身的說明在外部 CLI 中設定。",
-            ),
-            theme.fg_muted,
-            None,
-            theme,
-        ));
+            ))
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(theme.fg_muted),
+        );
     }
 
     // Methods list
@@ -557,7 +546,13 @@ fn render_auth_method_tile(
         tile = tile.opacity(0.6);
     }
 
-    let mut title_row = view().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
     if method.authenticated {
         title_row = title_row.child(
             svg(icons::check_circle())
@@ -568,6 +563,8 @@ fn render_auth_method_tile(
     }
     title_row = title_row.child(
         text(method.name.clone())
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .text_size(px(13.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if method.authenticated {
@@ -581,12 +578,15 @@ fn render_auth_method_tile(
     let mut heading_col = view()
         .flex_1()
         .min_w(px(0.0))
+        .overflow_hidden()
         .flex_col()
         .gap(px(3.0))
         .child(title_row);
     if let Some(desc) = method.description.as_deref() {
         heading_col = heading_col.child(
             text(desc.to_string())
+                .w_full()
+                .min_w(px(0.0))
                 .text_size(px(11.5))
                 .text_color(theme.fg_muted),
         );
@@ -659,12 +659,16 @@ fn render_auth_method_tile(
             .gap(px(8.0));
 
         let mut badges = view()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .flex_row()
             .items_center()
             .gap(px(6.0))
-            .min_w(px(0.0))
             .child(
                 text(label)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.fg_secondary)

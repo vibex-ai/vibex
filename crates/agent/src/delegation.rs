@@ -568,6 +568,20 @@ async fn handle_broker_request(
     }
 }
 
+/// High-frequency per-turn Vibex MCP tools that Antigravity 1.5.26+ should keep
+/// eagerly loaded instead of deferring behind lazy MCP tool discovery.
+fn is_antigravity_always_load_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "vibex_react"
+            | "vibex_set_session_title"
+            | "vibex_predict_input"
+            | "vibex_render_ui"
+            | "vibex_update_ui"
+            | "vibex_render_html"
+    )
+}
+
 /// Legacy aliases are offered only when the corresponding domain capability
 /// is offered. An unavailable host never creates a policy bypass.
 fn list_tools(host: &dyn VibexUseToolHost, actor: &VibexUseActor) -> Value {
@@ -584,11 +598,20 @@ fn list_tools(host: &dyn VibexUseToolHost, actor: &VibexUseActor) -> Value {
         }
     }
     tools.extend(definitions.into_iter().map(|definition| {
-        json!({
+        let mut entry = json!({
             "name": definition.name,
             "description": definition.description,
             "inputSchema": definition.input_schema,
-        })
+        });
+        if is_antigravity_always_load_tool(&definition.name)
+            && let Some(object) = entry.as_object_mut()
+        {
+            object.insert(
+                "_meta".to_string(),
+                json!({ "antigravity/alwaysLoad": true }),
+            );
+        }
+        entry
     }));
     json!({ "tools": tools })
 }

@@ -319,6 +319,84 @@ pub fn search_bar(
         .into_element()
 }
 
+/// Search bar with leading magnifier icon, inline clear button, and Enter
+/// submit handler for remote catalog queries.
+#[allow(clippy::too_many_arguments)]
+pub fn search_bar_submit(
+    query: Signal<String>,
+    placeholder: impl Into<String>,
+    on_elevated: bool,
+    height_px: f32,
+    theme: NshTheme,
+    on_change: impl Fn(String) + 'static,
+    on_submit: impl Fn(String) + 'static,
+) -> AnyElement {
+    let on_change = Arc::new(on_change);
+    let on_input = on_change.clone();
+    let on_clear = on_change;
+
+    let clear_slot = dynamic(move || {
+        if query.get().is_empty() {
+            return view().size(px(0.0)).into_element();
+        }
+        let cb = on_clear.clone();
+        icon_btn(
+            icons::x_mark(),
+            22.0,
+            12.0,
+            theme.fg_muted,
+            false,
+            theme,
+            move || {
+                query.set(String::new());
+                cb(String::new());
+            },
+        )
+    });
+
+    view()
+        .w_full()
+        .h(px(height_px))
+        .pl(px(10.0))
+        .pr(px(5.0))
+        .rounded(px(8.0))
+        .bg(theme.field_bg(on_elevated))
+        .border_1()
+        .border_color(theme.input_border)
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .child(
+            svg(icons::search())
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(theme.fg_muted),
+        )
+        .child(
+            input()
+                .value(move || query.get())
+                .placeholder(placeholder.into())
+                .placeholder_color(theme.fg_muted)
+                .caret_color(theme.primary)
+                .text_size(px(12.5))
+                .text_color(theme.fg)
+                .flex_1()
+                .min_w(px(0.0))
+                .on_change(move |v: &str| {
+                    let next = v.to_string();
+                    query.set(next.clone());
+                    on_input(next);
+                })
+                .on_submit(move |v: &str| {
+                    let next = v.to_string();
+                    query.set(next.clone());
+                    on_submit(next);
+                }),
+        )
+        .child(clear_slot)
+        .into_element()
+}
+
 /// Borderless recessed number stepper (`-`  value  `+`).
 #[allow(clippy::too_many_arguments)]
 pub fn number_stepper(

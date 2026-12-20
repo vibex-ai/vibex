@@ -1,36 +1,43 @@
-//! Providers & Gateway master sidebar column with three-tier surfaces and
-//! soft 1px hairlines: Search, multi-select batch bar, `New` popover, pinned
-//! Gateway card, foldable Providers (with 7 filters, 4 sorts, favorites-first,
-//! trailing up-to-5 agent marks), foldable Route groups, `models.dev` catalog
-//! footer, and resizable Recommended Route Groups bottom drawer.
+//! Unified full-canvas Providers, Route Groups & Model Gateway overview stage.
+//!
+//! Shares the exact `1120px` centered workbench rhythm, compact header,
+//! single-row filter/search dock, and 3-column precision cards used across
+//! Agents, MCP, Skills, and Prompts while preserving every Provider workbench
+//! contract: favorites-first sort, 7 status filters, 4 sorts, multi-select
+//! batch actions (Route Groups deleted before Shared Providers), recommended
+//! route groups, keyboard navigation, and `models.dev` catalog refresh.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nsh_base::button;
 use nsh_core::prelude::*;
+use vibex_core::RouteStrategy;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, anchored_menu_overlay, danger_btn, ghost_btn, icon_btn, icons, mix_hsla,
-    muted_pill, primary_btn, search_bar, secondary_btn, spinning_icon_btn, status_pill,
-    tonal_tooltip, with_alpha,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, anchored_menu_overlay, card_grid,
+    card_grid_columns, centered_stage, danger_btn, empty_state, ghost_btn, icon_btn, icons,
+    muted_pill, search_bar, secondary_btn, section_heading, segmented_control, status_badge,
+    status_pill, toggle_switch, tonal_card, tonal_tooltip, with_alpha,
 };
 
 use crate::{
     bridge::{
-        AgentTargetInfo, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge, ManagementCommand,
-        ManagementSnapshot, ProviderFilterKind, ProviderSortKind, ProviderWorkspaceSelection,
-        RecommendedRouteGroupView, provider_matches_filter, provider_matches_search,
-        route_group_matches_search, sort_provider_sidebar_items,
+        AgentTargetInfo, ManagementBridge, ManagementCommand, ManagementSnapshot,
+        ProviderFilterKind, ProviderHealthTone, ProviderSidebarItem, ProviderSortKind,
+        ProviderWorkspaceSelection, RecommendedRouteGroupView, RouteGroupSidebarItem,
+        RouteGroupSidebarMember, provider_matches_filter, provider_matches_search,
+        route_group_matches_search, sort_provider_sidebar_items, wire_api_compact_label,
     },
     overlays::ConfirmModalState,
-    providers::{ProvidersLocalState, health_tone_color, strategy_label, ws_bare_provider_mark},
+    providers::{
+        ProvidersLocalState, health_tone_color, strategy_label, ws_bare_provider_mark_named,
+    },
+    shared::{
+        STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_logo_cluster,
+        catalog_card_frame, catalog_card_skeleton, toolbar_divider, workbench_section_header,
+        workbench_toolbar_dock,
+    },
 };
-
-const DRAWER_MIN_HEIGHT: f32 = 148.0;
-const DRAWER_DEFAULT_HEIGHT: f32 = 260.0;
-const DRAWER_MAX_HEIGHT: f32 = 440.0;
-const DRAWER_CLOSE_THRESHOLD: f32 = 172.0;
-const DRAWER_KEY_STEP: f32 = 24.0;
 
 fn filter_label(filter: ProviderFilterKind, locale: NshLocale) -> &'static str {
     match filter {
@@ -55,6 +62,7 @@ fn sort_label(sort: ProviderSortKind, locale: NshLocale) -> &'static str {
     }
 }
 
+/// Default-width entrypoint kept for callers without explicit viewport width.
 pub fn render_sidebar(
     snap: ManagementSnapshot,
     local: ProvidersLocalState,
@@ -62,9 +70,34 @@ pub fn render_sidebar(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
+    render_sidebar_with_width(
+        snap,
+        local,
+        confirm_modal,
+        WORKBENCH_STAGE_MAX_WIDTH,
+        theme,
+        bridge,
+    )
+}
+
+/// Full-canvas Providers, Route Groups & Gateway overview inside the centered
+/// `1120px` stage.
+pub fn render_sidebar_with_width(
+    snap: ManagementSnapshot,
+    local: ProvidersLocalState,
+    confirm_modal: Signal<Option<ConfirmModalState>>,
+    workbench_width: f32,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
     let locale = snap.locale;
     let p = snap.providers_section.clone();
     let agents = snap.agents.clone();
+    let busy = p.busy;
+
+    let grid_inner_width =
+        (workbench_width.min(WORKBENCH_STAGE_MAX_WIDTH) - STAGE_HORIZONTAL_PADDING * 2.0).max(0.0);
+    let columns = card_grid_columns(grid_inner_width);
 
     let new_anchor = element_ref();
     let filter_anchor = element_ref();
@@ -73,11 +106,10 @@ pub fn render_sidebar(
     let selecting = local.selecting_mode.get();
     let filter = local.provider_filter.get();
     let sort = local.provider_sort.get();
-    let providers_folded = local.providers_folded.get();
-    let routes_folded = local.routes_folded.get();
+    let overview_view = local.overview_view.get();
 
     // Filter + sort providers (favorites always first)
-    let mut visible_providers: Vec<_> = p
+    let mut visible_providers: Vec<ProviderSidebarItem> = p
         .providers
         .iter()
         .filter(|item| {
@@ -87,51 +119,50 @@ pub fn render_sidebar(
         .collect();
     sort_provider_sidebar_items(&mut visible_providers, sort);
 
-    let visible_routes: Vec<_> = p
+    let visible_routes: Vec<RouteGroupSidebarItem> = p
         .route_groups
         .iter()
         .filter(|item| route_group_matches_search(item, &query))
         .cloned()
         .collect();
 
-    // Build flat keyboard navigation target list: [Gateway, ...providers, ...routes]
+    // Flat keyboard navigation targets: [Gateway, ...providers, ...routes]
     let mut nav_targets: Vec<ProviderWorkspaceSelection> =
         vec![ProviderWorkspaceSelection::Gateway];
-    if !providers_folded {
+    if overview_view != 2 {
         for item in &visible_providers {
             nav_targets.push(ProviderWorkspaceSelection::Provider(item.id.clone()));
         }
     }
-    if !routes_folded {
+    if overview_view != 1 {
         for item in &visible_routes {
             nav_targets.push(ProviderWorkspaceSelection::RouteGroup(item.id.clone()));
         }
     }
 
-    // ── Top Toolbar: Search + Multi-select toggle + New menu ─────────────
-    let search_el = search_bar(
-        local.search_query,
-        locale.tr(
-            "Search Providers, models, or routes",
-            "搜索供应商、模型或路由组",
-            "搜尋供應商、模型或路由組",
-        ),
-        false,
-        30.0,
-        theme,
-        |_| {},
-    );
+    let total_providers = p.providers.len();
+    let total_routes = p.route_groups.len();
+    let summary = Some(locale.tr_fmt(
+        "{p} providers · {r} route groups",
+        "{p} 个供应商 · {r} 个路由组",
+        "{p} 個供應商 · {r} 個路由組",
+        &[
+            ("p", total_providers.to_string()),
+            ("r", total_routes.to_string()),
+        ],
+    ));
 
-    let multi_btn = icon_btn(
-        icons::check_circle(),
-        30.0,
-        14.0,
+    // ── Header Actions: Batch select + Import + New menu ─────────────────
+    let batch_btn = secondary_btn(
         if selecting {
-            theme.primary
+            locale.tr("Done", "完成选择", "完成選取")
         } else {
-            theme.fg_secondary
+            locale.tr("Manage", "批量管理", "批次管理")
         },
+        Some(icons::check_circle()),
         false,
+        selecting,
+        30.0,
         theme,
         move || {
             let next = !local.selecting_mode.get_untracked();
@@ -143,6 +174,18 @@ pub fn render_sidebar(
         },
     );
 
+    let b_import_top = bridge.clone();
+    let import_btn = secondary_btn(
+        locale.tr("Import", "导入", "匯入"),
+        Some(icons::import()),
+        false,
+        false,
+        30.0,
+        theme,
+        move || b_import_top.send(ManagementCommand::ImportSharedProviders),
+    );
+
+    let new_hover = theme.accent_cta_hover_bg();
     let new_trigger = button()
         .element_ref(&new_anchor)
         .on_press(move || {
@@ -151,26 +194,34 @@ pub fn render_sidebar(
                 .set(!local.new_menu_open.get_untracked());
         })
         .h(px(30.0))
-        .px(px(9.0))
+        .px(px(12.0))
         .rounded(px(8.0))
-        .bg(theme.primary)
+        .bg(theme.accent_cta_bg())
+        .border_1()
+        .border_color(theme.accent_cta_border())
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(5.0))
         .flex_shrink_0()
         .transition_all()
         .duration(120.0)
         .ease_out()
+        .hover(move |s| s.bg(new_hover))
         .child(
             svg(icons::plus())
-                .size(px(13.0))
-                .text_color(vibex_nsh_ui::contrast_fg(theme.primary)),
+                .size(px(13.5))
+                .text_color(theme.accent_cta_fg()),
         )
         .child(
             text(locale.tr("New", "新建", "新增"))
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(vibex_nsh_ui::contrast_fg(theme.primary)),
+                .text_color(theme.accent_cta_fg()),
+        )
+        .child(
+            svg(icons::chevron_down())
+                .size(px(12.0))
+                .text_color(theme.accent_cta_fg()),
         );
 
     let b_new_prov = bridge.clone();
@@ -189,7 +240,7 @@ pub fn render_sidebar(
             .gap(px(2.0))
             .child(menu_row(
                 icons::sparkles(),
-                locale.tr("Provider", "供应商", "供應商"),
+                locale.tr("New Provider", "新建供应商", "新增供應商"),
                 hover,
                 theme,
                 move || {
@@ -200,7 +251,7 @@ pub fn render_sidebar(
             ))
             .child(menu_row(
                 icons::route(),
-                locale.tr("Route group", "路由组", "路由組"),
+                locale.tr("New route group", "新建路由组", "新增路由組"),
                 hover,
                 theme,
                 move || {
@@ -226,152 +277,207 @@ pub fn render_sidebar(
 
         anchored_menu_overlay(
             &new_anchor,
-            210.0,
+            216.0,
             theme,
             move || local.new_menu_open.set(false),
             menu_content,
         )
     });
 
-    let top_bar = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(12.0))
-        .pt(px(12.0))
-        .pb(px(8.0))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(view().flex_1().min_w(px(0.0)).child(search_el))
-        .child(
+    let header_row = workbench_section_header(
+        locale.tr("Providers", "供应商", "供應商"),
+        summary,
+        vec![
+            batch_btn,
+            import_btn,
             view()
-                .tooltip(tonal_tooltip(
-                    locale.tr("Batch select", "批量选择", "批次選取"),
-                    theme,
-                ))
-                .child(multi_btn),
-        )
-        .child(new_trigger)
-        .child(new_popover);
+                .flex_row()
+                .items_center()
+                .child(new_trigger)
+                .child(new_popover)
+                .into_element(),
+        ],
+        theme,
+    );
 
-    // ── Batch Action Bar (when selecting) ────────────────────────────────
-    let batch_bar = if selecting {
-        let vis_p_ids: Vec<String> = visible_providers.iter().map(|i| i.id.clone()).collect();
-        let vis_r_ids: Vec<String> = visible_routes.iter().map(|i| i.id.clone()).collect();
-        Some(render_batch_bar(
-            vis_p_ids,
-            vis_r_ids,
-            local,
-            confirm_modal,
-            locale,
-            theme,
-            bridge.clone(),
-        ))
-    } else {
-        None
-    };
-
-    // ── Pinned Gateway Card ──────────────────────────────────────────────
-    let gw_selected = matches!(p.selection, ProviderWorkspaceSelection::Gateway);
+    // ── Compact Live Model Gateway Banner ────────────────────────────────
     let gw_tone = health_tone_color(p.gateway_state_tone, theme);
     let gw_url = p
         .gateway_base_url
         .clone()
         .unwrap_or_else(|| locale.tr("Not listening", "未监听", "未監聽").to_string());
-    let gw_bg = if gw_selected {
-        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.10 })
-    } else {
-        theme.card_surface
-    };
-    let gw_hover = if gw_selected {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.15 })
-    } else {
-        theme.card_hover_bg
-    };
-    let gw_border = if gw_selected {
-        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
-    } else {
-        theme.card_border
-    };
-    let gw_hover_border = if gw_selected {
-        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
-    } else {
-        theme.card_hover_border
-    };
+    let gw_hover_bg = theme.card_hover_bg;
+    let gw_hover_border = theme.card_hover_border;
     let b_gw = bridge.clone();
-    let gateway_card = button()
-        .on_press(move || b_gw.send(ManagementCommand::SelectWorkspaceGateway))
+    let gateway_banner = button()
+        .on_press(move || {
+            local.detail_open.set(true);
+            b_gw.send(ManagementCommand::SelectWorkspaceGateway);
+        })
         .w_full()
-        .p(px(10.0))
-        .rounded(px(10.0))
-        .bg(gw_bg)
+        .px(px(16.0))
+        .py(px(12.0))
+        .rounded(px(12.0))
+        .bg(theme.card_surface)
         .border_1()
-        .border_color(gw_border)
+        .border_color(theme.card_border)
+        .cursor_pointer()
         .flex_row()
+        .flex_wrap()
         .items_center()
-        .gap(px(10.0))
+        .justify_between()
+        .gap(px(12.0))
         .transition_colors()
-        .duration(110.0)
+        .duration(120.0)
         .ease_out()
-        .hover(move |s| s.bg(gw_hover).border_color(gw_hover_border))
-        .child(
-            view()
-                .size(px(30.0))
-                .rounded(px(8.0))
-                .bg(theme.tile_surface)
-                .border_1()
-                .border_color(theme.tile_border)
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(
-                    svg(icons::server())
-                        .size(px(15.0))
-                        .text_color(if gw_selected { theme.primary } else { gw_tone }),
-                ),
-        )
+        .hover(move |s| s.bg(gw_hover_bg).border_color(gw_hover_border))
         .child(
             view()
                 .flex_1()
-                .min_w(px(0.0))
-                .flex_col()
-                .gap(px(2.0))
+                .min_w(px(240.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
                 .child(
-                    text(p.gateway_display_name.clone())
-                        .text_size(px(12.5))
-                        .font_weight(if gw_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if gw_selected { theme.primary } else { theme.fg })
-                        .truncate(),
+                    view()
+                        .size(px(32.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(svg(icons::server()).size(px(24.0)).text_color(gw_tone)),
                 )
                 .child(
-                    text(gw_url)
-                        .text_size(px(10.5))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    text(p.gateway_display_name.clone())
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(status_pill(
+                                    p.gateway_state_label.clone(),
+                                    gw_tone,
+                                    true,
+                                    theme,
+                                )),
+                        )
+                        .child(
+                            text(gw_url)
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
                 ),
         )
-        .child(status_pill(
-            p.gateway_state_label.clone(),
-            gw_tone,
-            true,
-            theme,
-        ));
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(
+                    text(locale.tr("Gateway console", "网关控制台", "閘道主控台"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    svg(icons::chevron_right())
+                        .size(px(14.0))
+                        .text_color(theme.fg_muted),
+                ),
+        );
 
-    // ── Providers Section Header + Filter/Sort Popover ───────────────────
-    let total_providers = p.providers.len();
-    let filtered_providers = visible_providers.len();
-    let prov_count_text = if filtered_providers != total_providers {
-        format!("{filtered_providers}/{total_providers}")
-    } else {
-        total_providers.to_string()
-    };
+    // ── Single-Row Filter, Sort & Search Dock ────────────────────────────
+    let view_switcher = segmented_control(
+        vec![
+            SegmentItem::text(locale.tr("All", "全部", "全部")),
+            SegmentItem::text(if total_providers > 0 {
+                format!(
+                    "{} {}",
+                    locale.tr("Providers", "供应商", "供應商"),
+                    total_providers
+                )
+            } else {
+                locale.tr("Providers", "供应商", "供應商").to_string()
+            }),
+            SegmentItem::text(if total_routes > 0 {
+                format!(
+                    "{} {}",
+                    locale.tr("Route groups", "路由组", "路由組"),
+                    total_routes
+                )
+            } else {
+                locale.tr("Route groups", "路由组", "路由組").to_string()
+            }),
+        ],
+        overview_view,
+        false,
+        32.0,
+        false,
+        theme,
+        move |idx| local.overview_view.set(idx),
+    );
+
     let filter_active = filter != ProviderFilterKind::All || sort != ProviderSortKind::Name;
+    let filter_btn_label = if filter != ProviderFilterKind::All {
+        format!(
+            "{} · {}",
+            filter_label(filter, locale),
+            sort_label(sort, locale)
+        )
+    } else if sort != ProviderSortKind::Name {
+        format!(
+            "{}: {}",
+            locale.tr("Sort", "排序", "排序"),
+            sort_label(sort, locale)
+        )
+    } else {
+        locale
+            .tr("Filter & Sort", "筛选与排序", "篩選與排序")
+            .to_string()
+    };
+
+    let filter_bg: Hsla = if filter_active {
+        theme.chip_active_bg()
+    } else {
+        theme.card_surface
+    };
+    let filter_border: Hsla = if filter_active {
+        theme.chip_active_border()
+    } else {
+        theme.control_border
+    };
+    let filter_fg = if filter_active {
+        theme.chip_active_fg()
+    } else {
+        theme.fg_secondary
+    };
+    let filter_hover = if filter_active {
+        theme.chip_active_bg()
+    } else {
+        theme.card_hover_bg
+    };
 
     let filter_trigger = button()
         .element_ref(&filter_anchor)
@@ -380,24 +486,30 @@ pub fn render_sidebar(
                 .filter_popover_open
                 .set(!local.filter_popover_open.get_untracked());
         })
-        .size(px(24.0))
-        .rounded(px(6.0))
-        .bg(if filter_active {
-            with_alpha(theme.primary, if theme.dark { 0.22 } else { 0.14 })
-        } else {
-            rgba(0x00000000).into()
-        })
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(filter_bg)
+        .border_1()
+        .border_color(filter_border)
         .flex_row()
         .items_center()
-        .justify_center()
+        .gap(px(5.0))
+        .flex_shrink_0()
+        .transition_colors()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(filter_hover))
+        .child(svg(icons::filter()).size(px(12.5)).text_color(filter_fg))
         .child(
-            svg(icons::filter())
-                .size(px(12.0))
-                .text_color(if filter_active {
-                    theme.primary
+            text(filter_btn_label)
+                .text_size(px(12.0))
+                .font_weight(if filter_active {
+                    FontWeight::MEDIUM
                 } else {
-                    theme.fg_muted
-                }),
+                    FontWeight::NORMAL
+                })
+                .text_color(filter_fg),
         );
 
     let filter_popover = dynamic(move || {
@@ -465,300 +577,130 @@ pub fn render_sidebar(
         )
     });
 
-    let providers_head = view()
-        .w_full()
-        .px(px(4.0))
-        .pt(px(10.0))
-        .pb(px(4.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
+    let has_recs = !p.recommended_route_groups.is_empty();
+    let drawer_open = local.recommendations_drawer_open.get();
+    let rec_chip = has_recs.then(|| {
+        let count = p.recommended_route_groups.len();
+        secondary_btn(
+            locale.tr_fmt(
+                "Suggestions ({n})",
+                "推荐路由 ({n})",
+                "推薦路由 ({n})",
+                &[("n", count.to_string())],
+            ),
+            Some(icons::sparkles()),
+            false,
+            drawer_open,
+            30.0,
+            theme,
+            move || {
+                local
+                    .recommendations_drawer_open
+                    .set(!local.recommendations_drawer_open.get_untracked());
+            },
+        )
+    });
+
+    let b_cat = bridge.clone();
+    let cat_hover = theme.card_hover_bg;
+    let cat_refreshing = p.catalog_footer.refreshing;
+    let mut cat_icon = svg(icons::refresh())
+        .size(px(12.0))
+        .flex_shrink_0()
+        .text_color(theme.fg_secondary);
+    if cat_refreshing {
+        cat_icon = cat_icon.animation(KeyframeAnimation::new(Keyframes::Spin).duration(1100.0));
+    }
+    let catalog_pill = view()
+        .flex_shrink_0()
+        .tooltip(tonal_tooltip(
+            locale.tr(
+                "Refresh models.dev catalog",
+                "刷新 models.dev 模型目录",
+                "重新整理 models.dev 模型目錄",
+            ),
+            theme,
+        ))
         .child(
             button()
-                .on_press(move || {
-                    local
-                        .providers_folded
-                        .set(!local.providers_folded.get_untracked());
-                })
+                .disabled(cat_refreshing)
+                .on_press(move || b_cat.send(ManagementCommand::RefreshModelCatalog))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(theme.card_surface)
+                .border_1()
+                .border_color(theme.card_border)
                 .flex_row()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
+                .gap(px(6.0))
+                .cursor_pointer()
+                .transition_colors()
+                .duration(110.0)
+                .ease_out()
+                .hover(move |s| s.bg(cat_hover))
+                .child(cat_icon)
                 .child(
-                    svg(if providers_folded {
-                        icons::chevron_right()
-                    } else {
-                        icons::chevron_down()
-                    })
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
-                )
-                .child(
-                    text(locale.tr("Providers", "供应商", "供應商"))
+                    text(p.catalog_footer.summary_label.clone())
                         .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(muted_pill(prov_count_text, false, theme)),
-        )
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                ),
+        );
+
+    let left_dock = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0))
+        .child(view_switcher)
+        .child(toolbar_divider(theme))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
                 .child(filter_trigger)
                 .child(filter_popover),
-        );
+        )
+        .child(catalog_pill)
+        .children(rec_chip)
+        .into_element();
 
-    let mut providers_list = view().w_full().flex_col().gap(px(4.0));
-    if !providers_folded {
-        if total_providers == 0 {
-            let b_add = bridge.clone();
-            providers_list = providers_list.child(sidebar_empty_add_card(
-                locale.tr("New Provider", "新建供应商", "新增供應商"),
-                theme,
-                move || {
-                    local.create_step_two.set(false);
-                    b_add.send(ManagementCommand::OpenCreateProviderPage { preset_id: None });
-                },
-            ));
-        } else if visible_providers.is_empty() {
-            providers_list = providers_list.child(
-                view().w_full().py(px(12.0)).px(px(8.0)).child(
-                    text(locale.tr(
-                        "No Provider matches.",
-                        "没有匹配的供应商。",
-                        "沒有符合的供應商。",
-                    ))
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted),
-                ),
-            );
-        } else {
-            let sel_map = local.selected_provider_ids.get();
-            for item in &visible_providers {
-                let selected = matches!(
-                    &p.selection,
-                    ProviderWorkspaceSelection::Provider(id) if id == &item.id
-                );
-                let checked = selecting.then(|| sel_map.contains(&item.id));
-                let pid = item.id.clone();
-                let pid_check = item.id.clone();
-                let b_sel = bridge.clone();
+    let search_el = view().w(px(252.0)).flex_shrink_0().child(search_bar(
+        local.search_query,
+        locale.tr(
+            "Search Providers, models, or routes",
+            "搜索供应商、模型或路由组",
+            "搜尋供應商、模型或路由組",
+        ),
+        false,
+        32.0,
+        theme,
+        |_| {},
+    ));
 
-                providers_list = providers_list.child(render_provider_sidebar_row(
-                    item,
-                    selected,
-                    checked,
-                    &agents,
-                    locale,
-                    theme,
-                    move || {
-                        if local.selecting_mode.get_untracked() {
-                            toggle_set_id(local.selected_provider_ids, &pid_check);
-                        } else {
-                            b_sel.send(ManagementCommand::SelectWorkspaceProvider {
-                                profile_id: pid.clone(),
-                            });
-                        }
-                    },
-                    {
-                        let pid_box = item.id.clone();
-                        move || toggle_set_id(local.selected_provider_ids, &pid_box)
-                    },
-                ));
-            }
-        }
-    }
+    let toolbar_dock = workbench_toolbar_dock(left_dock, search_el.into_element());
 
-    // ── Route Groups Section Header + Recommendations Trigger ────────────
-    let total_routes = p.route_groups.len();
-    let filtered_routes = visible_routes.len();
-    let route_count_text = if filtered_routes != total_routes {
-        format!("{filtered_routes}/{total_routes}")
+    // ── Optional Batch Action Strip ──────────────────────────────────────
+    let batch_bar = if selecting {
+        let vis_p_ids: Vec<String> = visible_providers.iter().map(|i| i.id.clone()).collect();
+        let vis_r_ids: Vec<String> = visible_routes.iter().map(|i| i.id.clone()).collect();
+        Some(render_batch_bar(
+            vis_p_ids,
+            vis_r_ids,
+            local,
+            confirm_modal,
+            locale,
+            theme,
+            bridge.clone(),
+        ))
     } else {
-        total_routes.to_string()
+        None
     };
 
-    let has_recs = !p.recommended_route_groups.is_empty();
-    let drawer_open = local.recommendations_drawer_open.get();
-    let rec_trigger = has_recs.then(|| {
-        view()
-            .tooltip(tonal_tooltip(
-                locale.tr("Suggested route groups", "推荐的路由组", "推薦的路由組"),
-                theme,
-            ))
-            .child(icon_btn(
-                icons::sparkles(),
-                24.0,
-                12.0,
-                if drawer_open {
-                    theme.primary
-                } else {
-                    theme.fg_muted
-                },
-                false,
-                theme,
-                move || {
-                    local
-                        .recommendations_drawer_open
-                        .set(!local.recommendations_drawer_open.get_untracked());
-                },
-            ))
-    });
-
-    let routes_head = view()
-        .w_full()
-        .px(px(4.0))
-        .pt(px(12.0))
-        .pb(px(4.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(
-            button()
-                .on_press(move || {
-                    local
-                        .routes_folded
-                        .set(!local.routes_folded.get_untracked());
-                })
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .child(
-                    svg(if routes_folded {
-                        icons::chevron_right()
-                    } else {
-                        icons::chevron_down()
-                    })
-                    .size(px(12.0))
-                    .text_color(theme.fg_muted),
-                )
-                .child(
-                    text(locale.tr("Route groups", "路由组", "路由組"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(muted_pill(route_count_text, false, theme)),
-        )
-        .children(rec_trigger);
-
-    let mut routes_list = view().w_full().flex_col().gap(px(4.0));
-    if !routes_folded {
-        if total_routes == 0 {
-            let b_add = bridge.clone();
-            routes_list = routes_list.child(sidebar_empty_add_card(
-                locale.tr("New route group", "新建路由组", "新增路由組"),
-                theme,
-                move || b_add.send(ManagementCommand::OpenCreateRouteGroupPage),
-            ));
-        } else if visible_routes.is_empty() {
-            routes_list = routes_list.child(
-                view().w_full().py(px(12.0)).px(px(8.0)).child(
-                    text(locale.tr(
-                        "No route group matches.",
-                        "没有匹配的路由组。",
-                        "沒有符合的路由組。",
-                    ))
-                    .text_size(px(11.5))
-                    .text_color(theme.fg_muted),
-                ),
-            );
-        } else {
-            let sel_routes = local.selected_route_ids.get();
-            for item in &visible_routes {
-                let selected = matches!(
-                    &p.selection,
-                    ProviderWorkspaceSelection::RouteGroup(id) if id == &item.id
-                );
-                let checked = selecting.then(|| sel_routes.contains(&item.id));
-                let rid = item.id.clone();
-                let rid_check = item.id.clone();
-                let b_sel = bridge.clone();
-
-                routes_list = routes_list.child(render_route_sidebar_row(
-                    item,
-                    selected,
-                    checked,
-                    &agents,
-                    locale,
-                    theme,
-                    move || {
-                        if local.selecting_mode.get_untracked() {
-                            toggle_set_id(local.selected_route_ids, &rid_check);
-                        } else {
-                            b_sel.send(ManagementCommand::SelectWorkspaceRouteGroup {
-                                route_id: rid.clone(),
-                            });
-                        }
-                    },
-                    {
-                        let rid_box = item.id.clone();
-                        move || toggle_set_id(local.selected_route_ids, &rid_box)
-                    },
-                ));
-            }
-        }
-    }
-
-    // ── Scrollable Master List Body with Keyboard Navigation ─────────────
-    let b_key = bridge.clone();
-    let list_body = scroll().flex_1().min_h(px(0.0)).w_full().child(
-        view()
-            .w_full()
-            .px(px(10.0))
-            .pb(px(12.0))
-            .flex_col()
-            .gap(px(2.0))
-            .on_key_down(move |ev: &KeyEvent| {
-                if nav_targets.is_empty() {
-                    return;
-                }
-                let max_idx = nav_targets.len().saturating_sub(1);
-                let cur = local.sidebar_focus_index.get_untracked().min(max_idx);
-                match ev.key.as_str() {
-                    "ArrowDown" => {
-                        let next = (cur + 1).min(max_idx);
-                        local.sidebar_focus_index.set(next);
-                        dispatch_selection(&nav_targets[next], &b_key);
-                    }
-                    "ArrowUp" => {
-                        let next = cur.saturating_sub(1);
-                        local.sidebar_focus_index.set(next);
-                        dispatch_selection(&nav_targets[next], &b_key);
-                    }
-                    "Home" => {
-                        local.sidebar_focus_index.set(0);
-                        dispatch_selection(&nav_targets[0], &b_key);
-                    }
-                    "End" => {
-                        local.sidebar_focus_index.set(max_idx);
-                        dispatch_selection(&nav_targets[max_idx], &b_key);
-                    }
-                    "Enter" => {
-                        dispatch_selection(&nav_targets[cur], &b_key);
-                    }
-                    _ => {}
-                }
-            })
-            .child(gateway_card)
-            .child(providers_head)
-            .child(providers_list)
-            .child(routes_head)
-            .child(routes_list),
-    );
-
-    // ── Recommended Route Groups Bottom Sheet Drawer (docked inside sidebar) ─
-    let rec_drawer = if drawer_open && has_recs {
-        Some(render_recommendations_drawer(
+    // ── Optional Inline Recommended Route Groups Panel ───────────────────
+    let rec_panel = if drawer_open && has_recs {
+        Some(render_recommendations_panel(
             &p.recommended_route_groups,
             local,
             locale,
@@ -769,50 +711,280 @@ pub fn render_sidebar(
         None
     };
 
-    // ── Footer: models.dev catalog freshness + Refresh ───────────────────
-    let b_cat = bridge;
-    let footer = view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(12.0))
-        .py(px(8.0))
-        .bg(theme.sidebar_bg)
-        .border_t_1()
-        .border_color(theme.divider_border)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            text(p.catalog_footer.summary_label.clone())
-                .text_size(px(10.5))
-                .text_color(theme.fg_muted)
-                .truncate(),
-        )
-        .child(spinning_icon_btn(
-            icons::refresh(),
-            24.0,
-            12.0,
-            theme.fg_secondary,
-            p.catalog_footer.refreshing,
-            p.catalog_footer.refreshing,
-            theme,
-            move || b_cat.send(ManagementCommand::RefreshModelCatalog),
-        ));
+    // ── Providers Grid Section ───────────────────────────────────────────
+    let show_providers = overview_view != 2;
+    let providers_section = show_providers.then(|| {
+        let filtered_count = visible_providers.len();
+        let count_str = if filtered_count != total_providers {
+            format!("{filtered_count}/{total_providers}")
+        } else {
+            total_providers.to_string()
+        };
 
-    view()
-        .size_full()
+        let body: AnyElement = if p.loading && total_providers == 0 {
+            let skeletons: Vec<AnyElement> =
+                (0..6).map(|_| catalog_card_skeleton(theme)).collect();
+            card_grid(skeletons, columns, 16.0).into_element()
+        } else if total_providers == 0 {
+            let b_add = bridge.clone();
+            let b_imp = bridge.clone();
+            empty_state(
+                icons::server(),
+                locale.tr("No Providers yet", "尚未添加供应商", "尚未新增供應商"),
+                Some(
+                    locale
+                        .tr(
+                            "Add a model vendor, relay, or local endpoint to share across Agents and route groups.",
+                            "添加模型厂商、中转聚合或本地推理服务，供所有 Agent 与路由组复用。",
+                            "新增模型廠商、中轉聚合或本機推論服務，供所有 Agent 與路由組重複使用。",
+                        )
+                        .to_string(),
+                ),
+                Some(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(accent_cta_btn(
+                            locale.tr("New Provider", "新建供应商", "新增供應商"),
+                            Some(icons::plus()),
+                            false,
+                            30.0,
+                            theme,
+                            move || {
+                                local.create_step_two.set(false);
+                                b_add.send(ManagementCommand::OpenCreateProviderPage {
+                                    preset_id: None,
+                                });
+                            },
+                        ))
+                        .child(secondary_btn(
+                            locale.tr("Import", "导入配置", "匯入設定"),
+                            Some(icons::import()),
+                            false,
+                            false,
+                            30.0,
+                            theme,
+                            move || b_imp.send(ManagementCommand::ImportSharedProviders),
+                        ))
+                        .into_element(),
+                ),
+                theme,
+            )
+        } else if visible_providers.is_empty() {
+            empty_state(
+                icons::server(),
+                locale.tr("No matching Providers", "没有匹配的供应商", "沒有符合的供應商"),
+                Some(
+                    locale
+                        .tr(
+                            "Try clearing the search query or resetting the filter.",
+                            "请尝试清空搜索词或重置筛选条件。",
+                            "請嘗試清空搜尋詞或重設篩選條件。",
+                        )
+                        .to_string(),
+                ),
+                Some(secondary_btn(
+                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                    None,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || {
+                        local.search_query.set(String::new());
+                        local.provider_filter.set(ProviderFilterKind::All);
+                    },
+                )),
+                theme,
+            )
+        } else {
+            let sel_map = local.selected_provider_ids.get();
+            let cards: Vec<AnyElement> = visible_providers
+                .iter()
+                .map(|item| {
+                    let checked = selecting.then(|| sel_map.contains(&item.id));
+                    render_provider_overview_card(
+                        item,
+                        checked,
+                        busy,
+                        &agents,
+                        local,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                    )
+                })
+                .collect();
+            card_grid(cards, columns, 16.0).into_element()
+        };
+
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(12.0))
+            .child(section_heading(
+                locale.tr("Providers", "供应商", "供應商"),
+                Some(count_str),
+                None,
+                None,
+                theme,
+            ))
+            .child(body)
+    });
+
+    // ── Route Groups Grid Section ────────────────────────────────────────
+    let show_routes = overview_view != 1;
+    let routes_section = show_routes.then(|| {
+        let filtered_count = visible_routes.len();
+        let count_str = if filtered_count != total_routes {
+            format!("{filtered_count}/{total_routes}")
+        } else {
+            total_routes.to_string()
+        };
+
+        let b_add_route = bridge.clone();
+        let trailing_add = (total_routes > 0).then(|| {
+            ghost_btn(
+                locale.tr("New route group", "新建路由组", "新增路由組"),
+                Some(icons::plus()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || b_add_route.send(ManagementCommand::OpenCreateRouteGroupPage),
+            )
+        });
+
+        let body: AnyElement = if total_routes == 0 {
+            let b_add = bridge.clone();
+            empty_state(
+                icons::route(),
+                locale.tr("No route groups yet", "尚未创建路由组", "尚未建立路由組"),
+                Some(
+                    locale
+                        .tr(
+                            "Combine multiple Providers into ordered failover, round-robin, or lowest-latency model groups.",
+                            "将多个供应商组合成故障转移、轮询或最低延迟路由组，由本地网关统一调度。",
+                            "將多個供應商組合成容錯移轉、輪詢或最低延遲路由組，由本機閘道統一調度。",
+                        )
+                        .to_string(),
+                ),
+                Some(secondary_btn(
+                    locale.tr("New route group", "新建路由组", "新增路由組"),
+                    Some(icons::plus()),
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || b_add.send(ManagementCommand::OpenCreateRouteGroupPage),
+                )),
+                theme,
+            )
+        } else if visible_routes.is_empty() {
+            empty_state(
+                icons::route(),
+                locale.tr(
+                    "No matching route groups",
+                    "没有匹配的路由组",
+                    "沒有符合的路由組",
+                ),
+                None,
+                None,
+                theme,
+            )
+        } else {
+            let sel_routes = local.selected_route_ids.get();
+            let cards: Vec<AnyElement> = visible_routes
+                .iter()
+                .map(|item| {
+                    let checked = selecting.then(|| sel_routes.contains(&item.id));
+                    render_route_overview_card(
+                        item,
+                        checked,
+                        busy,
+                        &agents,
+                        local,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                    )
+                })
+                .collect();
+            card_grid(cards, columns, 16.0).into_element()
+        };
+
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(12.0))
+            .child(section_heading(
+                locale.tr("Route groups", "路由组", "路由組"),
+                Some(count_str),
+                None,
+                trailing_add,
+                theme,
+            ))
+            .child(body)
+    });
+
+    // ── Stage Assembly with Keyboard Navigation ──────────────────────────
+    let b_key = bridge;
+    let stage = view()
+        .w_full()
+        .pt(px(22.0))
+        .pb(px(48.0))
         .flex_col()
+        .gap(px(18.0))
+        .on_key_down(move |ev: &KeyEvent| {
+            if nav_targets.is_empty() {
+                return;
+            }
+            let max_idx = nav_targets.len().saturating_sub(1);
+            let cur = local.sidebar_focus_index.get_untracked().min(max_idx);
+            match ev.key.as_str() {
+                "ArrowDown" => {
+                    let next = (cur + 1).min(max_idx);
+                    local.sidebar_focus_index.set(next);
+                    dispatch_selection(&nav_targets[next], &b_key);
+                }
+                "ArrowUp" => {
+                    let next = cur.saturating_sub(1);
+                    local.sidebar_focus_index.set(next);
+                    dispatch_selection(&nav_targets[next], &b_key);
+                }
+                "Home" => {
+                    local.sidebar_focus_index.set(0);
+                    dispatch_selection(&nav_targets[0], &b_key);
+                }
+                "End" => {
+                    local.sidebar_focus_index.set(max_idx);
+                    dispatch_selection(&nav_targets[max_idx], &b_key);
+                }
+                "Enter" => {
+                    local.detail_open.set(true);
+                    dispatch_selection(&nav_targets[cur], &b_key);
+                }
+                _ => {}
+            }
+        })
+        .child(header_row)
+        .child(gateway_banner)
+        .child(toolbar_dock)
+        .children(batch_bar)
+        .children(rec_panel)
+        .children(providers_section)
+        .children(routes_section);
+
+    scroll()
+        .size_full()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .bg(theme.sidebar_bg)
-        .border_r_1()
-        .border_color(theme.divider_border)
-        .child(top_bar)
-        .children(batch_bar)
-        .child(list_body)
-        .children(rec_drawer)
-        .child(footer)
+        .child(centered_stage(
+            WORKBENCH_STAGE_MAX_WIDTH,
+            STAGE_HORIZONTAL_PADDING,
+            stage,
+        ))
         .into_element()
 }
 
@@ -841,6 +1013,634 @@ fn toggle_set_id(sig: Signal<BTreeSet<String>>, id: &str) {
         next.insert(id.to_string());
     }
     sig.set(next);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_provider_overview_card(
+    item: &ProviderSidebarItem,
+    checked: Option<bool>,
+    busy: bool,
+    agents: &[AgentTargetInfo],
+    local: ProvidersLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let icon_tile = view()
+        .size(px(34.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(ws_bare_provider_mark_named(
+            &item.brand_identity,
+            &item.display_name,
+            26.0,
+            theme,
+        ))
+        .into_element();
+
+    let title_badge = if item.needs_key {
+        Some(
+            status_badge(
+                locale.tr("Needs key", "缺少密钥", "缺少金鑰"),
+                theme.warning,
+            )
+            .into_element(),
+        )
+    } else if item.route_groups_only {
+        Some(
+            muted_pill(
+                locale.tr("Routes only", "仅路由组", "僅路由組"),
+                false,
+                theme,
+            )
+            .into_element(),
+        )
+    } else {
+        None
+    };
+
+    let top_trailing: Option<AnyElement> = if let Some(is_checked) = checked {
+        let pid_box = item.id.clone();
+        Some(tonal_checkbox(is_checked, theme, move || {
+            toggle_set_id(local.selected_provider_ids, &pid_box);
+        }))
+    } else {
+        let pid_fav = item.id.clone();
+        let b_fav = bridge.clone();
+        let is_fav = item.favorite;
+        Some(
+            view()
+                .tooltip(tonal_tooltip(
+                    if is_fav {
+                        locale.tr("Unfavorite", "取消收藏", "取消收藏")
+                    } else {
+                        locale.tr("Favorite", "收藏置顶", "收藏置頂")
+                    },
+                    theme,
+                ))
+                .child(icon_btn(
+                    if is_fav {
+                        icons::star_filled()
+                    } else {
+                        icons::star()
+                    },
+                    24.0,
+                    12.5,
+                    if is_fav {
+                        theme.warning
+                    } else {
+                        with_alpha(theme.fg_muted, 0.70)
+                    },
+                    busy,
+                    theme,
+                    move || {
+                        b_fav.send(ManagementCommand::ToggleProviderFavorite {
+                            profile_id: pid_fav.clone(),
+                        });
+                    },
+                ))
+                .into_element(),
+        )
+    };
+
+    let subtitle = format_provider_card_subtitle(item);
+
+    let mut body_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(24.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
+
+    if let Some((primary_model, extra)) = provider_primary_model_preview(item) {
+        let mut model_group = view()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(card_meta_tag(primary_model, true, !item.enabled, theme));
+        if extra > 0 {
+            model_group = model_group.child(
+                text(format!("{extra}+"))
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+            );
+        }
+        if !item.model_ids.is_empty() {
+            model_group = model_group.tooltip(tonal_tooltip(
+                provider_models_tooltip(&item.model_ids, locale),
+                theme,
+            ));
+        }
+        body_row = body_row.child(model_group);
+    } else {
+        body_row = body_row.child(
+            text(locale.tr("No models configured", "未配置模型", "未設定模型"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    // Only surface noteworthy trailing metadata (disabled, real health check
+    // result, or multi-key pool) so steady-state cards stay calm and uncluttered.
+    if !item.enabled {
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(locale.tr("Disabled", "已停用", "已停用"))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+    } else if matches!(
+        item.health_tone,
+        ProviderHealthTone::Pass | ProviderHealthTone::Warn | ProviderHealthTone::Fail
+    ) && !item.health_label.is_empty()
+    {
+        let dot_color = health_tone_color(item.health_tone, theme);
+        let text_color = match item.health_tone {
+            ProviderHealthTone::Pass => theme.fg_secondary,
+            ProviderHealthTone::Warn | ProviderHealthTone::Fail => dot_color,
+            _ => theme.fg_muted,
+        };
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                )
+                .child(
+                    text(item.health_label.clone())
+                        .text_size(px(11.5))
+                        .text_color(text_color),
+                ),
+        );
+    } else if !item.needs_key && item.key_names.len() >= 2 {
+        let keys_label = locale.tr_fmt(
+            "{n} keys",
+            "{n} 密钥",
+            "{n} 金鑰",
+            &[("n", item.key_names.len().to_string())],
+        );
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(keys_label)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .tabular_nums()
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    let footer_meta = if !item.bound_agent_ids.is_empty() {
+        agent_logo_cluster(&item.bound_agent_ids, agents, theme)
+    } else {
+        text(locale.tr("No agents bound", "未绑定 Agent", "未綁定 Agent"))
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted)
+            .truncate()
+            .into_element()
+    };
+
+    let trailing_action: AnyElement = if checked.is_some() {
+        view().size(px(0.0)).into_element()
+    } else {
+        let pid_toggle = item.id.clone();
+        let next_en = !item.enabled;
+        let b_toggle = bridge.clone();
+        toggle_switch(item.enabled, busy, theme, move || {
+            b_toggle.send(ManagementCommand::SetSharedProviderEnabled {
+                profile_id: pid_toggle.clone(),
+                enabled: next_en,
+            });
+        })
+    };
+
+    let pid_open = item.id.clone();
+    let pid_sel = item.id.clone();
+    catalog_card_frame(
+        icon_tile,
+        item.display_name.clone(),
+        title_badge,
+        Some(subtitle),
+        top_trailing,
+        body_row.into_element(),
+        footer_meta,
+        trailing_action,
+        theme,
+        move || {
+            if local.selecting_mode.get_untracked() {
+                toggle_set_id(local.selected_provider_ids, &pid_sel);
+            } else {
+                local.detail_open.set(true);
+                bridge.send(ManagementCommand::SelectWorkspaceProvider {
+                    profile_id: pid_open.clone(),
+                });
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_route_overview_card(
+    item: &RouteGroupSidebarItem,
+    checked: Option<bool>,
+    busy: bool,
+    agents: &[AgentTargetInfo],
+    local: ProvidersLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let icon_tile = view()
+        .size(px(34.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(
+            svg(icons::route())
+                .size(px(24.0))
+                .text_color(if item.enabled {
+                    theme.info
+                } else {
+                    theme.fg_muted
+                }),
+        )
+        .into_element();
+
+    let title_badge = if item.hidden {
+        Some(muted_pill(locale.tr("Hidden", "已隐藏", "已隱藏"), false, theme).into_element())
+    } else if item.enabled && item.total_member_count > 0 && item.enabled_member_count == 0 {
+        Some(
+            status_badge(
+                locale.tr("No active members", "无可用成员", "無可用成員"),
+                theme.warning,
+            )
+            .into_element(),
+        )
+    } else {
+        None
+    };
+
+    let top_trailing = checked.map(|is_checked| {
+        let rid_box = item.id.clone();
+        tonal_checkbox(is_checked, theme, move || {
+            toggle_set_id(local.selected_route_ids, &rid_box);
+        })
+    });
+
+    let subtitle = format_route_card_subtitle(item, locale);
+
+    let (member_pills, member_extra) = route_member_preview_labels(&item.members);
+    let chain_sep = if item.strategy == RouteStrategy::Ordered {
+        "→"
+    } else {
+        "·"
+    };
+    let mut body_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(24.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0));
+
+    if !member_pills.is_empty() {
+        let mut chain = view()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .flex_row()
+            .items_center()
+            .gap(px(5.0));
+        for (idx, (label, member_enabled)) in member_pills.into_iter().enumerate() {
+            if idx > 0 {
+                chain = chain.child(
+                    text(chain_sep)
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                );
+            }
+            chain = chain.child(card_meta_tag(
+                label,
+                false,
+                !item.enabled || !member_enabled,
+                theme,
+            ));
+        }
+        if member_extra > 0 {
+            chain = chain.child(
+                text(format!("{member_extra}+"))
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+            );
+        }
+        body_row = body_row.child(chain.tooltip(tonal_tooltip(
+            route_members_tooltip(&item.members, locale),
+            theme,
+        )));
+    } else {
+        body_row = body_row.child(
+            text(locale.tr("No upstream members", "未配置上游成员", "未設定上游成員"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    if !item.enabled {
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(locale.tr("Disabled", "已停用", "已停用"))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+    } else if item.total_member_count > 0 && item.enabled_member_count < item.total_member_count {
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme.warning),
+                )
+                .child(
+                    text(locale.tr_fmt(
+                        "{enabled}/{total} active",
+                        "{enabled}/{total} 可用",
+                        "{enabled}/{total} 可用",
+                        &[
+                            ("enabled", item.enabled_member_count.to_string()),
+                            ("total", item.total_member_count.to_string()),
+                        ],
+                    ))
+                    .text_size(px(11.5))
+                    .tabular_nums()
+                    .text_color(theme.warning),
+                ),
+        );
+    }
+
+    let footer_meta = if !item.bound_agent_ids.is_empty() {
+        agent_logo_cluster(&item.bound_agent_ids, agents, theme)
+    } else {
+        text(locale.tr("No agents bound", "未绑定 Agent", "未綁定 Agent"))
+            .text_size(px(11.5))
+            .text_color(theme.fg_muted)
+            .truncate()
+            .into_element()
+    };
+
+    let trailing_action: AnyElement = if checked.is_some() {
+        view().size(px(0.0)).into_element()
+    } else {
+        let rid_toggle = item.id.clone();
+        let next_en = !item.enabled;
+        let b_toggle = bridge.clone();
+        toggle_switch(item.enabled, busy, theme, move || {
+            b_toggle.send(ManagementCommand::SetRouteGroupEnabled {
+                route_id: rid_toggle.clone(),
+                enabled: next_en,
+            });
+        })
+    };
+
+    let rid_open = item.id.clone();
+    let rid_sel = item.id.clone();
+    catalog_card_frame(
+        icon_tile,
+        item.display_name.clone(),
+        title_badge,
+        Some(subtitle),
+        top_trailing,
+        body_row.into_element(),
+        footer_meta,
+        trailing_action,
+        theme,
+        move || {
+            if local.selecting_mode.get_untracked() {
+                toggle_set_id(local.selected_route_ids, &rid_sel);
+            } else {
+                local.detail_open.set(true);
+                bridge.send(ManagementCommand::SelectWorkspaceRouteGroup {
+                    route_id: rid_open.clone(),
+                });
+            }
+        },
+    )
+}
+
+fn card_meta_tag(label: impl Into<String>, monospace: bool, dimmed: bool, theme: NshTheme) -> View {
+    let mut t = text(label.into())
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .text_size(px(11.0))
+        .line_height(px(15.0))
+        .text_color(if dimmed {
+            theme.fg_muted
+        } else {
+            theme.fg_secondary
+        })
+        .truncate();
+    if monospace {
+        t = t.font_family(SharedString::from("monospace"));
+    }
+    view()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .px(px(7.0))
+        .py(px(2.5))
+        .rounded(px(5.0))
+        .bg(theme.tile_surface)
+        .overflow_hidden()
+        .child(t)
+}
+
+fn card_meta_sep(theme: NshTheme) -> AnyElement {
+    text("·")
+        .flex_shrink_0()
+        .text_size(px(11.5))
+        .text_color(theme.fg_muted)
+        .into_element()
+}
+
+pub(crate) fn format_provider_card_subtitle(item: &ProviderSidebarItem) -> String {
+    let host = compact_endpoint_host(&item.endpoint_url);
+    match item.wire_api {
+        Some(wire) if host == "—" => wire_api_compact_label(wire).to_string(),
+        Some(wire) => format!("{host} · {}", wire_api_compact_label(wire)),
+        None => host,
+    }
+}
+
+pub(crate) fn format_route_card_subtitle(
+    item: &RouteGroupSidebarItem,
+    locale: NshLocale,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(model_id) = item
+        .agent_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != item.display_name.trim())
+    {
+        parts.push(model_id.to_string());
+    }
+    parts.push(strategy_label(item.strategy, locale).to_string());
+    parts.push(locale.tr_fmt(
+        "{enabled}/{total} members",
+        "{enabled}/{total} 成员",
+        "{enabled}/{total} 成員",
+        &[
+            ("enabled", item.enabled_member_count.to_string()),
+            ("total", item.total_member_count.to_string()),
+        ],
+    ));
+    if item.rule_count > 0 {
+        parts.push(locale.tr_fmt(
+            "{n} rules",
+            "{n} 条规则",
+            "{n} 條規則",
+            &[("n", item.rule_count.to_string())],
+        ));
+    }
+    parts.join(" · ")
+}
+
+pub(crate) fn provider_primary_model_preview(item: &ProviderSidebarItem) -> Option<(&str, usize)> {
+    let primary = item
+        .primary_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.model_ids
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?;
+    let extra = item.model_ids.len().saturating_sub(1);
+    Some((primary, extra))
+}
+
+fn provider_models_tooltip(model_ids: &[String], locale: NshLocale) -> String {
+    const MAX_TIP_MODELS: usize = 8;
+    let shown: Vec<&str> = model_ids
+        .iter()
+        .take(MAX_TIP_MODELS)
+        .map(String::as_str)
+        .collect();
+    if model_ids.len() > MAX_TIP_MODELS {
+        let extra = model_ids.len() - MAX_TIP_MODELS;
+        format!(
+            "{} · {}",
+            shown.join(", "),
+            locale.tr_fmt(
+                "{n} more",
+                "另有 {n} 个",
+                "另有 {n} 個",
+                &[("n", extra.to_string())],
+            )
+        )
+    } else {
+        shown.join(", ")
+    }
+}
+
+pub(crate) fn route_member_preview_labels(
+    members: &[RouteGroupSidebarMember],
+) -> (Vec<(String, bool)>, usize) {
+    if members.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if members.len() == 1 {
+        let m = &members[0];
+        let label = if m.model_id.trim().is_empty() {
+            m.provider_name.clone()
+        } else {
+            format!("{} / {}", m.provider_name, m.model_id)
+        };
+        return (vec![(label, m.enabled)], 0);
+    }
+
+    let visible = &members[..members.len().min(2)];
+    let distinct_providers = visible.len() == 2
+        && !visible[0].provider_name.trim().is_empty()
+        && visible[0].provider_name != visible[1].provider_name;
+
+    let labels = visible
+        .iter()
+        .map(|m| {
+            let label = if distinct_providers || m.model_id.trim().is_empty() {
+                m.provider_name.clone()
+            } else {
+                format!("{} / {}", m.provider_name, m.model_id)
+            };
+            (label, m.enabled)
+        })
+        .collect();
+
+    (labels, members.len().saturating_sub(2))
+}
+
+fn route_members_tooltip(members: &[RouteGroupSidebarMember], locale: NshLocale) -> String {
+    members
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let base = if m.model_id.trim().is_empty() {
+                format!("{}. {}", idx + 1, m.provider_name)
+            } else {
+                format!("{}. {} / {}", idx + 1, m.provider_name, m.model_id)
+            };
+            if m.enabled {
+                base
+            } else {
+                format!("{base} ({})", locale.tr("disabled", "已停用", "已停用"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn compact_endpoint_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        rest.split(['/', '?', '#'])
+            .next()
+            .filter(|h| !h.is_empty())
+            .unwrap_or(trimmed)
+            .to_string()
+    } else if trimmed.is_empty() {
+        "—".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn render_batch_bar(
@@ -874,464 +1674,271 @@ fn render_batch_bar(
     let p_del = p_vec;
     let r_del = r_vec;
 
-    view()
-        .w_full()
-        .flex_shrink_0()
-        .px(px(10.0))
-        .pb(px(8.0))
+    tonal_card(theme)
+        .px(px(14.0))
+        .py(px(10.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
         .child(
             view()
-                .w_full()
-                .p(px(8.0))
-                .rounded(px(9.0))
-                .bg(theme.card_surface)
-                .border_1()
-                .border_color(theme.card_border)
-                .flex_col()
-                .gap(px(6.0))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
                 .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(locale.tr_fmt(
-                                "{n} selected",
-                                "已选 {n} 项",
-                                "已選 {n} 項",
-                                &[("n", selected_count.to_string())],
-                            ))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums()
-                            .text_color(theme.fg),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(ghost_btn(
-                                    locale.tr("All", "全选", "全選"),
-                                    None,
-                                    all_selected,
-                                    false,
-                                    24.0,
-                                    theme,
-                                    move || {
-                                        if all_selected {
-                                            local.selected_provider_ids.set(BTreeSet::new());
-                                            local.selected_route_ids.set(BTreeSet::new());
-                                        } else {
-                                            local.selected_provider_ids.set(
-                                                visible_provider_ids.iter().cloned().collect(),
-                                            );
-                                            local
-                                                .selected_route_ids
-                                                .set(visible_route_ids.iter().cloned().collect());
-                                        }
-                                    },
-                                ))
-                                .child(ghost_btn(
-                                    locale.tr("Done", "完成", "完成"),
-                                    None,
-                                    false,
-                                    false,
-                                    24.0,
-                                    theme,
-                                    move || {
-                                        local.selecting_mode.set(false);
-                                        local.selected_provider_ids.set(BTreeSet::new());
-                                        local.selected_route_ids.set(BTreeSet::new());
-                                    },
-                                )),
-                        ),
+                    text(locale.tr_fmt(
+                        "{n} selected",
+                        "已选 {n} 项",
+                        "已選 {n} 項",
+                        &[("n", selected_count.to_string())],
+                    ))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tabular_nums()
+                    .text_color(theme.fg),
                 )
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .child(secondary_btn(
-                            locale.tr("Enable", "启用", "啟用"),
-                            None,
-                            selected_count == 0,
-                            true,
-                            24.0,
-                            theme,
-                            move || {
-                                b_en.send(ManagementCommand::BatchSetWorkspaceEnabled {
-                                    provider_ids: p_en.clone(),
-                                    route_ids: r_en.clone(),
-                                    enabled: true,
-                                });
-                            },
-                        ))
-                        .child(secondary_btn(
-                            locale.tr("Disable", "停用", "停用"),
-                            None,
-                            selected_count == 0,
-                            true,
-                            24.0,
-                            theme,
-                            move || {
-                                b_dis.send(ManagementCommand::BatchSetWorkspaceEnabled {
-                                    provider_ids: p_dis.clone(),
-                                    route_ids: r_dis.clone(),
-                                    enabled: false,
-                                });
-                            },
-                        ))
-                        .child(danger_btn(
-                            locale.tr("Delete", "删除", "刪除"),
-                            None,
-                            false,
-                            selected_count == 0,
-                            24.0,
-                            theme,
-                            move || {
-                                confirm_modal.set(Some(
-                                    ConfirmModalState::BatchDeleteWorkspaceRecords {
-                                        provider_ids: p_del.clone(),
-                                        route_ids: r_del.clone(),
-                                    },
-                                ));
-                            },
-                        )),
-                ),
+                .child(ghost_btn(
+                    if all_selected {
+                        locale.tr("Clear all", "取消全选", "取消全選")
+                    } else {
+                        locale.tr("Select all", "全选", "全選")
+                    },
+                    None,
+                    all_selected,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        if all_selected {
+                            local.selected_provider_ids.set(BTreeSet::new());
+                            local.selected_route_ids.set(BTreeSet::new());
+                        } else {
+                            local
+                                .selected_provider_ids
+                                .set(visible_provider_ids.iter().cloned().collect());
+                            local
+                                .selected_route_ids
+                                .set(visible_route_ids.iter().cloned().collect());
+                        }
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.0))
+                .child(secondary_btn(
+                    locale.tr("Enable", "启用", "啟用"),
+                    None,
+                    selected_count == 0,
+                    true,
+                    26.0,
+                    theme,
+                    move || {
+                        b_en.send(ManagementCommand::BatchSetWorkspaceEnabled {
+                            provider_ids: p_en.clone(),
+                            route_ids: r_en.clone(),
+                            enabled: true,
+                        });
+                    },
+                ))
+                .child(secondary_btn(
+                    locale.tr("Disable", "停用", "停用"),
+                    None,
+                    selected_count == 0,
+                    true,
+                    26.0,
+                    theme,
+                    move || {
+                        b_dis.send(ManagementCommand::BatchSetWorkspaceEnabled {
+                            provider_ids: p_dis.clone(),
+                            route_ids: r_dis.clone(),
+                            enabled: false,
+                        });
+                    },
+                ))
+                .child(danger_btn(
+                    locale.tr("Delete", "删除", "刪除"),
+                    None,
+                    false,
+                    selected_count == 0,
+                    26.0,
+                    theme,
+                    move || {
+                        confirm_modal.set(Some(ConfirmModalState::BatchDeleteWorkspaceRecords {
+                            provider_ids: p_del.clone(),
+                            route_ids: r_del.clone(),
+                        }));
+                    },
+                )),
         )
         .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_provider_sidebar_row(
-    item: &crate::bridge::ProviderSidebarItem,
-    selected: bool,
-    checked: Option<bool>,
-    agents: &[AgentTargetInfo],
+fn render_recommendations_panel(
+    recs: &[RecommendedRouteGroupView],
+    local: ProvidersLocalState,
     locale: NshLocale,
     theme: NshTheme,
-    on_press: impl Fn() + 'static,
-    on_toggle_check: impl Fn() + 'static,
+    bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let base_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.10 })
-    } else {
-        theme.card_surface
-    };
-    let hover_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.15 })
-    } else {
-        theme.card_hover_bg
-    };
-    let base_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
-    } else {
-        theme.card_border
-    };
-    let hover_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
-    } else {
-        theme.card_hover_border
-    };
-
-    let status_dot_color = if !item.enabled {
-        theme.fg_muted
-    } else if item.needs_key {
-        theme.warning
-    } else {
-        theme.success
-    };
-
-    let mut title_col = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .flex_col()
-        .gap(px(2.0))
+    let b_dismiss = bridge.clone();
+    let header = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
         .child(
             view()
-                .w_full()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
+                .child(svg(icons::sparkles()).size(px(14.0)).text_color(theme.info))
                 .child(
-                    text(item.display_name.clone())
+                    text(locale.tr("Suggested route groups", "推荐的路由组", "推薦的路由組"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(ghost_btn(
+                    locale.tr("Dismiss", "不再提示", "不再提示"),
+                    None,
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || {
+                        local.recommendations_drawer_open.set(false);
+                        b_dismiss.send(ManagementCommand::DismissRecommendedRouteGroups);
+                    },
+                ))
+                .child(icon_btn(
+                    icons::x_mark(),
+                    26.0,
+                    12.5,
+                    theme.fg_muted,
+                    false,
+                    theme,
+                    move || local.recommendations_drawer_open.set(false),
+                )),
+        );
+
+    let mut rows = view().w_full().flex_col().gap(px(8.0));
+    for rec in recs {
+        let key = rec.key.clone();
+        let b_create = bridge.clone();
+        rows = rows.child(
+            view()
+                .w_full()
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(9.0))
+                .bg(theme.tile_surface)
+                .border_1()
+                .border_color(theme.tile_border)
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if selected { theme.primary } else { theme.fg })
-                        .truncate(),
-                ),
-        );
-    if item.needs_key {
-        title_col = title_col.child(
-            text(locale.tr("Needs a Key", "缺少密钥", "缺少金鑰"))
-                .text_size(px(10.5))
-                .text_color(theme.warning)
-                .truncate(),
-        );
-    }
-
-    let mut trailing = view()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0();
-
-    if !item.bound_agent_ids.is_empty() {
-        trailing = trailing.child(compact_trailing_agent_logos(
-            &item.bound_agent_ids,
-            agents,
-            theme,
-        ));
-    }
-
-    if !item.enabled {
-        trailing = trailing.child(muted_pill(locale.tr("Off", "停用", "停用"), false, theme));
-    } else if item.favorite {
-        trailing = trailing.child(
-            svg(icons::star_filled())
-                .size(px(12.0))
-                .flex_shrink_0()
-                .text_color(theme.warning),
-        );
-    }
-    trailing = trailing.child(
-        view()
-            .size(px(6.5))
-            .rounded_full()
-            .flex_shrink_0()
-            .bg(status_dot_color),
-    );
-
-    let row_btn = button()
-        .on_press(on_press)
-        .flex_1()
-        .min_w(px(0.0))
-        .px(px(10.0))
-        .py(px(8.5))
-        .rounded(px(9.0))
-        .bg(base_bg)
-        .border_1()
-        .border_color(base_border)
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-        .child(ws_bare_provider_mark(&item.brand_identity, 18.0, theme))
-        .child(title_col)
-        .child(trailing);
-
-    if let Some(is_checked) = checked {
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(tonal_checkbox(is_checked, theme, on_toggle_check))
-            .child(row_btn)
-            .into_element()
-    } else {
-        row_btn.w_full().into_element()
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_route_sidebar_row(
-    item: &crate::bridge::RouteGroupSidebarItem,
-    selected: bool,
-    checked: Option<bool>,
-    agents: &[AgentTargetInfo],
-    locale: NshLocale,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-    on_toggle_check: impl Fn() + 'static,
-) -> AnyElement {
-    let base_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.18 } else { 0.10 })
-    } else {
-        theme.card_surface
-    };
-    let hover_bg = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.24 } else { 0.15 })
-    } else {
-        theme.card_hover_bg
-    };
-    let base_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.46 } else { 0.36 })
-    } else {
-        theme.card_border
-    };
-    let hover_border = if selected {
-        with_alpha(theme.primary, if theme.dark { 0.60 } else { 0.48 })
-    } else {
-        theme.card_hover_border
-    };
-
-    let mut trailing = view()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .flex_shrink_0();
-
-    if !item.bound_agent_ids.is_empty() {
-        trailing = trailing.child(compact_trailing_agent_logos(
-            &item.bound_agent_ids,
-            agents,
-            theme,
-        ));
-    }
-
-    if !item.enabled {
-        trailing = trailing.child(muted_pill(locale.tr("Off", "停用", "停用"), false, theme));
-    }
-    trailing = trailing.child(view().size(px(6.5)).rounded_full().flex_shrink_0().bg(
-        if item.enabled {
-            theme.success
-        } else {
-            theme.fg_muted
-        },
-    ));
-
-    let row_btn = button()
-        .on_press(on_press)
-        .flex_1()
-        .min_w(px(0.0))
-        .px(px(10.0))
-        .py(px(8.5))
-        .rounded(px(9.0))
-        .bg(base_bg)
-        .border_1()
-        .border_color(base_border)
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-        .child(
-            svg(icons::route())
-                .size(px(16.0))
-                .flex_shrink_0()
-                .text_color(if selected {
-                    theme.primary
-                } else {
-                    theme.fg_secondary
-                }),
-        )
-        .child(
-            text(item.display_name.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected { theme.primary } else { theme.fg })
-                .truncate(),
-        )
-        .child(trailing);
-
-    if let Some(is_checked) = checked {
-        view()
-            .w_full()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(tonal_checkbox(is_checked, theme, on_toggle_check))
-            .child(row_btn)
-            .into_element()
-    } else {
-        row_btn.w_full().into_element()
-    }
-}
-
-/// Trailing compact Agent logo cluster capped at `MAX_SIDEBAR_AGENT_LOGOS` (5)
-/// plus a `+N` overflow badge with tooltip listing all bound Agents.
-fn compact_trailing_agent_logos(
-    agent_ids: &[String],
-    agents: &[AgentTargetInfo],
-    theme: NshTheme,
-) -> AnyElement {
-    let map: BTreeMap<&str, &AgentTargetInfo> = agents.iter().map(|a| (a.id.as_str(), a)).collect();
-
-    let all_names: String = agent_ids
-        .iter()
-        .map(|id| {
-            map.get(id.as_str())
-                .map(|a| a.display_name.as_str())
-                .unwrap_or(id.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .gap(px(3.0))
-        .flex_shrink_0()
-        .tooltip(tonal_tooltip(all_names, theme));
-
-    for id in agent_ids.iter().take(MAX_SIDEBAR_AGENT_LOGOS) {
-        let identity = map
-            .get(id.as_str())
-            .map(|a| a.brand_identity.as_str())
-            .unwrap_or(id.as_str());
-        row = row.child(icons::agent_brand_logo(
-            identity,
-            false,
-            12.0,
-            theme.fg_secondary,
-            theme.fg_muted,
-        ));
-    }
-
-    if agent_ids.len() > MAX_SIDEBAR_AGENT_LOGOS {
-        let rest = agent_ids.len() - MAX_SIDEBAR_AGENT_LOGOS;
-        row = row.child(
-            view()
-                .px(px(4.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(theme.segmented_track(true))
-                .child(
-                    text(format!("+{rest}"))
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(theme.fg_muted),
-                ),
+                        .overflow_hidden()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    text(rec.display_name.clone())
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                )
+                                .child(muted_pill(
+                                    strategy_label(rec.strategy, locale),
+                                    false,
+                                    theme,
+                                )),
+                        )
+                        .child(
+                            text(rec.reason.clone())
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(rec.member_summaries.join(" → "))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(11.0))
+                                .font_family(SharedString::from("monospace"))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        ),
+                )
+                .child(accent_cta_btn(
+                    locale.tr("Create", "一键创建", "一鍵建立"),
+                    Some(icons::plus()),
+                    false,
+                    28.0,
+                    theme,
+                    move || {
+                        b_create.send(ManagementCommand::CreateRecommendedRouteGroup {
+                            key: key.clone(),
+                        });
+                    },
+                )),
         );
     }
 
-    row.into_element()
+    tonal_card(theme)
+        .p(px(15.0))
+        .gap(px(12.0))
+        .child(header)
+        .child(rows)
+        .into_element()
 }
 
 fn tonal_checkbox(checked: bool, theme: NshTheme, on_press: impl Fn() + 'static) -> AnyElement {
     let bg = if checked {
-        theme.primary
+        theme.info
     } else {
         theme.segmented_track(false)
     };
     let mut box_btn = button()
         .on_press(on_press)
-        .size(px(16.0))
-        .rounded(px(4.0))
+        .size(px(17.0))
+        .rounded(px(5.0))
         .bg(bg)
+        .border_1()
+        .border_color(if checked {
+            theme.info
+        } else {
+            theme.control_border
+        })
         .flex_shrink_0()
         .flex_row()
         .items_center()
@@ -1340,44 +1947,10 @@ fn tonal_checkbox(checked: bool, theme: NshTheme, on_press: impl Fn() + 'static)
         box_btn = box_btn.child(
             svg(icons::check())
                 .size(px(11.0))
-                .text_color(vibex_nsh_ui::contrast_fg(theme.primary)),
+                .text_color(vibex_nsh_ui::contrast_fg(theme.info)),
         );
     }
     box_btn.into_element()
-}
-
-fn sidebar_empty_add_card(
-    label: &'static str,
-    theme: NshTheme,
-    on_press: impl Fn() + 'static,
-) -> AnyElement {
-    let hover = theme.card_hover_bg;
-    let hover_border = theme.card_hover_border;
-    button()
-        .on_press(on_press)
-        .w_full()
-        .h(px(40.0))
-        .px(px(12.0))
-        .rounded(px(10.0))
-        .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .transition_colors()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(hover).border_color(hover_border))
-        .child(svg(icons::plus()).size(px(14.0)).text_color(theme.fg_muted))
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_secondary),
-        )
-        .into_element()
 }
 
 fn menu_row(
@@ -1448,204 +2021,7 @@ fn check_menu_row(
                 .truncate(),
         );
     if active {
-        row = row.child(svg(icons::check()).size(px(12.0)).text_color(theme.primary));
+        row = row.child(svg(icons::check()).size(px(12.0)).text_color(theme.info));
     }
     row.into_element()
-}
-
-/// Docked bottom sheet drawer for Recommended Route Groups inside the sidebar:
-/// rounded top `16px`, grabber `40×4px`, min `148px`, default `260px`, close
-/// threshold `172px`, keyboard resize step `24px`, one-click create & permanent
-/// dismiss.
-fn render_recommendations_drawer(
-    recs: &[RecommendedRouteGroupView],
-    local: ProvidersLocalState,
-    locale: NshLocale,
-    theme: NshTheme,
-    bridge: Arc<ManagementBridge>,
-) -> AnyElement {
-    let h = local
-        .recommendations_drawer_height
-        .get()
-        .clamp(DRAWER_MIN_HEIGHT, DRAWER_MAX_HEIGHT);
-    let grabber_color = mix_hsla(
-        theme.surface_elevated,
-        theme.fg_muted,
-        if theme.dark { 0.45 } else { 0.35 },
-    );
-
-    let b_dismiss = bridge.clone();
-
-    let grabber = view()
-        .w_full()
-        .pt(px(8.0))
-        .pb(px(4.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .on_key_down(move |ev: &KeyEvent| {
-            let cur = local.recommendations_drawer_height.get_untracked();
-            match ev.key.as_str() {
-                "ArrowUp" => {
-                    local
-                        .recommendations_drawer_height
-                        .set((cur + DRAWER_KEY_STEP).min(DRAWER_MAX_HEIGHT));
-                }
-                "ArrowDown" => {
-                    let next = cur - DRAWER_KEY_STEP;
-                    if next < DRAWER_CLOSE_THRESHOLD {
-                        local.recommendations_drawer_open.set(false);
-                        local
-                            .recommendations_drawer_height
-                            .set(DRAWER_DEFAULT_HEIGHT);
-                    } else {
-                        local
-                            .recommendations_drawer_height
-                            .set(next.max(DRAWER_MIN_HEIGHT));
-                    }
-                }
-                "Home" => local.recommendations_drawer_height.set(DRAWER_MAX_HEIGHT),
-                "End" => local.recommendations_drawer_height.set(DRAWER_MIN_HEIGHT),
-                "Escape" => local.recommendations_drawer_open.set(false),
-                _ => {}
-            }
-        })
-        .child(
-            view()
-                .w(px(40.0))
-                .h(px(4.0))
-                .rounded_full()
-                .bg(grabber_color),
-        );
-
-    let header = view()
-        .w_full()
-        .px(px(12.0))
-        .pb(px(6.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    svg(icons::sparkles())
-                        .size(px(13.0))
-                        .text_color(theme.primary),
-                )
-                .child(
-                    text(locale.tr("Suggested route groups", "推荐的路由组", "推薦的路由組"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .child(ghost_btn(
-                    locale.tr("Dismiss", "不再提示", "不再提示"),
-                    None,
-                    false,
-                    false,
-                    24.0,
-                    theme,
-                    move || {
-                        local.recommendations_drawer_open.set(false);
-                        b_dismiss.send(ManagementCommand::DismissRecommendedRouteGroups);
-                    },
-                ))
-                .child(icon_btn(
-                    icons::x_mark(),
-                    24.0,
-                    12.0,
-                    theme.fg_muted,
-                    false,
-                    theme,
-                    move || local.recommendations_drawer_open.set(false),
-                )),
-        );
-
-    let mut cards = view()
-        .w_full()
-        .px(px(10.0))
-        .pb(px(10.0))
-        .flex_col()
-        .gap(px(8.0));
-    for rec in recs {
-        let key = rec.key.clone();
-        let b_create = bridge.clone();
-        cards = cards.child(
-            view()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(10.0))
-                .bg(theme.nested_tile_bg())
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            text(rec.display_name.clone())
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(muted_pill(
-                            strategy_label(rec.strategy, locale),
-                            false,
-                            theme,
-                        )),
-                )
-                .child(
-                    text(rec.reason.clone())
-                        .text_size(px(11.0))
-                        .text_color(theme.fg_muted),
-                )
-                .child(
-                    text(rec.member_summaries.join(" → "))
-                        .text_size(px(10.5))
-                        .font_family(SharedString::from("monospace"))
-                        .text_color(theme.fg_secondary)
-                        .truncate(),
-                )
-                .child(view().w_full().flex_row().justify_end().child(primary_btn(
-                    locale.tr("Create", "一键创建", "一鍵建立"),
-                    None,
-                    false,
-                    26.0,
-                    theme,
-                    move || {
-                        b_create.send(ManagementCommand::CreateRecommendedRouteGroup {
-                            key: key.clone(),
-                        });
-                    },
-                ))),
-        );
-    }
-
-    view()
-        .w_full()
-        .h(px(h))
-        .flex_shrink_0()
-        .rounded_t(px(16.0))
-        .bg(theme.surface_elevated)
-        .shadow_lg()
-        .flex_col()
-        .overflow_hidden()
-        .child(grabber)
-        .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).w_full().child(cards))
-        .into_element()
 }

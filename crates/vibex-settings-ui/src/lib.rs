@@ -31,6 +31,7 @@ use nsh_core::{
     keymap::{OverFocused, When},
     prelude::*,
 };
+use vibex_nsh_ui::HoverHighlightState;
 
 pub use bridge::{
     AboutSettingsSnapshot, AboutUpdatePhase, ArchivedFolderItem, ArchivedGroupItem,
@@ -52,8 +53,10 @@ pub use bridge::{
     WslProvisioningDialogSnapshot,
 };
 pub use search::{
-    SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, search_candidates_for_query,
-    section_for_query, settings_search_candidates, wrap_search_selection,
+    SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, SettingsSearchVisibility,
+    search_candidates_for_query, search_candidates_for_query_with_visibility, section_for_query,
+    section_for_query_with_visibility, settings_search_candidates,
+    settings_search_candidates_with_visibility, wrap_search_selection,
 };
 pub use theme::{SettingsTheme, SettingsThemePalette, ThemeRgba};
 
@@ -90,6 +93,8 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
         SettingsSection::Session => icons::bot(),
         SettingsSection::Archived => icons::archive(),
         SettingsSection::HelperAi => icons::sparkles(),
+        SettingsSection::Bot => icons::bot(),
+        SettingsSection::RepoHub => icons::git_branch(),
         SettingsSection::Terminal => icons::square_terminal(),
         SettingsSection::Browser => icons::globe(),
         SettingsSection::Computer => icons::monitor(),
@@ -108,8 +113,20 @@ fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
     vibex_nsh_ui::use_bridge_snapshot()
 }
 
+fn section_visible(section: SettingsSection, visibility: SettingsSearchVisibility) -> bool {
+    match section {
+        SettingsSection::Channels => visibility.im_channels,
+        SettingsSection::Bot => visibility.vibex_bot,
+        SettingsSection::RepoHub => visibility.repo_hub,
+        _ => true,
+    }
+}
+
 fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
-    if snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta {
+    if (snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta)
+        || (snap.active_section == SettingsSection::Bot && !snap.developer.vibex_bot_beta)
+        || (snap.active_section == SettingsSection::RepoHub && !snap.developer.repo_hub_beta)
+    {
         SettingsSection::General
     } else {
         snap.active_section
@@ -121,7 +138,7 @@ fn preview_search_selection(
     query: &str,
     index: usize,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     active_section_sig: Signal<SettingsSection>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
@@ -133,7 +150,7 @@ fn preview_search_selection(
         return;
     }
 
-    let candidates = search_candidates_for_query(trimmed, loc, im_visible);
+    let candidates = search_candidates_for_query_with_visibility(trimmed, loc, search_visibility);
     if let Some(chosen) = candidates
         .get(index.min(candidates.len().saturating_sub(1)))
         .copied()
@@ -151,7 +168,7 @@ fn preview_search_selection(
     } else {
         signals.search_selected_index.set(0);
         signals.highlighted_title.set(None);
-        if let Some(section) = section_for_query(trimmed, loc, im_visible) {
+        if let Some(section) = section_for_query_with_visibility(trimmed, loc, search_visibility) {
             if active_section_sig.get_untracked() != section {
                 active_section_sig.set(section);
             }
@@ -190,7 +207,8 @@ pub fn SettingsRoot() -> impl IntoElement {
         initial.theme_palette,
     ));
     let locale_sig = signal(initial.locale);
-    let im_visible_sig = signal(initial.developer.im_channels_beta);
+    let search_visibility_sig =
+        signal(SettingsSearchVisibility::from_developer(&initial.developer));
     let active_section_sig = signal(effective_section_for(&initial));
     let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
@@ -390,8 +408,9 @@ pub fn SettingsRoot() -> impl IntoElement {
                 signals.op_listener_error.set(None);
                 signals.im_create_error.set(None);
             }
-            if snap.developer.im_channels_beta != im_visible_sig.get_untracked() {
-                im_visible_sig.set(snap.developer.im_channels_beta);
+            let next_visibility = SettingsSearchVisibility::from_developer(&snap.developer);
+            if next_visibility != search_visibility_sig.get_untracked() {
+                search_visibility_sig.set(next_visibility);
             }
             if snap.can_undo != can_undo_sig.get_untracked() {
                 can_undo_sig.set(snap.can_undo);
@@ -490,14 +509,14 @@ pub fn SettingsRoot() -> impl IntoElement {
         let wide_layout = wide_layout_sig.get();
         let theme = theme_sig.get();
         let loc = locale_sig.get();
-        let im_visible = im_visible_sig.get();
+        let search_visibility = search_visibility_sig.get();
         let ui_font = ui_font_sig.get();
 
         let search_box = render_search_bar(
             active_section_sig,
             has_snapshot_modal_sig,
             loc,
-            im_visible,
+            search_visibility,
             signals,
             &b_shell,
             theme,
@@ -728,6 +747,22 @@ pub fn SettingsRoot() -> impl IntoElement {
                                         b_inner.clone(),
                                     )
                                 }
+                                SettingsSection::Bot => sections_workspace::render_bot_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::RepoHub => {
+                                    sections_workspace::render_repo_hub_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
                                 SettingsSection::Terminal => sections_tools::render_terminal_page(
                                     &snap,
                                     stacked_rows,
@@ -825,7 +860,7 @@ pub fn SettingsRoot() -> impl IntoElement {
         let mut shell = if wide_layout {
             let sidebar = render_wide_sidebar(
                 active_section_sig,
-                im_visible,
+                search_visibility,
                 loc,
                 search_box,
                 signals,
@@ -851,7 +886,7 @@ pub fn SettingsRoot() -> impl IntoElement {
         } else {
             let compact_nav = render_compact_nav(
                 active_section_sig,
-                im_visible,
+                search_visibility,
                 loc,
                 search_box,
                 signals,
@@ -934,7 +969,7 @@ pub fn SettingsRoot() -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn render_wide_sidebar(
     active_section_sig: Signal<SettingsSection>,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     loc: SettingsLocale,
     search_box: AnyElement,
     signals: SettingsUiSignals,
@@ -966,7 +1001,7 @@ fn render_wide_sidebar(
                             render_inline_search_results(
                                 active_section_sig,
                                 loc,
-                                im_visible,
+                                search_visibility,
                                 signals,
                                 &b_res,
                                 theme,
@@ -976,33 +1011,44 @@ fn render_wide_sidebar(
                 .into_element();
         }
 
-        let hovered_section: Signal<Option<SettingsSection>> = signal(None);
+        let hover_highlight =
+            HoverHighlightState::with_initial_height(SETTINGS_NAVIGATION_ROW_HEIGHT);
+        effect(move || {
+            let active_key = active_section_sig.get() as u32;
+            hover_highlight.set_suppressed(hover_highlight.hovered_row() == Some(active_key));
+        });
 
         let mut nav_groups = view()
+            .relative()
             .w_full()
             .flex_col()
             .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
             .px(px(12.0))
             .pb(px(14.0))
             .on_mouse_leave(move |_: &MouseEvent| {
-                hovered_section.set(None);
-            });
+                hover_highlight.leave();
+            })
+            .child(hover_highlight.indicator(12.0, 7.0, theme.surface_hover));
 
-        for group in NAV_GROUPS {
+        for (group_idx, group) in NAV_GROUPS.iter().enumerate() {
             let visible_sections: Vec<SettingsSection> = group
                 .sections
                 .iter()
                 .copied()
-                .filter(|s| *s != SettingsSection::Channels || im_visible)
+                .filter(|&s| section_visible(s, search_visibility))
                 .collect();
             if visible_sections.is_empty() {
                 continue;
             }
 
+            let group_key = group_idx as u32;
             let mut group_col = view()
                 .w_full()
                 .flex_col()
-                .gap(px(SETTINGS_NAVIGATION_SECTION_GAP));
+                .gap(px(SETTINGS_NAVIGATION_SECTION_GAP))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    hover_highlight.record_group_layout(group_key, bounds);
+                });
             if let Some((en, zh_cn, zh_tw)) = group.label {
                 group_col = group_col.child(
                     view().px(px(10.0)).pb(px(4.0)).child(
@@ -1017,24 +1063,25 @@ fn render_wide_sidebar(
             for section in visible_sections {
                 let b = b_body.clone();
                 let icon_muted = with_alpha(theme.fg_muted, 0.85);
+                let row_key = section as u32;
 
                 group_col = group_col.child(
                     button()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            hover_highlight.record_row_layout(row_key, Some(group_key), bounds);
+                        })
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
                             if active_section_sig.get_untracked() != section {
                                 active_section_sig.set(section);
                             }
+                            hover_highlight.suppress_at(row_key);
                             b.send(SettingsCommand::SelectSection(section));
                         })
                         .on_mouse_enter(move |_: &MouseEvent| {
-                            hovered_section.set(Some(section));
-                        })
-                        .on_mouse_leave(move |_: &MouseEvent| {
-                            if hovered_section.get_untracked() == Some(section) {
-                                hovered_section.set(None);
-                            }
+                            hover_highlight
+                                .enter(row_key, active_section_sig.get_untracked() == section);
                         })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
@@ -1043,8 +1090,6 @@ fn render_wide_sidebar(
                         .bg(move || {
                             if active_section_sig.get() == section {
                                 theme.surface_active
-                            } else if hovered_section.get() == Some(section) {
-                                theme.surface_hover
                             } else {
                                 rgba(0x00000000).into()
                             }
@@ -1114,7 +1159,7 @@ fn render_wide_sidebar(
 #[allow(clippy::too_many_arguments)]
 fn render_compact_nav(
     active_section_sig: Signal<SettingsSection>,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     loc: SettingsLocale,
     search_box: AnyElement,
     signals: SettingsUiSignals,
@@ -1130,7 +1175,7 @@ fn render_compact_nav(
                 .child(render_inline_search_results(
                     active_section_sig,
                     loc,
-                    im_visible,
+                    search_visibility,
                     signals,
                     &b_body,
                     theme,
@@ -1147,7 +1192,7 @@ fn render_compact_nav(
             .gap(px(4.0));
 
         for section in SettingsSection::ALL {
-            if section == SettingsSection::Channels && !im_visible {
+            if !section_visible(section, search_visibility) {
                 continue;
             }
             let active = section == active_section;
@@ -1191,7 +1236,7 @@ fn render_search_bar(
     active_section_sig: Signal<SettingsSection>,
     has_snapshot_modal_sig: Signal<bool>,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
@@ -1247,7 +1292,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
                         let next = wrap_search_selection(cur, 1, results.len());
@@ -1255,7 +1304,7 @@ fn render_search_bar(
                             &cur_query,
                             next,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_down,
@@ -1276,7 +1325,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let cur = signals.search_selected_index.get_untracked();
                         let next = wrap_search_selection(cur, -1, results.len());
@@ -1284,7 +1337,7 @@ fn render_search_bar(
                             &cur_query,
                             next,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_up,
@@ -1305,7 +1358,11 @@ fn render_search_bar(
                 },
                 move |_| {
                     let cur_query = signals.search_query.get_untracked();
-                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    let results = search_candidates_for_query_with_visibility(
+                        &cur_query,
+                        loc,
+                        search_visibility,
+                    );
                     if !results.is_empty() {
                         let idx = signals
                             .search_selected_index
@@ -1315,7 +1372,7 @@ fn render_search_bar(
                             &cur_query,
                             idx,
                             loc,
-                            im_visible,
+                            search_visibility,
                             active_section_sig,
                             signals,
                             &b_enter,
@@ -1376,7 +1433,7 @@ fn render_search_bar(
                 v,
                 0,
                 loc,
-                im_visible,
+                search_visibility,
                 active_section_sig,
                 signals,
                 &b_change,
@@ -1456,13 +1513,13 @@ fn render_search_bar(
 fn render_inline_search_results(
     active_section_sig: Signal<SettingsSection>,
     loc: SettingsLocale,
-    im_visible: bool,
+    search_visibility: SettingsSearchVisibility,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
     let query = signals.search_query.get();
-    let results = search_candidates_for_query(&query, loc, im_visible);
+    let results = search_candidates_for_query_with_visibility(&query, loc, search_visibility);
     let selected_idx = signals
         .search_selected_index
         .get()
@@ -1485,7 +1542,14 @@ fn render_inline_search_results(
             .into_element();
     }
 
-    let mut list = view().w_full().flex_col().gap(px(2.0));
+    let hover_highlight = HoverHighlightState::new();
+    let mut list = view()
+        .relative()
+        .w_full()
+        .flex_col()
+        .gap(px(2.0))
+        .on_mouse_leave(move |_: &MouseEvent| hover_highlight.leave())
+        .child(hover_highlight.indicator(0.0, 7.0, theme.surface_hover));
     let mut last_section: Option<SettingsSection> = None;
 
     for (idx, cand) in results.iter().enumerate() {
@@ -1513,11 +1577,6 @@ fn render_inline_search_results(
             theme.surface_active
         } else {
             rgba(0x00000000).into()
-        };
-        let hover = if is_sel {
-            theme.surface_active
-        } else {
-            theme.surface_hover
         };
         let icon_color = if is_sel {
             theme.fg
@@ -1559,7 +1618,22 @@ fn render_inline_search_results(
             );
         }
 
-        let mut row_btn = button()
+        let row_key = idx as u32;
+        let row_ref = element_ref();
+        let revealed = Cell::new(false);
+        let row_btn = button()
+            .element_ref(&row_ref)
+            .on_layout(move |bounds: &Bounds<Points>| {
+                hover_highlight.record_row_layout(row_key, None, bounds);
+                if is_sel && !revealed.replace(true) {
+                    row_ref.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Nearest)
+                            .animated(!reduce_motion()),
+                    );
+                }
+            })
+            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_key, is_sel))
             .on_press(move || {
                 signals.search_selected_index.set(idx);
                 signals.highlighted_title.set(Some(target_title.clone()));
@@ -1575,7 +1649,6 @@ fn render_inline_search_results(
             .py(px(6.0))
             .rounded(px(7.0))
             .bg(bg)
-            .hover(move |s| s.bg(hover))
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -1586,23 +1659,6 @@ fn render_inline_search_results(
                     .text_color(icon_color),
             )
             .child(text_col);
-
-        if is_sel {
-            let sel_ref = element_ref();
-            let sel_cb = sel_ref;
-            let revealed = Cell::new(false);
-            row_btn = row_btn
-                .element_ref(&sel_ref)
-                .on_layout(move |_: &Bounds<Points>| {
-                    if !revealed.replace(true) {
-                        sel_cb.reveal(
-                            RevealOptions::default()
-                                .vertical(ScrollAlignment::Nearest)
-                                .animated(!reduce_motion()),
-                        );
-                    }
-                });
-        }
 
         list = list.child(row_btn);
     }
@@ -1688,19 +1744,59 @@ mod tests {
             "IM Channels should surface in search when beta is enabled"
         );
 
+        let bot_off = search_candidates_for_query_with_visibility(
+            "Bot inspector width",
+            SettingsLocale::En,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(bot_off.is_empty());
+        let bot_on = search_candidates_for_query_with_visibility(
+            "Bot inspector width",
+            SettingsLocale::En,
+            SettingsSearchVisibility {
+                vibex_bot: true,
+                ..Default::default()
+            },
+        );
+        assert!(bot_on.iter().any(|c| c.section == SettingsSection::Bot));
+
+        let repo_off = search_candidates_for_query_with_visibility(
+            "仓库中心",
+            SettingsLocale::ZhCn,
+            SettingsSearchVisibility::default(),
+        );
+        assert!(
+            !repo_off
+                .iter()
+                .any(|c| c.section == SettingsSection::RepoHub)
+        );
+        let repo_on = search_candidates_for_query_with_visibility(
+            "仓库中心",
+            SettingsLocale::ZhCn,
+            SettingsSearchVisibility {
+                repo_hub: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            repo_on
+                .iter()
+                .any(|c| c.section == SettingsSection::RepoHub)
+        );
+
         assert_eq!(wrap_search_selection(0, -1, 5), 4);
         assert_eq!(wrap_search_selection(4, 1, 5), 0);
         assert_eq!(wrap_search_selection(0, 1, 0), 0);
     }
 
     #[test]
-    fn all_eighteen_sections_covered_by_nav_groups() {
+    fn all_twenty_sections_covered_by_nav_groups() {
         let mut count = 0;
         for group in NAV_GROUPS {
             count += group.sections.len();
         }
         assert_eq!(count, SettingsSection::ALL.len());
-        assert_eq!(SettingsSection::ALL.len(), 18);
+        assert_eq!(SettingsSection::ALL.len(), 20);
     }
 
     #[test]
@@ -1808,9 +1904,11 @@ mod tests {
         assert!(prod_src.contains("OverFocused::Always"));
         assert!(!prod_src.contains(".on_key_down("));
 
-        // Sidebar rows render direct instant hover/active fills without
-        // delayed `follow()` pills or press-scale ghosting.
-        assert!(!prod_src.contains("hover_pill"));
+        // Active sidebar row paints a direct instant fill with no press-scale
+        // ghosting, while a shared sliding hover highlight follows the pointer
+        // across rows and steps aside over the active section.
+        assert!(prod_src.contains("HoverHighlightState::with_initial_height("));
+        assert!(prod_src.contains("HoverHighlightState::new()"));
         assert!(!prod_src.contains("active_pill"));
         assert!(!prod_src.contains(".active(|s| s.scale("));
 

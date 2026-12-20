@@ -80,6 +80,7 @@ use crate::catalog::RuntimeOptionCatalogService;
 
 const BOT_WAKE_DEBOUNCE: Duration = Duration::from_secs(2);
 const BOT_WAIT_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const BOT_WAIT_FORGE_TIMEOUT: Duration = Duration::from_secs(20);
 const NEEDS_YOU_MARK_KIND: &str = "needs_you";
 const OFFER_MARK_KIND: &str = "offer";
 
@@ -1979,8 +1980,25 @@ struct BotService {
     session_dispatch_gates: Mutex<HashMap<(BotId, VibexSessionId), Arc<Semaphore>>>,
     recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
     peer_collab_statuses: Mutex<HashMap<(String, String), PeerCollaborationStatusEntry>>,
+    in_flight_watch_pr_waits: Mutex<HashSet<BotWaitId>>,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+}
+
+struct InFlightWatchPrGuard {
+    service: Arc<BotService>,
+    wait_id: BotWaitId,
+}
+
+impl Drop for InFlightWatchPrGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .service
+            .in_flight_watch_pr_waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.wait_id);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2030,6 +2048,7 @@ impl BotService {
             session_dispatch_gates: Mutex::new(HashMap::new()),
             recent_peer_dispatches: Mutex::new(HashMap::new()),
             peer_collab_statuses: Mutex::new(HashMap::new()),
+            in_flight_watch_pr_waits: Mutex::new(HashSet::new()),
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
         }
@@ -8190,10 +8209,144 @@ impl BotService {
         self.poll_due_waits_inner(now_ms, false).await
     }
 
+    fn try_claim_in_flight_watch_pr(
+        self: &Arc<Self>,
+        wait_id: &BotWaitId,
+    ) -> Option<InFlightWatchPrGuard> {
+        let mut guard = self
+            .in_flight_watch_pr_waits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(wait_id.clone()) {
+            return None;
+        }
+        Some(InFlightWatchPrGuard {
+            service: Arc::clone(self),
+            wait_id: wait_id.clone(),
+        })
+    }
+
+    fn defer_watch_pr_wait(&self, wait_id: &BotWaitId, backoff_ms: i64) {
+        let now = unix_timestamp_ms();
+        let next_due = now.saturating_add(backoff_ms);
+        if let Ok(conn) = self.open() {
+            let _ = conn.execute(
+                "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3 AND status = 'pending'",
+                rusqlite::params![next_due, now, wait_id.as_str()],
+            );
+        }
+    }
+
+    async fn evaluate_watch_pr_wait(
+        &self,
+        wait: BotWait,
+        forge: crate::ForgeHandle,
+        trigger: BotPrWatchTrigger,
+        repo: vibex_core::ForgeRepoRef,
+        forge_timeout: Duration,
+    ) {
+        let active_bot_login = forge.bound_account_login_for_repo(&repo);
+        let detail_res = match tokio::time::timeout(
+            forge_timeout,
+            forge.get_change_request_detail(None, Some(repo.clone()), trigger.pr_number),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    wait_id = %wait.id.as_str(),
+                    repo = %trigger.repo,
+                    pr_number = trigger.pr_number,
+                    timeout_ms = forge_timeout.as_millis() as u64,
+                    "watch_pr forge get_change_request_detail timed out; deferring wait"
+                );
+                self.defer_watch_pr_wait(&wait.id, 60_000);
+                return;
+            }
+        };
+        match detail_res {
+            Ok(detail) => {
+                let failed_tail = if detail.summary.check_rollup
+                    == vibex_core::CheckRollupState::Failing
+                {
+                    if let Some(failed_run) = detail
+                        .checks
+                        .iter()
+                        .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                        .and_then(|c| c.run_id)
+                    {
+                        match tokio::time::timeout(
+                            forge_timeout,
+                            forge.get_failed_log_tail(None, Some(repo.clone()), failed_run, 16_384),
+                        )
+                        .await
+                        {
+                            Ok(Ok(t)) => Some(t.content),
+                            Ok(Err(_)) => None,
+                            Err(_) => {
+                                tracing::warn!(
+                                    wait_id = %wait.id.as_str(),
+                                    repo = %trigger.repo,
+                                    pr_number = trigger.pr_number,
+                                    run_id = failed_run,
+                                    timeout_ms = forge_timeout.as_millis() as u64,
+                                    "watch_pr forge get_failed_log_tail timed out; continuing without log tail"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
+                    &detail,
+                    active_bot_login.as_deref(),
+                    wait.updated_at_ms,
+                    failed_tail,
+                ) {
+                    let _ = self.process_pr_watch_signal(&wait.id, signal).await;
+                } else if wait.attempt < wait.max_attempts {
+                    // Still open/pending — adaptive backoff instead of firing prematurely.
+                    let backoff_ms = 60_000_i64.saturating_mul((wait.attempt as i64) + 1);
+                    self.defer_watch_pr_wait(&wait.id, backoff_ms.min(300_000));
+                } else {
+                    let _ = self
+                        .process_pr_watch_signal(&wait.id, BotPrWatchSignal::TimedOut)
+                        .await;
+                }
+            }
+            Err(err) => {
+                // Pause/defer watch on rate-limit or transient CLI/network failure rather than expiring.
+                let is_rate_limited = err.code.contains("rate_limit")
+                    || err.message.to_ascii_lowercase().contains("rate limit");
+                let backoff_ms = if is_rate_limited { 120_000 } else { 60_000 };
+                self.defer_watch_pr_wait(&wait.id, backoff_ms);
+            }
+        }
+    }
+
     async fn poll_due_waits_inner(
         self: &Arc<Self>,
         now_ms: i64,
         spawn_dispatches: bool,
+    ) -> VibexResult<usize> {
+        self.poll_due_waits_inner_with_forge_timeout(
+            now_ms,
+            spawn_dispatches,
+            BOT_WAIT_FORGE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn poll_due_waits_inner_with_forge_timeout(
+        self: &Arc<Self>,
+        now_ms: i64,
+        spawn_dispatches: bool,
+        forge_timeout: Duration,
     ) -> VibexResult<usize> {
         let due = {
             let conn = self.open()?;
@@ -8269,83 +8422,23 @@ impl BotService {
                     serde_json::from_value::<BotPrWatchTrigger>(wait.trigger.clone())
                 && let Some(repo) = parse_bot_watch_repo_ref(&trigger.repo)
             {
-                let active_bot_login = forge.bound_account_login_for_repo(&repo);
-                let detail_res = forge
-                    .get_change_request_detail(None, Some(repo.clone()), trigger.pr_number)
-                    .await;
-                match detail_res {
-                    Ok(detail) => {
-                        let failed_tail = if detail.summary.check_rollup
-                            == vibex_core::CheckRollupState::Failing
-                        {
-                            if let Some(failed_run) = detail
-                                .checks
-                                .iter()
-                                .find(|c| c.status == vibex_core::CheckRollupState::Failing)
-                                .and_then(|c| c.run_id)
-                            {
-                                forge
-                                    .get_failed_log_tail(
-                                        None,
-                                        Some(repo.clone()),
-                                        failed_run,
-                                        16_384,
-                                    )
-                                    .await
-                                    .ok()
-                                    .map(|t| t.content)
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
-                            &detail,
-                            active_bot_login.as_deref(),
-                            wait.updated_at_ms,
-                            failed_tail,
-                        ) {
-                            let _ = self.process_pr_watch_signal(&wait.id, signal).await;
-                            processed += 1;
-                            continue;
-                        } else if wait.attempt < wait.max_attempts {
-                            // Still open/pending — adaptive backoff instead of firing prematurely.
-                            let backoff_ms = 60_000_i64.saturating_mul((wait.attempt as i64) + 1);
-                            let next_due =
-                                unix_timestamp_ms().saturating_add(backoff_ms.min(300_000));
-                            if let Ok(conn) = self.open() {
-                                let _ = conn.execute(
-                                    "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                                    rusqlite::params![next_due, unix_timestamp_ms(), wait.id.as_str()],
-                                );
-                            }
-                            processed += 1;
-                            continue;
-                        } else {
-                            let _ = self
-                                .process_pr_watch_signal(&wait.id, BotPrWatchSignal::TimedOut)
-                                .await;
-                            processed += 1;
-                            continue;
-                        }
-                    }
-                    Err(err) => {
-                        // Pause/defer watch on rate-limit or transient CLI/network failure rather than expiring.
-                        let is_rate_limited = err.code.contains("rate_limit")
-                            || err.message.to_ascii_lowercase().contains("rate limit");
-                        let backoff_ms = if is_rate_limited { 120_000 } else { 60_000 };
-                        let next_due = unix_timestamp_ms().saturating_add(backoff_ms);
-                        if let Ok(conn) = self.open() {
-                            let _ = conn.execute(
-                                "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                                rusqlite::params![next_due, unix_timestamp_ms(), wait.id.as_str()],
-                            );
-                        }
-                        processed += 1;
-                        continue;
-                    }
+                let Some(in_flight_guard) = self.try_claim_in_flight_watch_pr(&wait.id) else {
+                    continue;
+                };
+                if spawn_dispatches {
+                    let svc = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let _in_flight_guard = in_flight_guard;
+                        svc.evaluate_watch_pr_wait(wait, forge, trigger, repo, forge_timeout)
+                            .await;
+                    });
+                } else {
+                    self.evaluate_watch_pr_wait(wait, forge, trigger, repo, forge_timeout)
+                        .await;
+                    drop(in_flight_guard);
                 }
+                processed += 1;
+                continue;
             }
             let next_status = if wait.attempt >= wait.max_attempts {
                 BotWaitStatus::Expired
@@ -20759,6 +20852,350 @@ mod tests {
             }
         }
         assert!(saw_cancel_bot_updated, "cancel_wait must emit BotUpdated");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_pr_spawn_isolation_unblocks_check_back_and_deduplicates_in_flight() {
+        use std::sync::atomic::AtomicUsize;
+
+        use async_trait::async_trait;
+
+        struct BlockingCliRunner {
+            calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl vibex_forge::CliRunner for BlockingCliRunner {
+            async fn run(
+                &self,
+                _request: vibex_forge::CliRequest,
+            ) -> vibex_forge::ForgeResult<vibex_forge::CliOutput> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Err(vibex_forge::ForgeError::Io(
+                    "mock transient release".to_string(),
+                ))
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let runner = Arc::new(BlockingCliRunner {
+            calls: Arc::clone(&calls),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        });
+        let forge = crate::forge::ForgeHandle::with_runner(
+            bots.service.db_path.clone(),
+            runner,
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+        bots.attach_forge(forge);
+
+        let now = unix_timestamp_ms();
+        let watch_wait_id = BotWaitId::new();
+        let check_back_wait_id = BotWaitId::new();
+        let trigger = serde_json::to_value(BotPrWatchTrigger {
+            repo: "vibex-ai/vibex".to_string(),
+            pr_number: 42,
+            pr_url: Some("https://github.com/vibex-ai/vibex/pull/42".to_string()),
+            owner_login: "owner".to_string(),
+            worker_session_id: None,
+            delegation_id: None,
+            head_sha: None,
+            trusted_bot_logins: Vec::new(),
+        })
+        .expect("serialize watch_pr trigger");
+
+        {
+            let conn = bots.service.open().expect("open db");
+            // WatchPr is ordered earlier (smaller due_at_ms) than CheckBack so it would
+            // cause head-of-line blocking if evaluated inline in poll_due_waits_inner.
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: watch_wait_id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::WatchPr,
+                    trigger,
+                    prompt: "Watch PR #42".to_string(),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now - 5_000,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 10_000,
+                    updated_at_ms: now - 10_000,
+                },
+            )
+            .expect("insert watch_pr wait");
+
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: check_back_wait_id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::CheckBack,
+                    trigger: serde_json::json!({}),
+                    prompt: "Check back must not be blocked by WatchPr".to_string(),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms: now - 1_000,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: now - 2_000,
+                    updated_at_ms: now - 2_000,
+                },
+            )
+            .expect("insert check_back wait");
+        }
+
+        let processed = tokio::time::timeout(
+            Duration::from_secs(2),
+            bots.service
+                .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(5)),
+        )
+        .await
+        .expect("poll_due_waits_inner(spawn_dispatches=true) must not block on WatchPr")
+        .expect("poll due waits");
+        assert_eq!(processed, 2);
+
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("spawned WatchPr task must start Forge call");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            bots.service
+                .in_flight_watch_pr_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watch_wait_id),
+            "in_flight_watch_pr_waits must track active WatchPr wait"
+        );
+
+        // The CheckBack wait behind WatchPr must fire and deliver immediately while WatchPr is still blocked.
+        {
+            let conn = bots.service.open().expect("open db");
+            let check_back = BotWaitRepository::get(&conn, &check_back_wait_id)
+                .unwrap()
+                .expect("check_back wait exists");
+            assert_eq!(check_back.status, BotWaitStatus::Fired);
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if delivered
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(_, text)| text.contains("Check back must not be blocked by WatchPr"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("CheckBack dispatch must complete while WatchPr is still in flight");
+
+        // A second poll tick while WatchPr is still in flight must NOT spawn a duplicate Forge call.
+        let second_processed = bots
+            .service
+            .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(5))
+            .await
+            .expect("second poll due waits");
+        assert_eq!(second_processed, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "in-flight WatchPr must not be dispatched twice across ticks"
+        );
+
+        // Release the blocked Forge call and confirm the RAII guard cleans up in_flight_watch_pr_waits.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !bots
+                    .service
+                    .in_flight_watch_pr_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&watch_wait_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in_flight_watch_pr_waits must release wait_id once spawned task finishes");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_pr_timeout_defers_due_at_keeps_pending_and_releases_in_flight_guard() {
+        use std::sync::atomic::AtomicUsize;
+
+        use async_trait::async_trait;
+
+        struct HangingCliRunner {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl vibex_forge::CliRunner for HangingCliRunner {
+            async fn run(
+                &self,
+                _request: vibex_forge::CliRequest,
+            ) -> vibex_forge::ForgeResult<vibex_forge::CliOutput> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<vibex_forge::ForgeResult<vibex_forge::CliOutput>>().await
+            }
+        }
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let forge = crate::forge::ForgeHandle::with_runner(
+            bots.service.db_path.clone(),
+            Arc::new(HangingCliRunner {
+                calls: Arc::clone(&calls),
+            }),
+            Arc::new(vibex_forge::RateLimitBreaker::new()),
+        );
+        bots.attach_forge(forge);
+
+        let insert_watch_wait = |pr_number: u64, due_at_ms: i64| -> BotWaitId {
+            let id = BotWaitId::new();
+            let trigger = serde_json::to_value(BotPrWatchTrigger {
+                repo: "vibex-ai/vibex".to_string(),
+                pr_number,
+                pr_url: None,
+                owner_login: "owner".to_string(),
+                worker_session_id: None,
+                delegation_id: None,
+                head_sha: None,
+                trusted_bot_logins: Vec::new(),
+            })
+            .expect("serialize watch_pr trigger");
+            let conn = bots.service.open().expect("open db");
+            BotWaitRepository::insert(
+                &conn,
+                &BotWait {
+                    id: id.clone(),
+                    bot_id: bot.id.clone(),
+                    session_id: home_sid.clone(),
+                    item_id: None,
+                    kind: BotWaitKind::WatchPr,
+                    trigger,
+                    prompt: format!("Watch PR #{pr_number}"),
+                    attempt: 0,
+                    max_attempts: 2,
+                    due_at_ms,
+                    status: BotWaitStatus::Pending,
+                    created_at_ms: due_at_ms - 5_000,
+                    updated_at_ms: due_at_ms - 5_000,
+                },
+            )
+            .expect("insert watch_pr wait");
+            id
+        };
+
+        // 1. Inline mode (spawn_dispatches = false): times out promptly, defers due_at_ms, stays Pending, releases guard.
+        let now = unix_timestamp_ms();
+        let inline_wait_id = insert_watch_wait(101, now - 5_000);
+        let processed = tokio::time::timeout(
+            Duration::from_secs(2),
+            bots.service.poll_due_waits_inner_with_forge_timeout(
+                now,
+                false,
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .expect("inline WatchPr evaluation must respect forge timeout")
+        .expect("poll due waits");
+        assert_eq!(processed, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        {
+            let conn = bots.service.open().expect("open db");
+            let wait = BotWaitRepository::get(&conn, &inline_wait_id)
+                .unwrap()
+                .expect("inline wait exists");
+            assert_eq!(wait.status, BotWaitStatus::Pending);
+            assert!(
+                wait.due_at_ms >= now + 30_000,
+                "timed-out WatchPr due_at_ms should be deferred by backoff, got {} vs now {}",
+                wait.due_at_ms,
+                now
+            );
+        }
+        assert!(
+            bots.service
+                .in_flight_watch_pr_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "in_flight_watch_pr_waits must be empty after inline WatchPr timeout"
+        );
+
+        // 2. Spawned mode (spawn_dispatches = true): spawned task times out, defers due_at_ms, stays Pending, releases guard.
+        let now2 = unix_timestamp_ms();
+        let spawned_wait_id = insert_watch_wait(102, now2 - 5_000);
+        let processed = bots
+            .service
+            .poll_due_waits_inner_with_forge_timeout(now2, true, Duration::from_millis(80))
+            .await
+            .expect("poll due waits spawned");
+        assert_eq!(processed, 1);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if bots
+                    .service
+                    .in_flight_watch_pr_waits
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("in_flight_watch_pr_waits must be released after spawned WatchPr timeout");
+
+        let conn = bots.service.open().expect("open db");
+        let wait = BotWaitRepository::get(&conn, &spawned_wait_id)
+            .unwrap()
+            .expect("spawned wait exists");
+        assert_eq!(wait.status, BotWaitStatus::Pending);
+        assert!(
+            wait.due_at_ms >= now2 + 30_000,
+            "spawned timed-out WatchPr due_at_ms should be deferred by backoff, got {} vs now {}",
+            wait.due_at_ms,
+            now2
+        );
     }
 
     #[tokio::test]

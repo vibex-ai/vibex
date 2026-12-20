@@ -262,10 +262,11 @@ fn at_least_or_manual(version: &str) -> (AgentVersionPolicy, AgentVersionCompati
 
 fn mode_for(agent_id: &str) -> AgentProviderCapabilityMode {
     match agent_id {
-        "amp-acp" | "auggie" | "cursor" | "devin" | "junie" | "qoder" => {
+        "amp-acp" | "auggie" | "blackbox" | "bob" | "corust-agent" | "cursor" | "devin"
+        | "gitlab-duo" | "junie" | "minimax-code" | "qoder" | "qoder-cn" => {
             AgentProviderCapabilityMode::AgentManaged
         }
-        "kiro" => AgentProviderCapabilityMode::CloudCredential,
+        "cortex-code" | "kiro" => AgentProviderCapabilityMode::CloudCredential,
         _ => AgentProviderCapabilityMode::ReplaceableProvider,
     }
 }
@@ -537,6 +538,121 @@ fn catalog_projection_shape(
                     true,
                 )],
             )),
+            "fast-agent" => Ok(environment_projection_shape_with_interfaces(
+                "GENERIC_BASE_URL",
+                "GENERIC_API_KEY",
+                "FAST_AGENT_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_RESPONSES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "kimchi" => Ok(overlay_projection_shape(
+                ConfigOverlayStrategy::KimchiModelsJson,
+                "VIBEX_KIMCHI_API_KEY",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_RESPONSES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI, true, true),
+                ],
+            )),
+            "muse-code" => Ok(environment_projection_shape_with_interfaces(
+                "META_API_BASE_URL",
+                "META_API_KEY",
+                "MUSE_MODEL",
+                vec![catalog_interface(
+                    WIRE_PROTOCOL_OPENAI_RESPONSES,
+                    false,
+                    true,
+                )],
+            )),
+            "sigit" => Ok(environment_projection_shape(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "SIGIT_MODEL",
+            )),
+            "trae" => Ok(overlay_projection_shape(
+                ConfigOverlayStrategy::TraeToml,
+                "VIBEX_TRAE_API_KEY",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_RESPONSES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI, true, true),
+                ],
+            )),
+            "omp" => Ok(overlay_projection_shape(
+                ConfigOverlayStrategy::OmpModelsJson,
+                "VIBEX_OMP_API_KEY",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_RESPONSES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_GOOGLE_GENERATIVE_AI, true, true),
+                ],
+            )),
+            "openhands" => Ok(environment_projection_shape_with_interfaces(
+                "LLM_BASE_URL",
+                "LLM_API_KEY",
+                "LLM_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_RESPONSES, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "cagent" => Ok(environment_projection_shape_with_interfaces(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "DOCKER_AGENT_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "openclaw" => Ok(environment_projection_shape_with_interfaces(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "OPENCLAW_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "command-code" => Ok(environment_projection_shape_with_interfaces(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "COMMAND_CODE_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "autodev" => Ok(environment_projection_shape(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "AUTODEV_MODEL",
+            )),
+            "crush" => Ok(environment_projection_shape_with_interfaces(
+                "OPENAI_BASE_URL",
+                "OPENAI_API_KEY",
+                "CRUSH_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
+            "aider" => Ok(environment_projection_shape_with_interfaces(
+                "OPENAI_API_BASE",
+                "OPENAI_API_KEY",
+                "AIDER_MODEL",
+                vec![
+                    catalog_interface(WIRE_PROTOCOL_OPENAI_CHAT_COMPLETIONS, true, true),
+                    catalog_interface(WIRE_PROTOCOL_ANTHROPIC_MESSAGES, true, true),
+                ],
+            )),
             _ => conservative_replaceable_shape(agent_id),
         };
     }
@@ -558,6 +674,12 @@ fn catalog_projection_shape(
         },
         AgentProviderCapabilityMode::CloudCredential => {
             let (credential_control, credential_kinds) = match agent_id {
+                "cortex-code" => (
+                    AgentCredentialControl::AdvertisedAuthMethod {
+                        method_ids: vec!["snowflake_connection".to_string(), "oauth".to_string()],
+                    },
+                    vec![AgentCredentialKind::Snowflake, AgentCredentialKind::OAuth],
+                ),
                 "kiro" => (
                     AgentCredentialControl::AdvertisedAuthMethod {
                         method_ids: vec!["agent_login".to_string(), "aws_chain".to_string()],
@@ -719,7 +841,9 @@ fn catalog_interface(
 
 fn conservative_replaceable_shape(agent_id: &str) -> VibexResult<CatalogProjectionShape> {
     let diagnostic = match agent_id {
-        "dimcode" | "minion-code" | "nova" => "agent_projection_auth_boundary_not_runtime_verified",
+        "autohand" | "dimcode" | "harn" | "minion-code" | "nova" => {
+            "agent_projection_auth_boundary_not_runtime_verified"
+        }
         "deepagents" => "agent_projection_environment_contract_not_runtime_verified",
         _ => {
             return Err(VibexError::validation(
@@ -777,7 +901,7 @@ pub fn agent_provider_rollout_manifest() -> VibexResult<Vec<AgentProviderRollout
     let mut entries = Vec::with_capacity(acp_agent_catalog_entries().len() + 4);
     for (id, version) in [
         ("claude", crate::provider_projection::CLAUDE_ADAPTER_VERSION),
-        ("codex", "0.171.0"),
+        ("codex", "0.178.0"),
         ("opencode", OPENCODE_LAST_VERIFIED_VERSION),
         ("zcode", crate::provider_projection::ZCODE_ADAPTER_VERSION),
     ] {
@@ -1419,7 +1543,7 @@ mod tests {
     fn manifest_has_exact_catalog_coverage_and_unique_routes() {
         let manifest = agent_provider_rollout_manifest().unwrap();
         validate_rollout_manifest(&manifest).unwrap();
-        assert_eq!(manifest.len(), 37);
+        assert_eq!(manifest.len(), 59);
         assert!(manifest.iter().any(|entry| entry.agent_id.as_str() == "pi"));
         let antigravity = manifest
             .iter()
@@ -1716,30 +1840,50 @@ mod tests {
             }
         );
         let typed_projectors = [
+            "aider",
             "antigravity",
-            "copilot",
+            "autodev",
+            "cagent",
             "codewhale",
+            "command-code",
+            "copilot",
             "cline",
             "crow-cli",
+            "crush",
             "deepseek-harness",
             "dirac",
             "factory-droid",
+            "fast-agent",
             "gemini",
             "goose",
             "grok",
             "hermes",
             "kilo",
+            "kimchi",
             "kimi",
             "mistral-vibe",
+            "muse-code",
+            "omp",
+            "openclaw",
+            "openhands",
             "poolside",
             "pi",
             "qwen-code",
+            "sigit",
             "stakpak",
+            "trae",
             "vtcode",
         ];
-        let blocked_projectors = ["deepagents", "dimcode", "minion-code", "nova"];
-        assert_eq!(typed_projectors.len(), 20);
-        assert_eq!(blocked_projectors.len(), 4);
+        let blocked_projectors = [
+            "autohand",
+            "deepagents",
+            "dimcode",
+            "harn",
+            "minion-code",
+            "nova",
+        ];
+        assert_eq!(typed_projectors.len(), 33);
+        assert_eq!(blocked_projectors.len(), 6);
 
         for descriptor in descriptors
             .iter()
@@ -1749,24 +1893,33 @@ mod tests {
                 .iter()
                 .find(|entry| entry.id == descriptor.route.agent_id.as_str())
                 .expect("typed projector is present in the ACP catalog");
-            let expected_requirement = format!(
-                ">={}",
-                catalog_entry
-                    .compatible_version
-                    .unwrap_or(catalog_entry.version)
-            );
-            assert!(
-                matches!(
-                    descriptor.compatibility,
-                    AgentVersionCompatibility::SemverRange {
-                        adapter_range: None,
-                        agent_range: Some(ref range),
-                        runtime_dependency_ranges: ref ranges,
-                    } if range == &expected_requirement && ranges.is_empty()
-                ),
-                "{} must accept its compatibility floor and newer versions",
-                descriptor.route.agent_id
-            );
+            let floor = catalog_entry
+                .compatible_version
+                .unwrap_or(catalog_entry.version);
+            if floor == crate::ACP_AGENT_MANUAL_VERSION {
+                assert!(
+                    matches!(
+                        descriptor.compatibility,
+                        AgentVersionCompatibility::ManualVersionUnverified
+                    ),
+                    "{} with manual version must use ManualVersionUnverified compatibility",
+                    descriptor.route.agent_id
+                );
+            } else {
+                let expected_requirement = format!(">={floor}");
+                assert!(
+                    matches!(
+                        descriptor.compatibility,
+                        AgentVersionCompatibility::SemverRange {
+                            adapter_range: None,
+                            agent_range: Some(ref range),
+                            runtime_dependency_ranges: ref ranges,
+                        } if range == &expected_requirement && ranges.is_empty()
+                    ),
+                    "{} must accept its compatibility floor and newer versions",
+                    descriptor.route.agent_id
+                );
+            }
         }
 
         for descriptor in descriptors {

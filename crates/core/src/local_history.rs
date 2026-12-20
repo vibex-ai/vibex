@@ -25,10 +25,19 @@ pub enum LocalHistorySource {
     DeepSeek,
     Zcode,
     Antigravity,
+    QwenCode,
+    Omp,
+    Kimchi,
+    Kilo,
+    Goose,
+    Cagent,
+    FactoryDroid,
+    Qoder,
+    QoderCn,
 }
 
 impl LocalHistorySource {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 23] = [
         Self::Claude,
         Self::Codex,
         Self::OpenCode,
@@ -43,6 +52,15 @@ impl LocalHistorySource {
         Self::DeepSeek,
         Self::Zcode,
         Self::Antigravity,
+        Self::QwenCode,
+        Self::Omp,
+        Self::Kimchi,
+        Self::Kilo,
+        Self::Goose,
+        Self::Cagent,
+        Self::FactoryDroid,
+        Self::Qoder,
+        Self::QoderCn,
     ];
 
     pub const fn key(self) -> &'static str {
@@ -61,6 +79,15 @@ impl LocalHistorySource {
             Self::DeepSeek => "deepseek",
             Self::Zcode => "zcode",
             Self::Antigravity => "antigravity",
+            Self::QwenCode => "qwen-code",
+            Self::Omp => "omp",
+            Self::Kimchi => "kimchi",
+            Self::Kilo => "kilo",
+            Self::Goose => "goose",
+            Self::Cagent => "cagent",
+            Self::FactoryDroid => "factory-droid",
+            Self::Qoder => "qoder",
+            Self::QoderCn => "qoder-cn",
         }
     }
 
@@ -80,6 +107,15 @@ impl LocalHistorySource {
             Self::DeepSeek => "DeepSeek Harness",
             Self::Zcode => "ZCode",
             Self::Antigravity => "Google Antigravity",
+            Self::QwenCode => "Qwen Code",
+            Self::Omp => "OMP",
+            Self::Kimchi => "Kimchi",
+            Self::Kilo => "Kilo",
+            Self::Goose => "goose",
+            Self::Cagent => "Docker Agent",
+            Self::FactoryDroid => "Factory Droid",
+            Self::Qoder => "Qoder",
+            Self::QoderCn => "Qoder CN",
         }
     }
 
@@ -99,6 +135,15 @@ impl LocalHistorySource {
             Self::DeepSeek => "deepseek-harness",
             Self::Zcode => "zcode",
             Self::Antigravity => "antigravity",
+            Self::QwenCode => "qwen-code",
+            Self::Omp => "omp",
+            Self::Kimchi => "kimchi",
+            Self::Kilo => "kilo",
+            Self::Goose => "goose",
+            Self::Cagent => "cagent",
+            Self::FactoryDroid => "factory-droid",
+            Self::Qoder => "qoder",
+            Self::QoderCn => "qoder-cn",
         };
         AgentId::parse(value).expect("built-in local history Agent ids are valid")
     }
@@ -268,7 +313,22 @@ mod tests {
         assert_eq!(LocalHistorySource::Zcode.key(), "zcode");
         assert_eq!(LocalHistorySource::Zcode.label(), "ZCode");
         assert_eq!(LocalHistorySource::Zcode.agent_id().as_str(), "zcode");
-        assert_eq!(LocalHistorySource::ALL.len(), 14);
+        assert_eq!(
+            LocalHistorySource::QwenCode.agent_id().as_str(),
+            "qwen-code"
+        );
+        assert_eq!(LocalHistorySource::Omp.agent_id().as_str(), "omp");
+        assert_eq!(LocalHistorySource::Kimchi.agent_id().as_str(), "kimchi");
+        assert_eq!(LocalHistorySource::Kilo.agent_id().as_str(), "kilo");
+        assert_eq!(LocalHistorySource::Goose.agent_id().as_str(), "goose");
+        assert_eq!(LocalHistorySource::Cagent.agent_id().as_str(), "cagent");
+        assert_eq!(
+            LocalHistorySource::FactoryDroid.agent_id().as_str(),
+            "factory-droid"
+        );
+        assert_eq!(LocalHistorySource::Qoder.agent_id().as_str(), "qoder");
+        assert_eq!(LocalHistorySource::QoderCn.agent_id().as_str(), "qoder-cn");
+        assert_eq!(LocalHistorySource::ALL.len(), 23);
     }
 
     #[test]

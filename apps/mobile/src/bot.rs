@@ -13,14 +13,15 @@ use chrono::{
     DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveTime, TimeZone as _, Timelike as _,
     Utc, Weekday,
 };
+use futures_util::{StreamExt as _, future::join_all};
 use nsh_core::{prelude::*, storage::Storage};
 use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BotBackend, MutationRequest, WorkspaceSummary,
 };
 use vibex_core::{
-    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar,
-    BotExecutionPolicy, BotExpressionState, BotId, BotInboxMarkState, BotItemId,
-    BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
+    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar, BotEvent,
+    BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMarkState,
+    BotItemId, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
     BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord, BotStatusSnapshot,
     BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
     FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
@@ -38,7 +39,10 @@ use vibex_mobile_ui::{
             BotMemoryTopicRowView, BotRoomRowView, BotRoutineRowView, BotTodaySummaryView,
             BotUpNextRowView, BotWaitRowView, BotWorkerRowView,
         },
-        bot_chat::{BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotSidebarRowView},
+        bot_chat::{
+            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotDirectTopicView,
+            BotSidebarRowView,
+        },
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
         session::BotSessionHost,
     },
@@ -88,15 +92,35 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_reload_and_open_session: Rc<dyn Fn(String)>,
 }
 
-#[derive(Default)]
 struct BotCache {
     statuses: Vec<BotStatusSnapshot>,
     needs_you: Vec<BotNeedsYouEntry>,
     rooms: Vec<BotRoomRecord>,
-    /// Maps every known Bot session id (home + thread + routine runs) to its owning `BotId`.
+    /// Direct conversation topics (main chat + side topics) per Bot from `list_home_sessions`.
+    topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
+    /// Most recently selected direct topic `session_id` per Bot (falls back to `home_session_id`).
+    selected_session_by_bot: BTreeMap<BotId, String>,
+    /// `false` when the connected host does not support direct-topic RPCs (graceful downgrade).
+    topics_supported: bool,
+    /// Maps every known Bot session id (home + side topics + thread + routine runs) to its owning `BotId`.
     session_to_bot: BTreeMap<String, BotId>,
     /// Maps `BotNeedsYouEntry.id` to the backing entry so approve/snooze/dismiss can dispatch RPCs.
     needs_you_by_id: BTreeMap<String, BotNeedsYouEntry>,
+}
+
+impl Default for BotCache {
+    fn default() -> Self {
+        Self {
+            statuses: Vec::new(),
+            needs_you: Vec::new(),
+            rooms: Vec::new(),
+            topics_by_bot: BTreeMap::new(),
+            selected_session_by_bot: BTreeMap::new(),
+            topics_supported: true,
+            session_to_bot: BTreeMap::new(),
+            needs_you_by_id: BTreeMap::new(),
+        }
+    }
 }
 
 /// Reactive state + `BotBackend` RPC controller owned by `SessionService`.
@@ -106,11 +130,13 @@ pub(crate) struct BotController {
     agent_backend: Arc<dyn AgentBackend>,
     alive: Rc<Cell<bool>>,
     generation: Rc<Cell<u64>>,
+    event_sub_generation: Rc<Cell<u64>>,
     /// Single-flight overview fetch: whether one is running, whether another
     /// was asked for meanwhile, and how to cancel the running one.
     overview_in_flight: Rc<Cell<bool>>,
     overview_dirty: Rc<Cell<bool>>,
     overview_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
+    bot_events_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -118,6 +144,7 @@ pub(crate) struct BotController {
     unread_sessions: Signal<Vec<String>>,
     seen_bot_activity_ms: Rc<RefCell<BTreeMap<String, i64>>>,
     local_unread_bots: Rc<RefCell<BTreeMap<String, usize>>>,
+    local_unread_sessions: Rc<RefCell<BTreeMap<String, usize>>>,
     active_session: Rc<RefCell<Option<String>>>,
     activity_bot_id: Rc<RefCell<Option<BotId>>>,
     bot_order: Rc<RefCell<Vec<String>>>,
@@ -130,6 +157,7 @@ pub(crate) struct BotController {
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
     chat_busy: Signal<bool>,
+    topics_error: Signal<Option<SharedString>>,
     // Bot Detail page signals
     activity_open: Signal<bool>,
     activity_bot_id_sig: Signal<SharedString>,
@@ -181,9 +209,11 @@ impl BotController {
             agent_backend,
             alive,
             generation: Rc::new(Cell::new(0)),
+            event_sub_generation: Rc::new(Cell::new(0)),
             overview_in_flight: Rc::new(Cell::new(false)),
             overview_dirty: Rc::new(Cell::new(false)),
             overview_abort: Rc::new(RefCell::new(None)),
+            bot_events_abort: Rc::new(RefCell::new(None)),
             feature_enabled: signal(false),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
@@ -191,6 +221,7 @@ impl BotController {
             unread_sessions,
             seen_bot_activity_ms: Rc::new(RefCell::new(BTreeMap::new())),
             local_unread_bots: Rc::new(RefCell::new(BTreeMap::new())),
+            local_unread_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             active_session: Rc::new(RefCell::new(None)),
             activity_bot_id: Rc::new(RefCell::new(None)),
             bot_order: Rc::new(RefCell::new(load_bot_order())),
@@ -201,6 +232,7 @@ impl BotController {
             needs_you_count: signal(0),
             chat_banner: signal(None),
             chat_busy: signal(false),
+            topics_error: signal(None),
             activity_open: signal(false),
             activity_bot_id_sig: signal(SharedString::from("")),
             activity_bot_name: signal(SharedString::from("")),
@@ -267,11 +299,13 @@ impl BotController {
         if !enabled {
             self.generation.set(self.generation.get().wrapping_add(1));
             self.cancel_overview();
+            self.cancel_bot_event_subscription();
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
             self.chat_busy.set(false);
+            self.topics_error.set(None);
             self.activity_open.set(false);
             self.inbox_open.set(false);
         } else {
@@ -288,30 +322,33 @@ impl BotController {
         self.cache.borrow().session_to_bot.get(session_id).cloned()
     }
 
-    /// Returns the home conversation session id for a Bot, if known.
-    pub(crate) fn home_session_for_bot(&self, bot_id: &str) -> Option<String> {
-        self.cache
-            .borrow()
+    /// Returns the preferred direct-topic session id for `bot_id`: the most
+    /// recently selected topic when still known, falling back to `home_session_id`.
+    pub(crate) fn preferred_session_for_bot(&self, bot_id: &str) -> Option<String> {
+        let cache = self.cache.borrow();
+        let status = cache
             .statuses
             .iter()
-            .find(|status| status.bot.id.as_str() == bot_id)
-            .and_then(|status| {
-                status
-                    .bot
-                    .home_session_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_owned())
-            })
+            .find(|status| status.bot.id.as_str() == bot_id)?;
+        let selected = cache.selected_session_by_bot.get(&status.bot.id);
+        let topics = cache
+            .topics_by_bot
+            .get(&status.bot.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        resolve_preferred_session_for_bot(status, topics, selected.map(String::as_str))
     }
 
     /// Resets all cached Bot projections and closes transient Bot sheets on disconnect/reset.
     pub(crate) fn reset(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.cancel_overview();
+        self.cancel_bot_event_subscription();
         self.feature_enabled.set(false);
         self.excluded_ids.set(BotExcludedIds::default());
         self.seen_bot_activity_ms.borrow_mut().clear();
         self.local_unread_bots.borrow_mut().clear();
+        self.local_unread_sessions.borrow_mut().clear();
         *self.active_session.borrow_mut() = None;
         *self.activity_bot_id.borrow_mut() = None;
         *self.cache.borrow_mut() = BotCache::default();
@@ -320,6 +357,7 @@ impl BotController {
         self.needs_you_count.set(0);
         self.chat_banner.set(None);
         self.chat_busy.set(false);
+        self.topics_error.set(None);
         self.activity_open.set(false);
         self.activity_bot_id_sig.set(SharedString::from(""));
         self.activity_bot_name.set(SharedString::from(""));
@@ -356,11 +394,24 @@ impl BotController {
     }
 
     /// Updates active-session highlights in the sidebar, clears local unread
-    /// counters for the opened Bot, and refreshes the active Bot chat banner.
+    /// counters for the opened Bot/topic, remembers the selected direct topic,
+    /// and refreshes the active Bot chat banner.
     pub(crate) fn sync_active_session(&self, active_session_id: Option<&str>) {
         *self.active_session.borrow_mut() = active_session_id.map(str::to_owned);
         if let Some(sid) = active_session_id {
-            let bot_id = self.cache.borrow().session_to_bot.get(sid).cloned();
+            self.local_unread_sessions.borrow_mut().remove(sid);
+            let bot_id = {
+                let mut cache = self.cache.borrow_mut();
+                let owner = cache.session_to_bot.get(sid).cloned();
+                if let Some(bot_id) = owner.as_ref()
+                    && is_direct_topic_session(&cache, bot_id, sid)
+                {
+                    cache
+                        .selected_session_by_bot
+                        .insert(bot_id.clone(), sid.to_owned());
+                }
+                owner
+            };
             if let Some(bot_id) = bot_id {
                 self.local_unread_bots.borrow_mut().remove(bot_id.as_str());
                 // Advance seen watermarks for this Bot's sessions so opening it marks them read.
@@ -379,13 +430,14 @@ impl BotController {
     }
 
     /// Reconciles freshly loaded sessions and Desktop unread session ids against
-    /// known Bot sessions so Bots with newly arrived messages show unread badges.
+    /// known Bot sessions so Bots and individual topics show unread badges.
     pub(crate) fn sync_sessions_and_unread(&self) {
         let sessions = self.session_records.get_untracked();
         let active_session = self.active_session.borrow().clone();
         let cache = self.cache.borrow();
         let mut seen = self.seen_bot_activity_ms.borrow_mut();
         let mut local_unread = self.local_unread_bots.borrow_mut();
+        let mut local_unread_sessions = self.local_unread_sessions.borrow_mut();
         for session in &sessions {
             let Some(bot_id) = cache.session_to_bot.get(session.id.as_str()) else {
                 continue;
@@ -402,21 +454,27 @@ impl BotController {
                             seen.insert(session.id.as_str().to_owned(), ts);
                         }
                         local_unread.remove(bot_id.as_str());
+                        local_unread_sessions.remove(session.id.as_str());
                     } else if session.last_message_at_ms > prev {
                         seen.insert(session.id.as_str().to_owned(), ts);
                         *local_unread.entry(bot_id.as_str().to_owned()).or_insert(0) += 1;
+                        *local_unread_sessions
+                            .entry(session.id.as_str().to_owned())
+                            .or_insert(0) += 1;
                     }
                 }
             }
         }
+        drop(local_unread_sessions);
         drop(local_unread);
         drop(seen);
         drop(cache);
         self.reproject_overview();
     }
 
-    /// Fetches all Bot statuses, global `Needs you` items, Bot rooms, and Bot session links
-    /// from the paired host. Silently degrades to empty state when the host does not expose Bots.
+    /// Fetches all Bot statuses, global `Needs you` items, Bot rooms, Bot direct topics,
+    /// and Bot session links from the paired host. Silently degrades when the host does
+    /// not expose Bots or direct-topic RPCs.
     pub(crate) fn refresh_overview(&self, active_session_id: Option<String>) {
         if let Some(active) = active_session_id {
             *self.active_session.borrow_mut() = Some(active);
@@ -424,8 +482,8 @@ impl BotController {
         if !self.feature_enabled.get_untracked() {
             return;
         }
-        // One overview fetch at a time (it is 3 + N serial reads); a request
-        // made while one runs is answered by one trailing fetch.
+        // One overview fetch at a time; a request made while one runs is answered
+        // by one trailing fetch.
         if self.overview_in_flight.get() {
             self.overview_dirty.set(true);
             return;
@@ -436,36 +494,8 @@ impl BotController {
         self.generation.set(generation);
         let controller = self.clone();
         let backend = self.bot_backend.clone();
-        let task = crate::runtime::handle().spawn(async move {
-            let statuses = match backend.list_bot_statuses().await {
-                Ok(statuses) => statuses,
-                Err(err) if is_bot_unsupported(&err) => {
-                    return Ok(OverviewFetch::Unsupported);
-                }
-                Err(err) => return Err(err),
-            };
-            let needs_you = backend.list_needs_you(None).await.unwrap_or_default();
-            let rooms = backend.list_bot_rooms().await.unwrap_or_default();
-
-            let mut session_to_bot = BTreeMap::new();
-            for status in &statuses {
-                if let Some(home) = status.bot.home_session_id.as_ref() {
-                    session_to_bot.insert(home.as_str().to_owned(), status.bot.id.clone());
-                }
-                if let Ok(links) = backend.list_bot_sessions(status.bot.id.clone()).await {
-                    for link in links {
-                        session_to_bot.insert(link.session_id.as_str().to_owned(), link.bot_id);
-                    }
-                }
-            }
-
-            Ok(OverviewFetch::Loaded {
-                statuses,
-                needs_you,
-                rooms,
-                session_to_bot,
-            })
-        });
+        let task = crate::runtime::handle()
+            .spawn(async move { fetch_bot_overview(backend.as_ref()).await });
         *self.overview_abort.borrow_mut() = Some(task.abort_handle());
         detach(async move {
             let fetched = task.await;
@@ -488,26 +518,22 @@ impl BotController {
                     statuses,
                     needs_you,
                     rooms,
+                    topics_by_bot,
+                    topics_supported,
                     session_to_bot,
                 })) => {
-                    let excluded = BotExcludedIds {
-                        workspace_ids: statuses
-                            .iter()
-                            .map(|status| status.bot.home_workspace_id.as_str().to_owned())
-                            .collect(),
-                        session_ids: session_to_bot.keys().cloned().collect(),
-                    };
-                    {
+                    let excluded = {
                         let mut cache = controller.cache.borrow_mut();
-                        cache.statuses = statuses;
-                        cache.needs_you_by_id = needs_you
-                            .iter()
-                            .map(|entry| (entry.id.clone(), entry.clone()))
-                            .collect();
-                        cache.needs_you = needs_you;
-                        cache.rooms = rooms;
-                        cache.session_to_bot = session_to_bot;
-                    }
+                        apply_overview_to_cache(
+                            &mut cache,
+                            statuses,
+                            needs_you,
+                            rooms,
+                            topics_by_bot,
+                            topics_supported,
+                            session_to_bot,
+                        )
+                    };
                     if controller.excluded_ids.get_untracked() != excluded {
                         controller.excluded_ids.set(excluded);
                     }
@@ -515,6 +541,7 @@ impl BotController {
                     if controller.inbox_open.get_untracked() {
                         controller.reproject_inbox();
                     }
+                    controller.ensure_bot_event_subscription();
                 }
                 Ok(Err(_)) | Err(_) => {
                     // Keep last known good snapshot on transient network hiccups.
@@ -535,6 +562,353 @@ impl BotController {
         self.overview_dirty.set(false);
     }
 
+    /// Subscribes to live `BotEvent`s from the paired host so Bot metadata and
+    /// direct-topic updates stay in sync without polling.
+    fn ensure_bot_event_subscription(&self) {
+        if !self.feature_enabled.get_untracked() || !self.alive.get() {
+            return;
+        }
+        if self.bot_events_abort.borrow().is_some() {
+            return;
+        }
+        let sub_gen = self.event_sub_generation.get();
+        let backend = self.bot_backend.clone();
+        let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotEvent>();
+        let task = crate::runtime::handle().spawn(async move {
+            let mut subscription = match backend.subscribe_bot_events() {
+                Ok(sub) => sub,
+                Err(_) => return,
+            };
+            while let Ok(Some(event)) = subscription.next().await {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        *self.bot_events_abort.borrow_mut() = Some(task.abort_handle());
+        let controller = self.clone();
+        detach(async move {
+            while let Some(event) = rx.next().await {
+                if !controller.alive.get()
+                    || controller.event_sub_generation.get() != sub_gen
+                    || !controller.feature_enabled.get_untracked()
+                {
+                    break;
+                }
+                controller.handle_bot_event(&event);
+            }
+            if controller.event_sub_generation.get() == sub_gen {
+                controller.bot_events_abort.borrow_mut().take();
+            }
+        });
+    }
+
+    fn cancel_bot_event_subscription(&self) {
+        self.event_sub_generation
+            .set(self.event_sub_generation.get().wrapping_add(1));
+        if let Some(abort) = self.bot_events_abort.borrow_mut().take() {
+            abort.abort();
+        }
+    }
+
+    fn handle_bot_event(&self, event: &BotEvent) {
+        match event {
+            BotEvent::BotUpdated { bot } => {
+                self.refresh_topics_for_bot(bot.id.clone());
+                self.refresh_overview(None);
+            }
+            BotEvent::BotCreated { .. }
+            | BotEvent::BotDeleted { .. }
+            | BotEvent::NeedsYouUpdated { .. }
+            | BotEvent::BotExpressionChanged { .. } => {
+                self.refresh_overview(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Refreshes direct topics (`list_home_sessions`) for a single Bot without
+    /// altering its currently selected topic session.
+    pub(crate) fn refresh_topics_for_bot(&self, bot_id: BotId) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot_id = bot_id.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.list_home_sessions(req_bot_id).await })
+                .await;
+            if !controller.alive.get() || !controller.feature_enabled.get_untracked() {
+                return;
+            }
+            match result {
+                Ok(Ok(topics)) => {
+                    let excluded = {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.topics_supported = true;
+                        for topic in &topics {
+                            cache
+                                .session_to_bot
+                                .insert(topic.session_id.as_str().to_owned(), bot_id.clone());
+                        }
+                        cache.topics_by_bot.insert(bot_id.clone(), topics);
+                        build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+                    };
+                    if controller.excluded_ids.get_untracked() != excluded {
+                        controller.excluded_ids.set(excluded);
+                    }
+                    controller.reproject_overview();
+                }
+                Ok(Err(err)) if is_bot_unsupported(&err) => {
+                    controller.cache.borrow_mut().topics_supported = false;
+                    controller.reproject_overview();
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Keep last known good topic list on transient errors.
+                }
+            }
+        });
+    }
+
+    /// Switches directly to `session_id` belonging to `bot_id` and remembers it
+    /// as that Bot's active direct topic.
+    pub(crate) fn select_topic(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        nav: &BotNavigationCallbacks,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        self.topics_error.set(None);
+        if let Ok(parsed_bot_id) = BotId::parse(bot_id) {
+            let excluded = {
+                let mut cache = self.cache.borrow_mut();
+                cache
+                    .selected_session_by_bot
+                    .insert(parsed_bot_id.clone(), session_id.to_owned());
+                cache
+                    .session_to_bot
+                    .insert(session_id.to_owned(), parsed_bot_id);
+                build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+            };
+            if self.excluded_ids.get_untracked() != excluded {
+                self.excluded_ids.set(excluded);
+            }
+        }
+        self.local_unread_sessions.borrow_mut().remove(session_id);
+        (nav.on_open_session)(session_id);
+        self.sync_active_session(Some(session_id));
+    }
+
+    /// Opens the target session for a `Needs you` card. When the target belongs
+    /// to a Bot direct topic (main chat or side topic), selects that exact
+    /// `session_id` rather than forcing `home_session_id`.
+    pub(crate) fn open_needs_you_session(&self, session_id: &str, nav: &BotNavigationCallbacks) {
+        let owner_bot = {
+            let mut cache = self.cache.borrow_mut();
+            resolve_needs_you_open(&mut cache, session_id)
+        };
+        if owner_bot.is_some() {
+            self.local_unread_sessions.borrow_mut().remove(session_id);
+        }
+        (nav.on_open_session)(session_id);
+        self.sync_active_session(Some(session_id));
+    }
+
+    /// Creates a new parallel side topic under `bot_id`, refreshes the topic
+    /// list, and switches straight into the newly created topic.
+    pub(crate) fn create_direct_topic(
+        &self,
+        bot_id: &str,
+        title: Option<String>,
+        nav: BotNavigationCallbacks,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        self.chat_busy.set(true);
+        self.topics_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot = parsed.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.create_direct_topic(req_bot, title).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            match result {
+                Ok(Ok(session)) => {
+                    let new_id = session.id.as_str().to_owned();
+                    let excluded = {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.topics_supported = true;
+                        cache.session_to_bot.insert(new_id.clone(), parsed.clone());
+                        cache
+                            .selected_session_by_bot
+                            .insert(parsed.clone(), new_id.clone());
+                        let entry = cache.topics_by_bot.entry(parsed.clone()).or_default();
+                        if !entry.iter().any(|t| t.session_id == session.id) {
+                            entry.push(BotHomeSessionSummary {
+                                bot_id: parsed.clone(),
+                                session_id: session.id.clone(),
+                                is_home: false,
+                                title: session.title.clone(),
+                                state: session.display_state(),
+                                unread_count: 0,
+                                pending_attention_count: 0,
+                                message_count: 0,
+                                preview: None,
+                                created_at_ms: session.created_at_ms,
+                                updated_at_ms: session.updated_at_ms,
+                                archived_at_ms: None,
+                                pending_context_reset_at_ms: None,
+                            });
+                        }
+                        build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+                    };
+                    if controller.excluded_ids.get_untracked() != excluded {
+                        controller.excluded_ids.set(excluded);
+                    }
+                    controller.sync_active_session(Some(&new_id));
+                    (nav.on_reload_and_open_session)(new_id.clone());
+                    controller.refresh_topics_for_bot(parsed);
+                    controller.refresh_overview(Some(new_id));
+                }
+                Ok(Err(err)) if is_bot_unsupported(&err) => {
+                    controller.cache.borrow_mut().topics_supported = false;
+                    controller.reproject_overview();
+                }
+                Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
+                Err(err) => controller.topics_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    /// Renames a Bot's parallel side topic.
+    pub(crate) fn rename_direct_topic(&self, bot_id: &str, session_id: &str, new_title: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let trimmed = new_title.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (Ok(parsed_bot), Ok(parsed_session)) =
+            (BotId::parse(bot_id), VibexSessionId::parse(session_id))
+        else {
+            return;
+        };
+        self.chat_busy.set(true);
+        self.topics_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot = parsed_bot.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .rename_direct_topic(req_bot, parsed_session, trimmed)
+                        .await
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            match result {
+                Ok(Ok(updated)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        if let Some(topics) = cache.topics_by_bot.get_mut(&parsed_bot)
+                            && let Some(topic) =
+                                topics.iter_mut().find(|t| t.session_id == updated.id)
+                        {
+                            topic.title = updated.title.clone();
+                            topic.updated_at_ms = updated.updated_at_ms;
+                        }
+                    }
+                    controller.reproject_overview();
+                    controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
+                Err(err) => controller.topics_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
+    /// Archives (`archived = true`) or restores (`archived = false`) a Bot's
+    /// parallel side topic. When archiving the currently viewed side topic,
+    /// navigates back to the Bot's main chat (`home_session_id`).
+    pub(crate) fn archive_direct_topic(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        archived: bool,
+        nav: BotNavigationCallbacks,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let (Ok(parsed_bot), Ok(parsed_session)) =
+            (BotId::parse(bot_id), VibexSessionId::parse(session_id))
+        else {
+            return;
+        };
+        let target_sid = session_id.to_owned();
+        self.chat_busy.set(true);
+        self.topics_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot = parsed_bot.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .archive_direct_topic(req_bot, parsed_session, archived)
+                        .await
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.chat_busy.set(false);
+            match result {
+                Ok(Ok(updated)) => {
+                    let fallback_home = {
+                        let mut cache = controller.cache.borrow_mut();
+                        apply_topic_archive_update(
+                            &mut cache,
+                            &parsed_bot,
+                            &target_sid,
+                            archived,
+                            updated.archived_at_ms,
+                            controller.active_session.borrow().as_deref(),
+                        )
+                    };
+                    if let Some(home_id) = fallback_home {
+                        (nav.on_open_session)(&home_id);
+                        controller.sync_active_session(Some(&home_id));
+                    } else {
+                        controller.reproject_overview();
+                    }
+                    controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
+                Err(err) => controller.topics_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
     fn reproject_overview(&self) {
         if !self.feature_enabled.get_untracked() {
             self.avatar_clock.set_active(false);
@@ -547,6 +921,7 @@ impl BotController {
         let sessions = self.session_records.get_untracked();
         let unread_sessions = self.unread_sessions.get_untracked();
         let local_unread = self.local_unread_bots.borrow().clone();
+        let local_unread_sessions = self.local_unread_sessions.borrow().clone();
         let order = self.bot_order.borrow().clone();
         let cache = self.cache.borrow();
         let active_bot_id = active_session
@@ -560,9 +935,12 @@ impl BotController {
             active_bot_id.as_ref(),
             active_session.as_deref(),
             &cache.session_to_bot,
+            &cache.topics_by_bot,
+            cache.topics_supported,
             &sessions,
             &unread_sessions,
             &local_unread,
+            &local_unread_sessions,
             locale,
         );
         let banner = active_bot_id.as_ref().and_then(|bot_id| {
@@ -570,7 +948,28 @@ impl BotController {
                 .statuses
                 .iter()
                 .find(|status| &status.bot.id == bot_id)
-                .map(|status| project_chat_banner(status, locale))
+                .map(|status| {
+                    let topics = project_bot_direct_topics(
+                        status,
+                        cache
+                            .topics_by_bot
+                            .get(bot_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]),
+                        active_session.as_deref(),
+                        &sessions,
+                        &unread_sessions,
+                        &local_unread_sessions,
+                        locale,
+                    );
+                    project_chat_banner(
+                        status,
+                        active_session.as_deref(),
+                        topics,
+                        cache.topics_supported,
+                        locale,
+                    )
+                })
         });
         let total_needs_you = cache.needs_you.len();
         let has_bots = !cache.statuses.is_empty();
@@ -924,9 +1323,10 @@ impl BotController {
         self.chat_busy.set(true);
         let controller = self.clone();
         let backend = self.bot_backend.clone();
+        let req_bot = parsed.clone();
         detach(async move {
             let result = crate::runtime::handle()
-                .spawn(async move { backend.start_fresh_home_chat(parsed).await })
+                .spawn(async move { backend.start_fresh_home_chat(req_bot).await })
                 .await;
             if !controller.alive.get() {
                 return;
@@ -934,6 +1334,11 @@ impl BotController {
             controller.chat_busy.set(false);
             if let Ok(Ok(session)) = result {
                 let new_id = session.id.as_str().to_owned();
+                {
+                    let mut cache = controller.cache.borrow_mut();
+                    cache.session_to_bot.insert(new_id.clone(), parsed.clone());
+                    cache.selected_session_by_bot.insert(parsed, new_id.clone());
+                }
                 (nav.on_reload_and_open_session)(new_id.clone());
                 controller.refresh_overview(Some(new_id));
             }
@@ -1479,8 +1884,8 @@ impl BotController {
                 let controller = self.clone();
                 let nav = nav.clone();
                 Rc::new(move |bot_id: &str| {
-                    if let Some(session_id) = controller.home_session_for_bot(bot_id) {
-                        (nav.on_open_session)(&session_id);
+                    if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
+                        controller.select_topic(bot_id, &session_id, &nav);
                     } else {
                         controller.start_fresh(bot_id, nav.clone());
                     }
@@ -1497,6 +1902,7 @@ impl BotController {
             chat: BotChatBannerHost {
                 banner: self.chat_banner,
                 busy: self.chat_busy,
+                topics_error: self.topics_error,
                 render_avatar: Some(avatar_renderer.clone()),
                 on_start_fresh: {
                     let controller = self.clone();
@@ -1519,6 +1925,33 @@ impl BotController {
                     let controller = self.clone();
                     Rc::new(move |bot_id: &str, offer_id: &str| {
                         controller.accept_offer(bot_id, offer_id)
+                    })
+                },
+                on_select_topic: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str, session_id: &str| {
+                        controller.select_topic(bot_id, session_id, &nav);
+                    })
+                },
+                on_create_topic: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str, title: Option<String>| {
+                        controller.create_direct_topic(bot_id, title, nav.clone());
+                    })
+                },
+                on_rename_topic: {
+                    let controller = self.clone();
+                    Rc::new(move |bot_id: &str, session_id: &str, new_title: &str| {
+                        controller.rename_direct_topic(bot_id, session_id, new_title);
+                    })
+                },
+                on_archive_topic: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str, session_id: &str, archived: bool| {
+                        controller.archive_direct_topic(bot_id, session_id, archived, nav.clone());
                     })
                 },
             },
@@ -1628,10 +2061,10 @@ impl BotController {
                 },
                 on_open_needs_you_session: {
                     let controller = self.clone();
-                    let on_open = nav.on_open_session.clone();
+                    let nav = nav.clone();
                     Rc::new(move |session_id: &str| {
                         controller.activity_open.set(false);
-                        on_open(session_id);
+                        controller.open_needs_you_session(session_id, &nav);
                     })
                 },
                 on_approve_needs_you: {
@@ -1668,10 +2101,10 @@ impl BotController {
                 },
                 on_open: {
                     let controller = self.clone();
-                    let on_open = nav.on_open_session.clone();
+                    let nav = nav.clone();
                     Rc::new(move |session_id: &str| {
                         controller.inbox_open.set(false);
-                        on_open(session_id);
+                        controller.open_needs_you_session(session_id, &nav);
                     })
                 },
                 on_approve: {
@@ -1707,8 +2140,375 @@ enum OverviewFetch {
         statuses: Vec<BotStatusSnapshot>,
         needs_you: Vec<BotNeedsYouEntry>,
         rooms: Vec<BotRoomRecord>,
+        topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
+        topics_supported: bool,
         session_to_bot: BTreeMap<String, BotId>,
     },
+}
+
+enum TopicsFetchResult {
+    Loaded(Vec<BotHomeSessionSummary>),
+    Unsupported,
+    Error,
+}
+
+trait OverviewDataSource {
+    fn list_bot_statuses(&self) -> vibex_backend::BackendFuture<'_, Vec<BotStatusSnapshot>>;
+    fn list_needs_you(
+        &self,
+        bot_id: Option<BotId>,
+    ) -> vibex_backend::BackendFuture<'_, Vec<BotNeedsYouEntry>>;
+    fn list_bot_rooms(&self) -> vibex_backend::BackendFuture<'_, Vec<BotRoomRecord>>;
+    fn list_home_sessions(
+        &self,
+        bot_id: BotId,
+    ) -> vibex_backend::BackendFuture<'_, Vec<BotHomeSessionSummary>>;
+    fn list_bot_sessions(
+        &self,
+        bot_id: BotId,
+    ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>>;
+}
+
+impl OverviewDataSource for dyn BotBackend + '_ {
+    fn list_bot_statuses(&self) -> vibex_backend::BackendFuture<'_, Vec<BotStatusSnapshot>> {
+        BotBackend::list_bot_statuses(self)
+    }
+
+    fn list_needs_you(
+        &self,
+        bot_id: Option<BotId>,
+    ) -> vibex_backend::BackendFuture<'_, Vec<BotNeedsYouEntry>> {
+        BotBackend::list_needs_you(self, bot_id)
+    }
+
+    fn list_bot_rooms(&self) -> vibex_backend::BackendFuture<'_, Vec<BotRoomRecord>> {
+        BotBackend::list_bot_rooms(self)
+    }
+
+    fn list_home_sessions(
+        &self,
+        bot_id: BotId,
+    ) -> vibex_backend::BackendFuture<'_, Vec<BotHomeSessionSummary>> {
+        BotBackend::list_home_sessions(self, bot_id)
+    }
+
+    fn list_bot_sessions(
+        &self,
+        bot_id: BotId,
+    ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
+        BotBackend::list_bot_sessions(self, bot_id)
+    }
+}
+
+async fn fetch_bot_overview(
+    backend: &dyn BotBackend,
+) -> vibex_backend::BackendResult<OverviewFetch> {
+    fetch_bot_overview_with(backend).await
+}
+
+async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
+    backend: &B,
+) -> vibex_backend::BackendResult<OverviewFetch> {
+    let statuses = match backend.list_bot_statuses().await {
+        Ok(list) => list,
+        Err(err) if is_bot_unsupported(&err) => return Ok(OverviewFetch::Unsupported),
+        Err(err) => return Err(err),
+    };
+    let (needs_you_res, rooms_res) =
+        tokio::join!(backend.list_needs_you(None), backend.list_bot_rooms());
+    let needs_you = needs_you_res.unwrap_or_default();
+    let rooms = rooms_res.unwrap_or_default();
+
+    let mut session_to_bot = BTreeMap::new();
+    for status in &statuses {
+        if let Some(home_id) = &status.bot.home_session_id {
+            session_to_bot.insert(home_id.as_str().to_owned(), status.bot.id.clone());
+        }
+    }
+    for entry in &needs_you {
+        session_to_bot
+            .entry(entry.session_id.as_str().to_owned())
+            .or_insert_with(|| entry.bot_id.clone());
+    }
+
+    let unarchived_ids: Vec<BotId> = statuses
+        .iter()
+        .filter(|status| status.bot.archived_at_ms.is_none())
+        .map(|status| status.bot.id.clone())
+        .collect();
+
+    let per_bot_fetches = join_all(unarchived_ids.into_iter().map(|bot_id| async move {
+        let (topics_res, links_res) = tokio::join!(
+            backend.list_home_sessions(bot_id.clone()),
+            backend.list_bot_sessions(bot_id.clone()),
+        );
+        let topics = match topics_res {
+            Ok(list) => TopicsFetchResult::Loaded(list),
+            Err(err) if is_bot_unsupported(&err) => TopicsFetchResult::Unsupported,
+            Err(_) => TopicsFetchResult::Error,
+        };
+        let links = links_res.unwrap_or_default();
+        (bot_id, topics, links)
+    }))
+    .await;
+
+    let mut topics_by_bot = BTreeMap::new();
+    let mut any_topics_loaded = false;
+    let mut any_topics_unsupported = false;
+    for (bot_id, topics_res, links) in per_bot_fetches {
+        for link in links {
+            session_to_bot.insert(link.session_id.as_str().to_owned(), bot_id.clone());
+        }
+        match topics_res {
+            TopicsFetchResult::Loaded(topics) => {
+                any_topics_loaded = true;
+                for topic in &topics {
+                    session_to_bot.insert(topic.session_id.as_str().to_owned(), bot_id.clone());
+                }
+                topics_by_bot.insert(bot_id, topics);
+            }
+            TopicsFetchResult::Unsupported => {
+                any_topics_unsupported = true;
+            }
+            TopicsFetchResult::Error => {}
+        }
+    }
+    let topics_supported = any_topics_loaded || !any_topics_unsupported;
+
+    Ok(OverviewFetch::Loaded {
+        statuses,
+        needs_you,
+        rooms,
+        topics_by_bot,
+        topics_supported,
+        session_to_bot,
+    })
+}
+
+fn build_excluded_ids(
+    statuses: &[BotStatusSnapshot],
+    session_to_bot: &BTreeMap<String, BotId>,
+) -> BotExcludedIds {
+    let mut excluded = BotExcludedIds::default();
+    for status in statuses {
+        excluded
+            .workspace_ids
+            .insert(status.bot.home_workspace_id.as_str().to_owned());
+        if let Some(home_id) = &status.bot.home_session_id {
+            excluded.session_ids.insert(home_id.as_str().to_owned());
+        }
+    }
+    for session_id in session_to_bot.keys() {
+        excluded.session_ids.insert(session_id.clone());
+    }
+    excluded
+}
+
+fn is_direct_topic_session(cache: &BotCache, bot_id: &BotId, session_id: &str) -> bool {
+    if cache
+        .statuses
+        .iter()
+        .find(|status| &status.bot.id == bot_id)
+        .and_then(|status| status.bot.home_session_id.as_ref())
+        .is_some_and(|home| home.as_str() == session_id)
+    {
+        return true;
+    }
+    cache.topics_by_bot.get(bot_id).is_some_and(|topics| {
+        topics
+            .iter()
+            .any(|topic| topic.session_id.as_str() == session_id)
+    })
+}
+
+fn resolve_preferred_session_for_bot(
+    status: &BotStatusSnapshot,
+    topics: &[BotHomeSessionSummary],
+    selected_session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(selected) = selected_session_id {
+        let is_home = status
+            .bot
+            .home_session_id
+            .as_ref()
+            .is_some_and(|home| home.as_str() == selected);
+        if is_home {
+            return Some(selected.to_owned());
+        }
+        if topics
+            .iter()
+            .any(|topic| topic.session_id.as_str() == selected && topic.archived_at_ms.is_none())
+        {
+            return Some(selected.to_owned());
+        }
+        if topics.is_empty() {
+            return Some(selected.to_owned());
+        }
+    }
+    if let Some(home) = status.bot.home_session_id.as_ref() {
+        return Some(home.as_str().to_owned());
+    }
+    topics
+        .iter()
+        .find(|topic| topic.is_home)
+        .or_else(|| topics.iter().find(|topic| topic.archived_at_ms.is_none()))
+        .map(|topic| topic.session_id.as_str().to_owned())
+}
+
+fn apply_overview_to_cache(
+    cache: &mut BotCache,
+    statuses: Vec<BotStatusSnapshot>,
+    needs_you: Vec<BotNeedsYouEntry>,
+    rooms: Vec<BotRoomRecord>,
+    mut topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
+    topics_supported: bool,
+    mut session_to_bot: BTreeMap<String, BotId>,
+) -> BotExcludedIds {
+    let surviving_ids: HashSet<BotId> = statuses.iter().map(|s| s.bot.id.clone()).collect();
+    if topics_supported {
+        // Preserve previously loaded topic lists for surviving unarchived bots
+        // whose individual `list_home_sessions` call hit a transient error.
+        for status in &statuses {
+            if status.bot.archived_at_ms.is_none()
+                && !topics_by_bot.contains_key(&status.bot.id)
+                && let Some(prev) = cache.topics_by_bot.get(&status.bot.id)
+            {
+                for topic in prev {
+                    session_to_bot
+                        .insert(topic.session_id.as_str().to_owned(), status.bot.id.clone());
+                }
+                topics_by_bot.insert(status.bot.id.clone(), prev.clone());
+            }
+        }
+    } else {
+        topics_by_bot.clear();
+    }
+
+    cache.needs_you_by_id = needs_you
+        .iter()
+        .map(|entry| (entry.id.clone(), entry.clone()))
+        .collect();
+    cache.statuses = statuses;
+    cache.needs_you = needs_you;
+    cache.rooms = rooms;
+    cache.topics_by_bot = topics_by_bot;
+    cache.topics_supported = topics_supported;
+    cache.session_to_bot = session_to_bot;
+
+    cache
+        .selected_session_by_bot
+        .retain(|bot_id, _| surviving_ids.contains(bot_id));
+    for status in &cache.statuses {
+        let topics = cache
+            .topics_by_bot
+            .get(&status.bot.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let current = cache
+            .selected_session_by_bot
+            .get(&status.bot.id)
+            .map(String::as_str);
+        if let Some(resolved) = resolve_preferred_session_for_bot(status, topics, current) {
+            cache
+                .selected_session_by_bot
+                .insert(status.bot.id.clone(), resolved);
+        } else {
+            cache.selected_session_by_bot.remove(&status.bot.id);
+        }
+    }
+
+    build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+}
+
+fn apply_topic_archive_update(
+    cache: &mut BotCache,
+    bot_id: &BotId,
+    target_session_id: &str,
+    archived: bool,
+    archived_at_ms: Option<i64>,
+    active_session_id: Option<&str>,
+) -> Option<String> {
+    let next_archived_at = if archived {
+        archived_at_ms.or_else(|| Some(now_utc_ms()))
+    } else {
+        None
+    };
+    if let Some(topics) = cache.topics_by_bot.get_mut(bot_id)
+        && let Some(topic) = topics
+            .iter_mut()
+            .find(|t| t.session_id.as_str() == target_session_id)
+    {
+        topic.archived_at_ms = next_archived_at;
+    }
+
+    if !archived {
+        return None;
+    }
+
+    let home_session_id = cache
+        .statuses
+        .iter()
+        .find(|status| &status.bot.id == bot_id)
+        .and_then(|status| {
+            status
+                .bot
+                .home_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+        })
+        .or_else(|| {
+            cache.topics_by_bot.get(bot_id).and_then(|topics| {
+                topics
+                    .iter()
+                    .find(|topic| topic.is_home)
+                    .map(|topic| topic.session_id.as_str().to_owned())
+            })
+        });
+
+    let was_selected = cache
+        .selected_session_by_bot
+        .get(bot_id)
+        .is_some_and(|sid| sid == target_session_id);
+    if was_selected {
+        if let Some(home) = home_session_id.clone() {
+            cache.selected_session_by_bot.insert(bot_id.clone(), home);
+        } else {
+            cache.selected_session_by_bot.remove(bot_id);
+        }
+    }
+
+    if active_session_id == Some(target_session_id) {
+        home_session_id
+    } else {
+        None
+    }
+}
+
+fn resolve_needs_you_open(cache: &mut BotCache, session_id: &str) -> Option<BotId> {
+    let direct_owner = cache.session_to_bot.get(session_id).cloned().or_else(|| {
+        cache
+            .needs_you
+            .iter()
+            .find(|entry| entry.session_id.as_str() == session_id)
+            .map(|entry| entry.bot_id.clone())
+    });
+    if let Some(bot_id) = direct_owner.as_ref() {
+        let is_worker_session = cache.needs_you.iter().any(|entry| {
+            entry
+                .worker_session_id
+                .as_ref()
+                .is_some_and(|worker_id| worker_id.as_str() == session_id)
+        });
+        if !is_worker_session {
+            cache
+                .session_to_bot
+                .insert(session_id.to_owned(), bot_id.clone());
+            cache
+                .selected_session_by_bot
+                .insert(bot_id.clone(), session_id.to_owned());
+        }
+    }
+    direct_owner
 }
 
 struct ActivityFetch {
@@ -1963,14 +2763,137 @@ fn current_local_snooze_presets(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn project_bot_direct_topics(
+    status: &BotStatusSnapshot,
+    topics: &[BotHomeSessionSummary],
+    active_session_id: Option<&str>,
+    sessions: &[AgentSession],
+    unread_sessions: &[String],
+    local_unread_sessions: &BTreeMap<String, usize>,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotDirectTopicView> {
+    let unread_set: HashSet<&str> = unread_sessions.iter().map(String::as_str).collect();
+    let sessions_by_id: BTreeMap<&str, &AgentSession> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+    let home_session_id = status.bot.home_session_id.as_ref().map(|id| id.as_str());
+    let main_chat_label = locale.text("Main chat", "主对话", "主對話");
+    let untitled_topic_label = locale.text("Topic", "旁聊", "旁聊");
+
+    if topics.is_empty() {
+        let Some(home_sid) = home_session_id else {
+            return Vec::new();
+        };
+        let is_active = active_session_id == Some(home_sid);
+        let session = sessions_by_id.get(home_sid).copied();
+        let is_running = !status.bot.paused
+            && session.is_some_and(|s| {
+                matches!(
+                    s.display_state(),
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            });
+        let desktop_unread = usize::from(!is_active && unread_set.contains(home_sid));
+        let local_unread = if is_active {
+            0
+        } else {
+            local_unread_sessions.get(home_sid).copied().unwrap_or(0)
+        };
+        return vec![BotDirectTopicView {
+            bot_id: status.bot.id.as_str().to_owned(),
+            session_id: home_sid.to_owned(),
+            title: main_chat_label.to_owned(),
+            is_home: true,
+            is_archived: false,
+            is_active,
+            is_running,
+            unread_count: if is_active {
+                0
+            } else {
+                status.unread_count.max(desktop_unread).max(local_unread)
+            },
+            pending_attention_count: status.needs_you.len(),
+            preview: None,
+        }];
+    }
+
+    let mut ordered: Vec<&BotHomeSessionSummary> = topics.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_home = a.is_home || home_session_id == Some(a.session_id.as_str());
+        let b_home = b.is_home || home_session_id == Some(b.session_id.as_str());
+        b_home
+            .cmp(&a_home)
+            .then_with(|| a.archived_at_ms.is_some().cmp(&b.archived_at_ms.is_some()))
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+    });
+
+    ordered
+        .into_iter()
+        .map(|topic| {
+            let sid = topic.session_id.as_str();
+            let is_home = topic.is_home || home_session_id == Some(sid);
+            let is_archived = !is_home && topic.archived_at_ms.is_some();
+            let is_active = active_session_id == Some(sid);
+            let session = sessions_by_id.get(sid).copied();
+            let state = session
+                .map(AgentSession::display_state)
+                .unwrap_or(topic.state);
+            let is_running = !status.bot.paused
+                && matches!(
+                    state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+            let desktop_unread = usize::from(!is_active && unread_set.contains(sid));
+            let local_unread = if is_active {
+                0
+            } else {
+                local_unread_sessions.get(sid).copied().unwrap_or(0)
+            };
+            let unread_count = if is_active {
+                0
+            } else {
+                (topic.unread_count as usize)
+                    .max(desktop_unread)
+                    .max(local_unread)
+            };
+            let trimmed = topic.title.trim();
+            let title = if is_home {
+                main_chat_label.to_owned()
+            } else if trimmed.is_empty() {
+                untitled_topic_label.to_owned()
+            } else {
+                trimmed.to_owned()
+            };
+            BotDirectTopicView {
+                bot_id: status.bot.id.as_str().to_owned(),
+                session_id: sid.to_owned(),
+                title,
+                is_home,
+                is_archived,
+                is_active,
+                is_running,
+                unread_count,
+                pending_attention_count: topic.pending_attention_count as usize,
+                preview: topic.preview.clone(),
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn project_sidebar_rows(
     statuses: &[BotStatusSnapshot],
     active_bot_id: Option<&BotId>,
     active_session_id: Option<&str>,
     session_to_bot: &BTreeMap<String, BotId>,
+    topics_by_bot: &BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
+    topics_supported: bool,
     sessions: &[AgentSession],
     unread_sessions: &[String],
     local_unread: &BTreeMap<String, usize>,
+    local_unread_sessions: &BTreeMap<String, usize>,
     locale: vibex_ui::locale::Locale,
 ) -> Vec<BotSidebarRowView> {
     let unread_set: HashSet<&str> = unread_sessions.iter().map(String::as_str).collect();
@@ -1992,6 +2915,18 @@ fn project_sidebar_rows(
         .map(|status| {
             let bot_id_str = status.bot.id.as_str();
             let active = active_bot_id.is_some_and(|id| id == &status.bot.id);
+            let topics = project_bot_direct_topics(
+                status,
+                topics_by_bot
+                    .get(&status.bot.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                active_session_id,
+                sessions,
+                unread_sessions,
+                local_unread_sessions,
+                locale,
+            );
             let mut desktop_unread_count = 0usize;
             for (sid, owner) in session_to_bot {
                 if owner == &status.bot.id
@@ -2002,6 +2937,11 @@ fn project_sidebar_rows(
                     desktop_unread_count += 1;
                 }
             }
+            let topics_unread_count: usize = topics
+                .iter()
+                .filter(|topic| !topic.is_archived && !topic.is_active)
+                .map(|topic| topic.unread_count)
+                .sum();
             let local_unread_count = local_unread.get(bot_id_str).copied().unwrap_or(0);
             let unread_count = if active {
                 0
@@ -2010,6 +2950,7 @@ fn project_sidebar_rows(
                     .unread_count
                     .max(desktop_unread_count)
                     .max(local_unread_count)
+                    .max(topics_unread_count)
             };
             let any_session_running = sessions.iter().any(|session| {
                 matches!(
@@ -2017,7 +2958,7 @@ fn project_sidebar_rows(
                     AgentSessionState::Running | AgentSessionState::Initializing
                 ) && (session_to_bot.get(session.id.as_str()) == Some(&status.bot.id)
                     || session.workspace_id == status.bot.home_workspace_id)
-            });
+            }) || topics.iter().any(|topic| topic.is_running);
             let is_running = !status.bot.paused
                 && (status.expression == BotExpressionState::Working
                     || !status.active_workers.is_empty()
@@ -2035,6 +2976,8 @@ fn project_sidebar_rows(
                 is_running,
                 is_paused: status.bot.paused,
                 active,
+                topics_supported,
+                topics,
             }
         })
         .collect()
@@ -2185,6 +3128,9 @@ fn project_managed_sessions(
 
 fn project_chat_banner(
     status: &BotStatusSnapshot,
+    active_session_id: Option<&str>,
+    topics: Vec<BotDirectTopicView>,
+    topics_supported: bool,
     locale: vibex_ui::locale::Locale,
 ) -> BotChatBannerView {
     let first_look_summary = status
@@ -2207,6 +3153,38 @@ fn project_chat_banner(
     let quota_resume_caption = status
         .quota_resume_at_ms
         .map(|ts| format_quota_resume_caption(ts, locale));
+    let active_topic = active_session_id
+        .and_then(|sid| topics.iter().find(|topic| topic.session_id == sid))
+        .or_else(|| topics.iter().find(|topic| topic.is_active))
+        .or_else(|| topics.iter().find(|topic| topic.is_home));
+    let main_chat_label = locale.text("Main chat", "主对话", "主對話");
+    let (resolved_session_id, active_topic_title, active_topic_is_home, active_topic_is_archived) =
+        match active_topic {
+            Some(topic) => (
+                Some(topic.session_id.clone()),
+                topic.title.clone(),
+                topic.is_home,
+                topic.is_archived,
+            ),
+            None => (
+                active_session_id.map(str::to_owned).or_else(|| {
+                    status
+                        .bot
+                        .home_session_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned())
+                }),
+                main_chat_label.to_owned(),
+                true,
+                false,
+            ),
+        };
+    let unarchived_topic_count = topics.iter().filter(|topic| !topic.is_archived).count();
+    let topic_count = if topics.is_empty() {
+        usize::from(resolved_session_id.is_some())
+    } else {
+        unarchived_topic_count.max(1)
+    };
     BotChatBannerView {
         bot_id: status.bot.id.as_str().to_owned(),
         bot_name: status.bot.name.clone(),
@@ -2222,6 +3200,13 @@ fn project_chat_banner(
         // Project authorization lives exclusively in Bot Detail -> Computer, never
         // as an inline offer banner inside direct Bot chat (matches Desktop).
         offers: Vec::new(),
+        active_session_id: resolved_session_id,
+        active_topic_title,
+        active_topic_is_home,
+        active_topic_is_archived,
+        topic_count,
+        topics_supported,
+        topics,
     }
 }
 
@@ -2499,10 +3484,28 @@ mod tests {
             pending_offers: Vec::new(),
             managed_sessions: Vec::new(),
         };
-        let banner = project_chat_banner(&status, vibex_ui::locale::Locale::En);
+        let topics = project_bot_direct_topics(
+            &status,
+            &[],
+            Some(home_session.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::En,
+        );
+        let banner = project_chat_banner(
+            &status,
+            Some(home_session.as_str()),
+            topics,
+            true,
+            vibex_ui::locale::Locale::En,
+        );
         assert_eq!(banner.bot_name, "Nova");
         assert!(banner.is_headless_server);
         assert!(banner.offers.is_empty());
+        assert!(banner.active_topic_is_home);
+        assert_eq!(banner.active_topic_title, "Main chat");
+        assert_eq!(banner.topic_count, 1);
     }
 
     fn sample_status(id: &str, name: &str) -> BotStatusSnapshot {
@@ -2524,6 +3527,80 @@ mod tests {
             quota_resume_at_ms: None,
             pending_offers: Vec::new(),
             managed_sessions: Vec::new(),
+        }
+    }
+
+    fn sample_topic_summary(
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        is_home: bool,
+        title: &str,
+        updated_at_ms: i64,
+        archived_at_ms: Option<i64>,
+    ) -> BotHomeSessionSummary {
+        BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: session_id.clone(),
+            is_home,
+            title: title.to_owned(),
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 1,
+            preview: None,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+            archived_at_ms,
+            pending_context_reset_at_ms: None,
+        }
+    }
+
+    struct FakeOverviewBackend {
+        statuses: Vec<BotStatusSnapshot>,
+        needs_you: Vec<BotNeedsYouEntry>,
+        topics_results: BTreeMap<BotId, Result<Vec<BotHomeSessionSummary>, BackendError>>,
+        requested_topic_bots: std::sync::Mutex<Vec<BotId>>,
+    }
+
+    impl OverviewDataSource for FakeOverviewBackend {
+        fn list_bot_statuses(&self) -> vibex_backend::BackendFuture<'_, Vec<BotStatusSnapshot>> {
+            let statuses = self.statuses.clone();
+            Box::pin(async move { Ok(statuses) })
+        }
+
+        fn list_needs_you(
+            &self,
+            _bot_id: Option<BotId>,
+        ) -> vibex_backend::BackendFuture<'_, Vec<BotNeedsYouEntry>> {
+            let needs_you = self.needs_you.clone();
+            Box::pin(async move { Ok(needs_you) })
+        }
+
+        fn list_bot_rooms(&self) -> vibex_backend::BackendFuture<'_, Vec<BotRoomRecord>> {
+            Box::pin(async move { Ok(Vec::new()) })
+        }
+
+        fn list_home_sessions(
+            &self,
+            bot_id: BotId,
+        ) -> vibex_backend::BackendFuture<'_, Vec<BotHomeSessionSummary>> {
+            self.requested_topic_bots
+                .lock()
+                .expect("lock")
+                .push(bot_id.clone());
+            let res = self
+                .topics_results
+                .get(&bot_id)
+                .cloned()
+                .unwrap_or_else(|| Ok(Vec::new()));
+            Box::pin(async move { res })
+        }
+
+        fn list_bot_sessions(
+            &self,
+            _bot_id: BotId,
+        ) -> vibex_backend::BackendFuture<'_, Vec<vibex_core::BotSessionLink>> {
+            Box::pin(async move { Ok(Vec::new()) })
         }
     }
 
@@ -2611,32 +3688,394 @@ mod tests {
         session_to_bot.insert(home_sid.clone(), status.bot.id.clone());
         let mut local_unread = BTreeMap::new();
         local_unread.insert(status.bot.id.as_str().to_owned(), 2);
+        let topics_by_bot = BTreeMap::new();
+        let local_unread_sessions = BTreeMap::new();
 
         let inactive_rows = project_sidebar_rows(
             std::slice::from_ref(&status),
             None,
             None,
             &session_to_bot,
+            &topics_by_bot,
+            true,
             &[],
             std::slice::from_ref(&home_sid),
             &local_unread,
+            &local_unread_sessions,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(inactive_rows.len(), 1);
         assert_eq!(inactive_rows[0].unread_count, 2);
         assert!(inactive_rows[0].is_running);
+        assert!(inactive_rows[0].topics_supported);
+        assert_eq!(inactive_rows[0].topics.len(), 1);
 
         let active_rows = project_sidebar_rows(
             std::slice::from_ref(&status),
             Some(&status.bot.id),
             Some(&home_sid),
             &session_to_bot,
+            &topics_by_bot,
+            true,
             &[],
             std::slice::from_ref(&home_sid),
             &local_unread,
+            &local_unread_sessions,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(active_rows[0].unread_count, 0);
         assert!(active_rows[0].active);
+        assert!(active_rows[0].topics[0].is_active);
+    }
+
+    #[tokio::test]
+    async fn fetch_bot_overview_loads_direct_topics_for_unarchived_bots_only() {
+        let active_status = sample_status("bot_01J000000000000000000000A", "Alpha");
+        let mut archived_status = sample_status("bot_01J000000000000000000000B", "Archived");
+        archived_status.bot.archived_at_ms = Some(1_700_000_000_000);
+
+        let home_sid = active_status.bot.home_session_id.clone().expect("home sid");
+        let side_sid = VibexSessionId::new();
+        let mut topics_results = BTreeMap::new();
+        topics_results.insert(
+            active_status.bot.id.clone(),
+            Ok(vec![
+                sample_topic_summary(&active_status.bot.id, &home_sid, true, "", 100, None),
+                sample_topic_summary(
+                    &active_status.bot.id,
+                    &side_sid,
+                    false,
+                    "Release triage",
+                    200,
+                    None,
+                ),
+            ]),
+        );
+
+        let backend = FakeOverviewBackend {
+            statuses: vec![active_status.clone(), archived_status.clone()],
+            needs_you: Vec::new(),
+            topics_results,
+            requested_topic_bots: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let fetched = fetch_bot_overview_with(&backend)
+            .await
+            .expect("overview ok");
+        let requested = backend.requested_topic_bots.lock().expect("lock").clone();
+        assert_eq!(requested, vec![active_status.bot.id.clone()]);
+
+        match fetched {
+            OverviewFetch::Loaded {
+                topics_by_bot,
+                topics_supported,
+                session_to_bot,
+                ..
+            } => {
+                assert!(topics_supported);
+                assert_eq!(
+                    topics_by_bot.get(&active_status.bot.id).map(Vec::len),
+                    Some(2)
+                );
+                assert_eq!(
+                    session_to_bot.get(side_sid.as_str()),
+                    Some(&active_status.bot.id)
+                );
+                assert_eq!(
+                    session_to_bot.get(home_sid.as_str()),
+                    Some(&active_status.bot.id)
+                );
+            }
+            OverviewFetch::Unsupported => panic!("expected loaded overview"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_bot_overview_degrades_gracefully_when_topics_rpc_unsupported() {
+        let status = sample_status("bot_01J000000000000000000000A", "Alpha");
+        let mut topics_results = BTreeMap::new();
+        topics_results.insert(
+            status.bot.id.clone(),
+            Err(BackendError::unsupported(
+                "unsupported_method",
+                "bot.listHomeSessions is not supported by this host",
+            )),
+        );
+        let backend = FakeOverviewBackend {
+            statuses: vec![status.clone()],
+            needs_you: Vec::new(),
+            topics_results,
+            requested_topic_bots: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let fetched = fetch_bot_overview_with(&backend)
+            .await
+            .expect("overview ok");
+        match fetched {
+            OverviewFetch::Loaded {
+                statuses,
+                topics_by_bot,
+                topics_supported,
+                session_to_bot,
+                ..
+            } => {
+                assert_eq!(statuses.len(), 1);
+                assert!(!topics_supported);
+                assert!(topics_by_bot.is_empty());
+                let home_sid = status.bot.home_session_id.as_ref().expect("home");
+                assert_eq!(session_to_bot.get(home_sid.as_str()), Some(&status.bot.id));
+
+                let fallback_topics = project_bot_direct_topics(
+                    &status,
+                    &[],
+                    Some(home_sid.as_str()),
+                    &[],
+                    &[],
+                    &BTreeMap::new(),
+                    vibex_ui::locale::Locale::En,
+                );
+                assert_eq!(fallback_topics.len(), 1);
+                assert!(fallback_topics[0].is_home);
+                assert_eq!(fallback_topics[0].session_id, home_sid.as_str());
+            }
+            OverviewFetch::Unsupported => panic!("expected degraded loaded overview"),
+        }
+    }
+
+    #[test]
+    fn project_topics_and_banner_order_main_then_active_then_archived() {
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let home_sid = status.bot.home_session_id.clone().expect("home");
+        let older_side = VibexSessionId::new();
+        let newer_side = VibexSessionId::new();
+        let archived_side = VibexSessionId::new();
+
+        let mut newer_summary = sample_topic_summary(
+            &status.bot.id,
+            &newer_side,
+            false,
+            "Deploy checklist",
+            300,
+            None,
+        );
+        newer_summary.state = AgentSessionState::Running;
+        newer_summary.unread_count = 2;
+
+        let raw_topics = vec![
+            sample_topic_summary(
+                &status.bot.id,
+                &archived_side,
+                false,
+                "Old incident",
+                500,
+                Some(550),
+            ),
+            sample_topic_summary(&status.bot.id, &older_side, false, "CI logs", 200, None),
+            newer_summary,
+            sample_topic_summary(&status.bot.id, &home_sid, true, "ignored", 100, None),
+        ];
+
+        let projected = project_bot_direct_topics(
+            &status,
+            &raw_topics,
+            Some(newer_side.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::En,
+        );
+        let ids: Vec<&str> = projected.iter().map(|t| t.session_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                home_sid.as_str(),
+                newer_side.as_str(),
+                older_side.as_str(),
+                archived_side.as_str(),
+            ]
+        );
+        assert!(projected[0].is_home);
+        assert_eq!(projected[0].title, "Main chat");
+        assert!(projected[1].is_active);
+        assert!(projected[1].is_running);
+        assert_eq!(projected[1].unread_count, 0);
+        assert!(projected[3].is_archived);
+
+        let banner = project_chat_banner(
+            &status,
+            Some(newer_side.as_str()),
+            projected,
+            true,
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(
+            banner.active_session_id.as_deref(),
+            Some(newer_side.as_str())
+        );
+        assert_eq!(banner.active_topic_title, "Deploy checklist");
+        assert!(!banner.active_topic_is_home);
+        assert!(!banner.active_topic_is_archived);
+        assert_eq!(banner.topic_count, 3);
+    }
+
+    #[test]
+    fn apply_overview_preserves_selected_side_topic_and_falls_back_on_archive() {
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let home_sid = status.bot.home_session_id.clone().expect("home");
+        let side_sid = VibexSessionId::new();
+
+        let mut cache = BotCache::default();
+        cache
+            .selected_session_by_bot
+            .insert(status.bot.id.clone(), side_sid.as_str().to_owned());
+
+        let mut topics_by_bot = BTreeMap::new();
+        topics_by_bot.insert(
+            status.bot.id.clone(),
+            vec![
+                sample_topic_summary(&status.bot.id, &home_sid, true, "", 100, None),
+                sample_topic_summary(&status.bot.id, &side_sid, false, "Side topic", 200, None),
+            ],
+        );
+        let mut session_to_bot = BTreeMap::new();
+        session_to_bot.insert(home_sid.as_str().to_owned(), status.bot.id.clone());
+        session_to_bot.insert(side_sid.as_str().to_owned(), status.bot.id.clone());
+
+        let excluded = apply_overview_to_cache(
+            &mut cache,
+            vec![status.clone()],
+            Vec::new(),
+            Vec::new(),
+            topics_by_bot,
+            true,
+            session_to_bot,
+        );
+        assert!(excluded.session_ids.contains(side_sid.as_str()));
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(side_sid.as_str())
+        );
+
+        // Archiving the active side topic falls back to home_session_id.
+        let fallback = apply_topic_archive_update(
+            &mut cache,
+            &status.bot.id,
+            side_sid.as_str(),
+            true,
+            Some(999),
+            Some(side_sid.as_str()),
+        );
+        assert_eq!(fallback.as_deref(), Some(home_sid.as_str()));
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(home_sid.as_str())
+        );
+
+        // Unarchiving clears archived_at_ms without triggering navigation fallback.
+        let restore = apply_topic_archive_update(
+            &mut cache,
+            &status.bot.id,
+            side_sid.as_str(),
+            false,
+            None,
+            Some(home_sid.as_str()),
+        );
+        assert_eq!(restore, None);
+        assert!(
+            cache.topics_by_bot[&status.bot.id]
+                .iter()
+                .find(|t| t.session_id == side_sid)
+                .is_some_and(|t| t.archived_at_ms.is_none())
+        );
+    }
+
+    #[test]
+    fn needs_you_side_topic_navigates_to_exact_topic_session_id() {
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let home_sid = status.bot.home_session_id.clone().expect("home");
+        let side_sid = VibexSessionId::new();
+        let worker_sid = VibexSessionId::new();
+
+        let topic_entry = BotNeedsYouEntry {
+            id: "ny-topic".to_owned(),
+            bot_id: status.bot.id.clone(),
+            bot_name: "Nova".to_owned(),
+            item_id: None,
+            item_number: None,
+            session_id: side_sid.clone(),
+            worker_session_id: None,
+            title: "Approve deploy".to_owned(),
+            detail: "Needs confirmation in side topic".to_owned(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 100,
+        };
+        let worker_entry = BotNeedsYouEntry {
+            id: "ny-worker".to_owned(),
+            bot_id: status.bot.id.clone(),
+            bot_name: "Nova".to_owned(),
+            item_id: None,
+            item_number: None,
+            session_id: home_sid.clone(),
+            worker_session_id: Some(worker_sid.clone()),
+            title: "Worker approval".to_owned(),
+            detail: "Needs confirmation in worker".to_owned(),
+            approval_request_id: None,
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 200,
+        };
+
+        let cards = project_needs_you_cards(
+            &[topic_entry.clone(), worker_entry.clone()],
+            std::slice::from_ref(&status),
+            &[],
+        );
+        assert_eq!(cards[0].target_session_id, side_sid.as_str());
+        assert_eq!(cards[1].target_session_id, worker_sid.as_str());
+
+        let mut cache = BotCache {
+            statuses: vec![status.clone()],
+            needs_you: vec![topic_entry, worker_entry],
+            ..BotCache::default()
+        };
+        cache
+            .selected_session_by_bot
+            .insert(status.bot.id.clone(), home_sid.as_str().to_owned());
+
+        // Opening the side-topic Needs-you card selects that exact side topic.
+        let owner = resolve_needs_you_open(&mut cache, side_sid.as_str());
+        assert_eq!(owner, Some(status.bot.id.clone()));
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(side_sid.as_str())
+        );
+        assert_eq!(
+            cache.session_to_bot.get(side_sid.as_str()),
+            Some(&status.bot.id)
+        );
+
+        // Opening a delegated worker session does not clobber selected direct topic.
+        let worker_owner = resolve_needs_you_open(&mut cache, worker_sid.as_str());
+        assert_eq!(worker_owner, None);
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(side_sid.as_str())
+        );
     }
 }

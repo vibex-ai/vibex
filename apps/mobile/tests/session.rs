@@ -5145,13 +5145,25 @@ fn BotShell() -> impl IntoElement {
             BotAuthorizedProjectRowView, BotItemRowView, BotManagedSessionRowView,
             BotMemorySummaryView, BotRoutineRowView, BotWorkerRowView,
         },
-        bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
+        bot_chat::{BotChatBannerView, BotDirectTopicView, BotOfferCardView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
         session::BotSessionHost,
     };
 
     let mut host = host_with(None, None);
     let mut bot = BotSessionHost::inert();
+    let nova_topics = vec![BotDirectTopicView {
+        bot_id: "bot-nova".to_owned(),
+        session_id: "sess-nova-home".to_owned(),
+        title: "Main chat".to_owned(),
+        is_home: true,
+        is_archived: false,
+        is_active: true,
+        is_running: true,
+        unread_count: 0,
+        pending_attention_count: 1,
+        preview: None,
+    }];
     bot.sidebar_bots.set(vec![
         BotSidebarRowView {
             bot_id: "bot-nova".to_owned(),
@@ -5164,6 +5176,8 @@ fn BotShell() -> impl IntoElement {
             is_running: true,
             is_paused: false,
             active: true,
+            topics_supported: true,
+            topics: nova_topics.clone(),
         },
         BotSidebarRowView {
             bot_id: "bot-echo".to_owned(),
@@ -5176,6 +5190,8 @@ fn BotShell() -> impl IntoElement {
             is_running: false,
             is_paused: false,
             active: false,
+            topics_supported: true,
+            topics: Vec::new(),
         },
     ]);
     bot.needs_you_count.set(1);
@@ -5198,6 +5214,13 @@ fn BotShell() -> impl IntoElement {
             action_label: "Authorize project".to_owned(),
             accepted: false,
         }],
+        active_session_id: Some("sess-nova-home".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: true,
+        topics: nova_topics,
     }));
 
     let sidebar_bots = bot.sidebar_bots;
@@ -5457,6 +5480,287 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
 }
 
 #[component]
+fn BotTopicsShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotChatBannerView, BotDirectTopicView, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+
+    let initial_topics = vec![
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-home".to_owned(),
+            title: "Main chat".to_owned(),
+            is_home: true,
+            is_archived: false,
+            is_active: false,
+            is_running: false,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: None,
+        },
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-side".to_owned(),
+            title: "Release triage".to_owned(),
+            is_home: false,
+            is_archived: false,
+            is_active: true,
+            is_running: true,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: Some("Checking CI status".to_owned()),
+        },
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-archived".to_owned(),
+            title: "Old incident".to_owned(),
+            is_home: false,
+            is_archived: true,
+            is_active: false,
+            is_running: false,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: None,
+        },
+    ];
+
+    let sync_topics = {
+        let sidebar_bots = bot.sidebar_bots;
+        let banner_sig = bot.chat.banner;
+        Rc::new(move |topics: Vec<BotDirectTopicView>, active_sid: String| {
+            let active_topic = topics
+                .iter()
+                .find(|t| t.session_id == active_sid)
+                .or_else(|| topics.first())
+                .cloned();
+            let active_title = active_topic
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "Main chat".to_owned());
+            let active_is_home = active_topic.as_ref().is_none_or(|t| t.is_home);
+            let active_is_archived = active_topic.as_ref().is_some_and(|t| t.is_archived);
+            let topic_count = topics.iter().filter(|t| !t.is_archived).count().max(1);
+            sidebar_bots.set(vec![BotSidebarRowView {
+                bot_id: "bot-nova".to_owned(),
+                name: "Nova".to_owned(),
+                avatar_svg: None,
+                expression_label: "Working".to_owned(),
+                active_workers: 0,
+                needs_you_count: 0,
+                unread_count: 0,
+                is_running: true,
+                is_paused: false,
+                active: true,
+                topics_supported: true,
+                topics: topics.clone(),
+            }]);
+            banner_sig.set(Some(BotChatBannerView {
+                bot_id: "bot-nova".to_owned(),
+                bot_name: "Nova".to_owned(),
+                expression_label: "Working".to_owned(),
+                is_paused: false,
+                authority_host_label: "mac-mini".to_owned(),
+                is_headless_server: false,
+                avatar_svg: None,
+                active_worker_count: 0,
+                needs_you_count: 0,
+                first_look_summary: None,
+                quota_resume_caption: None,
+                offers: Vec::new(),
+                active_session_id: Some(active_sid),
+                active_topic_title: active_title,
+                active_topic_is_home: active_is_home,
+                active_topic_is_archived: active_is_archived,
+                topic_count,
+                topics_supported: true,
+                topics,
+            }));
+        })
+    };
+
+    sync_topics(initial_topics, "sess-side".to_owned());
+
+    let topics_counter = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let banner_sig = bot.chat.banner;
+    bot.chat.on_select_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    t.is_active = t.session_id == sid;
+                    t
+                })
+                .collect();
+            sync(next, sid.to_owned());
+        })
+    };
+    bot.chat.on_create_topic = {
+        let sync = sync_topics.clone();
+        let counter = topics_counter.clone();
+        Rc::new(move |bot_id, title| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let idx = counter.get();
+            counter.set(idx + 1);
+            let new_sid = format!("sess-new-{idx}");
+            let mut next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    t.is_active = false;
+                    t
+                })
+                .collect();
+            next.push(BotDirectTopicView {
+                bot_id: bot_id.to_owned(),
+                session_id: new_sid.clone(),
+                title: title.unwrap_or_else(|| format!("Side topic {idx}")),
+                is_home: false,
+                is_archived: false,
+                is_active: true,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+            });
+            sync(next, new_sid);
+        })
+    };
+    bot.chat.on_rename_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid, new_title| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = current
+                .active_session_id
+                .clone()
+                .unwrap_or_else(|| "sess-home".to_owned());
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    if t.session_id == sid {
+                        t.title = new_title.to_owned();
+                    }
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
+    bot.chat.on_archive_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid, archived| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = if archived && current.active_session_id.as_deref() == Some(sid) {
+                "sess-home".to_owned()
+            } else {
+                current
+                    .active_session_id
+                    .clone()
+                    .unwrap_or_else(|| "sess-home".to_owned())
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    if t.session_id == sid {
+                        t.is_archived = archived;
+                    }
+                    t.is_active = t.session_id == active_sid;
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
+
+    on_back_press(session::handle_back);
+    host.bot = bot;
+    session::session(host)
+}
+
+#[test]
+fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
+    let mut config = EngineConfig::new(Root::of::<BotTopicsShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. In-chat topic bar displays the active side topic and opens the Topics sheet.
+    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
+    app.wait_for("Release triage").unwrap();
+    app.press("id:mobile-bot-chat-topic-pill").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.wait_for("id:mobile-bot-topic-sheet-row-sess-home")
+        .unwrap();
+    app.wait_for("id:mobile-bot-topic-sheet-row-sess-side")
+        .unwrap();
+
+    // 2. Rename the side topic from inside the Topics sheet.
+    app.press("id:mobile-bot-topic-rename-sess-side").unwrap();
+    app.wait_for("Rename topic").unwrap();
+    app.type_text("text:Release triage", " v2").unwrap();
+    app.press("role:button[Save]").unwrap();
+    app.wait_for_gone("Rename topic", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("Release triage v2").unwrap();
+
+    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat.
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.press("id:mobile-bot-topic-archive-sess-side").unwrap();
+    app.wait_for("Main chat").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topics-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Back on single-topic Main chat, the compact topic bar stays tucked away while
+    //    the header Topics button opens the Topics sheet to create a new side topic.
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.press("id:mobile-bot-topics-sheet-new").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topics-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
+    app.wait_for("Side topic 1").unwrap();
+
+    // Creating another topic directly from the in-chat topic bar's '+' button switches straight into it.
+    app.press("id:mobile-bot-chat-new-topic-button").unwrap();
+    app.wait_for("Side topic 2").unwrap();
+
+    // 5. Opening the Sessions drawer renders the Bot's unarchived direct topics and switches on tap.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topics").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-home")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-new-1")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-new-2")
+        .unwrap();
+    app.press("id:mobile-sidebar-bot-topic-sess-home").unwrap();
+    app.wait_for("Main chat").unwrap();
+}
+
+#[component]
 fn EmptyBotShell() -> impl IntoElement {
     use vibex_mobile_ui::screens::{bot_chat::BotChatBannerView, session::BotSessionHost};
 
@@ -5476,6 +5780,13 @@ fn EmptyBotShell() -> impl IntoElement {
         first_look_summary: None,
         quota_resume_caption: None,
         offers: Vec::new(),
+        active_session_id: Some("sess-nova-home".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: false,
+        topics: Vec::new(),
     }));
     let activity_open = bot.activity.open;
     let activity_bot_id = bot.activity.bot_id;

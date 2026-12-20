@@ -23,19 +23,24 @@ pub mod skills;
 
 use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshTheme, apply_ui_font, begin_page_render, use_bridge_snapshot};
+use vibex_nsh_ui::{
+    CardGridReveal, NshTheme, StaggeredReveal, apply_ui_font, begin_page_render,
+    page_reveal_motion_spec, play_motion_from_start, use_bridge_snapshot,
+};
 
 pub use bridge::{
     AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
     AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
-    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
-    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, CustomAgentSubmit,
-    GatewayDetailTab, GatewayDetailView, GatewayInflightView, GatewayLiveRequestView,
-    GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView, GatewayServedGroupView,
-    GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView, GatewayUpstreamKeysView,
-    MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge,
-    ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit, McpSlice,
-    ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentPickerProviderItem,
+    AgentPickerRouteGroupItem, AgentProfileModalSubmit, AgentProfileModelItem,
+    AgentProviderModalMode, AgentProviderModalTab, AgentProviderModalView,
+    AgentProviderProfileItem, AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice,
+    CustomAgentSubmit, GatewayDetailTab, GatewayDetailView, GatewayInflightView,
+    GatewayLiveRequestView, GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView,
+    GatewayServedGroupView, GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView,
+    GatewayUpstreamKeysView, MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS,
+    ManagementBridge, ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit,
+    McpSlice, ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
     NativeImportSourceGroupView, NavSummarySlice, PresetCategoryKind, PromptEditorDraftInit,
     PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch, ProviderCredentialView,
     ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView, ProviderExtraBodyRow,
@@ -45,7 +50,7 @@ pub use bridge::{
     ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
     ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
     RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
-    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RouteGroupMemberView, RouteGroupSidebarItem, RouteGroupSidebarMember, RoutePaletteProviderView,
     RoutePaletteSuggestionView, RouteRequestOutcomeFilter, RouteTemplateKind,
     SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
     SkillsSlice, TrafficMetricsView, TrafficRangeKind, agent_matches_search,
@@ -56,15 +61,16 @@ pub use bridge::{
     provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
     reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
     served_model_safe_label, skill_market_repo_url, skill_market_search_query,
-    sort_provider_sidebar_items, validate_proxy_url, wire_api_short_label,
+    sort_provider_sidebar_items, validate_proxy_url, wire_api_compact_label, wire_api_short_label,
 };
 
 use crate::{
-    agents::AgentsLocalState,
-    mcp::McpLocalState,
-    nav::{
-        COMPACT_LAYOUT_MAX_WIDTH, NAV_RAIL_WIDE_MIN_WIDTH, render_compact_top_nav, render_nav_rail,
+    agents::{
+        AgentsLocalState,
+        provider_modal::{AgentProviderModalLocalState, render_agent_provider_modal},
     },
+    mcp::McpLocalState,
+    nav::{COMPACT_LAYOUT_MAX_WIDTH, render_top_nav_bar},
     overlays::{
         ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
         render_native_import_modal,
@@ -83,22 +89,103 @@ impl Component for ManagementRoot {
 
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
         let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let nav_motion = motion();
+        let card_reveal = StaggeredReveal::new();
+        provide_context(CardGridReveal(card_reveal));
+        let last_enter_seq = stored(0_u64);
+        let last_section = stored(snap_sig.get_untracked().active_section);
+        effect(move || {
+            let (enter_seq, active_section) =
+                snap_sig.with(|snap| (snap.enter_seq, snap.active_section));
+            let enter_bumped = enter_seq > 0
+                && last_enter_seq.with(|slot| {
+                    if *slot == enter_seq {
+                        false
+                    } else {
+                        *slot = enter_seq;
+                        true
+                    }
+                });
+            let section_changed = last_section.with(|slot| {
+                if *slot == active_section {
+                    false
+                } else {
+                    *slot = active_section;
+                    true
+                }
+            });
+            if enter_bumped {
+                play_motion_from_start(&nav_motion, page_reveal_motion_spec());
+                card_reveal.play();
+            } else if section_changed {
+                card_reveal.play();
+            }
+        });
         let agents_local = AgentsLocalState::init();
         let providers_local = ProvidersLocalState::init();
         let mcp_local = McpLocalState::init();
         let skills_local = SkillsLocalState::init();
         let prompts_local = PromptsLocalState::init();
         let native_import_local = NativeImportModalLocalState::init();
+        let agent_provider_modal_local = AgentProviderModalLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
+        let initial_snap = snap_sig.get_untracked();
+        let shell_key: Signal<(
+            ManagementSection,
+            vibex_nsh_ui::NshLocale,
+            vibex_nsh_ui::NshThemePalette,
+            vibex_nsh_ui::NshUiAppearance,
+        )> = signal((
+            initial_snap.active_section,
+            initial_snap.locale,
+            initial_snap.theme,
+            initial_snap.appearance.clone(),
+        ));
+        let modal_chrome_key: Signal<(
+            vibex_nsh_ui::NshLocale,
+            vibex_nsh_ui::NshThemePalette,
+            vibex_nsh_ui::NshUiAppearance,
+        )> = signal((
+            initial_snap.locale,
+            initial_snap.theme,
+            initial_snap.appearance,
+        ));
 
         let b_main = bridge.clone();
         let b_modal = bridge;
 
-        let shell = dynamic(move || {
+        // Lightweight snapshot sync driver: updates section local state and
+        // coarse shell routing without tearing down focused inputs.
+        let sync_driver = dynamic(move || {
             let snap = snap_sig.get();
-            let width = root_width.get();
-            let section_scope = match snap.active_section {
+            agents_local.sync_from_snapshot(&snap);
+            providers_local.sync_from_snapshot(&snap);
+            mcp_local.sync_from_snapshot(&snap);
+            skills_local.sync_from_snapshot(&snap);
+            prompts_local.sync_from_snapshot(&snap);
+            native_import_local.sync_from_snapshot(&snap);
+            agent_provider_modal_local.sync_from_snapshot(&snap);
+
+            let next_key = (
+                snap.active_section,
+                snap.locale,
+                snap.theme,
+                snap.appearance.clone(),
+            );
+            if shell_key.get_untracked() != next_key {
+                shell_key.set(next_key);
+            }
+            let next_modal_chrome = (snap.locale, snap.theme, snap.appearance);
+            if modal_chrome_key.get_untracked() != next_modal_chrome {
+                modal_chrome_key.set(next_modal_chrome);
+            }
+            view().size(px(0.0)).into_element()
+        });
+
+        let shell = dynamic(move || {
+            let (active_section, locale, palette, appearance) = shell_key.get();
+            let section_scope = match active_section {
                 ManagementSection::Agents => 1,
                 ManagementSection::Providers | ManagementSection::Gateway => 2,
                 ManagementSection::Mcp => 3,
@@ -107,196 +194,129 @@ impl Component for ManagementRoot {
                 _ => 6,
             };
             begin_page_render(section_scope, false);
-            agents_local.sync_from_snapshot(&snap);
-            providers_local.sync_from_snapshot(&snap);
-            mcp_local.sync_from_snapshot(&snap);
-            skills_local.sync_from_snapshot(&snap);
-            prompts_local.sync_from_snapshot(&snap);
-            native_import_local.sync_from_snapshot(&snap);
 
-            let theme = NshTheme::from_palette(snap.theme);
-            let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
-            let icon_rail_only = !compact_stacked && width < NAV_RAIL_WIDE_MIN_WIDTH;
-            let master_width = if icon_rail_only { 272.0 } else { 296.0 };
-            let workbench_width = compute_workbench_width(width);
+            let theme = NshTheme::from_palette(palette);
+            let b_nav = b_main.clone();
+            let top_nav = dynamic(move || {
+                let snap = snap_sig.get();
+                let width = root_width.get();
+                let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
+                let b_reset = b_nav.clone();
+                render_top_nav_bar(
+                    &snap,
+                    compact_stacked,
+                    prompts_local.dirty,
+                    confirm_modal,
+                    providers_local.detail_open,
+                    theme,
+                    b_nav.clone(),
+                    move |section| match section {
+                        ManagementSection::Agents => {
+                            b_reset.send(ManagementCommand::CloseAgentDetail);
+                            b_reset.send(ManagementCommand::CloseCustomAgentEditor);
+                        }
+                        ManagementSection::Providers | ManagementSection::Gateway => {
+                            providers_local.detail_open.set(false);
+                            b_reset.send(ManagementCommand::CancelCreateProviderPage);
+                            b_reset.send(ManagementCommand::CancelCreateRouteGroupPage);
+                        }
+                        ManagementSection::Mcp => {
+                            mcp_local.detail_id.set(None);
+                            b_reset.send(ManagementCommand::CloseMcpEditor);
+                            b_reset.send(ManagementCommand::CloseMcpImport);
+                            b_reset.send(ManagementCommand::CancelMcpMarketInstall);
+                        }
+                        ManagementSection::Skills => {
+                            skills_local.detail_id.set(None);
+                            b_reset.send(ManagementCommand::CloseSkillEditor);
+                            b_reset.send(ManagementCommand::CloseSkillImport);
+                            b_reset.send(ManagementCommand::CancelSkillMarketInstall);
+                        }
+                        ManagementSection::PromptsHooks => {
+                            prompts_local.editor_open.set(false);
+                        }
+                        _ => {}
+                    },
+                )
+            });
 
-            let body = if is_single_canvas_section(snap.active_section) {
-                let canvas_view = match snap.active_section {
-                    ManagementSection::Agents => agents::render_agents_workbench(
-                        snap.clone(),
+            let b_ws = b_main.clone();
+            let canvas_view: AnyElement = match active_section {
+                ManagementSection::Agents => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
+                    agents::render_agents_workbench(
+                        snap,
                         agents_local,
                         confirm_modal,
                         workbench_width,
                         theme,
-                        b_main.clone(),
-                    ),
-                    ManagementSection::Mcp => mcp::render_mcp_workbench(
-                        snap.clone(),
-                        mcp_local,
+                        b_ws.clone(),
+                    )
+                })
+                .into_element(),
+                ManagementSection::Providers | ManagementSection::Gateway => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
+                    providers::render_providers_workbench(
+                        snap,
+                        providers_local,
                         confirm_modal,
                         workbench_width,
                         theme,
-                        b_main.clone(),
-                    ),
-                    ManagementSection::Skills => skills::render_skills_workbench(
-                        snap.clone(),
-                        skills_local,
+                        b_ws.clone(),
+                    )
+                })
+                .into_element(),
+                ManagementSection::Mcp => mcp::render_mcp_workbench_live(
+                    snap_sig,
+                    mcp_local,
+                    confirm_modal,
+                    root_width,
+                    locale,
+                    theme,
+                    b_ws,
+                ),
+                ManagementSection::Skills => skills::render_skills_workbench_live(
+                    snap_sig,
+                    skills_local,
+                    confirm_modal,
+                    root_width,
+                    locale,
+                    theme,
+                    b_ws,
+                ),
+                ManagementSection::PromptsHooks => dynamic(move || {
+                    let snap = snap_sig.get();
+                    let workbench_width = compute_workbench_width(root_width.get());
+                    prompts::render_prompts_workbench(
+                        snap,
+                        prompts_local,
                         confirm_modal,
                         workbench_width,
                         theme,
-                        b_main.clone(),
-                    ),
-                    _ => view().size(px(0.0)).into_element(),
-                };
-
-                if compact_stacked {
-                    view()
-                        .size_full()
-                        .flex_col()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_compact_top_nav(
-                            &snap,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(canvas_view),
-                        )
-                } else {
-                    view()
-                        .size_full()
-                        .flex_row()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_nav_rail(
-                            &snap,
-                            icon_rail_only,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(canvas_view),
-                        )
-                }
-            } else {
-                let (master_view, detail_view) = match snap.active_section {
-                    ManagementSection::Providers | ManagementSection::Gateway => (
-                        providers::render_providers_sidebar(
-                            snap.clone(),
-                            providers_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                        providers::render_providers_detail(
-                            snap.clone(),
-                            providers_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                    ),
-                    ManagementSection::PromptsHooks => (
-                        prompts::render_prompts_sidebar(
-                            snap.clone(),
-                            prompts_local,
-                            theme,
-                            b_main.clone(),
-                        ),
-                        prompts::render_prompts_detail(
-                            snap.clone(),
-                            prompts_local,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ),
-                    ),
-                    _ => (
-                        view().size(px(0.0)).into_element(),
-                        view().size(px(0.0)).into_element(),
-                    ),
-                };
-
-                if compact_stacked {
-                    view()
-                        .size_full()
-                        .flex_col()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_compact_top_nav(
-                            &snap,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .w_full()
-                                .h(px(230.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(master_view),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .w_full()
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(detail_view),
-                        )
-                } else {
-                    view()
-                        .size_full()
-                        .flex_row()
-                        .min_h(px(0.0))
-                        .min_w(px(0.0))
-                        .child(render_nav_rail(
-                            &snap,
-                            icon_rail_only,
-                            prompts_local.dirty,
-                            confirm_modal,
-                            theme,
-                            b_main.clone(),
-                        ))
-                        .child(
-                            view()
-                                .w(px(master_width))
-                                .h_full()
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .child(master_view),
-                        )
-                        .child(
-                            view()
-                                .flex_1()
-                                .h_full()
-                                .min_w(px(0.0))
-                                .bg(theme.canvas_bg)
-                                .overflow_hidden()
-                                .child(detail_view),
-                        )
-                }
+                        b_ws.clone(),
+                    )
+                })
+                .into_element(),
+                _ => view().size(px(0.0)).into_element(),
             };
+
+            let workspace = view()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .bg(theme.canvas_bg)
+                .overflow_hidden()
+                .child(canvas_view);
+
+            let body = view()
+                .size_full()
+                .flex_col()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .child(view().w_full().bind_motion(&nav_motion).child(top_nav))
+                .child(workspace);
 
             let container = apply_ui_font(
                 view()
@@ -311,62 +331,146 @@ impl Component for ManagementRoot {
                         }
                     })
                     .child(body),
-                &snap.appearance,
+                &appearance,
             );
 
             container.into_element()
         });
 
-        let modal_layer = dynamic(move || {
-            let snap = snap_sig.get();
-            let theme = NshTheme::from_palette(snap.theme);
-            let confirm = render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone());
-            let native_import_overlay = render_native_import_modal(
-                snap.clone(),
-                native_import_local,
-                theme,
-                b_modal.clone(),
-            );
-            let provider_overlay =
-                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
-            view()
-                .absolute()
-                .inset(px(0.0))
-                .pointer_events(PointerEvents::BoxNone)
-                .child(provider_overlay)
-                .child(native_import_overlay)
-                .child(confirm)
-                .into_element()
+        let b_confirm = b_modal.clone();
+        let confirm_layer = dynamic(move || {
+            if confirm_modal.get().is_none() {
+                return view().size(px(0.0)).into_element();
+            }
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_confirm_modal(
+                        confirm_modal,
+                        prompts_local.editor_open,
+                        prompts_local.dirty,
+                        locale,
+                        theme,
+                        b_confirm.clone(),
+                    )),
+                &appearance,
+            )
+            .into_element()
         });
+
+        let b_native = b_modal.clone();
+        let native_import_layer = dynamic(move || {
+            if !native_import_local.open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_native_import_modal(
+                        native_import_local,
+                        locale,
+                        theme,
+                        b_native.clone(),
+                    )),
+                &appearance,
+            )
+            .into_element()
+        });
+
+        let b_agent_modal = b_modal.clone();
+        let agent_provider_modal_layer = dynamic(move || {
+            if !agent_provider_modal_local.open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_agent_provider_modal(
+                        agent_provider_modal_local,
+                        locale,
+                        theme,
+                        b_agent_modal.clone(),
+                    )),
+                &appearance,
+            )
+            .into_element()
+        });
+
+        let b_provider_modal = b_modal;
+        let provider_overlay_layer = dynamic(move || {
+            if !providers_local.import_modal_open.get() {
+                return view().size(px(0.0)).into_element();
+            }
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(providers::render_providers_overlays(
+                        providers_local,
+                        locale,
+                        theme,
+                        b_provider_modal.clone(),
+                    )),
+                &appearance,
+            )
+            .into_element()
+        });
+
+        let modal_layer = view()
+            .absolute()
+            .inset(px(0.0))
+            .pointer_events(PointerEvents::BoxNone)
+            .child(provider_overlay_layer)
+            .child(agent_provider_modal_layer)
+            .child(native_import_layer)
+            .child(confirm_layer);
 
         view()
             .size_full()
             .relative()
+            .child(sync_driver)
             .child(shell)
             .child(modal_layer)
     }
 }
 
-/// Returns true for Config Center sections that use a centered single-canvas
-/// workbench directly adjacent to the primary navigation rail (no permanent
-/// secondary sidebar).
+/// Returns true for Config Center sections that use the unified full-canvas
+/// overview → detail workbench layout (all five sections).
 pub fn is_single_canvas_section(section: ManagementSection) -> bool {
     matches!(
         section,
-        ManagementSection::Agents | ManagementSection::Mcp | ManagementSection::Skills
+        ManagementSection::Agents
+            | ManagementSection::Providers
+            | ManagementSection::Gateway
+            | ManagementSection::Mcp
+            | ManagementSection::Skills
+            | ManagementSection::PromptsHooks
     )
 }
 
 /// Computes the available horizontal width for a single-canvas workbench pane
-/// after subtracting the active primary navigation rail.
+/// inside the top-bar shell.
 pub fn compute_workbench_width(root_width: f32) -> f32 {
-    if root_width < COMPACT_LAYOUT_MAX_WIDTH {
-        root_width.max(0.0)
-    } else if root_width < NAV_RAIL_WIDE_MIN_WIDTH {
-        (root_width - 56.0).max(0.0)
-    } else {
-        (root_width - 184.0).max(0.0)
-    }
+    root_width.max(0.0)
 }
 
 #[cfg(test)]
@@ -382,18 +486,17 @@ mod tests {
     #[test]
     fn single_canvas_sections_skip_secondary_sidebar_and_cap_grid_columns() {
         assert!(is_single_canvas_section(ManagementSection::Agents));
+        assert!(is_single_canvas_section(ManagementSection::Providers));
+        assert!(is_single_canvas_section(ManagementSection::Gateway));
         assert!(is_single_canvas_section(ManagementSection::Mcp));
         assert!(is_single_canvas_section(ManagementSection::Skills));
-        assert!(!is_single_canvas_section(ManagementSection::Providers));
-        assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
+        assert!(is_single_canvas_section(ManagementSection::PromptsHooks));
 
-        // Compact stacked: full width available to workbench
+        // Top-bar shell gives all five sections full viewport width
         assert_eq!(compute_workbench_width(700.0), 700.0);
-        // Icon-only rail (56px)
-        assert_eq!(compute_workbench_width(960.0), 904.0);
-        // Wide rail (184px)
-        assert_eq!(compute_workbench_width(1440.0), 1256.0);
-        // Ultra-wide 4K viewport still clamps inside 1120px stage → strictly 3 columns max
+        assert_eq!(compute_workbench_width(960.0), 960.0);
+        assert_eq!(compute_workbench_width(1440.0), 1440.0);
+        // Ultra-wide 4K viewport still clamps inside 1120px stage (1064px inner) → strictly 3 columns max
         let ultrawide_stage = (compute_workbench_width(3840.0)
             .min(shared::WORKBENCH_STAGE_MAX_WIDTH)
             - shared::STAGE_HORIZONTAL_PADDING * 2.0)
@@ -509,12 +612,25 @@ mod tests {
             provider_profile_count: 2,
             show_install_prompt: false,
             pending: false,
+            update_pinned: false,
+            update_suppressed: false,
             tools: vec![],
         };
         assert!(agent_matches_search(&item, ""));
         assert!(agent_matches_search(&item, "claude"));
         assert!(agent_matches_search(&item, "anthropic"));
         assert!(!agent_matches_search(&item, "codex"));
+
+        let mut pinned_update = item.clone();
+        pinned_update.managed_status = vibex_core::AgentManagedInstallStatus::UpdateAvailable;
+        assert!(crate::agents::has_agent_update(&pinned_update));
+        pinned_update.update_pinned = true;
+        assert!(!crate::agents::has_agent_update(&pinned_update));
+
+        let mut skipped_update = item.clone();
+        skipped_update.managed_status = vibex_core::AgentManagedInstallStatus::UpdateAvailable;
+        skipped_update.update_suppressed = true;
+        assert!(!crate::agents::has_agent_update(&skipped_update));
 
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         assert_eq!(reorder_ids_by_step(&ids, 0, true), None);
@@ -553,6 +669,8 @@ mod tests {
                 provider_profile_count: 1,
                 show_install_prompt: false,
                 pending: false,
+                update_pinned: false,
+                update_suppressed: false,
                 tools: vec![],
             }
         };
@@ -777,6 +895,8 @@ mod tests {
             health_tone: health,
             health_label: "OK".into(),
             endpoint_url: "https://api.example.com/v1".into(),
+            wire_api: Some(vibex_core::ProviderModelWireApi::OpenaiChatCompletions),
+            primary_model: Some("m1".into()),
             model_ids: vec!["m1".into()],
             key_names: vec!["k1".into()],
             bound_agent_ids: (0..agents).map(|i| format!("a{i}")).collect(),
@@ -1072,14 +1192,14 @@ mod tests {
     #[test]
     fn config_center_stage_widths_preserve_reading_and_workbench_hierarchy() {
         assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1120.0);
-        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1160.0);
-        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 920.0);
-        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 880.0);
-        // Writing canvas stays narrower than detail pages, which stay narrower than multi-column workbenches
+        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 900.0);
+        // Writing canvas stays focused and narrower than the unified 1120px five-section stage
         const {
             assert!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH < shared::DETAIL_STAGE_MAX_WIDTH);
-            assert!(shared::DETAIL_STAGE_MAX_WIDTH < shared::WORKBENCH_STAGE_MAX_WIDTH);
-            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH < shared::PROVIDERS_STAGE_MAX_WIDTH);
+            assert!(shared::DETAIL_STAGE_MAX_WIDTH == shared::WORKBENCH_STAGE_MAX_WIDTH);
+            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH == shared::PROVIDERS_STAGE_MAX_WIDTH);
         }
     }
 
@@ -1125,9 +1245,12 @@ mod tests {
         let prompts_src = include_str!("prompts/mod.rs");
         assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
         assert!(prompts_src.contains("centered_full_height_stage("));
-        assert!(prompts_src.contains("border_r_1()"));
-        assert!(prompts_src.contains("border_b_1()"));
+        assert!(prompts_src.contains("workbench_breadcrumb_bar("));
         assert!(prompts_src.contains("let toolbar = view()"));
+        assert!(
+            !prompts_src.contains("border_r_1()"),
+            "Prompts uses unified full-canvas overview → editor layout without split sidebars"
+        );
         assert!(
             !prompts_src.contains("let footer = view()"),
             "Prompts actions must be unified in the top toolbar rather than a detached bottom footer"
@@ -1135,11 +1258,15 @@ mod tests {
     }
 
     #[test]
-    fn all_five_config_center_modules_share_three_tier_hairline_chrome() {
+    fn all_five_config_center_modules_share_unified_surface_architecture() {
         let nav_src = include_str!("nav.rs");
+        let shared_src = include_str!("shared.rs");
         let agents_src = include_str!("agents/mod.rs");
         let mcp_src = include_str!("mcp/mod.rs");
+        let mcp_market = include_str!("mcp/market.rs");
         let skills_src = include_str!("skills/mod.rs");
+        let skills_market = include_str!("skills/market.rs");
+        let providers_mod = include_str!("providers/mod.rs");
         let providers_sidebar = include_str!("providers/sidebar.rs");
         let providers_detail = include_str!("providers/provider_detail.rs");
         let providers_gateway = include_str!("providers/gateway.rs");
@@ -1147,19 +1274,52 @@ mod tests {
         let providers_create = include_str!("providers/create.rs");
         let prompts_src = include_str!("prompts/mod.rs");
 
-        // Primary nav rail has consistent 1px hairline separation
-        assert!(nav_src.contains("border_r_1()"));
+        // Top navigation bar matches Repo Hub's 52px pill-track chrome with English nav labels
+        assert!(nav_src.contains("render_top_nav_bar"));
+        assert!(nav_src.contains("theme.pill_track"));
         assert!(nav_src.contains("border_b_1()"));
+        assert_eq!(i18n::nav_agents_label(NshLocale::ZhCn), "Agents");
+        assert_eq!(i18n::nav_providers_label(NshLocale::ZhCn), "Provider");
+        assert_eq!(i18n::nav_mcp_label(NshLocale::ZhCn), "MCP");
+        assert_eq!(i18n::nav_skills_label(NshLocale::ZhCn), "Skills");
+        assert_eq!(i18n::nav_prompts_label(NshLocale::ZhCn), "Prompt");
 
-        // Single-canvas workbenches (Agents, MCP, Skills) use 1120px centered grids
-        for src in [agents_src, mcp_src, skills_src] {
+        // Shared card frame enforces strict flex shrink + clipping and aligned footer rail
+        assert!(shared_src.contains("pub fn catalog_card_frame("));
+        assert!(shared_src.contains("pub fn detail_identity_plate("));
+        assert!(shared_src.contains(".overflow_hidden()"));
+        assert!(shared_src.contains(".flex_shrink(1.0)"));
+
+        // All five sections share the unified full-canvas overview header, toolbar dock,
+        // 1120px stage width, and precision workbench cards (zero split-pane sidebars)
+        for src in [
+            agents_src,
+            providers_sidebar,
+            mcp_src,
+            skills_src,
+            prompts_src,
+        ] {
             assert!(src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
-            assert!(src.contains("workbench_card(theme)"));
+            assert!(src.contains("workbench_section_header("));
+            assert!(src.contains("workbench_toolbar_dock("));
+            assert!(src.contains("catalog_card_frame("));
+            assert!(!src.contains("border_r_1()"));
+        }
+        for src in [mcp_market, skills_market] {
+            assert!(src.contains("catalog_card_frame("));
+            assert!(src.contains("detail_identity_plate("));
+            assert!(src.contains("workbench_breadcrumb_bar("));
         }
 
-        // Providers & Gateway master-detail uses 1px hairline sidebar + 1160px centered stages
-        assert!(providers_sidebar.contains("border_r_1()"));
-        assert!(providers_sidebar.contains("card_border"));
+        // All five detail/drill-in flows share the sticky breadcrumb header
+        for src in [agents_src, providers_mod, mcp_src, skills_src, prompts_src] {
+            assert!(src.contains("workbench_breadcrumb_bar("));
+        }
+
+        // Providers & Gateway keep hairline KPI strips and unified 1120px detail stages
+        assert!(providers_gateway.contains("ws_kpi_strip("));
+        assert!(providers_detail.contains("ws_kpi_strip("));
+        assert!(providers_route_group.contains("ws_kpi_strip("));
         for src in [
             providers_detail,
             providers_gateway,
@@ -1170,8 +1330,450 @@ mod tests {
             assert!(src.contains("centered_stage("));
         }
 
-        // Prompts master-detail uses 1px hairline sidebar + 880px centered writing canvas
-        assert!(prompts_src.contains("border_r_1()"));
-        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
+        // Desktop system notification layer owns toast feedback; Config Center
+        // renders neither a duplicate toast overlay nor static notice banners.
+        let overlays_src = include_str!("overlays.rs");
+        let agents_install = include_str!("agents/install.rs");
+        assert!(!overlays_src.contains("pub fn render_top_toast("));
+        assert!(!agents_src.contains("callout_banner("));
+        assert!(!agents_install.contains("callout_banner("));
+        assert!(!mcp_src.contains("validation_result_banner("));
+        assert!(!skills_src.contains("validation_result_banner("));
+
+        // Agent version controls integrate into the top identity plate with live upgrade progress
+        assert!(agents_src.contains("detail_identity_plate_with_extras("));
+        assert!(agents_install.contains("pub fn render_agent_install_actions("));
+        assert!(agents_src.contains("compute_agent_install_progress("));
+
+        // Skill catalog cards only show loading skeletons while summary fetch is pending
+        assert!(skills_market.contains("market_summary_pending.contains("));
+
+        // Full-card clickability: root workbench card handles on_press with cursor_pointer
+        assert!(shared_src.contains(".cursor_pointer()\n        .on_press(on_open)"));
+
+        // Create Provider gallery groups presets into horizontal compact multi-column sections
+        assert!(providers_create.contains("PRESET_GALLERY_STAGE_MAX_WIDTH"));
+        assert!(providers_create.contains("pub fn preset_gallery_columns("));
+        assert!(providers_create.contains("pub fn compact_preset_host("));
+    }
+
+    #[test]
+    fn provider_preset_gallery_columns_and_host_formatting_are_consistent() {
+        use crate::providers::create::{compact_preset_host, preset_gallery_columns};
+
+        assert_eq!(preset_gallery_columns(400.0), 1);
+        assert_eq!(preset_gallery_columns(500.0), 2);
+        assert_eq!(preset_gallery_columns(800.0), 3);
+        assert_eq!(preset_gallery_columns(1060.0), 4);
+        assert_eq!(preset_gallery_columns(1300.0), 5);
+        assert_eq!(preset_gallery_columns(2200.0), 6);
+
+        let preset = ProviderPresetView {
+            id: "anthropic".into(),
+            display_name: "Anthropic".into(),
+            brand_identity: "anthropic".into(),
+            category: PresetCategoryKind::Vendor,
+            is_user_defined: false,
+            no_key: false,
+            plan_note: None,
+            website: Some("https://www.anthropic.com/claude".into()),
+            signup_url: None,
+            wire_api: vibex_core::ProviderModelWireApi::AnthropicMessages,
+            base_url: "https://api.anthropic.com/v1".into(),
+            endpoints: Vec::new(),
+            models_url: None,
+            catalog_id: None,
+            icon: None,
+            models: vec![],
+            default_model: None,
+            regions: vec![],
+        };
+        assert_eq!(compact_preset_host(&preset), "www.anthropic.com");
+
+        let mut fallback = preset;
+        fallback.website = None;
+        assert_eq!(compact_preset_host(&fallback), "api.anthropic.com");
+    }
+
+    #[test]
+    fn agent_install_progress_advances_monotonically_through_four_stages() {
+        let (p0, s0, t0) = agents::compute_agent_install_progress(0);
+        assert_eq!(p0, 8);
+        assert_eq!(s0, 0);
+        assert_eq!(t0, 0);
+
+        let (p1, s1, t1) = agents::compute_agent_install_progress(12); // 3s
+        assert!((20..58).contains(&p1));
+        assert_eq!(s1, 1);
+        assert_eq!(t1, 3);
+
+        let (p2, s2, t2) = agents::compute_agent_install_progress(52); // 13s
+        assert!((58..82).contains(&p2));
+        assert_eq!(s2, 2);
+        assert_eq!(t2, 13);
+
+        let (p3, s3, t3) = agents::compute_agent_install_progress(160); // 40s
+        assert!((82..=95).contains(&p3));
+        assert_eq!(s3, 3);
+        assert_eq!(t3, 40);
+
+        // Long stalls stay capped at 95% until backend signals completion
+        let (p_cap, s_cap, _) = agents::compute_agent_install_progress(10_000);
+        assert_eq!(p_cap, 95);
+        assert_eq!(s_cap, 3);
+    }
+
+    #[test]
+    fn builtin_provider_presets_resolve_clean_brand_marks_without_false_agent_matches() {
+        use vibex_nsh_ui::icons::resolve_model_brand_mark;
+
+        let presets = vibex_core::provider_presets();
+        assert!(!presets.is_empty());
+
+        let mut missing: Vec<String> = Vec::new();
+        for preset in &presets {
+            let mut parts: Vec<&str> = Vec::new();
+            for c in [
+                preset.catalog_id.as_deref(),
+                preset.icon.as_deref(),
+                preset.source_provider_id.as_deref(),
+                Some(preset.id.as_str()),
+                Some(preset.display_name.as_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = c.trim();
+                if !trimmed.is_empty() && !parts.contains(&trimmed) {
+                    parts.push(trimmed);
+                }
+            }
+            let identity = parts.join("|");
+            match resolve_model_brand_mark(&identity) {
+                Some(m) => {
+                    if preset.id == "deepinfra" {
+                        assert_eq!(m.path, "model-providers/deepinfra.svg");
+                    }
+                    if preset.id == "sambanova" {
+                        assert_eq!(m.path, "model-providers/sambanova.svg");
+                    }
+                    if preset.id == "ollama" {
+                        assert_eq!(m.path, "model-providers/ollama.svg");
+                    }
+                    if preset.id == "openrouter" {
+                        assert_eq!(m.path, "model-providers/openrouter.svg");
+                    }
+                }
+                None => missing.push(format!("{} ({identity})", preset.display_name)),
+            }
+        }
+
+        assert!(
+            missing.is_empty(),
+            "built-in presets missing brand marks: {missing:?}"
+        );
+
+        // Unbranded custom names containing "pi" or "nova" must NOT falsely match agents.
+        assert!(resolve_model_brand_mark("my-api-proxy").is_none());
+        assert!(resolve_model_brand_mark("supernova-relay").is_none());
+        assert!(resolve_model_brand_mark("any").is_none());
+        assert!(resolve_model_brand_mark("ephone").is_none());
+    }
+
+    #[test]
+    fn detail_header_agent_summary_and_mcp_skill_helpers_match_contract() {
+        use crate::bridge::{
+            AgentTargetInfo, extract_url_host, format_epoch_ms_date, format_mcp_market_env_summary,
+            format_mcp_server_params_summary, format_skill_content_summary,
+            skill_installed_repo_url, user_facing_tags,
+        };
+        use crate::shared::{DETAIL_FACT_AGENTS_MAX_VISIBLE, ordered_fact_agents};
+        use vibex_core::{
+            MarketEnvRequirement, McpServer, McpServerEnvEntry, McpServerHeaderEntry, McpServerId,
+            McpServerScopeKind, McpServerStatus, McpServerTransportKind,
+        };
+
+        // Shared agent summary contract: max 8 visible logos, {extra}+ overflow,
+        // never prints "所有已添加 Agent" / "All added agents".
+        assert_eq!(DETAIL_FACT_AGENTS_MAX_VISIBLE, 8);
+        let shared_src = include_str!("shared.rs");
+        assert!(!shared_src.contains("所有已添加 Agent"));
+        assert!(!shared_src.contains("All added agents"));
+        assert!(shared_src.contains("format!(\"{extra}+\")"));
+
+        let catalog: Vec<AgentTargetInfo> = (1..=10)
+            .map(|i| AgentTargetInfo {
+                id: format!("agent-{i:02}"),
+                display_name: format!("Agent {i}"),
+                brand_identity: format!("agent-{i:02}"),
+                added: true,
+            })
+            .collect();
+        let enabled = vec![
+            "agent-05".to_string(),
+            "agent-02".to_string(),
+            "agent-05".to_string(),
+            "custom-z".to_string(),
+            "agent-01".to_string(),
+        ];
+        assert_eq!(
+            ordered_fact_agents(&enabled, &catalog),
+            vec!["agent-01", "agent-02", "agent-05", "custom-z"]
+        );
+
+        // MCP runtime mode labels describe local/remote transport cleanly.
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Http, NshLocale::ZhCn),
+            "远程 HTTP"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Sse, NshLocale::ZhCn),
+            "远程 SSE"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Stdio, NshLocale::ZhCn),
+            "本地 Stdio"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Http, NshLocale::En),
+            "Remote HTTP"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Stdio, NshLocale::En),
+            "Local Stdio"
+        );
+
+        assert_eq!(
+            i18n::mcp_package_kind_label("remote", NshLocale::ZhCn).as_deref(),
+            Some("远程托管")
+        );
+        assert_eq!(
+            i18n::mcp_package_kind_label("npm", NshLocale::ZhCn).as_deref(),
+            Some("npm")
+        );
+        assert_eq!(
+            i18n::mcp_package_kind_label("pypi", NshLocale::En).as_deref(),
+            Some("PyPI")
+        );
+
+        // Date and URL host formatting.
+        assert_eq!(format_epoch_ms_date(0), None);
+        assert_eq!(format_epoch_ms_date(-100), None);
+        assert_eq!(
+            format_epoch_ms_date(1_700_000_000_000).as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(
+            format_epoch_ms_date(1_709_164_800_000).as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(
+            extract_url_host("https://colleague.ac/mcp"),
+            Some("colleague.ac")
+        );
+        assert_eq!(
+            extract_url_host("http://localhost:8080/sse"),
+            Some("localhost:8080")
+        );
+        assert_eq!(extract_url_host("not-a-url"), None);
+
+        // Market env & installed server parameter summaries.
+        assert_eq!(
+            format_mcp_market_env_summary(&[], NshLocale::ZhCn),
+            "免配置"
+        );
+        assert_eq!(
+            format_mcp_market_env_summary(
+                &[MarketEnvRequirement {
+                    name: "API_KEY".into(),
+                    target: None,
+                    description: None,
+                    required: true,
+                    secret: true,
+                    default_value: None,
+                    placeholder: None,
+                }],
+                NshLocale::ZhCn,
+            ),
+            "1 项必填 · 含密钥"
+        );
+
+        let server = McpServer {
+            id: McpServerId::new(),
+            display_name: "Demo".into(),
+            transport_kind: McpServerTransportKind::Http,
+            status: McpServerStatus::Enabled,
+            scope_kind: McpServerScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+            command: None,
+            args: vec![],
+            env: vec![McpServerEnvEntry {
+                name: "TOKEN".into(),
+                value: "x".into(),
+            }],
+            url: Some("https://api.example.com/mcp".into()),
+            headers: vec![McpServerHeaderEntry {
+                name: "X-Auth".into(),
+                value: "y".into(),
+            }],
+            description: None,
+            tags: vec!["market:demo/server".into(), "productivity".into()],
+            secret_references: vec![],
+            provider_matrix: vec![],
+            agent_matrix: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 1_709_164_800_000,
+            deleted_at_ms: None,
+        };
+        assert_eq!(
+            format_mcp_server_params_summary(&server, NshLocale::ZhCn),
+            "1 环境变量 · 1 请求头"
+        );
+        assert_eq!(user_facing_tags(&server.tags), vec!["productivity"]);
+
+        // Skill content and repository URL helpers.
+        assert_eq!(format_skill_content_summary("   ", NshLocale::ZhCn), None);
+        assert!(
+            format_skill_content_summary("# Heading\nline 2\nline 3", NshLocale::ZhCn)
+                .as_deref()
+                .is_some_and(|s| s.ends_with("3 行"))
+        );
+        assert_eq!(
+            skill_installed_repo_url(Some("market:acme/skills/deploy")).as_deref(),
+            Some("https://github.com/acme/skills")
+        );
+        assert_eq!(
+            skill_installed_repo_url(Some("https://example.com/repo")).as_deref(),
+            Some("https://example.com/repo")
+        );
+        assert_eq!(skill_installed_repo_url(Some("/local/path")), None);
+    }
+
+    #[test]
+    fn provider_and_route_group_card_metadata_helpers_format_cleanly() {
+        use crate::providers::sidebar::{
+            format_provider_card_subtitle, provider_primary_model_preview,
+            route_member_preview_labels,
+        };
+        use crate::shared::CARD_AGENT_CLUSTER_MAX_VISIBLE;
+        use vibex_core::{ProviderModelWireApi, RouteStrategy};
+
+        assert_eq!(CARD_AGENT_CLUSTER_MAX_VISIBLE, 8);
+
+        let provider = ProviderSidebarItem {
+            id: "p1".into(),
+            display_name: "any".into(),
+            brand_identity: "any".into(),
+            enabled: true,
+            favorite: false,
+            needs_key: false,
+            has_enabled_model: true,
+            route_groups_only: false,
+            updated_at_ms: 0,
+            health_tone: ProviderHealthTone::Unknown,
+            health_label: String::new(),
+            endpoint_url: "https://anyrouter.top/v1".into(),
+            wire_api: Some(ProviderModelWireApi::AnthropicMessages),
+            primary_model: Some("claude-sonnet-4-5".into()),
+            model_ids: vec![
+                "claude-sonnet-4-5".into(),
+                "claude-opus-4-6".into(),
+                "claude-haiku-4-5".into(),
+            ],
+            key_names: vec!["Primary".into()],
+            bound_agent_ids: vec!["claude".into()],
+        };
+        assert_eq!(
+            format_provider_card_subtitle(&provider),
+            "anyrouter.top · Anthropic"
+        );
+        assert_eq!(
+            provider_primary_model_preview(&provider),
+            Some(("claude-sonnet-4-5", 2))
+        );
+
+        // Distinct providers collapse to crisp provider chain names.
+        let distinct = vec![
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "free".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "backup".into(),
+                model_id: "deepseek-reasoner".into(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            route_member_preview_labels(&distinct),
+            (vec![("any".into(), true), ("free".into(), true)], 1)
+        );
+
+        // Same provider keeps provider/model to distinguish members.
+        let same_provider = vec![
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-reasoner".into(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            route_member_preview_labels(&same_provider),
+            (
+                vec![
+                    ("any / deepseek-chat".into(), true),
+                    ("any / deepseek-reasoner".into(), false),
+                ],
+                0
+            )
+        );
+
+        // Single member shows provider / model directly.
+        assert_eq!(
+            route_member_preview_labels(&distinct[..1]),
+            (vec![("any / deepseek-chat".into(), true)], 0)
+        );
+
+        // Route group search and subtitle formatting.
+        let route = RouteGroupSidebarItem {
+            id: "rg-1".into(),
+            display_name: "deepseek".into(),
+            enabled: true,
+            hidden: false,
+            strategy: RouteStrategy::Ordered,
+            agent_model_id: Some("deepseek-v3".into()),
+            enabled_member_count: 2,
+            total_member_count: 3,
+            rule_count: 1,
+            members: distinct,
+            bound_agent_ids: vec![],
+        };
+        assert_eq!(
+            crate::providers::sidebar::format_route_card_subtitle(&route, NshLocale::ZhCn),
+            "deepseek-v3 · 按顺序 · 2/3 成员 · 1 条规则"
+        );
+        assert!(route_group_matches_search(&route, "deepseek-v3"));
+        assert!(route_group_matches_search(&route, "backup"));
+        assert!(route_group_matches_search(&route, "reasoner"));
+        assert!(!route_group_matches_search(&route, "gpt-5"));
+
+        // Overview cards must stay clean without horizontal divider bars or
+        // high-alpha border overrides on low-alpha border tokens.
+        let shared_src = include_str!("shared.rs");
+        let sidebar_src = include_str!("providers/sidebar.rs");
+        assert!(!shared_src.contains("with_alpha(theme.divider_border"));
+        assert!(!sidebar_src.contains("with_alpha(theme.tile_border"));
     }
 }

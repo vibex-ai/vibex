@@ -99,6 +99,41 @@ fn mention_prompt_context(conn: &Connection, mentions: &[VibexUseMention]) -> Op
     Some(context)
 }
 
+fn combine_prompt_contexts(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn resolve_side_chat_prompt_context(
+    conn: &Connection,
+    side_chat_session_id: &VibexSessionId,
+    parent_session_id: Option<&VibexSessionId>,
+    granted_by: &str,
+) -> VibexResult<Option<String>> {
+    let Some(parent_session_id) = parent_session_id else {
+        return Ok(None);
+    };
+    if parent_session_id == side_chat_session_id {
+        return Ok(None);
+    }
+    visible_session(conn, parent_session_id)?;
+    if vibex_db::BotSessionRepository::is_bot_session(conn, parent_session_id)? {
+        return Ok(None);
+    }
+    SessionGrantRepository::grant(
+        conn,
+        side_chat_session_id,
+        parent_session_id,
+        "side_chat",
+        granted_by,
+    )?;
+    read::side_chat_parent_prompt_context(conn, parent_session_id, read::SIDE_CHAT_CONTEXT_CHARS)
+}
+
 fn human_identity(identity: &str) -> VibexResult<()> {
     if !(identity.starts_with("human:") || identity.starts_with("operator:"))
         || identity.len() > 256
@@ -570,7 +605,15 @@ impl VibexUseService {
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
-        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        let side_chat_context = resolve_side_chat_prompt_context(
+            &conn,
+            &request.message.session_id,
+            request.side_chat_parent_session_id.as_ref(),
+            &granted_by,
+        )?;
+        let mention_context = mention_prompt_context(&conn, &request.mentions);
+        request.message.prompt_context =
+            combine_prompt_contexts(side_chat_context, mention_context);
         drop(conn);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
@@ -602,7 +645,15 @@ impl VibexUseService {
         {
             request.message.provenance = MessageProvenance::HumanInput;
         }
-        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        let side_chat_context = resolve_side_chat_prompt_context(
+            &conn,
+            &request.message.session_id,
+            request.side_chat_parent_session_id.as_ref(),
+            &granted_by,
+        )?;
+        let mention_context = mention_prompt_context(&conn, &request.mentions);
+        request.message.prompt_context =
+            combine_prompt_contexts(side_chat_context, mention_context);
         drop(conn);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(

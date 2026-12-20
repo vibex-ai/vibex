@@ -3004,17 +3004,17 @@ fn acp_runtime_looks_like_codex(config: &AcpProviderConfig) -> bool {
 
 /// Whether the configured command is the Antigravity ACP server.
 ///
-/// The bundled catalog launches `agy_acp_server`, and managed ACP Registry
-/// installs launch `agy_acp_server.par --uid=` under the `antigravity` agent
-/// directory (or an `antigravity-acp` wrapper); all three spellings resolve
-/// here.
+/// Covers both the legacy standalone `agy_acp_server` / `agy_acp_server.par` /
+/// `antigravity-acp` builds (`<= 1.5.2`) and the unified Antigravity CLI
+/// (`antigravity acp` / `agy acp`, `1.5.x+`).
 fn acp_runtime_looks_like_antigravity(config: &AcpProviderConfig) -> bool {
-    std::iter::once(config.command.as_str())
-        .chain(config.args.iter().map(String::as_str))
-        .any(|value| {
-            let normalized = normalize_acp_feature_token(value);
-            normalized.contains("agy_acp_server") || normalized.contains("antigravity_acp")
-        })
+    crate::antigravity::command_stem_is_antigravity_cli(&config.command)
+        || std::iter::once(config.command.as_str())
+            .chain(config.args.iter().map(String::as_str))
+            .any(|value| {
+                let normalized = normalize_acp_feature_token(value);
+                normalized.contains("agy_acp_server") || normalized.contains("antigravity_acp")
+            })
 }
 
 /// Whether the configured command is the DeepSeek Harness ACP bridge.
@@ -4589,7 +4589,22 @@ mod tests {
         config.args.clear();
         assert!(acp_config_supports_antigravity_commands(&config));
 
+        config.command =
+            "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.32-69eb0499cb51/antigravity"
+                .to_string();
+        config.args = vec!["acp".to_string()];
+        assert!(acp_config_supports_antigravity_commands(&config));
+
+        config.command = "/usr/bin/agy".to_string();
+        config.args = vec!["acp".to_string()];
+        assert!(acp_config_supports_antigravity_commands(&config));
+
+        config.command = "/usr/bin/opencode".to_string();
+        config.args = vec!["acp".to_string()];
+        assert!(!acp_config_supports_antigravity_commands(&config));
+
         config.command = "/usr/bin/custom-acp".to_string();
+        config.args.clear();
         assert!(!acp_config_supports_antigravity_commands(&config));
 
         config.command = "agy_acp_server".to_string();

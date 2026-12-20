@@ -363,6 +363,10 @@ pub(super) struct BotShellState {
     pub export_notice: Option<String>,
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
+    /// Monotonic revision incremented every time a new `action_error` is
+    /// recorded, so consecutive identical errors are still detected by the Bot
+    /// NSH chat composer's optimistic state machine.
+    pub action_error_revision: u64,
     /// Per-Bot in-flight direct send tracking (fallback when no session exists yet).
     pub sending_bot_ids: HashSet<BotId>,
     /// Per-topic-session in-flight direct send tracking so parallel topics of
@@ -399,6 +403,15 @@ pub(super) struct BotShellState {
     pub sync_in_flight: bool,
     pub sync_pending: bool,
     pub sync_generation: u64,
+    /// Set by [`Self::reset_for_backend_switch`] and cleared once
+    /// `apply_bots_snapshot` lands for the incoming backend so sidebar filters,
+    /// mirrored badges, and outgoing mirror snapshots know `statuses` / control
+    /// sets do not yet belong to the newly attached runtime.
+    pub snapshot_stale_after_switch: bool,
+    /// Becomes `true` once `apply_bots_snapshot` has settled at least once for
+    /// the current backend, distinguishing initial startup sync from later
+    /// refreshes on a backend that genuinely has zero Bots.
+    pub has_applied_backend_snapshot: bool,
     pub events_task: Option<Task<()>>,
     pub event_refresh_debounce_task: Option<Task<()>>,
     pub pending_event_refresh_detail: bool,
@@ -447,7 +460,24 @@ pub(super) struct BotShellState {
     pub home_sessions_refresh_task: Option<Task<()>>,
 }
 
+pub(super) fn format_bot_backend_error(err: &vibex_backend::BackendError) -> String {
+    let code = err.code.trim();
+    let msg = err.message.trim();
+    if code.is_empty() || msg.contains(code) {
+        err.message.clone()
+    } else if msg.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code}: {msg}")
+    }
+}
+
 impl BotShellState {
+    pub fn set_action_error(&mut self, error: String) {
+        self.action_error = Some(error);
+        self.action_error_revision = self.action_error_revision.wrapping_add(1).max(1);
+    }
+
     pub fn any_sending(&self) -> bool {
         !self.sending_bot_ids.is_empty()
             || !self.sending_session_ids.is_empty()
@@ -712,7 +742,7 @@ impl BotShellState {
     /// state, records `action_error`, and preserves all queued items and pause state.
     pub fn fail_queue_steer_interrupt(&mut self, scope_key: &str, error_message: String) {
         self.clear_queue_steer_for_scope(scope_key);
-        self.action_error = Some(error_message);
+        self.set_action_error(error_message);
     }
 
     /// Finishes the interrupt RPC for an armed steer. If the turn has already
@@ -953,6 +983,8 @@ impl BotShellState {
         self.all_managed_sessions.clear();
         self.bot_created_session_ids.clear();
         self.bot_controlled_session_ids.clear();
+        self.snapshot_stale_after_switch = true;
+        self.has_applied_backend_snapshot = false;
     }
 
     /// Recomputes `bot_created_session_ids` and `bot_controlled_session_ids`
@@ -1017,6 +1049,22 @@ impl BotShellState {
     /// Applies an incremental `BotEvent::ManagedSessionUpdated` record locally
     /// before the debounced full snapshot refresh lands.
     pub(super) fn apply_managed_session_event(&mut self, record: &BotManagedSessionRecord) -> bool {
+        if self.snapshot_stale_after_switch {
+            let mut changed = false;
+            if record.origin == BotManagedSessionOrigin::Created {
+                changed |= self
+                    .bot_created_session_ids
+                    .insert(record.session_id.clone());
+            }
+            if record.state == BotManagedSessionState::Controlled {
+                changed |= self
+                    .bot_controlled_session_ids
+                    .insert(record.session_id.clone());
+            } else {
+                changed |= self.bot_controlled_session_ids.remove(&record.session_id);
+            }
+            return changed;
+        }
         let mut patched_all = false;
         for managed in &mut self.all_managed_sessions {
             if managed.bot_id == record.bot_id && managed.session_id == record.session_id {
@@ -1068,6 +1116,18 @@ impl BotShellState {
 
     pub(super) fn has_any_bot_linked_sessions(&self) -> bool {
         !self.bot_created_session_ids.is_empty() || !self.bot_controlled_session_ids.is_empty()
+    }
+
+    /// Returns `true` while the active backend's Bot snapshot has not yet
+    /// landed (immediately after a backend switch or during initial startup
+    /// sync), so sidebar filtering, mirrored badges, and focal mirror snapshots
+    /// should fall back to cached/mirrored Bot custody metadata.
+    pub(super) fn is_awaiting_backend_snapshot(&self) -> bool {
+        self.snapshot_stale_after_switch
+            || (!self.has_applied_backend_snapshot
+                && self.statuses.is_empty()
+                && !self.has_any_bot_linked_sessions()
+                && self.sync_task.is_some())
     }
 
     pub(super) fn is_card_action_in_flight(&self, key: &BotCardSuppressionKey) -> bool {
@@ -1824,6 +1884,8 @@ impl VibexWorkbench {
         self.bot_shell.bot_rooms = rooms;
         self.bot_shell.bot_owned_workspace_ids = owned_workspaces;
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
+        self.bot_shell.snapshot_stale_after_switch = false;
+        self.bot_shell.has_applied_backend_snapshot = true;
         let control_sets_changed = self.bot_shell.rebuild_session_control_sets();
         if let Some(created_id) = self.bot_shell.creating_bot_created_id.as_ref()
             && self
@@ -2482,11 +2544,18 @@ impl VibexWorkbench {
 
         self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
 
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(&bot_id, Some(session_id));
+        let persisted_user_count_before = self.count_persisted_user_messages(session_id);
+        let submitted_text = text_msg.to_string();
+        let submitted_attachments = attachments.to_vec();
+
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: Some(session_id.clone()),
-            text: text_msg.to_string(),
-            attachments: attachments.to_vec(),
+            text: submitted_text.clone(),
+            attachments: submitted_attachments.clone(),
             sender_label: Some("Owner (Desktop)".to_string()),
             desired_runtime,
         };
@@ -2526,14 +2595,33 @@ impl VibexWorkbench {
                         this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
-                        this.agent_error = Some(err.message.clone());
-                        this.bot_shell.action_error = Some(err.message);
+                        let msg = format_bot_backend_error(&err);
+                        this.agent_error = Some(msg.clone());
+                        this.bot_shell.set_action_error(msg);
+                        if this.count_persisted_user_messages(&task_sid)
+                            <= persisted_user_count_before
+                        {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                         cx.notify();
                     }
                     Err(err) => {
                         let msg = err.to_string();
                         this.agent_error = Some(msg.clone());
-                        this.bot_shell.action_error = Some(msg);
+                        this.bot_shell.set_action_error(msg);
+                        if this.count_persisted_user_messages(&task_sid)
+                            <= persisted_user_count_before
+                        {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                         cx.notify();
                     }
                 }
@@ -2595,7 +2683,7 @@ impl VibexWorkbench {
     /// Opens a Bot by id directly inside the NSH Bots tab (used by `@Bot`
     /// inline token activations).
     pub(super) fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return;
         }
         if !self.bot_shell.bot_mode {
@@ -3890,7 +3978,11 @@ impl VibexWorkbench {
 
         let projects_unread_badge =
             Self::render_mode_tab_unread_badge(projects_unread, !bot_mode, theme);
-        let bots_unread_badge = Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme);
+        let bots_unread_badge = if self.ui_state.bot_sidebar.show_unread_badge {
+            Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme)
+        } else {
+            None
+        };
 
         let projects_content = h_flex()
             .items_center()
@@ -3961,7 +4053,7 @@ impl VibexWorkbench {
 
     /// Switches the workbench into the `Bots` tab.
     pub(super) fn enter_bot_mode(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return;
         }
         if !self.bot_shell.bot_mode {
@@ -4011,7 +4103,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
-        if self.ui_state.developer.vibex_bot_beta {
+        if self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled {
             self.pause_bot_nsh_host();
         } else {
             self.stop_bot_nsh_host(cx);
@@ -5133,7 +5225,7 @@ impl VibexWorkbench {
         &self,
         session_id: &VibexSessionId,
     ) -> Option<(&BotRecord, &BotManagedSessionSummary)> {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return None;
         }
         let mut paused_match: Option<(&BotRecord, &BotManagedSessionSummary)> = None;
@@ -5159,7 +5251,7 @@ impl VibexWorkbench {
     }
 
     fn active_bots_for_handover(&self) -> Vec<BotRecord> {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return Vec::new();
         }
         let mut bots: Vec<BotRecord> = self
@@ -5369,6 +5461,7 @@ impl VibexWorkbench {
         let state = entity
             .read_with(cx, |this, _| {
                 if !this.ui_state.developer.vibex_bot_beta
+                    || !this.ui_state.bot_sidebar.enabled
                     || this.bot_shell.session_to_bot.contains_key(&session_id)
                 {
                     return None;
@@ -6892,12 +6985,68 @@ mod tests {
             SidebarSessionControlKind::from_bot_flags(true, true),
         );
 
-        // Backend switch clears the cached sets.
+        // Backend switch clears the cached sets and marks the snapshot stale
+        // even while previous-runtime `statuses` remain populated.
         shell.reset_for_backend_switch();
+        assert!(shell.snapshot_stale_after_switch);
+        assert!(shell.is_awaiting_backend_snapshot());
         assert!(!shell.has_any_bot_linked_sessions());
         assert_eq!(
             shell.session_control_kind(&bot_active_sid),
             SidebarSessionControlKind::user_only(),
+        );
+
+        // An incremental event arriving before the incoming backend's snapshot
+        // lands must not resurrect previous-backend sessions from stale `statuses`.
+        let incoming_sid = VibexSessionId::parse("session_incoming_bot").expect("incoming sid");
+        assert!(shell.apply_managed_session_event(&make_record(
+            &incoming_sid,
+            BotManagedSessionOrigin::Created,
+            BotManagedSessionState::Controlled,
+        )));
+        assert_eq!(
+            shell.session_control_kind(&incoming_sid),
+            SidebarSessionControlKind::from_bot_flags(true, true),
+        );
+        assert_eq!(
+            shell.session_control_kind(&bot_active_sid),
+            SidebarSessionControlKind::user_only(),
+        );
+    }
+
+    #[test]
+    fn bot_shell_action_error_revision_bumps_and_formats_backend_error_code() {
+        let mut shell = BotShellState::default();
+        assert_eq!(shell.action_error_revision, 0);
+
+        let err = vibex_backend::BackendError::new(
+            vibex_backend::BackendErrorKind::Failed,
+            "acp_restore_fresh_allowed",
+            "message submission could not be prepared for dispatch",
+        );
+        let formatted = format_bot_backend_error(&err);
+        assert_eq!(
+            formatted,
+            "acp_restore_fresh_allowed: message submission could not be prepared for dispatch"
+        );
+        shell.set_action_error(formatted.clone());
+        assert_eq!(shell.action_error.as_deref(), Some(formatted.as_str()));
+        assert_eq!(shell.action_error_revision, 1);
+
+        // Setting the exact same error text again still advances the revision.
+        shell.action_error = None;
+        shell.set_action_error(formatted);
+        assert_eq!(shell.action_error_revision, 2);
+
+        // Already-prefixed or code-free messages are not duplicated.
+        let dup = vibex_backend::BackendError::new(
+            vibex_backend::BackendErrorKind::Failed,
+            "bot_paused",
+            "bot_paused: automated turns are skipped",
+        );
+        assert_eq!(
+            format_bot_backend_error(&dup),
+            "bot_paused: automated turns are skipped"
         );
     }
 
