@@ -50,10 +50,11 @@ use vibex_model_gateway::ModelGatewayService;
 use vibex_realtime::{
     AudioBackend, ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend,
     ComposedSttEndpoint, ComposedTtsEndpoint, ConfirmGate, DeicticPointerTracker, EchoGate,
-    EncodedVisualFrame, FloorController, FloorReaction, HostInputSignal, LiveCortexBackend,
-    LiveCortexEvent, LiveCortexInit, LiveToolCall, LiveToolResult, LocalVadConfig,
-    MockLiveCortexBackend, NativeRealtimeBackend, NativeRealtimeConfig, NullAudioBackend,
-    PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, SceneFence, SystemAudioBackend,
+    EncodedVisualFrame, FloorController, FloorReaction, HostInputSignal, InputMonitor,
+    InputMonitorEvent, LiveCortexBackend, LiveCortexEvent, LiveCortexInit, LiveToolCall,
+    LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
+    NativeRealtimeConfig, NullAudioBackend, NullInputMonitor, PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey,
+    SceneFence, SyntheticActionTracker, SystemAudioBackend, SystemInputMonitor,
     is_spoken_hard_stop_phrase, live_copilot_tool_defs, probe_system_audio, wire_for_protocol,
 };
 
@@ -87,6 +88,7 @@ struct LiveSessionState {
     summary_bullets: Vec<String>,
     queued_worker_notices: VecDeque<String>,
     capabilities: BotLivePlatformCapabilities,
+    synthetic: Arc<SyntheticActionTracker>,
     started_at_ms: i64,
     last_activity_at_ms: i64,
 }
@@ -168,6 +170,7 @@ struct ActiveLiveLease {
     state: Arc<Mutex<LiveSessionState>>,
     backend: Arc<Mutex<Box<dyn LiveCortexBackend>>>,
     audio: Arc<Mutex<Box<dyn AudioBackend>>>,
+    input_monitor: Arc<Mutex<Box<dyn InputMonitor>>>,
     echo_gate: Arc<Mutex<EchoGate>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -322,41 +325,62 @@ impl BotLiveCoPilotRuntime {
             )
         })?;
         let backend = self.resolve_backend(&selection)?;
-        let audio: Box<dyn AudioBackend> = match &selection {
-            BotLiveBackendSelection::NativeRealtime { protocol, .. }
-                if protocol.eq_ignore_ascii_case("mock") =>
-            {
-                Box::new(NullAudioBackend::default())
-            }
-            _ => Box::new(SystemAudioBackend::discover()),
-        };
-        self.start_session_with_backend_and_audio(request, backend, audio)
+        let (audio, input_monitor): (Box<dyn AudioBackend>, Box<dyn InputMonitor>) =
+            match &selection {
+                BotLiveBackendSelection::NativeRealtime { protocol, .. }
+                    if protocol.eq_ignore_ascii_case("mock") =>
+                {
+                    (
+                        Box::new(NullAudioBackend::default()),
+                        Box::new(NullInputMonitor),
+                    )
+                }
+                _ => (
+                    Box::new(SystemAudioBackend::discover()),
+                    Box::new(SystemInputMonitor::new()),
+                ),
+            };
+        self.start_session_with_parts(request, backend, audio, input_monitor)
             .await
     }
 
     /// Starts a Live Co-Pilot session using an explicit [`LiveCortexBackend`]
-    /// and a no-op offline audio backend (ideal for automated tests).
+    /// and offline no-op audio + input monitors (ideal for automated tests).
     pub async fn start_session_with_backend(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
         backend: Box<dyn LiveCortexBackend>,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
-        self.start_session_with_backend_and_audio(
+        self.start_session_with_parts(
             request,
             backend,
             Box::new(NullAudioBackend::default()),
+            Box::new(NullInputMonitor),
         )
         .await
     }
 
     /// Starts a Live Co-Pilot session using explicit [`LiveCortexBackend`] and
-    /// [`AudioBackend`] instances (enforcing single-Bot desktop lease mutual
-    /// exclusion, atomic handover, and `EchoGate` full-duplex audio pumping).
+    /// [`AudioBackend`] instances with a no-op input monitor.
     pub async fn start_session_with_backend_and_audio(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+        audio: Box<dyn AudioBackend>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_parts(request, backend, audio, Box::new(NullInputMonitor))
+            .await
+    }
+
+    /// Starts a Live Co-Pilot session with explicit backend, audio, and global
+    /// physical input monitor components (enforcing single-Bot desktop lease
+    /// mutual exclusion, atomic handover, `EchoGate`, and synthetic anti-loop).
+    pub async fn start_session_with_parts(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
         mut backend: Box<dyn LiveCortexBackend>,
         mut audio: Box<dyn AudioBackend>,
+        mut input_monitor: Box<dyn InputMonitor>,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
         let bot = self.bots.get_bot(&request.bot_id)?;
         let mode = request
@@ -433,6 +457,7 @@ impl BotLiveCoPilotRuntime {
         let now_ms = unix_timestamp_ms();
         let session_id = BotLiveSessionId::new();
         let computer_session_id = ComputerSessionId::new();
+        let synthetic = Arc::new(SyntheticActionTracker::new());
         let state = Arc::new(Mutex::new(LiveSessionState {
             session_id: session_id.clone(),
             bot_id: bot.id.clone(),
@@ -456,12 +481,15 @@ impl BotLiveCoPilotRuntime {
             summary_bullets: Vec::new(),
             queued_worker_notices: VecDeque::new(),
             capabilities,
+            synthetic: Arc::clone(&synthetic),
             started_at_ms: now_ms,
             last_activity_at_ms: now_ms,
         }));
         let backend_arc = Arc::new(Mutex::new(backend));
         let capture_rx = audio.start_capture_16k().await.ok();
         let audio_arc = Arc::new(Mutex::new(audio));
+        let input_rx = input_monitor.start(Arc::clone(&synthetic)).ok();
+        let input_monitor_arc = Arc::new(Mutex::new(input_monitor));
         let echo_gate_arc = Arc::new(Mutex::new(EchoGate::default()));
 
         // 3. Spawn Live Cortex event pump + LiveToolBridge + 24 kHz audio playback task.
@@ -539,6 +567,49 @@ impl BotLiveCoPilotRuntime {
             spawned_tasks.push(mic_task);
         }
 
+        // 3c. Spawn global physical input monitor -> FloorController / CircleRegion pump.
+        if let Some(mut monitor_rx) = input_rx {
+            let runtime_input = Arc::clone(self);
+            let state_input = Arc::clone(&state);
+            let input_task = tokio::spawn(async move {
+                while let Some(ev) = monitor_rx.recv().await {
+                    match ev {
+                        InputMonitorEvent::HostSignal(signal) => {
+                            let _ = runtime_input.ingest_host_input(signal).await;
+                        }
+                        InputMonitorEvent::CircleDragProgress { .. } => {}
+                        InputMonitorEvent::CircleDragFinished { rect, timestamp_ms } => {
+                            let _ = runtime_input.ingest_circle_region(rect, timestamp_ms).await;
+                        }
+                        InputMonitorEvent::MonitorDegraded { reason } => {
+                            let (sid, bid, updated_caps) = {
+                                let mut st = state_input.lock().await;
+                                st.capabilities.physical_input_monitor =
+                                    BotLiveCapabilitySupport::Degraded;
+                                if !st.capabilities.notes.iter().any(|n| n == &reason) {
+                                    st.capabilities.notes.push(reason.clone());
+                                }
+                                (
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                    st.capabilities.clone(),
+                                )
+                            };
+                            runtime_input.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::CapabilitiesDegraded {
+                                    reason,
+                                    capabilities: updated_caps,
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+            spawned_tasks.push(input_task);
+        }
+
         // 4. Spawn bidirectional Worker -> Live Voice notification bridge.
         let runtime_worker = Arc::clone(self);
         let state_worker = Arc::clone(&state);
@@ -576,6 +647,7 @@ impl BotLiveCoPilotRuntime {
                 for task in spawned_tasks.drain(..) {
                     task.abort();
                 }
+                input_monitor_arc.lock().await.stop();
                 let _ = audio_arc.lock().await.flush_playback().await;
                 let _ = backend_arc.lock().await.close().await;
                 return Err(VibexError::conflict(
@@ -591,6 +663,7 @@ impl BotLiveCoPilotRuntime {
                 state: Arc::clone(&state),
                 backend: backend_arc,
                 audio: audio_arc,
+                input_monitor: input_monitor_arc,
                 echo_gate: echo_gate_arc,
                 tasks: spawned_tasks,
             });
@@ -1045,6 +1118,7 @@ impl BotLiveCoPilotRuntime {
         for handle in lease.tasks.drain(..) {
             handle.abort();
         }
+        lease.input_monitor.lock().await.stop();
         lease.echo_gate.lock().await.flush_playback();
         let _ = lease.audio.lock().await.flush_playback().await;
         let _ = lease.backend.lock().await.close().await;
@@ -1611,6 +1685,7 @@ impl BotLiveCoPilotRuntime {
         }
 
         let computer_ctx = self.computer_tool_context(state_arc).await;
+        let synthetic_tracker = Arc::clone(&state_arc.lock().await.synthetic);
         let service = self.computer.service();
         let mut executed = Vec::new();
         let mut had_error = false;
@@ -1628,6 +1703,7 @@ impl BotLiveCoPilotRuntime {
             }
 
             let kind = step.get("kind").and_then(Value::as_str).unwrap_or_default();
+            record_synthetic_step(&synthetic_tracker, kind, step, unix_timestamp_ms());
             let step_result = execute_computer_step(
                 service,
                 &computer_ctx,
@@ -1638,6 +1714,7 @@ impl BotLiveCoPilotRuntime {
                 foreground,
             )
             .await;
+            record_synthetic_step(&synthetic_tracker, kind, step, unix_timestamp_ms());
 
             match step_result {
                 Ok(summary) => {
@@ -2186,6 +2263,36 @@ impl BotLiveCoPilotRuntime {
     }
 }
 
+fn record_synthetic_step(tracker: &SyntheticActionTracker, kind: &str, step: &Value, now_ms: i64) {
+    match kind {
+        "click" | "double_click" | "right_click" | "scroll" => {
+            let pt = step
+                .get("x")
+                .and_then(Value::as_f64)
+                .zip(step.get("y").and_then(Value::as_f64));
+            tracker.record_pointer_action(pt, now_ms);
+        }
+        "drag" => {
+            let from = step
+                .get("x")
+                .and_then(Value::as_f64)
+                .zip(step.get("y").and_then(Value::as_f64));
+            let to = step
+                .get("to_x")
+                .and_then(Value::as_f64)
+                .zip(step.get("to_y").and_then(Value::as_f64));
+            tracker.record_pointer_action(from, now_ms);
+            if to.is_some() {
+                tracker.record_pointer_action(to, now_ms);
+            }
+        }
+        "type_text" | "set_value" | "press_key" => {
+            tracker.record_keyboard_action(now_ms);
+        }
+        _ => {}
+    }
+}
+
 async fn execute_computer_step(
     service: &ComputerService,
     ctx: &ComputerToolContext,
@@ -2541,14 +2648,15 @@ mod tests {
     use tempfile::TempDir;
     use vibex_computer::fixture::FixtureEngine;
     use vibex_core::{
-        BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveCoPilotEventKind, BotLiveCoPilotMode,
-        BotLiveCoPilotPhase, BotLiveConfirmSource, BotLiveSummary, CreateBotRequest,
-        StartBotLiveCoPilotRequest, TimelinePayload, bot_live_codes,
+        BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveCaptureScope, BotLiveCoPilotEventKind,
+        BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveConfirmSource, BotLivePointerGesture,
+        BotLiveSummary, ComputerRect, CreateBotRequest, StartBotLiveCoPilotRequest,
+        TimelinePayload, bot_live_codes,
     };
     use vibex_db::{TimelineRepository, open_database};
     use vibex_realtime::{
         FloorReaction, HostInputSignal, LiveCortexEvent, LiveToolCall, MockLiveCortexBackend,
-        MockScriptedStep,
+        MockScriptedStep, NullAudioBackend,
     };
 
     use crate::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
@@ -2835,6 +2943,124 @@ mod tests {
             }
         }
         assert!(saw_ended);
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn simulated_input_monitor_yields_on_human_move_ignores_synthetic_and_grounds_circle() {
+        let (_dir, runtime) = test_runtime().await;
+        let bot = create_test_bot(&runtime, "InputYieldBot").await;
+
+        let mock_backend = MockLiveCortexBackend::new(Vec::new());
+        let recorder = mock_backend.recorder();
+        let (sim_monitor, sim_handle) = vibex_realtime::SimulatedInputMonitor::new();
+        let live = runtime.bot_live();
+        let mut events = live.subscribe_events();
+
+        let started = live
+            .start_session_with_parts(
+                StartBotLiveCoPilotRequest {
+                    bot_id: bot.id.clone(),
+                    mode: Some(BotLiveCoPilotMode::CoOp),
+                    capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                    backend: None,
+                    force_handover: false,
+                },
+                Box::new(mock_backend),
+                Box::new(NullAudioBackend::default()),
+                Box::new(sim_monitor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.phase, BotLiveCoPilotPhase::Listening);
+
+        // Place session into foreground Acting and record a synthetic pointer at (300, 300).
+        {
+            let lease = live.active.lock().await;
+            let active = lease.as_ref().unwrap();
+            let mut st = active.state.lock().await;
+            st.floor.begin_action(true, Some((300.0, 300.0))).unwrap();
+            st.synthetic
+                .record_pointer_action(Some((300.0, 300.0)), 5_000);
+        }
+        assert_eq!(
+            live.snapshot().await.unwrap().phase,
+            BotLiveCoPilotPhase::Acting
+        );
+
+        // Synthetic pointer move near (300, 300) within 120 ms must NOT yield floor.
+        assert!(sim_handle.send_signal(HostInputSignal::PointerMove {
+            point: (302.0, 301.0),
+            timestamp_ms: 5_040,
+            is_synthetic: false,
+        }));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            live.snapshot().await.unwrap().phase,
+            BotLiveCoPilotPhase::Acting
+        );
+
+        // Human physical move > 12 px away yields Acting -> Watching immediately.
+        assert!(sim_handle.send_signal(HostInputSignal::PointerMove {
+            point: (420.0, 420.0),
+            timestamp_ms: 5_060,
+            is_synthetic: false,
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if live.snapshot().await.unwrap().phase == BotLiveCoPilotPhase::Watching {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Alt+drag circle finished through InputMonitor updates pointer anchor & notifies Cortex.
+        assert!(sim_handle.send_circle_finished(
+            ComputerRect {
+                x: 120.0,
+                y: 80.0,
+                width: 140.0,
+                height: 60.0,
+            },
+            5_100,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if recorder
+                    .lock()
+                    .unwrap()
+                    .received_texts
+                    .iter()
+                    .any(|t| t.contains("circle_region"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap = live.snapshot().await.unwrap();
+        let ptr = snap.latest_pointer.expect("pointer anchor grounded");
+        assert_eq!(ptr.gesture, BotLivePointerGesture::CircleRegion);
+        assert!(ptr.bounds.is_some());
+
+        let mut saw_anchor_event = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(
+                ev.kind,
+                BotLiveCoPilotEventKind::PointerAnchorUpdated { .. }
+            ) {
+                saw_anchor_event = true;
+            }
+        }
+        assert!(saw_anchor_event);
+
+        let _ = live.stop_session("test_done").await;
         let _ = runtime.shutdown().await;
     }
 }

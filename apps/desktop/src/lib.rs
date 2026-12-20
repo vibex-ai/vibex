@@ -9,6 +9,7 @@ mod appearance_background;
 pub mod appearance_theme;
 mod arena;
 pub mod assets;
+pub mod bot_live_overlay;
 pub mod bot_live_pill;
 pub mod browser_surface;
 pub mod browser_transport;

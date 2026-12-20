@@ -76,6 +76,7 @@ impl BotLivePillSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::bot_live_overlay::exclude_window_from_capture(window);
         let initial_snapshot = BotLivePillSnapshot {
             locale: BotSpaceLocale::from_shared(crate::locale::shared_locale()),
             dark_mode: cx.theme().is_dark(),

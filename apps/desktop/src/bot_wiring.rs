@@ -333,6 +333,12 @@ pub(super) struct BotShellState {
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Latest host capability probe shown in Bot Inspector -> This computer.
+    pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
+    /// True while a host capability probe is in flight (prevents duplicate startup probes).
+    pub live_capabilities_probing: bool,
+    /// In-flight capability probe task.
+    pub live_capabilities_task: Option<Task<()>>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,

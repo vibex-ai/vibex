@@ -19,6 +19,7 @@ pub mod backend;
 pub mod composed;
 pub mod error;
 pub mod floor;
+pub mod input_monitor;
 pub mod native;
 pub mod tools;
 pub mod vision;
@@ -45,6 +46,11 @@ pub use floor::{
     DeicticPointerTracker, FLOOR_POINTER_DEADBAND_PX, FloorController, FloorReaction,
     HARD_STOP_DOUBLE_ESC_WINDOW_MS, HostInputSignal, POINTER_DWELL_RADIUS_PX,
     POINTER_DWELL_THRESHOLD_MS, POINTER_HISTORY_WINDOW_MS,
+};
+pub use input_monitor::{
+    CIRCLE_MIN_EDGE_PX, CircleGestureRecognizer, InputMonitor, InputMonitorEvent, NullInputMonitor,
+    SYNTHETIC_ACTION_RADIUS_PX, SYNTHETIC_ACTION_WINDOW_MS, SimulatedInputHandle,
+    SimulatedInputMonitor, SyntheticActionTracker, SystemInputMonitor, normalized_circle_rect,
 };
 pub use native::{
     DEFAULT_REALTIME_HANDSHAKE_TIMEOUT, NativeRealtimeBackend, NativeRealtimeConfig,

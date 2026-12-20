@@ -11,11 +11,12 @@ use vibex_core::{
     BotPeerCollaborationRequest, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome,
     BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
     BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
-    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest,
-    HandOverSessionRequest, HandOverSessionResult, HandOverWorkspaceRequest,
-    HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId,
-    SendBotMessageRequest, StartBotLiveCoPilotRequest, SteerAgentMessageRequest,
-    SteerAgentMessageResult, TimelineItem, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    ComputerRect, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    DeicticPointerContext, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverSessionResult,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
+    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, StartBotLiveCoPilotRequest,
+    SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem, UpdateBotRequest,
+    UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
@@ -464,6 +465,18 @@ pub trait BotBackend: BackendBound {
         _approved: bool,
         _source: BotLiveConfirmSource,
     ) -> BackendFuture<'_, BotLiveConfirmResolution> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_live_unavailable",
+                "Bot Live Co-Pilot is unavailable on this backend",
+            ))
+        })
+    }
+
+    fn ingest_bot_live_circle_region(
+        &self,
+        _rect: ComputerRect,
+    ) -> BackendFuture<'_, DeicticPointerContext> {
         Box::pin(async {
             Err(BackendError::unsupported(
                 "bot_live_unavailable",

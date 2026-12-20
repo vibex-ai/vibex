@@ -624,6 +624,12 @@ pub struct BotSpaceSnapshot {
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Persisted per-Bot Live Co-Pilot preferences keyed by `BotId`.
+    pub bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig>,
+    /// Latest conservative host capability probe for Live Co-Pilot readiness.
+    pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
+    /// Saved Provider Profiles `(profile_id, display_name)` selectable for Live Co-Pilot.
+    pub live_provider_profiles: Vec<(String, String)>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -895,6 +901,9 @@ impl BotSpaceSnapshot {
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
+            bot_live_configs: self.bot_live_configs.clone(),
+            live_platform_capabilities: self.live_platform_capabilities.clone(),
+            live_provider_profiles: self.live_provider_profiles.clone(),
             ..Self::default()
         }
     }
@@ -1063,6 +1072,13 @@ pub enum BotSpaceCommand {
     },
     /// Cleanly ends the active Live Co-Pilot session and archives its summary.
     StopLiveCoPilot,
+    /// Persists updated per-Bot Live Co-Pilot configuration in desktop UI state.
+    UpdateBotLiveConfig {
+        bot_id: BotId,
+        config: vibex_core::BotLiveCoPilotConfig,
+    },
+    /// Triggers a fresh host readiness & capability probe for Live Co-Pilot.
+    RefreshBotLiveCapabilities,
 
     CreateBot {
         name: String,

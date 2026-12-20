@@ -15529,6 +15529,10 @@ pub struct VibexWorkbench {
     pub(super) bot_live_pill_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the Floating Bot Companion Pill.
     pub(super) bot_live_pill_open_task: Option<Task<()>>,
+    /// Click-through desktop annotation & Target-Anchored Confirm Pill overlay window.
+    pub(super) bot_live_overlay_window: Option<AnyWindowHandle>,
+    /// In-flight async window creation for the Live Co-Pilot overlay.
+    pub(super) bot_live_overlay_open_task: Option<Task<()>>,
     phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
@@ -18386,6 +18390,8 @@ impl VibexWorkbench {
             phone_panel_open_task: None,
             bot_live_pill_window: None,
             bot_live_pill_open_task: None,
+            bot_live_overlay_window: None,
+            bot_live_overlay_open_task: None,
             phone_panel_device_id: None,
             computer_panel_open_mode: None,
             phone_panel_open_mode: None,
@@ -19389,6 +19395,14 @@ impl VibexWorkbench {
         }
         if self.bot_live_pill_window.map(|handle| handle.window_id()) == Some(window_id) {
             self.bot_live_pill_window = None;
+            cx.notify();
+        }
+        if self
+            .bot_live_overlay_window
+            .map(|handle| handle.window_id())
+            == Some(window_id)
+        {
+            self.bot_live_overlay_window = None;
             cx.notify();
         }
         if self.phone_panel_window.map(|handle| handle.window_id()) == Some(window_id) {
@@ -31473,6 +31487,10 @@ impl VibexWorkbench {
         self.phone_panel_open_task = None;
         self.bot_live_pill_open_task = None;
         if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.bot_live_overlay_open_task = None;
+        if let Some(handle) = self.bot_live_overlay_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.bot_shell.active_live_copilot = None;

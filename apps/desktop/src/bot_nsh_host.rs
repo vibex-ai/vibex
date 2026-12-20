@@ -273,6 +273,12 @@ impl VibexWorkbench {
     /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.maybe_drain_bot_composer_queue(cx);
+        if self.bot_shell.live_platform_capabilities.is_none()
+            && !self.bot_shell.live_capabilities_probing
+            && self.backend.is_some()
+        {
+            self.refresh_bot_live_capabilities_from_ui(cx);
+        }
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
@@ -1118,6 +1124,24 @@ impl VibexWorkbench {
             .collect();
         composer_queue_paused.sort();
 
+        let bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig> = self
+            .bot_shell
+            .bots
+            .iter()
+            .map(|bot| {
+                (
+                    bot.id.clone(),
+                    self.ui_state
+                        .bot_live_config_for(&bot.id, bot.autonomy_preset),
+                )
+            })
+            .collect();
+        let live_provider_profiles: Vec<(String, String)> = self
+            .runtime_provider_profiles
+            .iter()
+            .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
+            .collect();
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -1205,6 +1229,9 @@ impl VibexWorkbench {
             remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
             active_live_copilot: self.bot_shell.active_live_copilot.clone(),
+            bot_live_configs,
+            live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
+            live_provider_profiles,
         }
     }
 
@@ -1628,6 +1655,14 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::StopLiveCoPilot => {
                 self.stop_bot_live_copilot_from_ui(cx);
+            }
+            BotSpaceCommand::UpdateBotLiveConfig { bot_id, config } => {
+                self.ui_state.set_bot_live_config(&bot_id, config);
+                self.queue_ui_state();
+                cx.notify();
+            }
+            BotSpaceCommand::RefreshBotLiveCapabilities => {
+                self.refresh_bot_live_capabilities_from_ui(cx);
             }
             BotSpaceCommand::CreateBot {
                 name,
@@ -5510,16 +5545,18 @@ impl VibexWorkbench {
             }
         }
 
-        // Default backend selection: prefer local Model Gateway when available, or
-        // let runtime return a clear actionable `PROVIDER_NOT_CONFIGURED` notice
-        // surfaced cleanly inside the Companion Pill (button is never silently dead).
-        let backend_selection = self.default_bot_live_backend_selection(&bot);
+        // Read persisted per-Bot Live Co-Pilot preferences before falling back
+        // to env / local Model Gateway defaults so Inspector choices take effect.
+        let saved_cfg = self
+            .ui_state
+            .bot_live_config_for(&bot.id, bot.autonomy_preset);
+        let backend_selection = saved_cfg
+            .backend
+            .or_else(|| self.default_bot_live_backend_selection(&bot));
         let request = vibex_core::StartBotLiveCoPilotRequest {
             bot_id: bot.id.clone(),
-            mode: Some(vibex_core::BotLiveCoPilotMode::default_for_autonomy(
-                bot.autonomy_preset,
-            )),
-            capture_scope: Some(vibex_core::BotLiveCaptureScope::ActiveWindow),
+            mode: Some(saved_cfg.default_mode),
+            capture_scope: Some(saved_cfg.default_capture_scope),
             backend: backend_selection,
             force_handover,
         };
@@ -5529,9 +5566,12 @@ impl VibexWorkbench {
         let join =
             tokio.spawn(async move { start_backend.bot().start_bot_live_copilot(request).await });
 
-        // Close any previous Bot's floating pill before opening the new one.
+        // Close any previous Bot's floating pill & overlay before opening the new ones.
         if let Some(prev) = self.bot_live_pill_window.take() {
             let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(prev_ov) = self.bot_live_overlay_window.take() {
+            let _ = prev_ov.update(cx, |_, window, _| window.remove_window());
         }
 
         let bot_for_open = bot.clone();
@@ -5547,11 +5587,18 @@ impl VibexWorkbench {
                 match outcome {
                     Ok(live) => {
                         this.bot_shell.active_live_copilot = Some(live.clone());
+                        this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
                         this.open_bot_live_pill_window(
+                            backend_for_open.clone(),
+                            bot_for_open.clone(),
+                            Some(live.clone()),
+                            None,
+                            cx,
+                        );
+                        this.open_bot_live_overlay_window(
                             backend_for_open,
                             bot_for_open,
                             Some(live),
-                            None,
                             cx,
                         );
                     }
@@ -5572,8 +5619,31 @@ impl VibexWorkbench {
         }));
     }
 
+    pub(super) fn refresh_bot_live_capabilities_from_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.live_capabilities_probing = true;
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let join = tokio.spawn(async move { backend.bot().probe_bot_live_capabilities().await });
+        self.bot_shell.live_capabilities_task = Some(cx.spawn(async move |this, cx| {
+            let probed = join.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.live_capabilities_probing = false;
+                this.bot_shell.live_capabilities_task = None;
+                if let Some(caps) = probed {
+                    this.bot_shell.live_platform_capabilities = Some(caps);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn stop_bot_live_copilot_from_ui(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(handle) = self.bot_live_overlay_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.bot_shell.active_live_copilot = None;
@@ -5798,6 +5868,10 @@ impl VibexWorkbench {
                                     let _ =
                                         handle.update(cx, |_, window, _| window.remove_window());
                                 }
+                                if let Some(handle) = this.bot_live_overlay_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
                                 cx.notify();
                             });
                         }
@@ -5815,6 +5889,82 @@ impl VibexWorkbench {
                 if let Ok(handle) = opened {
                     this.bot_live_pill_window = Some(handle.into());
                     cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn open_bot_live_overlay_window(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.bot_live_overlay_window.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let app_id = super::release_application_id().ok().map(str::to_string);
+        let options = crate::bot_live_overlay::overlay_window_options(app_id, cx);
+        let appearance_state = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let workbench = cx.weak_entity();
+
+        let open_window = cx.open_window(options, move |window, cx| {
+            crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            let surface = cx.new(|cx| {
+                crate::bot_live_overlay::BotLiveOverlaySurface::new(
+                    backend,
+                    tokio,
+                    bot.id.clone(),
+                    bot.name.clone(),
+                    bot.avatar.tile_color,
+                    initial_live,
+                    window,
+                    cx,
+                )
+            });
+
+            let surface_events = surface.clone();
+            cx.subscribe(
+                &surface_events,
+                move |_, event: &crate::bot_live_overlay::BotLiveOverlaySurfaceEvent, cx| {
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::bot_live_overlay::BotLiveOverlaySurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |this, cx| {
+                                if let Some(handle) = this.bot_live_overlay_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+        });
+
+        self.bot_live_overlay_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_overlay_open_task = None;
+                match opened {
+                    Ok(handle) => {
+                        this.bot_live_overlay_window = Some(handle.into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        // Honest Wayland/compositor degradation (e.g. stock GNOME lacking
+                        // zwlr_layer_shell_v1): log once and continue using Companion Pill.
+                        tracing::info!(
+                            "live co-pilot click-through overlay unavailable on this compositor: {err}"
+                        );
+                    }
                 }
             });
         }));

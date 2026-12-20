@@ -973,9 +973,135 @@ pub fn BotLivePillRoot() -> impl IntoElement {
         }))
 }
 
+/// Default Target-Anchored Confirm Pill width (logical px).
+pub const CONFIRM_PILL_WIDTH_PX: f64 = 340.0;
+/// Default Target-Anchored Confirm Pill height (logical px).
+pub const CONFIRM_PILL_HEIGHT_PX: f64 = 112.0;
+/// Vertical clearance between the target element and the Confirm Pill.
+pub const CONFIRM_PILL_GAP_PX: f64 = 8.0;
+/// Viewport margin enforced when clamping the Confirm Pill inside display bounds.
+pub const CONFIRM_PILL_MARGIN_PX: f64 = 12.0;
+
+/// Computes clamped desktop coordinates for the Target-Anchored Confirm Pill.
+///
+/// Placement rules (Surface Spec §5.2):
+/// 1. Prefer placing the pill `8 px` below `target`, horizontally centered.
+/// 2. If bottom clearance inside `display_work_area` is insufficient, flip
+///    `8 px` above `target`.
+/// 3. If `target` is absent, anchor near the upper-center of `active_window`
+///    (or `display_work_area`).
+/// 4. Always clamp strictly inside `display_work_area` (supporting negative
+///    multi-monitor coordinates cleanly).
+pub fn compute_confirm_pill_bounds(
+    target: Option<vibex_core::ComputerRect>,
+    active_window: Option<vibex_core::ComputerRect>,
+    display_work_area: vibex_core::ComputerRect,
+    pill_size: (f64, f64),
+) -> vibex_core::ComputerRect {
+    let pill_w = pill_size.0.max(1.0);
+    let pill_h = pill_size.1.max(1.0);
+
+    let min_x = display_work_area.x + CONFIRM_PILL_MARGIN_PX;
+    let max_x = (display_work_area.x + display_work_area.width - pill_w - CONFIRM_PILL_MARGIN_PX)
+        .max(min_x);
+    let min_y = display_work_area.y + CONFIRM_PILL_MARGIN_PX;
+    let max_y = (display_work_area.y + display_work_area.height - pill_h - CONFIRM_PILL_MARGIN_PX)
+        .max(min_y);
+
+    let (raw_x, raw_y) = if let Some(t) = target {
+        let center_x = t.x + (t.width - pill_w) * 0.5;
+        let below_y = t.y + t.height + CONFIRM_PILL_GAP_PX;
+        let above_y = t.y - pill_h - CONFIRM_PILL_GAP_PX;
+        let fits_below = below_y <= max_y;
+        let fits_above = above_y >= min_y;
+        let chosen_y = if fits_below {
+            below_y
+        } else if fits_above {
+            above_y
+        } else {
+            below_y
+        };
+        (center_x, chosen_y)
+    } else if let Some(win) = active_window {
+        let center_x = win.x + (win.width - pill_w) * 0.5;
+        let upper_y = win.y + 44.0;
+        (center_x, upper_y)
+    } else {
+        let center_x = display_work_area.x + (display_work_area.width - pill_w) * 0.5;
+        let upper_y = display_work_area.y + 56.0;
+        (center_x, upper_y)
+    };
+
+    vibex_core::ComputerRect {
+        x: raw_x.clamp(min_x, max_x),
+        y: raw_y.clamp(min_y, max_y),
+        width: pill_w,
+        height: pill_h,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> vibex_core::ComputerRect {
+        vibex_core::ComputerRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn confirm_pill_places_below_flips_above_clamps_multimonitor_and_falls_back() {
+        let work = rect(0.0, 0.0, 1920.0, 1080.0);
+        let target = rect(500.0, 300.0, 120.0, 36.0);
+        let below = compute_confirm_pill_bounds(
+            Some(target),
+            None,
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(below.y, target.y + target.height + CONFIRM_PILL_GAP_PX);
+        assert_eq!(below.x, 500.0 + (120.0 - CONFIRM_PILL_WIDTH_PX) * 0.5);
+
+        let bottom_target = rect(800.0, 1000.0, 140.0, 40.0);
+        let flipped = compute_confirm_pill_bounds(
+            Some(bottom_target),
+            None,
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(
+            flipped.y,
+            bottom_target.y - CONFIRM_PILL_HEIGHT_PX - CONFIRM_PILL_GAP_PX
+        );
+
+        let left_display = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        let edge_target = rect(-1915.0, 200.0, 40.0, 30.0);
+        let clamped = compute_confirm_pill_bounds(
+            Some(edge_target),
+            None,
+            left_display,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert!(clamped.x >= left_display.x + CONFIRM_PILL_MARGIN_PX);
+        assert!(
+            clamped.x + clamped.width
+                <= left_display.x + left_display.width - CONFIRM_PILL_MARGIN_PX
+        );
+
+        let win = rect(200.0, 100.0, 800.0, 600.0);
+        let fallback = compute_confirm_pill_bounds(
+            None,
+            Some(win),
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(fallback.x, 200.0 + (800.0 - CONFIRM_PILL_WIDTH_PX) * 0.5);
+        assert_eq!(fallback.y, 144.0);
+    }
 
     #[test]
     fn phase_presentation_covers_all_phases_without_trailing_ellipses() {

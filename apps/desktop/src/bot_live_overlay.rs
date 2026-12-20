@@ -1,0 +1,1000 @@
+//! Click-through desktop annotation overlay (`BotLiveOverlaySurface`) and
+//! Target-Anchored Confirm Pill for Vibex Bot Live Co-Pilot (M2).
+//!
+//! Renders strictly restrained primitives using GPUI `canvas` + semantic theme
+//! tokens (zero raw hex literals):
+//! 1. Subtle 2 px shared boundary rim while the live session is active;
+//! 2. `live_draw` Guide annotations (`Box`, `Arrow`, `Step`, `Label`);
+//! 3. Human laser-circle dashed highlight with 1.5 s fade-out tag;
+//! 4. Target-Anchored Confirm Pill positioned 8 px below (or flipped 8 px above)
+//!    the target element and strictly clamped inside the display work area.
+//!
+//! Platform boundaries:
+//! - Linux Wayland requests `WindowKind::LayerShell(Layer::Overlay)` with
+//!   `KeyboardInteractivity::None`; compositors lacking `zwlr_layer_shell_v1`
+//!   (such as stock GNOME Mutter) degrade gracefully without error spam.
+//! - Windows applies `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through and
+//!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so `cua-driver` captures
+//!   never see Vibex HUD surfaces.
+
+use std::time::{Duration, Instant};
+
+use futures_util::StreamExt as _;
+use gpui::{
+    Bounds, Context, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, PathBuilder, Render,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, canvas, div, fill, outline, point,
+    prelude::FluentBuilder as _, px, size,
+};
+use gpui_component::{ActiveTheme as _, StyledExt as _};
+use vibex_backend::BackendFacade;
+use vibex_bot_ui::BotSpaceLocale;
+use vibex_core::{
+    BotAvatarColor, BotId, BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase,
+    BotLiveCoPilotSnapshot, BotLiveConfirmRequest, BotLiveConfirmSource, BotLiveOverlayShape,
+    BotLivePointerGesture, ComputerRect, ComputerRiskClass, unix_timestamp_ms,
+};
+
+pub use vibex_bot_ui::live_pill::{
+    CONFIRM_PILL_GAP_PX, CONFIRM_PILL_HEIGHT_PX, CONFIRM_PILL_MARGIN_PX, CONFIRM_PILL_WIDTH_PX,
+    compute_confirm_pill_bounds,
+};
+
+/// Duration (ms) before the human laser-circle feedback tag fades out cleanly.
+pub const CIRCLE_FEEDBACK_DURATION_MS: u64 = 1_500;
+/// Default confirm countdown total window (ms) when calculating bar ratio.
+const CONFIRM_DEFAULT_DURATION_MS: i64 = 15_000;
+
+/// Builds platform-appropriate [`WindowOptions`] for the transparent,
+/// non-focus-stealing live overlay window.
+pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowOptions {
+    let primary_bounds = cx
+        .primary_display()
+        .map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0))));
+
+    #[cfg(target_os = "linux")]
+    let kind = {
+        let is_wayland = std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false);
+        if is_wayland {
+            WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                namespace: "vibex-bot-live-overlay".to_string(),
+                layer: gpui::layer_shell::Layer::Overlay,
+                anchor: gpui::layer_shell::Anchor::TOP
+                    | gpui::layer_shell::Anchor::BOTTOM
+                    | gpui::layer_shell::Anchor::LEFT
+                    | gpui::layer_shell::Anchor::RIGHT,
+                exclusive_zone: None,
+                exclusive_edge: None,
+                margin: None,
+                keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
+            })
+        } else {
+            WindowKind::Floating
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let kind = WindowKind::Floating;
+
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(primary_bounds)),
+        kind,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        focus: false,
+        app_id,
+        ..Default::default()
+    }
+}
+
+/// Excludes a Vibex floating HUD or overlay window from OS screen capture where
+/// supported so `cua-driver` never captures Vibex's own UI.
+pub fn exclude_window_from_capture(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+            // SAFETY: valid HWND borrowed from the active GPUI window.
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Applies or clears OS-level click-through transparency on the overlay window.
+pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+            // SAFETY: valid HWND borrowed from the active GPUI window.
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let flags = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                let next_style = if click_through {
+                    ex_style | flags
+                } else {
+                    ex_style & !(WS_EX_TRANSPARENT.0 as isize)
+                };
+                if next_style != ex_style {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, click_through);
+    }
+}
+
+/// Events emitted by [`BotLiveOverlaySurface`] back to `VibexWorkbench`.
+#[derive(Debug, Clone)]
+pub enum BotLiveOverlaySurfaceEvent {
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+struct CircleFeedbackState {
+    rect: ComputerRect,
+    created_at: Instant,
+}
+
+/// Transparent full-screen overlay view rendering `live_draw` shapes, laser-circle
+/// feedback, shared-boundary rim, and the Target-Anchored Confirm Pill.
+pub struct BotLiveOverlaySurface {
+    backend: BackendFacade,
+    tokio: tokio::runtime::Handle,
+    bot_id: BotId,
+    bot_name: String,
+    bot_color: BotAvatarColor,
+    phase: BotLiveCoPilotPhase,
+    overlay_shapes: Vec<BotLiveOverlayShape>,
+    circle_feedback: Option<CircleFeedbackState>,
+    pending_confirm: Option<BotLiveConfirmRequest>,
+    confirm_hovered: bool,
+    confirm_paused_remaining_ms: Option<i64>,
+    click_through_active: bool,
+    focus_handle: FocusHandle,
+    _event_task: Task<()>,
+    fade_task: Option<Task<()>>,
+    action_task: Option<Task<()>>,
+}
+
+impl EventEmitter<BotLiveOverlaySurfaceEvent> for BotLiveOverlaySurface {}
+
+impl Focusable for BotLiveOverlaySurface {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl BotLiveOverlaySurface {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        backend: BackendFacade,
+        tokio: tokio::runtime::Handle,
+        bot_id: BotId,
+        bot_name: String,
+        bot_color: BotAvatarColor,
+        initial_live: Option<BotLiveCoPilotSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        exclude_window_from_capture(window);
+        let initial_confirm = initial_live
+            .as_ref()
+            .and_then(|s| s.pending_confirm.clone());
+        let click_through = initial_confirm.is_none();
+        apply_overlay_click_through(window, click_through);
+
+        let event_backend = backend.clone();
+        let event_tokio = tokio.clone();
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotLiveCoPilotEvent>();
+            let pump_handle = event_tokio.spawn(async move {
+                let Ok(mut sub) = event_backend.bot().subscribe_bot_live_events() else {
+                    return;
+                };
+                while let Ok(Some(ev)) = sub.next().await {
+                    if tx.unbounded_send(ev).is_err() {
+                        break;
+                    }
+                }
+            });
+
+            while let Some(ev) = rx.next().await {
+                let updated = this.update_in(cx, |this, window, cx| {
+                    this.apply_live_event(ev, window, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+            pump_handle.abort();
+        });
+
+        Self {
+            backend,
+            tokio,
+            bot_id,
+            bot_name,
+            bot_color,
+            phase: initial_live
+                .as_ref()
+                .map(|s| s.phase)
+                .unwrap_or(BotLiveCoPilotPhase::Listening),
+            overlay_shapes: initial_live
+                .as_ref()
+                .map(|s| s.overlay_shapes.clone())
+                .unwrap_or_default(),
+            circle_feedback: None,
+            pending_confirm: initial_confirm,
+            confirm_hovered: false,
+            confirm_paused_remaining_ms: None,
+            click_through_active: click_through,
+            focus_handle: cx.focus_handle(),
+            _event_task: event_task,
+            fade_task: None,
+            action_task: None,
+        }
+    }
+
+    fn sync_click_through(&mut self, window: &Window) {
+        let want_click_through = self.pending_confirm.is_none();
+        if want_click_through != self.click_through_active {
+            self.click_through_active = want_click_through;
+            apply_overlay_click_through(window, want_click_through);
+        }
+    }
+
+    fn apply_live_event(
+        &mut self,
+        event: BotLiveCoPilotEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.bot_id != self.bot_id {
+            return;
+        }
+        match event.kind {
+            BotLiveCoPilotEventKind::PhaseChanged { phase, .. } => {
+                self.phase = phase;
+                if phase == BotLiveCoPilotPhase::Stopped {
+                    self.overlay_shapes.clear();
+                    self.pending_confirm = None;
+                    self.circle_feedback = None;
+                }
+            }
+            BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } => {
+                self.overlay_shapes = shapes;
+            }
+            BotLiveCoPilotEventKind::PointerAnchorUpdated { context } => {
+                if context.gesture == BotLivePointerGesture::CircleRegion
+                    && let Some(rect) = context.bounds
+                {
+                    self.circle_feedback = Some(CircleFeedbackState {
+                        rect,
+                        created_at: Instant::now(),
+                    });
+                    self.schedule_circle_fade(cx);
+                }
+            }
+            BotLiveCoPilotEventKind::ConfirmRequested { request } => {
+                self.pending_confirm = Some(request);
+                self.confirm_hovered = false;
+                self.confirm_paused_remaining_ms = None;
+            }
+            BotLiveCoPilotEventKind::ConfirmResolved { .. } => {
+                self.pending_confirm = None;
+                self.confirm_hovered = false;
+                self.confirm_paused_remaining_ms = None;
+            }
+            BotLiveCoPilotEventKind::SessionEnded { .. } => {
+                self.phase = BotLiveCoPilotPhase::Stopped;
+                self.overlay_shapes.clear();
+                self.pending_confirm = None;
+                self.circle_feedback = None;
+                cx.emit(BotLiveOverlaySurfaceEvent::Closed);
+            }
+            BotLiveCoPilotEventKind::TranscriptDelta { .. }
+            | BotLiveCoPilotEventKind::WorkerStatusLinked { .. }
+            | BotLiveCoPilotEventKind::CapabilitiesDegraded { .. } => {}
+        }
+        self.sync_click_through(window);
+        cx.notify();
+    }
+
+    fn schedule_circle_fade(&mut self, cx: &mut Context<Self>) {
+        self.fade_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(CIRCLE_FEEDBACK_DURATION_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.circle_feedback.as_ref().is_some_and(|fb| {
+                    fb.created_at.elapsed() >= Duration::from_millis(CIRCLE_FEEDBACK_DURATION_MS)
+                }) {
+                    this.circle_feedback = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn resolve_confirm(
+        &mut self,
+        request_id: String,
+        approved: bool,
+        source: BotLiveConfirmSource,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_confirm = None;
+        self.confirm_hovered = false;
+        self.confirm_paused_remaining_ms = None;
+        self.sync_click_through(window);
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let join = self.tokio.spawn(async move {
+            let _ = backend
+                .bot()
+                .resolve_bot_live_confirm(request_id, approved, source)
+                .await;
+        });
+        self.action_task = Some(cx.spawn(async move |_this, _cx| {
+            let _ = join.await;
+        }));
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(confirm) = self.pending_confirm.clone() else {
+            return;
+        };
+        if event.keystroke.key == "enter" {
+            self.resolve_confirm(
+                confirm.request_id,
+                true,
+                BotLiveConfirmSource::PhysicalKeyboard,
+                window,
+                cx,
+            );
+        } else if event.keystroke.key == "escape" {
+            self.resolve_confirm(
+                confirm.request_id,
+                false,
+                BotLiveConfirmSource::PhysicalKeyboard,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn bot_accent_hsla(&self, cx: &gpui::App) -> Hsla {
+        let dark = cx.theme().is_dark();
+        let pal = vibex_bot_ui::theme::bot_palette(self.bot_color, dark);
+        Hsla {
+            h: pal.accent.h,
+            s: pal.accent.s,
+            l: pal.accent.l,
+            a: pal.accent.a,
+        }
+    }
+}
+
+fn risk_label(risk: ComputerRiskClass, locale: BotSpaceLocale) -> &'static str {
+    match risk {
+        ComputerRiskClass::CredentialTarget => locale.tr("Sensitive", "敏感边界", "敏感邊界"),
+        ComputerRiskClass::ClipboardRead => locale.tr("Read clipboard", "读取剪贴板", "讀取剪貼簿"),
+        ComputerRiskClass::ClipboardWrite => {
+            locale.tr("Write clipboard", "写入剪贴板", "寫入剪貼簿")
+        }
+        ComputerRiskClass::DestructiveClick => locale.tr("Destructive", "高风险操作", "高風險操作"),
+        ComputerRiskClass::FileDeletionOrShare => {
+            locale.tr("Delete or share", "删除或外发", "刪除或外發")
+        }
+        ComputerRiskClass::LaunchApp => locale.tr("Launch app", "启动应用", "啟動應用"),
+        ComputerRiskClass::KillApp => locale.tr("Quit app", "关闭应用", "關閉應用"),
+        ComputerRiskClass::SelfTarget => locale.tr("Vibex window", "Vibex 窗口", "Vibex 視窗"),
+        ComputerRiskClass::ConcurrentUserActivity => {
+            locale.tr("Shared activity", "并发操作", "並發操作")
+        }
+        ComputerRiskClass::ForegroundEscalation => {
+            locale.tr("Switch focus", "切换前台", "切換前景")
+        }
+        ComputerRiskClass::Ordinary => locale.tr("Action", "常规操作", "常規操作"),
+    }
+}
+
+fn paint_arrow(from: (f32, f32), to: (f32, f32), color: Hsla, window: &mut Window) {
+    let mut shaft = PathBuilder::stroke(px(2.5));
+    shaft.move_to(point(px(from.0), px(from.1)));
+    shaft.line_to(point(px(to.0), px(to.1)));
+    if let Ok(path) = shaft.build() {
+        window.paint_path(path, color);
+    }
+
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 6.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head_len = 10.0_f32;
+    let head_w = 5.5_f32;
+    let base_x = to.0 - ux * head_len;
+    let base_y = to.1 - uy * head_len;
+    let left = (base_x - uy * head_w, base_y + ux * head_w);
+    let right = (base_x + uy * head_w, base_y - ux * head_w);
+
+    let mut head = PathBuilder::fill();
+    head.move_to(point(px(to.0), px(to.1)));
+    head.line_to(point(px(left.0), px(left.1)));
+    head.line_to(point(px(right.0), px(right.1)));
+    head.close();
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_dashed_rect(rect: ComputerRect, color: Hsla, window: &mut Window) {
+    let x0 = rect.x as f32;
+    let y0 = rect.y as f32;
+    let x1 = (rect.x + rect.width) as f32;
+    let y1 = (rect.y + rect.height) as f32;
+    let mut path = PathBuilder::stroke(px(2.0)).dash_array(&[px(6.0), px(4.0)]);
+    path.move_to(point(px(x0), px(y0)));
+    path.line_to(point(px(x1), px(y0)));
+    path.line_to(point(px(x1), px(y1)));
+    path.line_to(point(px(x0), px(y1)));
+    path.close();
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
+}
+
+impl Render for BotLiveOverlaySurface {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = BotSpaceLocale::from_shared(crate::locale::shared_locale());
+        let theme = cx.theme().clone();
+        let accent = self.bot_accent_hsla(cx);
+        let rim_color = match self.phase {
+            BotLiveCoPilotPhase::Stopped => Hsla::transparent_black(),
+            BotLiveCoPilotPhase::Watching | BotLiveCoPilotPhase::Paused => Hsla {
+                a: 0.35,
+                ..theme.muted_foreground
+            },
+            BotLiveCoPilotPhase::AwaitingConfirm => Hsla {
+                a: 0.72,
+                ..theme.warning
+            },
+            _ => Hsla { a: 0.65, ..accent },
+        };
+
+        let shapes = self.overlay_shapes.clone();
+        let circle_rect = self.circle_feedback.as_ref().map(|c| c.rect);
+        let draw_shapes = shapes.clone();
+        let paint_accent = accent;
+
+        let vector_layer = canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds, (), window, _cx| {
+                // 1. Subtle 2 px shared-boundary rim
+                if rim_color.a > 0.01 {
+                    window.paint_quad(outline(bounds, rim_color, gpui::BorderStyle::Solid));
+                }
+
+                // 2. Guide overlay vector primitives (`Box`, `Arrow`)
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                for shape in &draw_shapes {
+                    match shape {
+                        BotLiveOverlayShape::Box { rect, .. } => {
+                            let box_bounds = Bounds::new(
+                                point(px(ox + rect.x as f32), px(oy + rect.y as f32)),
+                                size(
+                                    px(rect.width.max(2.0) as f32),
+                                    px(rect.height.max(2.0) as f32),
+                                ),
+                            );
+                            window.paint_quad(
+                                fill(
+                                    box_bounds,
+                                    Hsla {
+                                        a: 0.08,
+                                        ..paint_accent
+                                    },
+                                )
+                                .corner_radii(px(6.0)),
+                            );
+                            window.paint_quad(
+                                outline(box_bounds, paint_accent, gpui::BorderStyle::Solid)
+                                    .corner_radii(px(6.0)),
+                            );
+                        }
+                        BotLiveOverlayShape::Arrow { from, to, .. } => {
+                            paint_arrow(
+                                (ox + from.0 as f32, oy + from.1 as f32),
+                                (ox + to.0 as f32, oy + to.1 as f32),
+                                paint_accent,
+                                window,
+                            );
+                        }
+                        BotLiveOverlayShape::Step { .. } | BotLiveOverlayShape::Label { .. } => {}
+                    }
+                }
+
+                // 3. Human laser-circle dashed highlight
+                if let Some(rect) = circle_rect {
+                    let translated = ComputerRect {
+                        x: f64::from(ox) + rect.x,
+                        y: f64::from(oy) + rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    };
+                    paint_dashed_rect(translated, paint_accent, window);
+                }
+            },
+        )
+        .size_full()
+        .absolute()
+        .top_0()
+        .left_0();
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(vector_layer);
+
+        // Text / badge primitives for Guide annotations (`Box` labels, `Step` badges, `Label` tags)
+        for shape in &shapes {
+            match shape {
+                BotLiveOverlayShape::Box {
+                    rect,
+                    label: Some(lbl),
+                } if !lbl.trim().is_empty() => {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(rect.x as f32))
+                            .top(px((rect.y - 24.0).max(4.0) as f32))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(accent)
+                            .text_color(theme.background)
+                            .text_xs()
+                            .child(lbl.clone()),
+                    );
+                }
+                BotLiveOverlayShape::Arrow {
+                    from,
+                    to,
+                    label: Some(lbl),
+                } if !lbl.trim().is_empty() => {
+                    let mid_x = ((from.0 + to.0) * 0.5) as f32;
+                    let mid_y = ((from.1 + to.1) * 0.5 - 18.0).max(4.0) as f32;
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(mid_x))
+                            .top(px(mid_y))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(accent)
+                            .text_color(theme.foreground)
+                            .text_xs()
+                            .child(lbl.clone()),
+                    );
+                }
+                BotLiveOverlayShape::Step {
+                    index,
+                    point: pt,
+                    label,
+                } => {
+                    let mut step_row = div()
+                        .absolute()
+                        .left(px((pt.0 - 11.0).max(4.0) as f32))
+                        .top(px((pt.1 - 11.0).max(4.0) as f32))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded_full()
+                                .bg(accent)
+                                .text_color(theme.background)
+                                .text_xs()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(index.to_string()),
+                        );
+                    if let Some(lbl) = label.as_deref().filter(|s| !s.trim().is_empty()) {
+                        step_row = step_row.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_color(theme.foreground)
+                                .text_xs()
+                                .child(lbl.to_string()),
+                        );
+                    }
+                    root = root.child(step_row);
+                }
+                BotLiveOverlayShape::Label { point: pt, text } if !text.trim().is_empty() => {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(pt.0.max(4.0) as f32))
+                            .top(px(pt.1.max(4.0) as f32))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(theme.background)
+                            .border_1()
+                            .border_color(accent)
+                            .text_color(theme.foreground)
+                            .text_xs()
+                            .child(text.clone()),
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Laser-circle feedback tag ("Sent to Bot")
+        if let Some(rect) = circle_rect {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(rect.x.max(4.0) as f32))
+                    .top(px((rect.y - 24.0).max(4.0) as f32))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(accent)
+                    .text_color(theme.background)
+                    .text_xs()
+                    .child(locale.tr("Sent to Bot", "已发给 Bot", "已傳給 Bot")),
+            );
+        }
+
+        // 4. Target-Anchored Confirm Pill (Surface Spec §5.2)
+        if let Some(confirm) = self.pending_confirm.clone() {
+            let viewport = window.viewport_size();
+            let work_area = ComputerRect {
+                x: 0.0,
+                y: 0.0,
+                width: f64::from(f32::from(viewport.width)).max(400.0),
+                height: f64::from(f32::from(viewport.height)).max(300.0),
+            };
+            let pill_rect = compute_confirm_pill_bounds(
+                confirm.target_bounds,
+                None,
+                work_area,
+                (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+            );
+            let now_ms = unix_timestamp_ms();
+            let remaining_ms = if self.confirm_hovered {
+                self.confirm_paused_remaining_ms
+                    .unwrap_or_else(|| (confirm.expires_at_ms - now_ms).max(0))
+            } else {
+                (confirm.expires_at_ms - now_ms).max(0)
+            };
+            let progress_ratio =
+                (remaining_ms as f32 / CONFIRM_DEFAULT_DURATION_MS as f32).clamp(0.0, 1.0);
+            let is_destructive = matches!(
+                confirm.risk_class,
+                ComputerRiskClass::DestructiveClick
+                    | ComputerRiskClass::CredentialTarget
+                    | ComputerRiskClass::FileDeletionOrShare
+                    | ComputerRiskClass::KillApp
+            );
+            let approve_bg = if is_destructive { theme.danger } else { accent };
+
+            let req_id_deny = confirm.request_id.clone();
+            let req_id_allow = confirm.request_id.clone();
+            let expires_at_hover = confirm.expires_at_ms;
+            let risk_text = risk_label(confirm.risk_class, locale);
+            let hint_text = locale.tr(
+                "Enter or say allow",
+                "按 Enter 或说“允许”",
+                "按 Enter 或說「允許」",
+            );
+
+            root = root.child(
+                div()
+                    .id("bot-live-target-confirm-pill")
+                    .absolute()
+                    .left(px(pill_rect.x as f32))
+                    .top(px(pill_rect.y as f32))
+                    .w(px(pill_rect.width as f32))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(theme.background)
+                    .border_1()
+                    .border_color(if is_destructive {
+                        theme.danger
+                    } else {
+                        theme.border
+                    })
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                        this.confirm_hovered = *hovered;
+                        if *hovered {
+                            this.confirm_paused_remaining_ms =
+                                Some((expires_at_hover - unix_timestamp_ms()).max(0));
+                        } else {
+                            this.confirm_paused_remaining_ms = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(confirm.summary.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(if is_destructive {
+                                        Hsla {
+                                            a: 0.14,
+                                            ..theme.danger
+                                        }
+                                    } else {
+                                        Hsla {
+                                            a: 0.14,
+                                            ..theme.warning
+                                        }
+                                    })
+                                    .text_xs()
+                                    .text_color(if is_destructive {
+                                        theme.danger
+                                    } else {
+                                        theme.warning
+                                    })
+                                    .child(risk_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(format!("{} · {}", self.bot_name, confirm.target_app)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(theme.border)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px((pill_rect.width as f32 - 24.0) * progress_ratio))
+                                    .bg(approve_bg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(hint_text),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("bot-live-confirm-cancel")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                this.resolve_confirm(
+                                                    req_id_deny.clone(),
+                                                    false,
+                                                    BotLiveConfirmSource::PhysicalClick,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(locale.tr("Cancel", "取消", "取消")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bot-live-confirm-allow")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(8.0))
+                                            .bg(approve_bg)
+                                            .text_xs()
+                                            .text_color(theme.background)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                this.resolve_confirm(
+                                                    req_id_allow.clone(),
+                                                    true,
+                                                    BotLiveConfirmSource::PhysicalClick,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .when(is_destructive, |d| d.font_semibold())
+                                            .child(locale.tr("Allow", "允许", "允許")),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> ComputerRect {
+        ComputerRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn confirm_pill_places_below_target_when_clearance_allows() {
+        let work = rect(0.0, 0.0, 1920.0, 1080.0);
+        let target = rect(500.0, 300.0, 120.0, 36.0);
+        let placed = compute_confirm_pill_bounds(
+            Some(target),
+            None,
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(placed.y, target.y + target.height + CONFIRM_PILL_GAP_PX);
+        assert_eq!(placed.x, 500.0 + (120.0 - CONFIRM_PILL_WIDTH_PX) * 0.5);
+    }
+
+    #[test]
+    fn confirm_pill_flips_above_near_bottom_edge() {
+        let work = rect(0.0, 0.0, 1920.0, 1080.0);
+        let target = rect(800.0, 1000.0, 140.0, 40.0);
+        let placed = compute_confirm_pill_bounds(
+            Some(target),
+            None,
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(
+            placed.y,
+            target.y - CONFIRM_PILL_HEIGHT_PX - CONFIRM_PILL_GAP_PX
+        );
+    }
+
+    #[test]
+    fn confirm_pill_clamps_inside_negative_multimonitor_bounds() {
+        // Left secondary display at x = -1920..0
+        let work = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        let target = rect(-1915.0, 200.0, 40.0, 30.0);
+        let placed = compute_confirm_pill_bounds(
+            Some(target),
+            None,
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert!(placed.x >= work.x + CONFIRM_PILL_MARGIN_PX);
+        assert!(placed.x + placed.width <= work.x + work.width - CONFIRM_PILL_MARGIN_PX);
+        assert!(placed.y >= work.y + CONFIRM_PILL_MARGIN_PX);
+        assert!(placed.y + placed.height <= work.y + work.height - CONFIRM_PILL_MARGIN_PX);
+    }
+
+    #[test]
+    fn confirm_pill_falls_back_to_active_window_when_target_missing() {
+        let work = rect(0.0, 0.0, 1920.0, 1080.0);
+        let win = rect(200.0, 100.0, 800.0, 600.0);
+        let placed = compute_confirm_pill_bounds(
+            None,
+            Some(win),
+            work,
+            (CONFIRM_PILL_WIDTH_PX, CONFIRM_PILL_HEIGHT_PX),
+        );
+        assert_eq!(placed.x, 200.0 + (800.0 - CONFIRM_PILL_WIDTH_PX) * 0.5);
+        assert_eq!(placed.y, 144.0);
+    }
+}

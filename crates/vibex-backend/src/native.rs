@@ -7608,6 +7608,21 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn ingest_bot_live_circle_region(
+        &self,
+        rect: vibex_core::ComputerRect,
+    ) -> BackendFuture<'_, vibex_core::DeicticPointerContext> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .ingest_circle_region(rect, vibex_core::unix_timestamp_ms())
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 impl crate::ForgeBackend for NativeBackend {
@@ -8494,6 +8509,21 @@ mod tests {
 
         let resumed = backend.resume_bot_live_copilot().await.expect("resume");
         assert_eq!(resumed.phase, vibex_core::BotLiveCoPilotPhase::Guide);
+
+        let circled = backend
+            .ingest_bot_live_circle_region(vibex_core::ComputerRect {
+                x: 40.0,
+                y: 50.0,
+                width: 120.0,
+                height: 60.0,
+            })
+            .await
+            .expect("circle region");
+        assert_eq!(
+            circled.gesture,
+            vibex_core::BotLivePointerGesture::CircleRegion
+        );
+        assert!(circled.bounds.is_some());
 
         backend
             .send_bot_live_text("Hello pilot".to_string())

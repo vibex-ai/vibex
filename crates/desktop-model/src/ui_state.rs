@@ -2729,6 +2729,9 @@ pub struct DesktopUiStateV1 {
     pub sidebar: SidebarUiState,
     #[serde(default)]
     pub bot_sidebar: BotSidebarUiState,
+    /// Per-Bot Live Co-Pilot preferences keyed by `BotId` string.
+    #[serde(default)]
+    pub bot_live_configs: BTreeMap<String, vibex_core::BotLiveCoPilotConfig>,
     pub preview: PreviewUiState,
     /// Right-hand column presentation parked for the workspace state scopes
     /// that are not on screen, keyed by the scope owner (a project checkout or
@@ -2800,6 +2803,7 @@ impl Default for DesktopUiStateV1 {
             workbench: WorkbenchUiState::default(),
             sidebar: SidebarUiState::default(),
             bot_sidebar: BotSidebarUiState::default(),
+            bot_live_configs: BTreeMap::new(),
             preview: PreviewUiState::default(),
             workspace_layouts: BTreeMap::new(),
             terminal: TerminalUiState::default(),
@@ -2842,6 +2846,15 @@ impl DesktopUiStateV1 {
         self.helper_ai.normalize();
         self.arena.normalize();
         self.bot_sidebar.normalize();
+        self.bot_live_configs = std::mem::take(&mut self.bot_live_configs)
+            .into_iter()
+            .filter_map(|(bot_id, mut cfg)| {
+                let key = bounded_required(&bot_id, 128)?;
+                cfg.idle_timeout_secs = cfg.clamped_idle_timeout_secs();
+                Some((key, cfg))
+            })
+            .take(256)
+            .collect();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
         self.appearance.interface_font.normalize(12);
         self.appearance.code_font.normalize(10);
@@ -3172,6 +3185,36 @@ impl DesktopUiStateV1 {
         {
             self.right_rail.selected_activity_id = None;
         }
+    }
+
+    /// Returns the persisted Live Co-Pilot configuration for `bot_id`, falling
+    /// back to autonomy-aware defaults when none has been saved yet.
+    pub fn bot_live_config_for(
+        &self,
+        bot_id: &vibex_core::BotId,
+        autonomy: vibex_core::BotAutonomyPreset,
+    ) -> vibex_core::BotLiveCoPilotConfig {
+        self.bot_live_configs
+            .get(bot_id.as_str())
+            .cloned()
+            .map(|mut cfg| {
+                cfg.idle_timeout_secs = cfg.clamped_idle_timeout_secs();
+                cfg
+            })
+            .unwrap_or_else(|| vibex_core::BotLiveCoPilotConfig::default_for_autonomy(autonomy))
+    }
+
+    /// Persists normalized Live Co-Pilot preferences for `bot_id`.
+    pub fn set_bot_live_config(
+        &mut self,
+        bot_id: &vibex_core::BotId,
+        mut config: vibex_core::BotLiveCoPilotConfig,
+    ) {
+        let Some(key) = bounded_required(bot_id.as_str(), 128) else {
+            return;
+        };
+        config.idle_timeout_secs = config.clamped_idle_timeout_secs();
+        self.bot_live_configs.insert(key, config);
     }
 }
 
@@ -6760,5 +6803,75 @@ mod tests {
             reloaded.workbench.repo_hub_default_tab,
             RepoHubDefaultTab::Issues
         );
+    }
+
+    #[test]
+    fn bot_live_configs_round_trip_clamp_and_decode_legacy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let bot_id = vibex_core::BotId::new();
+        let mut state = DesktopUiStateV1::default();
+        assert_eq!(
+            state
+                .bot_live_config_for(&bot_id, vibex_core::BotAutonomyPreset::Cautious)
+                .default_mode,
+            vibex_core::BotLiveCoPilotMode::Guide
+        );
+
+        let mut cfg = vibex_core::BotLiveCoPilotConfig::default();
+        cfg.backend = Some(vibex_core::BotLiveBackendSelection::Composed {
+            brain_source: vibex_core::BotLiveBrainSource::Gateway {
+                model: "claude-sonnet-4-5".to_string(),
+            },
+            stt: vibex_core::BotLiveSttConfig::LocalLoopback {
+                base_url: "http://127.0.0.1:8178".to_string(),
+                language: Some("zh".to_string()),
+            },
+            tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
+        });
+        cfg.default_mode = vibex_core::BotLiveCoPilotMode::Demonstrate;
+        cfg.default_capture_scope = vibex_core::BotLiveCaptureScope::VirtualDesktop;
+        cfg.speak_replies = false;
+        cfg.pointer_copilot_enabled = true;
+        cfg.idle_timeout_secs = 99_999; // exceeds max; must clamp
+
+        state.set_bot_live_config(&bot_id, cfg);
+        state.bot_live_configs.insert(
+            "   ".to_string(),
+            vibex_core::BotLiveCoPilotConfig::default(),
+        );
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(4_000).unwrap().state;
+        assert_eq!(reloaded.bot_live_configs.len(), 1);
+        let saved = reloaded
+            .bot_live_config_for(&bot_id, vibex_core::BotAutonomyPreset::StandardEngineering);
+        assert_eq!(
+            saved.idle_timeout_secs,
+            vibex_core::BOT_LIVE_MAX_IDLE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            saved.default_mode,
+            vibex_core::BotLiveCoPilotMode::Demonstrate
+        );
+        assert_eq!(
+            saved.default_capture_scope,
+            vibex_core::BotLiveCaptureScope::VirtualDesktop
+        );
+        assert!(!saved.speak_replies);
+        assert!(matches!(
+            saved.backend,
+            Some(vibex_core::BotLiveBackendSelection::Composed { .. })
+        ));
+
+        // Legacy JSON missing `botLiveConfigs` decodes cleanly with empty map.
+        let mut raw_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw_value.as_object_mut().unwrap().remove("botLiveConfigs");
+        std::fs::write(&path, serde_json::to_string_pretty(&raw_value).unwrap()).unwrap();
+        let legacy = store.load_or_default(4_000).unwrap().state;
+        assert!(legacy.bot_live_configs.is_empty());
     }
 }
