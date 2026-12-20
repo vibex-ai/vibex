@@ -46,6 +46,7 @@ struct PendingIdleUpdate {
     target: ManagedInstallTarget,
     target_version: String,
     idle_since: Option<Instant>,
+    automatic: bool,
 }
 
 struct MonitorRuntimeState {
@@ -125,15 +126,39 @@ impl AgentUpdateMonitor {
 
     pub fn set_settings(&self, settings: AgentUpdateSettings) {
         let mut current = self.snapshot();
-        let mut pruned_items = false;
+        let mut snapshot_changed = false;
+        let auto_candidates = collect_auto_update_candidates(&settings, &current.items);
+        let mut reverted_to_available = BTreeSet::new();
         if let Ok(mut guard) = self.inner.lock() {
             guard.settings = settings.clone();
-            // Drop any pending idle entries for agents that were pinned,
-            // ignored at their target version, or switched back to Off.
+            // Drop pending idle entries for agents that were pinned, ignored at
+            // their target version, or had automatic updates turned back off
+            // (preserving explicit user-triggered PendingIdle updates).
             guard.pending_idle.retain(|agent_id, pending| {
-                !settings.is_pinned(agent_id.as_str())
-                    && !settings.is_version_ignored(agent_id.as_str(), &pending.target_version)
+                let suppressed = settings.is_pinned(agent_id.as_str())
+                    || settings.is_version_ignored(agent_id.as_str(), &pending.target_version);
+                if suppressed {
+                    return false;
+                }
+                if pending.automatic
+                    && settings.effective_mode(agent_id.as_str()) == AgentAutoUpdateMode::Off
+                {
+                    reverted_to_available.insert(agent_id.clone());
+                    return false;
+                }
+                true
             });
+            for (agent_id, target, target_version) in auto_candidates {
+                guard
+                    .pending_idle
+                    .entry(agent_id)
+                    .or_insert(PendingIdleUpdate {
+                        target,
+                        target_version,
+                        idle_since: None,
+                        automatic: true,
+                    });
+            }
         }
         let before = current.items.len();
         current.items.retain(|item| {
@@ -141,12 +166,156 @@ impl AgentUpdateMonitor {
                 && !settings.is_version_ignored(item.agent_id.as_str(), &item.available_version)
         });
         if current.items.len() != before {
-            pruned_items = true;
+            snapshot_changed = true;
         }
-        if pruned_items {
+        if !reverted_to_available.is_empty() {
+            for item in &mut current.items {
+                if reverted_to_available.contains(&item.agent_id)
+                    && matches!(item.lifecycle, AgentUpdateItemLifecycle::PendingIdle { .. })
+                {
+                    item.lifecycle = AgentUpdateItemLifecycle::UpdateAvailable;
+                    snapshot_changed = true;
+                }
+            }
+        }
+        if snapshot_changed {
             self.publish_snapshot(current);
         }
         self.wakeup.notify_one();
+    }
+
+    /// Hydrates `managed_installed_count` and pending `UpdateAvailable` items
+    /// directly from SQLite without issuing any network requests.
+    ///
+    /// Called on desktop startup (so pending updates survive restarts even when
+    /// `last_checked_at_ms` is still within `check_interval`) and after Undo in
+    /// Settings restores `agent_overrides`.
+    pub fn reconcile_all_from_db(&self) {
+        let Ok(records) = self
+            .agent
+            .install_service()
+            .list_installed_managed_records()
+        else {
+            return;
+        };
+        let settings = self.settings();
+        let previous = self.snapshot();
+        let managed_installed_count = u32::try_from(records.len()).unwrap_or(u32::MAX);
+
+        let mut previous_by_id: BTreeMap<AgentId, AgentUpdateItem> = previous
+            .items
+            .iter()
+            .cloned()
+            .map(|item| (item.agent_id.clone(), item))
+            .collect();
+        let active_ids: BTreeSet<AgentId> = records
+            .iter()
+            .map(|record| record.agent_id.clone())
+            .collect();
+
+        let mut next_items = Vec::new();
+        for record in records {
+            let agent_id = record.agent_id;
+            let prior = previous_by_id.remove(&agent_id);
+            if let Some(prior_item) = prior.as_ref()
+                && matches!(
+                    prior_item.lifecycle,
+                    AgentUpdateItemLifecycle::Updating | AgentUpdateItemLifecycle::Updated { .. }
+                )
+            {
+                next_items.push(prior_item.clone());
+                continue;
+            }
+            if record.state.status != AgentManagedInstallStatus::UpdateAvailable {
+                self.remove_pending_idle(&agent_id);
+                continue;
+            }
+            let Some(installed_version) = record.state.installed_version else {
+                continue;
+            };
+            let Some(available_version) = record.state.available_version else {
+                continue;
+            };
+            if settings.is_pinned(agent_id.as_str())
+                || settings.is_version_ignored(agent_id.as_str(), &available_version)
+            {
+                self.remove_pending_idle(&agent_id);
+                continue;
+            }
+            let verified_version =
+                acp_agent_verified_version(agent_id.as_str()).map(str::to_string);
+            let supports_rollback = distribution_supports_rollback(
+                record.state.distribution_kind,
+                verified_version.as_deref(),
+            );
+            let is_verified_target = verified_version
+                .as_deref()
+                .is_some_and(|verified| !version_is_newer(verified, &available_version));
+            let lifecycle = match prior {
+                Some(item)
+                    if matches!(item.lifecycle, AgentUpdateItemLifecycle::PendingIdle { .. }) =>
+                {
+                    item.lifecycle
+                }
+                _ => AgentUpdateItemLifecycle::UpdateAvailable,
+            };
+            next_items.push(AgentUpdateItem {
+                agent_id: agent_id.clone(),
+                label: self.agent.install_service().agent_display_label(&agent_id),
+                installed_version,
+                available_version,
+                verified_version,
+                is_verified_target,
+                supports_rollback,
+                requires_node_24: agent_requires_node_24(&agent_id),
+                lifecycle,
+            });
+        }
+        next_items.sort_by(|left, right| left.label.cmp(&right.label));
+
+        let auto_candidates = collect_auto_update_candidates(&settings, &next_items);
+        let mut enqueued_any = false;
+        if let Ok(mut guard) = self.inner.lock() {
+            guard
+                .pending_idle
+                .retain(|agent_id, _| active_ids.contains(agent_id));
+            for (agent_id, target, target_version) in auto_candidates {
+                guard.pending_idle.entry(agent_id).or_insert_with(|| {
+                    enqueued_any = true;
+                    PendingIdleUpdate {
+                        target,
+                        target_version,
+                        idle_since: None,
+                        automatic: true,
+                    }
+                });
+            }
+        }
+        if enqueued_any {
+            self.wakeup.notify_one();
+        }
+
+        if previous.managed_installed_count != managed_installed_count
+            || previous.items != next_items
+        {
+            let mut next = previous;
+            next.managed_installed_count = managed_installed_count;
+            next.items = next_items;
+            self.publish_snapshot(next);
+        }
+    }
+
+    /// Removes completed `Updated` rows once the user dismisses the title-bar
+    /// panel so the green title-bar arrow does not stay lit indefinitely.
+    pub fn dismiss_completed(&self) {
+        let mut snapshot = self.snapshot();
+        let before = snapshot.items.len();
+        snapshot
+            .items
+            .retain(|item| !matches!(item.lifecycle, AgentUpdateItemLifecycle::Updated { .. }));
+        if snapshot.items.len() != before {
+            self.publish_snapshot(snapshot);
+        }
     }
 
     /// Starts the desktop-only background check & idle-drain loop.
@@ -371,7 +540,13 @@ impl AgentUpdateMonitor {
                     .is_some_and(|verified| !version_is_newer(verified, &target_version));
                 let active_sessions = self.active_sessions_for_agent(&agent_id).await;
                 if active_sessions > 0 {
-                    self.record_pending_idle(&agent_id, target, target_version.clone(), false);
+                    self.record_pending_idle(
+                        &agent_id,
+                        target,
+                        target_version.clone(),
+                        false,
+                        true,
+                    );
                     items.push(AgentUpdateItem {
                         agent_id: agent_id.clone(),
                         label,
@@ -514,6 +689,7 @@ impl AgentUpdateMonitor {
                     ManagedInstallTarget::Latest,
                     target_version,
                     false,
+                    false,
                 );
                 self.publish_snapshot(snapshot.clone());
                 self.wakeup.notify_one();
@@ -562,6 +738,7 @@ impl AgentUpdateMonitor {
                     &agent_id,
                     ManagedInstallTarget::Verified,
                     target_version,
+                    false,
                     false,
                 );
                 self.publish_snapshot(snapshot.clone());
@@ -860,7 +1037,13 @@ impl AgentUpdateMonitor {
             }
             let active_sessions = self.active_sessions_for_agent(&agent_id).await;
             if active_sessions > 0 {
-                self.record_pending_idle(&agent_id, entry.target, entry.target_version, false);
+                self.record_pending_idle(
+                    &agent_id,
+                    entry.target,
+                    entry.target_version,
+                    false,
+                    entry.automatic,
+                );
                 self.set_item_lifecycle(
                     &agent_id,
                     AgentUpdateItemLifecycle::PendingIdle { active_sessions },
@@ -870,7 +1053,13 @@ impl AgentUpdateMonitor {
 
             match entry.idle_since {
                 None => {
-                    self.record_pending_idle(&agent_id, entry.target, entry.target_version, true);
+                    self.record_pending_idle(
+                        &agent_id,
+                        entry.target,
+                        entry.target_version,
+                        true,
+                        entry.automatic,
+                    );
                 }
                 Some(since) if since.elapsed() < PENDING_IDLE_SETTLE_WINDOW => {}
                 Some(_) => {
@@ -883,6 +1072,7 @@ impl AgentUpdateMonitor {
                             entry.target,
                             entry.target_version,
                             false,
+                            entry.automatic,
                         );
                         self.set_item_lifecycle(
                             &agent_id,
@@ -893,7 +1083,7 @@ impl AgentUpdateMonitor {
                         continue;
                     }
                     let _ = self
-                        .execute_single_install(agent_id, entry.target, true)
+                        .execute_single_install(agent_id, entry.target, entry.automatic)
                         .await;
                 }
             }
@@ -1003,6 +1193,7 @@ impl AgentUpdateMonitor {
         target: ManagedInstallTarget,
         target_version: String,
         mark_idle_now: bool,
+        automatic: bool,
     ) {
         if let Ok(mut guard) = self.inner.lock() {
             let idle_since = if mark_idle_now {
@@ -1020,6 +1211,7 @@ impl AgentUpdateMonitor {
                     target,
                     target_version,
                     idle_since,
+                    automatic,
                 },
             );
         }
@@ -1143,6 +1335,34 @@ impl AgentUpdateMonitor {
             );
         }
     }
+}
+
+fn collect_auto_update_candidates(
+    settings: &AgentUpdateSettings,
+    items: &[AgentUpdateItem],
+) -> Vec<(AgentId, ManagedInstallTarget, String)> {
+    let mut out = Vec::new();
+    for item in items {
+        if !matches!(item.lifecycle, AgentUpdateItemLifecycle::UpdateAvailable) {
+            continue;
+        }
+        if settings.is_pinned(item.agent_id.as_str())
+            || settings.is_version_ignored(item.agent_id.as_str(), &item.available_version)
+        {
+            continue;
+        }
+        let mode = settings.effective_mode(item.agent_id.as_str());
+        if let Some((target, target_version)) = decide_auto_update_target(
+            mode,
+            &item.installed_version,
+            &item.available_version,
+            item.verified_version.as_deref(),
+            item.supports_rollback,
+        ) {
+            out.push((item.agent_id.clone(), target, target_version));
+        }
+    }
+    out
 }
 
 fn distribution_supports_rollback(
@@ -1440,5 +1660,81 @@ mod tests {
         write_persisted_state(&state_path, &state).expect("write persisted state");
         let loaded = read_persisted_state(&state_path).expect("read persisted state");
         assert_eq!(loaded, state);
+    }
+
+    #[test]
+    fn switching_policy_collects_already_discovered_auto_update_candidates() {
+        let items = vec![
+            AgentUpdateItem {
+                agent_id: AgentId::parse("claude").unwrap(),
+                label: "Claude Code".to_string(),
+                installed_version: "0.10.0".to_string(),
+                available_version: "0.12.0".to_string(),
+                verified_version: Some("0.11.0".to_string()),
+                is_verified_target: false,
+                supports_rollback: true,
+                requires_node_24: false,
+                lifecycle: AgentUpdateItemLifecycle::UpdateAvailable,
+            },
+            AgentUpdateItem {
+                agent_id: AgentId::parse("codex").unwrap(),
+                label: "Codex".to_string(),
+                installed_version: "0.11.0".to_string(),
+                available_version: "0.12.0".to_string(),
+                verified_version: Some("0.11.0".to_string()),
+                is_verified_target: false,
+                supports_rollback: true,
+                requires_node_24: false,
+                lifecycle: AgentUpdateItemLifecycle::UpdateAvailable,
+            },
+            AgentUpdateItem {
+                agent_id: AgentId::parse("qwen-code").unwrap(),
+                label: "Qwen Code".to_string(),
+                installed_version: "0.30.0".to_string(),
+                available_version: "0.31.0".to_string(),
+                verified_version: Some("0.31.0".to_string()),
+                is_verified_target: true,
+                supports_rollback: true,
+                requires_node_24: false,
+                lifecycle: AgentUpdateItemLifecycle::Updated {
+                    previous_version: "0.29.0".to_string(),
+                },
+            },
+        ];
+
+        // Default Off mode produces no automatic candidates.
+        let mut settings = AgentUpdateSettings::default();
+        assert!(collect_auto_update_candidates(&settings, &items).is_empty());
+
+        // VerifiedOnly enqueues claude -> 0.11.0 (verified), skips codex (already at verified 0.11.0),
+        // and skips already-Updated qwen-code.
+        settings.auto_update_mode = AgentAutoUpdateMode::VerifiedOnly;
+        assert_eq!(
+            collect_auto_update_candidates(&settings, &items),
+            vec![(
+                AgentId::parse("claude").unwrap(),
+                ManagedInstallTarget::Verified,
+                "0.11.0".to_string(),
+            )]
+        );
+
+        // Pinning claude excludes it even under Latest mode, while codex gets Latest.
+        settings.auto_update_mode = AgentAutoUpdateMode::Latest;
+        settings.agent_overrides.insert(
+            "claude".to_string(),
+            vibex_core::AgentPerAgentUpdatePolicy {
+                mode_override: None,
+                pinned: true,
+                ignored_version: None,
+            },
+        );
+        assert_eq!(
+            collect_auto_update_candidates(&settings, &items),
+            vec![(
+                AgentId::parse("codex").unwrap(),
+                ManagedInstallTarget::Latest,
+                "0.12.0".to_string(),
+            )]
+        );
     }
 }

@@ -1089,7 +1089,13 @@ pub fn render_about_section(
     let mut agent_update_rows: Vec<AnyElement> = Vec::new();
 
     {
-        let (agent_badge_label, agent_badge_color) = if about.agent_updates_checking {
+        let (agent_badge_label, agent_badge_color) = if !about.agent_updates_local_available {
+            (
+                loc.tr("Local desktop only", "仅限本机运行时", "僅限本機執行階段")
+                    .to_string(),
+                theme.fg_muted,
+            )
+        } else if about.agent_updates_checking {
             (
                 loc.tr("Checking", "正在检查", "正在檢查").to_string(),
                 theme.primary,
@@ -1117,7 +1123,14 @@ pub fn render_about_section(
 
         let last_checked_text =
             format_relative_checked_at(about.agent_updates_last_checked_at_ms, snap.now_ms, loc);
-        let scope_note = if about.agent_updates_managed_count > 0 {
+        let scope_note = if !about.agent_updates_local_available {
+            loc.tr(
+                "Managed Agent update checks apply to this machine's local desktop runtime. Switch back to Local to check now.",
+                "托管 Agent 更新检查仅适用于本机桌面运行时，请切换回本机后再手动检查。",
+                "託管 Agent 更新檢查僅適用於本機桌面執行階段，請切換回本機後再手動檢查。",
+            )
+            .to_string()
+        } else if about.agent_updates_managed_count > 0 {
             let count = about.agent_updates_managed_count;
             match loc {
                 SettingsLocale::ZhCn => {
@@ -1182,7 +1195,7 @@ pub fn render_about_section(
             .child(secondary_btn(
                 loc.tr("Check now", "立即检查", "立即檢查"),
                 Some(icons::refresh()),
-                about.agent_updates_checking,
+                !about.agent_updates_local_available || about.agent_updates_checking,
                 false,
                 28.0,
                 theme,

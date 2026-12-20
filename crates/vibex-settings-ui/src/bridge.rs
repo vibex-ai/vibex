@@ -961,6 +961,7 @@ pub struct AboutSettingsSnapshot {
     pub docs_url: String,
     pub license_url: String,
     pub source_url: String,
+    pub agent_updates_local_available: bool,
     pub agent_updates_checking: bool,
     pub agent_updates_last_checked_at_ms: Option<i64>,
     pub agent_updates_managed_count: u32,

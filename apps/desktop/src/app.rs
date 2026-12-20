@@ -15441,6 +15441,10 @@ pub struct VibexWorkbench {
     agent_update_status_task: Option<Task<()>>,
     agent_update_action_task: Option<Task<()>>,
     agent_update_last_handled_notice_seq: u64,
+    /// Timestamp when clicking outside the title-bar update panel just closed
+    /// it, preventing a click directly on the trigger arrow from closing on
+    /// mouse-down and immediately reopening on mouse-up.
+    update_panel_dismissed_by_mouse_down_out_at: Option<Instant>,
     /// The staged RC-data import that the settings page requested.
     rc_import_task: Option<Task<()>>,
     /// The session whose Agent raised each elicitation request, keyed by
@@ -18234,6 +18238,7 @@ impl VibexWorkbench {
             agent_update_status_task: None,
             agent_update_action_task: None,
             agent_update_last_handled_notice_seq: 0,
+            update_panel_dismissed_by_mouse_down_out_at: None,
             rc_import_task: None,
             elicitation_form_sessions: BTreeMap::new(),
             elicitation_inputs: BTreeMap::new(),
@@ -24800,6 +24805,7 @@ impl VibexWorkbench {
 
         let agent_monitor = runtime.agent_updates();
         agent_monitor.set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
+        agent_monitor.reconcile_all_from_db();
         let _ = agent_monitor.start_background_loop();
         let mut agent_updates = agent_monitor.subscribe();
         self.apply_agent_update_snapshot(agent_updates.borrow_and_update().clone(), cx);
@@ -24852,11 +24858,21 @@ impl VibexWorkbench {
             .last_notice
             .clone()
             .filter(|notice| notice.notice_seq > self.agent_update_last_handled_notice_seq);
+        let should_refresh_management = self.local_authority().is_some()
+            && agent_updates::snapshot_mutated_installations(
+                &self.agent_update_snapshot,
+                &snapshot,
+            );
         if let Some(notice) = pending_notice.as_ref() {
             self.agent_update_last_handled_notice_seq = notice.notice_seq;
         }
         self.agent_update_snapshot = snapshot.clone();
         self.sync_update_panel(cx);
+        if should_refresh_management {
+            self.load_agent_overview(cx);
+            self.management_view
+                .update(cx, |management, cx| management.refresh(cx));
+        }
 
         if let Some(notice) = pending_notice {
             if notice.from_manual_check {
@@ -24921,8 +24937,24 @@ impl VibexWorkbench {
             .show_update_prompts
     }
 
+    fn agent_update_entry_visible(&self) -> bool {
+        self.agent_update_surfaces_enabled()
+            && (self.agent_update_snapshot.actionable_count() > 0
+                || (self.update_panel_open && self.agent_update_snapshot.should_show_entry()))
+    }
+
     fn request_agent_update_check(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(runtime) = self.local_authority() else {
+            self.push_agent_update_toast(
+                NotificationType::Info,
+                locale::text(
+                    "Managed Agent update checks apply to this machine's local desktop runtime. Switch to Local to check.",
+                    "托管 Agent 更新检查仅适用于本机桌面运行时，请切换回本机后再检查。",
+                    "託管 Agent 更新檢查僅適用於本機桌面執行階段，請切換回本機後再檢查。",
+                )
+                .to_string(),
+                cx,
+            );
             return;
         };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -24939,7 +24971,7 @@ impl VibexWorkbench {
         action: AgentUpdatePanelAction,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(runtime) = self.local_authority() else {
             return;
         };
         match action {
@@ -25032,8 +25064,7 @@ impl VibexWorkbench {
     fn sync_update_panel(&mut self, cx: &mut Context<Self>) {
         let has_release = self.update_snapshot.state.release().is_some();
         let has_app_surface = has_release && self.update_surfaces_enabled();
-        let has_agent_surface =
-            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+        let has_agent_surface = self.agent_update_entry_visible();
         if !has_app_surface && !has_agent_surface && self.update_panel_open {
             self.update_panel_open = false;
             cx.notify();
@@ -25070,6 +25101,8 @@ impl VibexWorkbench {
     fn set_update_panel_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open {
             self.reconcile_external_upgrade();
+        } else if let Some(runtime) = self.local_authority() {
+            runtime.agent_updates().dismiss_completed();
         }
         if self.update_panel_open == open {
             return;
@@ -30527,6 +30560,9 @@ impl VibexWorkbench {
         self.update_status_task = None;
         self.agent_update_status_task = None;
         self.agent_update_action_task = None;
+        self.agent_update_snapshot = AgentUpdateSummarySnapshot::default();
+        self.agent_update_last_handled_notice_seq = 0;
+        self.sync_update_panel(cx);
         self.event_task = None;
         // The sidebar bridge stays attached: it answers the embedded runtime's
         // own clients, and that runtime is still running. It reads the parked
@@ -76745,6 +76781,9 @@ impl VibexWorkbench {
         crate::system_tray::update_locale(self.resolved_locale(), cx);
         self.rebuild_timeline_sizes();
         self.sync_agent_update_settings(cx);
+        if let Some(runtime) = self.local_authority() {
+            runtime.agent_updates().reconcile_all_from_db();
+        }
         self.sync_update_panel(cx);
         self.queue_ui_state();
         cx.notify();
@@ -76960,6 +76999,13 @@ impl VibexWorkbench {
         }
         let trigger = trigger
             .on_click(cx.listener(|this, _, _, cx| {
+                if this
+                    .update_panel_dismissed_by_mouse_down_out_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+                {
+                    return;
+                }
                 let open = this.update_panel_open;
                 this.set_update_panel_open(!open, cx);
             }))
@@ -77347,6 +77393,12 @@ impl VibexWorkbench {
 
         panel_shell
             .min_w_0()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.update_panel_open {
+                    this.update_panel_dismissed_by_mouse_down_out_at = Some(Instant::now());
+                    this.set_update_panel_open(false, cx);
+                }
+            }))
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border.opacity(0.70))
@@ -77876,8 +77928,7 @@ impl VibexWorkbench {
         let window_controls_maximized = window.is_maximized();
         let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
-        let show_agent_update_entry =
-            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+        let show_agent_update_entry = self.agent_update_entry_visible();
         let show_update_entry = show_app_update_entry || show_agent_update_entry;
         let update_version = self
             .update_snapshot
@@ -132041,6 +132092,7 @@ impl FoundationSettings {
         desktop_behavior: &DesktopBehaviorUiState,
         installation: Option<vibex_app_update::Installation>,
         update_snapshot: &vibex_app_update::UpdateSnapshot,
+        agent_updates_local_available: bool,
         agent_update_snapshot: &AgentUpdateSummarySnapshot,
         resolved_locale: locale::ResolvedLocale,
     ) -> AboutSettingsSnapshot {
@@ -132327,6 +132379,7 @@ impl FoundationSettings {
             docs_url: "https://vibex.peatboy.com/docs".to_string(),
             license_url: "https://www.gnu.org/licenses/agpl-3.0.html".to_string(),
             source_url: "https://github.com/vibex-ai/vibex".to_string(),
+            agent_updates_local_available,
             agent_updates_checking: agent_update_snapshot.checking,
             agent_updates_last_checked_at_ms: agent_update_snapshot.last_checked_at_ms,
             agent_updates_managed_count: agent_update_snapshot.managed_installed_count,
@@ -132823,7 +132876,8 @@ impl FoundationSettings {
             &desktop_behavior,
             installation,
             &update_snapshot,
-            &agent_update_snapshot,
+            agent_update_snapshot.0,
+            &agent_update_snapshot.1,
             resolved_locale,
         ));
 

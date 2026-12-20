@@ -32,6 +32,27 @@ pub(crate) enum AgentUpdatePanelAction {
     Rollback(AgentId),
 }
 
+/// Returns true when a newer monitor snapshot either completed an Agent
+/// update/rollback or discovered a changed update set from a new check cycle,
+/// indicating that the workbench overview and Management -> Agents view should
+/// refresh their Agent rows.
+pub(crate) fn snapshot_mutated_installations(
+    previous: &AgentUpdateSummarySnapshot,
+    next: &AgentUpdateSummarySnapshot,
+) -> bool {
+    let any_new_completion = next.items.iter().any(|item| {
+        matches!(item.lifecycle, AgentUpdateItemLifecycle::Updated { .. })
+            && !previous.items.iter().any(|old| {
+                old.agent_id == item.agent_id
+                    && old.installed_version == item.installed_version
+                    && matches!(old.lifecycle, AgentUpdateItemLifecycle::Updated { .. })
+            })
+    });
+    let check_changed_items =
+        next.last_checked_at_ms != previous.last_checked_at_ms && next.items != previous.items;
+    any_new_completion || check_changed_items
+}
+
 pub(crate) fn update_trigger_tooltip(
     app_version: &str,
     app_visible: bool,
@@ -794,5 +815,49 @@ mod tests {
         let body_three = format_os_notification_body(&three).expect("three items body");
         assert!(body_three.contains("Claude Code"));
         assert!(body_three.contains("Codex"));
+    }
+
+    #[test]
+    fn snapshot_mutation_detector_triggers_on_new_completion_and_check_delta_only() {
+        let base = AgentUpdateSummarySnapshot {
+            seq: 1,
+            checking: false,
+            last_checked_at_ms: Some(1_000),
+            managed_installed_count: 1,
+            items: vec![sample_item(
+                "claude",
+                "Claude Code",
+                AgentUpdateItemLifecycle::UpdateAvailable,
+            )],
+            last_notice: None,
+        };
+        assert!(!snapshot_mutated_installations(&base, &base));
+
+        // Moving to Updating does not mutate disk installations yet.
+        let mut updating = base.clone();
+        updating.seq = 2;
+        updating.items[0].lifecycle = AgentUpdateItemLifecycle::Updating;
+        assert!(!snapshot_mutated_installations(&base, &updating));
+
+        // Completing the update triggers a management refresh once, not on repeat.
+        let mut updated = updating.clone();
+        updated.seq = 3;
+        updated.items[0].installed_version = "1.1.0".to_string();
+        updated.items[0].lifecycle = AgentUpdateItemLifecycle::Updated {
+            previous_version: "1.0.0".to_string(),
+        };
+        assert!(snapshot_mutated_installations(&updating, &updated));
+        assert!(!snapshot_mutated_installations(&updated, &updated));
+
+        // A new check timestamp with changed items triggers a refresh.
+        let mut next_check = base.clone();
+        next_check.seq = 4;
+        next_check.last_checked_at_ms = Some(2_000);
+        next_check.items.push(sample_item(
+            "codex",
+            "Codex",
+            AgentUpdateItemLifecycle::UpdateAvailable,
+        ));
+        assert!(snapshot_mutated_installations(&base, &next_check));
     }
 }

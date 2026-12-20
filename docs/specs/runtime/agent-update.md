@@ -75,8 +75,10 @@ Published over a `tokio::sync::watch` channel by `AgentUpdateMonitor`:
 ## 4. Desktop Presentation & Interaction (`apps/desktop`, `crates/vibex-settings-ui`)
 
 1. **Unified Title-Bar Update Entry (`apps/desktop/src/app.rs` & `agent_updates.rs`)**
-   - Reuses the existing title-bar green `ArrowDown` trigger (`open-update`) and deferred floating panel (`UPDATE_PANEL_PRIORITY`, always below modal dialogs; never auto-opens on background checks; `Escape` dismisses).
-   - Hidden when neither Vibex nor any managed Agent has an actionable update (or when both prompt switches are disabled).
+   - Reuses the existing title-bar green `ArrowDown` trigger (`open-update`) and deferred floating panel (`UPDATE_PANEL_PRIORITY`, always below modal dialogs; never auto-opens on background checks; `Escape` or clicking outside dismisses).
+   - Hidden when neither Vibex nor any managed Agent has an actionable update (or when both prompt switches are disabled). Completed `Updated` items remain visible while the panel stays open so rollback is immediately reachable, and are automatically cleared when the panel is dismissed.
+   - Hydrates pending local SQLite `UpdateAvailable` records and `managed_installed_count` on desktop startup without issuing network calls, and automatically refreshes the workbench Agent overview and Management → Agents view after updates complete.
+   - Cleared cleanly when switching to a remote runtime (`park_local_runtime`); Settings and Management → Agents scope managed Agent update controls strictly to the local desktop authority.
    - Shows a compact numeric count beside the arrow when managed Agent updates are pending.
    - Inside the floating panel:
      - Renders the existing **Software update** section when Vibex itself has a release.

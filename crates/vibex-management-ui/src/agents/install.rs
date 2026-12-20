@@ -96,19 +96,46 @@ pub fn render_agent_install_actions(
             ),
             None => locale.tr("Update", "更新", "更新").to_string(),
         };
-        actions.push(accent_cta_btn(
-            label,
-            Some(icons::arrow_up()),
-            any_busy,
-            30.0,
-            theme,
-            move || {
-                b.send(ManagementCommand::InstallManagedAgent {
-                    agent_id: id.clone(),
-                    upgrading: true,
-                });
-            },
-        ));
+        if install.can_configure_update_policy && install.update_policy.pinned {
+            let tip = locale.tr(
+                "Pinned at current version. Click to upgrade manually.",
+                "当前已固定版本，手动点击仍可显式升级。",
+                "目前已固定版本，手動點擊仍可明確升級。",
+            );
+            actions.push(
+                view()
+                    .tooltip(tonal_tooltip(tip, theme))
+                    .child(secondary_btn(
+                        label,
+                        Some(icons::arrow_up()),
+                        any_busy,
+                        true,
+                        30.0,
+                        theme,
+                        move || {
+                            b.send(ManagementCommand::InstallManagedAgent {
+                                agent_id: id.clone(),
+                                upgrading: true,
+                            });
+                        },
+                    ))
+                    .into_element(),
+            );
+        } else {
+            actions.push(accent_cta_btn(
+                label,
+                Some(icons::arrow_up()),
+                any_busy,
+                30.0,
+                theme,
+                move || {
+                    b.send(ManagementCommand::InstallManagedAgent {
+                        agent_id: id.clone(),
+                        upgrading: true,
+                    });
+                },
+            ));
+        }
     } else if install.can_check_update {
         let b = bridge.clone();
         let id = agent_id.clone();
@@ -239,7 +266,9 @@ pub fn has_agent_install_footer(detail: &SelectedAgentDetailView) -> bool {
     !install.resolved_origin_summary.trim().is_empty()
         || install.rollback_version.is_some()
         || install.is_builtin
-        || (install.managed && install.current_version.is_some())
+        || (install.managed
+            && install.current_version.is_some()
+            && install.can_configure_update_policy)
         || install.user_cli_upgrade_command.is_some()
 }
 
@@ -390,8 +419,8 @@ pub fn render_agent_install_card(
         );
     }
 
-    // Per-Agent managed update policy overrides (Desktop-only, Vibex-managed installs only)
-    if install.managed && install.current_version.is_some() {
+    // Per-Agent managed update policy overrides (Desktop-only, local managed installs only)
+    if install.managed && install.current_version.is_some() && install.can_configure_update_policy {
         let policy = &install.update_policy;
         let active_mode_idx = match policy.mode_override {
             None => 0,

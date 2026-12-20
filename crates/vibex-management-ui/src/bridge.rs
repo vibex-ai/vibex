@@ -279,6 +279,8 @@ pub struct AgentSidebarItem {
     pub provider_profile_count: usize,
     pub show_install_prompt: bool,
     pub pending: bool,
+    pub update_pinned: bool,
+    pub update_suppressed: bool,
     pub tools: Vec<AgentBuiltinToolState>,
 }
 
@@ -296,6 +298,7 @@ pub struct AgentInstallView {
     pub resolved_origin_summary: String,
     pub user_cli_upgrade_command: Option<String>,
     pub program_preference: AgentProgramPreference,
+    pub can_configure_update_policy: bool,
     pub global_auto_update_mode: AgentAutoUpdateMode,
     pub update_policy: AgentPerAgentUpdatePolicy,
     pub last_error_message: Option<String>,

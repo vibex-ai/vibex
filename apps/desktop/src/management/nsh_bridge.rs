@@ -1017,6 +1017,18 @@ impl ManagementCenter {
                 let supports_model_providers = self.model_provider_agent_ids.contains(&id);
                 let provider_profile_count = self.visible_provider_profiles_for_agent(&id).len();
                 let tools = self.build_agent_builtin_tools(&id);
+                let local_authority = self.runtime.is_some();
+                let update_pinned =
+                    local_authority && managed && self.agent_update_settings.is_pinned(&id);
+                let update_suppressed = local_authority
+                    && managed
+                    && agent
+                        .managed_install
+                        .available_version
+                        .as_deref()
+                        .is_some_and(|version| {
+                            self.agent_update_settings.is_version_ignored(&id, version)
+                        });
 
                 AgentSidebarItem {
                     id,
@@ -1034,6 +1046,8 @@ impl ManagementCenter {
                     provider_profile_count,
                     show_install_prompt,
                     pending,
+                    update_pinned,
+                    update_suppressed,
                     tools,
                 }
             })
@@ -1313,6 +1327,7 @@ impl ManagementCenter {
             resolved_origin_summary,
             user_cli_upgrade_command: management_user_cli_upgrade_command(agent),
             program_preference: agent.program_preference,
+            can_configure_update_policy: self.runtime.is_some(),
             global_auto_update_mode: self.agent_update_settings.auto_update_mode,
             update_policy: self
                 .agent_update_settings
