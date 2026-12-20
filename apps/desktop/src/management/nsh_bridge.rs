@@ -788,10 +788,13 @@ impl ManagementCenter {
             .iter()
             .map(|preset| self.project_preset(preset))
             .collect();
+        let (palette_providers, palette_suggestions) = self.build_route_palette();
 
         let saving = matches!(
             self.mutation,
-            Some(ManagementMutation::ProfileCreate) | Some(ManagementMutation::ProfileUpdate(_))
+            Some(ManagementMutation::ProfileCreate)
+                | Some(ManagementMutation::ProfileUpdate(_))
+                | Some(ManagementMutation::Gateway)
         );
         let fetching_models = matches!(
             &self.mutation,
@@ -827,6 +830,8 @@ impl ManagementCenter {
             existing_providers,
             route_groups,
             presets,
+            palette_providers,
+            palette_suggestions,
             display_name: host.display_name.clone(),
             note: host.note.clone(),
             website_url: host.website_url.clone(),

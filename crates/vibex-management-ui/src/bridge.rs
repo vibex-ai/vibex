@@ -510,7 +510,7 @@ pub struct CustomAgentSubmit {
 pub const MAX_SIDEBAR_AGENT_LOGOS: usize = 5;
 
 /// Maximum number of members allowed in one Route Group pipeline.
-pub const MAX_ROUTE_GROUP_MEMBERS: usize = 8;
+pub const MAX_ROUTE_GROUP_MEMBERS: usize = vibex_core::MAX_ROUTE_MEMBERS;
 
 /// Active detail selection in the Providers & Gateway workspace.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1355,6 +1355,7 @@ pub enum AgentProviderModalMode {
     #[default]
     Picker,
     Form,
+    CreateRouteGroup,
 }
 
 /// One existing shared Provider row shown in the Agent Add-Configuration picker.
@@ -1415,6 +1416,8 @@ pub struct AgentProviderModalView {
     pub existing_providers: Vec<AgentPickerProviderItem>,
     pub route_groups: Vec<AgentPickerRouteGroupItem>,
     pub presets: Vec<ProviderPresetView>,
+    pub palette_providers: Vec<RoutePaletteProviderView>,
+    pub palette_suggestions: Vec<RoutePaletteSuggestionView>,
     pub display_name: String,
     pub note: String,
     pub website_url: String,
@@ -1795,6 +1798,10 @@ pub enum ManagementCommand {
         headers: Vec<(String, String)>,
     },
     SaveAgentProfileModal(Box<AgentProfileModalSubmit>),
+    SaveAgentRouteGroupModal {
+        agent_id: String,
+        submit: Box<RouteGroupFormSubmit>,
+    },
 
     // ── MCP ──────────────────────────────────────────────────────────────
     SelectMcpServer {

@@ -105,6 +105,15 @@ impl Component for ManagementRoot {
             initial_snap.active_section,
             initial_snap.locale,
             initial_snap.theme,
+            initial_snap.appearance.clone(),
+        ));
+        let modal_chrome_key: Signal<(
+            vibex_nsh_ui::NshLocale,
+            vibex_nsh_ui::NshThemePalette,
+            vibex_nsh_ui::NshUiAppearance,
+        )> = signal((
+            initial_snap.locale,
+            initial_snap.theme,
             initial_snap.appearance,
         ));
 
@@ -127,10 +136,14 @@ impl Component for ManagementRoot {
                 snap.active_section,
                 snap.locale,
                 snap.theme,
-                snap.appearance,
+                snap.appearance.clone(),
             );
             if shell_key.get_untracked() != next_key {
                 shell_key.set(next_key);
+            }
+            let next_modal_chrome = (snap.locale, snap.theme, snap.appearance);
+            if modal_chrome_key.get_untracked() != next_modal_chrome {
+                modal_chrome_key.set(next_modal_chrome);
             }
             view().size(px(0.0)).into_element()
         });
@@ -291,17 +304,28 @@ impl Component for ManagementRoot {
 
         let b_confirm = b_modal.clone();
         let confirm_layer = dynamic(move || {
-            let _ = confirm_modal.get();
-            let snap = snap_sig.get_untracked();
-            let theme = NshTheme::from_palette(snap.theme);
-            render_confirm_modal(
-                confirm_modal,
-                prompts_local.editor_open,
-                prompts_local.dirty,
-                snap.locale,
-                theme,
-                b_confirm.clone(),
+            if confirm_modal.get().is_none() {
+                return view().size(px(0.0)).into_element();
+            }
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_confirm_modal(
+                        confirm_modal,
+                        prompts_local.editor_open,
+                        prompts_local.dirty,
+                        locale,
+                        theme,
+                        b_confirm.clone(),
+                    )),
+                &appearance,
             )
+            .into_element()
         });
 
         let b_native = b_modal.clone();
@@ -309,9 +333,23 @@ impl Component for ManagementRoot {
             if !native_import_local.open.get() {
                 return view().size(px(0.0)).into_element();
             }
-            let snap = snap_sig.get_untracked();
-            let theme = NshTheme::from_palette(snap.theme);
-            render_native_import_modal(native_import_local, snap.locale, theme, b_native.clone())
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_native_import_modal(
+                        native_import_local,
+                        locale,
+                        theme,
+                        b_native.clone(),
+                    )),
+                &appearance,
+            )
+            .into_element()
         });
 
         let b_agent_modal = b_modal.clone();
@@ -319,14 +357,23 @@ impl Component for ManagementRoot {
             if !agent_provider_modal_local.open.get() {
                 return view().size(px(0.0)).into_element();
             }
-            let snap = snap_sig.get_untracked();
-            let theme = NshTheme::from_palette(snap.theme);
-            render_agent_provider_modal(
-                agent_provider_modal_local,
-                snap.locale,
-                theme,
-                b_agent_modal.clone(),
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(render_agent_provider_modal(
+                        agent_provider_modal_local,
+                        locale,
+                        theme,
+                        b_agent_modal.clone(),
+                    )),
+                &appearance,
             )
+            .into_element()
         });
 
         let b_provider_modal = b_modal;
@@ -334,14 +381,23 @@ impl Component for ManagementRoot {
             if !providers_local.import_modal_open.get() {
                 return view().size(px(0.0)).into_element();
             }
-            let snap = snap_sig.get_untracked();
-            let theme = NshTheme::from_palette(snap.theme);
-            providers::render_providers_overlays(
-                providers_local,
-                snap.locale,
-                theme,
-                b_provider_modal.clone(),
+            let (locale, palette, appearance) = modal_chrome_key.get();
+            let theme = NshTheme::from_palette(palette);
+            apply_ui_font(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .text_color(theme.fg)
+                    .child(providers::render_providers_overlays(
+                        providers_local,
+                        locale,
+                        theme,
+                        b_provider_modal.clone(),
+                    )),
+                &appearance,
             )
+            .into_element()
         });
 
         let modal_layer = view()

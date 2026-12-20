@@ -1075,9 +1075,9 @@ fn render_members_editor(
     let pipeline_card = section_card(
         Some(locale.tr("Pipeline", "成员顺序", "成員順序")),
         Some(locale.tr(
-            "Up to 8 Provider models. Reorder to set failover priority or tune per-member effort.",
-            "最多 8 个供应商模型；调整顺序即可设置故障转移优先级，或按成员覆盖推理深度。",
-            "最多 8 個供應商模型；調整順序即可設定容錯移轉優先順序，或按成員覆寫推理深度。",
+            "Up to 16 Provider models. Reorder to set failover priority or tune per-member effort.",
+            "最多 16 个供应商模型；调整顺序即可设置故障转移优先级，或按成员覆盖推理深度。",
+            "最多 16 個供應商模型；調整順序即可設定容錯移轉優先順序，或按成員覆寫推理深度。",
         )),
         Some(muted_pill(format!("{count}/{MAX_ROUTE_GROUP_MEMBERS}"), true, theme).into_element()),
         vec![
@@ -1910,7 +1910,7 @@ fn submit_route_group_form(
     ));
 }
 
-fn add_suggestion_members(
+pub(crate) fn add_suggestion_members(
     form: RouteGroupFormSignals,
     model_id: &str,
     provider_ids: &[String],
@@ -1943,7 +1943,7 @@ fn add_suggestion_members(
     form.members.set(list);
 }
 
-fn apply_route_template(
+pub(crate) fn apply_route_template(
     kind: RouteTemplateKind,
     form: RouteGroupFormSignals,
     providers: &[RoutePaletteProviderView],

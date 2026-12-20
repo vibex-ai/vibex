@@ -17,7 +17,7 @@ use vibex_core::{
 use vibex_desktop_model::ManagementSection;
 use vibex_management_ui::{
     AgentProfileModalSubmit, AgentProfileModelItem, AgentProviderModalMode, AgentProviderModalTab,
-    CustomAgentSubmit, ManagementCommand,
+    CustomAgentSubmit, ManagementCommand, RouteGroupFormSubmit,
 };
 
 use crate::locale;
@@ -28,8 +28,8 @@ use super::{
     ProviderDetailTab, ProviderSidebarTab, RouteGroupDetailTab, agent_uses_shared_provider,
     configured_models_from_preset, management_error_text, management_locale_text,
     management_locale_text_for, management_model_count, management_off_thread,
-    normalized_provider_models, parse_profile_header_override, route_group_order_key,
-    serialize_profile_header_override, with_provider_option,
+    normalized_provider_models, parse_gateway_token_limit, parse_profile_header_override,
+    route_group_order_key, serialize_profile_header_override, with_provider_option,
 };
 
 impl ManagementCenter {
@@ -314,15 +314,7 @@ impl ManagementCenter {
                 self.bind_nsh_agent_existing_route_group(agent_id, route_id, cx);
             }
             ManagementCommand::OpenAgentNewRouteGroupFromPicker { agent_id } => {
-                self.nsh.agent_provider_modal.open = false;
-                self.nsh.agent_provider_modal.error = None;
-                self.selected_agent_id = Some(agent_id);
-                self.navigation.active = ManagementSection::Providers;
-                self.providers_sidebar_tab = ProviderSidebarTab::RouteGroups;
-                self.provider_create_page_open = false;
-                self.route_group_page_open = true;
-                self.nsh.bump_create_route_group();
-                cx.notify();
+                self.open_nsh_agent_route_group_creator(agent_id, cx);
             }
             ManagementCommand::OpenSharedProviderFromAgentModal { shared_provider_id } => {
                 self.nsh.agent_provider_modal.open = false;
@@ -388,6 +380,9 @@ impl ManagementCenter {
             }
             ManagementCommand::SaveAgentProfileModal(submit) => {
                 self.save_nsh_agent_profile_modal(*submit, cx);
+            }
+            ManagementCommand::SaveAgentRouteGroupModal { agent_id, submit } => {
+                self.save_nsh_agent_route_group_modal(agent_id, *submit, cx);
             }
             other => return Some(other),
         }
@@ -707,6 +702,247 @@ impl ManagementCenter {
                 .into())
             },
         );
+    }
+
+    /// Open the NSH root-layer "New route group" modal directly for an Agent.
+    pub(super) fn open_nsh_agent_route_group_creator(
+        &mut self,
+        agent_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_agent_id = Some(agent_id.clone());
+        self.selected_provider_profile_id = None;
+        self.sync_projection_editor();
+        self.profile_secret_task = None;
+
+        let next_nonce = self.nsh.agent_provider_modal.nonce.wrapping_add(1).max(1);
+        self.nsh.agent_provider_modal = super::nsh_bridge::AgentProviderModalHostState {
+            open: true,
+            nonce: next_nonce,
+            agent_id,
+            initial_mode: AgentProviderModalMode::CreateRouteGroup,
+            initial_tab: AgentProviderModalTab::RouteGroups,
+            editing_profile_id: None,
+            shared_profile_id: None,
+            display_name: String::new(),
+            note: String::new(),
+            website_url: String::new(),
+            base_url: String::new(),
+            secret_configured: false,
+            secret_loaded: None,
+            protocol_base_urls: Vec::new(),
+            headers: Vec::new(),
+            provider_options: vibex_core::ProviderOptions::empty(),
+            configured_models: Vec::new(),
+            fetched_nonce: 0,
+            fetched_models: Vec::new(),
+            detected_wire_api: None,
+            error: None,
+        };
+        self.error = None;
+        cx.notify();
+    }
+
+    fn save_nsh_agent_route_group_modal(
+        &mut self,
+        agent_id: String,
+        submit: RouteGroupFormSubmit,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            self.nsh.agent_provider_modal.error = Some(
+                management_error_text(
+                    "Management runtime is not connected",
+                    "配置中心运行时未连接",
+                    "配置中心執行階段未連線",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.mutation.is_some() {
+            return;
+        }
+        let Ok(parsed_agent_id) = AgentId::parse(agent_id) else {
+            self.nsh.agent_provider_modal.error = Some(
+                management_error_text(
+                    "Select an Agent before creating a route group",
+                    "请先选择 Agent，再创建路由组",
+                    "請先選擇 Agent，再建立路由組",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let name = submit.display_name.trim().to_string();
+        if name.is_empty() {
+            self.nsh.agent_provider_modal.error = Some(
+                management_error_text(
+                    "Route group name is required",
+                    "请填写路由组名称",
+                    "請填寫路由組名稱",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let mut members = Vec::new();
+        for (idx, m) in submit.members.into_iter().enumerate() {
+            let Ok(provider_id) = vibex_core::ModelProviderProfileId::parse(m.provider_id) else {
+                continue;
+            };
+            let mut member = vibex_core::ModelRouteMember::new(provider_id, m.model_id, idx as i64);
+            member.weight = m.weight.max(1);
+            member.enabled = m.enabled;
+            member.reasoning_effort = m
+                .reasoning_effort
+                .map(|e| vibex_management_ui::reasoning_effort_label(e).to_string());
+            members.push(member);
+        }
+        if !members.iter().any(|m| m.enabled) {
+            self.nsh.agent_provider_modal.error = Some(
+                management_locale_text(
+                    "Add at least one enabled Provider model to this route group",
+                    "请至少添加一个已启用的供应商模型到路由组",
+                    "請至少新增一個已啟用的供應商模型到路由組",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let parse_positive_u64 = |raw: &str| -> Option<u64> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed.parse::<u64>().ok().filter(|v| *v > 0)
+            }
+        };
+        let first_token_timeout_ms = parse_positive_u64(&submit.first_token_timeout_ms);
+        let patience_ms = parse_positive_u64(&submit.patience_ms);
+        let context_tokens =
+            parse_positive_u64(&submit.context_tokens).and_then(|v| u32::try_from(v).ok());
+        let token_limit = if submit.token_limit_amount.trim().is_empty() {
+            None
+        } else {
+            match parse_gateway_token_limit(&submit.token_limit_amount, submit.token_limit_window) {
+                Ok(limit) => Some(limit),
+                Err(msg) => {
+                    self.nsh.agent_provider_modal.error = Some(msg.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        let mut route = vibex_core::ModelRoute {
+            kind: vibex_core::RouteKind::ModelGroup,
+            status: vibex_core::RouteStatus::Enabled,
+            ..Default::default()
+        };
+        route.display_name = name.clone();
+        route.agent_model_id = Some(name);
+        route.strategy = submit.strategy;
+        route.pin = if submit.pin_session {
+            vibex_core::GatewayPinScope::Conversation
+        } else {
+            vibex_core::GatewayPinScope::Off
+        };
+        route.failover = if submit.auto_failover {
+            vibex_core::GatewayFailover::Auto
+        } else {
+            vibex_core::GatewayFailover::Ask
+        };
+        route.first_token_timeout_ms = first_token_timeout_ms;
+        route.patience_ms = patience_ms;
+        route.context_tokens = context_tokens;
+        route.token_limit = token_limit;
+        route.unlists = submit.hidden;
+        route.sink = submit.use_as_sink;
+        route.members = members;
+        if route.strategy == vibex_core::RouteStrategy::Manual {
+            route.pick_member_id = route
+                .members
+                .iter()
+                .find(|m| m.enabled)
+                .or_else(|| route.members.first())
+                .map(|m| m.id.clone());
+        } else {
+            route.pick_member_id = None;
+        }
+
+        let make_default = self
+            .resolved_agent_default_source(parsed_agent_id.as_str())
+            .is_none();
+        let active_locale = locale::current_locale();
+        let expected_nonce = self.nsh.agent_provider_modal.nonce;
+        self.error = None;
+        self.nsh.agent_provider_modal.error = None;
+        self.mutation = Some(ManagementMutation::Gateway);
+        cx.notify();
+
+        let entity = cx.weak_entity();
+        self.mutation_task = Some(cx.spawn(async move |_, cx| {
+            let outcome = management_off_thread(cx, async move {
+                let saved = backend
+                    .management()
+                    .create_model_route(MutationRequest::new(route))
+                    .await?;
+                backend
+                    .management()
+                    .bind_agent_model_route(MutationRequest::new(
+                        vibex_core::AgentModelRouteBindRequest {
+                            agent_id: parsed_agent_id,
+                            model_route_id: saved.id.clone(),
+                            make_default,
+                        },
+                    ))
+                    .await?;
+                Ok::<_, vibex_backend::BackendError>(saved)
+            })
+            .await
+            .map_err(crate::app::remote_error_into_vibex);
+            let _ = entity.update(cx, |this, cx| {
+                this.mutation = None;
+                match outcome {
+                    Ok(saved) => {
+                        let display_name = saved.display_name.clone();
+                        this.selected_agent_route_id = Some(saved.id.to_string());
+                        this.selected_global_route_id = Some(saved.id.to_string());
+                        this.nsh.agent_provider_modal.open = false;
+                        this.nsh.agent_provider_modal.error = None;
+                        this.notice = Some(format!(
+                            "{} · {}",
+                            management_locale_text_for(
+                                active_locale,
+                                "Route group created and enabled",
+                                "路由组已创建并已启用",
+                                "路由組已建立並已啟用",
+                            ),
+                            display_name
+                        ));
+                        cx.notify();
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        let msg = format!("{}: {}", error.code, error.message);
+                        if this.nsh.agent_provider_modal.open
+                            && this.nsh.agent_provider_modal.nonce == expected_nonce
+                        {
+                            this.nsh.agent_provider_modal.error = Some(msg);
+                        } else {
+                            this.error = Some(msg);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     /// Open the NSH root-layer "Add Configuration" picker modal for an Agent.

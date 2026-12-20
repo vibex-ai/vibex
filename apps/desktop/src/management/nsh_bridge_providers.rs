@@ -530,7 +530,7 @@ impl ManagementCenter {
         }
     }
 
-    fn build_route_palette(
+    pub(super) fn build_route_palette(
         &self,
     ) -> (
         Vec<RoutePaletteProviderView>,
