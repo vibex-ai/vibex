@@ -284,10 +284,7 @@ fn banner(state: &Entity<HomeArena>, window: &mut Window, cx: &mut App) -> AnyEl
         .overflow_hidden();
     let reduced = motion::reduced_motion(cx);
     let chrome = ButtonCustomVariant::new(cx);
-    if window.has_active_dialog(cx)
-        || reduced
-        || motion::pauses_while_inactive(!window.is_window_active())
-    {
+    if reduced || motion::pauses_while_inactive(!window.is_window_active()) {
         let sample = if reduced {
             scene::PreviewSample::at(guardian, seed, true)
         } else {
