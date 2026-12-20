@@ -18,10 +18,10 @@ use super::{
     scene::{Geometry, PreviewSample, PreviewViewport},
 };
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Element,
-    ElementId, Entity, EventEmitter, FocusHandle, GlobalElementId, Hsla, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Render, Style, StyleRefinement, Styled as _, Subscription,
-    Window, div, fill, point, prelude::*, px, size,
+    AnimationExt as _, AnyElement, App, Bounds, Context, DismissEvent, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Render, Style, StyleRefinement, Styled as _, Subscription, Window, div, fill, point,
+    prelude::*, px, size,
 };
 use gpui_component::{ElementExt as _, InteractiveElementExt as _, WindowExt as _, v_flex};
 use std::{
@@ -120,7 +120,7 @@ impl Default for CompanionLaneMirrorState {
 pub(crate) struct CompanionLaneMirror(Rc<RefCell<CompanionLaneMirrorState>>);
 
 impl CompanionLaneMirror {
-    fn matches_render_inputs(
+    pub(crate) fn matches_render_inputs(
         &self,
         reward: Option<&str>,
         active: bool,
@@ -143,7 +143,7 @@ impl CompanionLaneMirror {
         }
     }
 
-    fn visible_lane_height(&self, reduced: bool) -> Option<f32> {
+    pub(crate) fn visible_lane_height(&self, reduced: bool) -> Option<f32> {
         if reduced {
             return None;
         }
@@ -601,10 +601,9 @@ impl Render for Companion {
             // The animation is only the frame ticker: the pose and the place
             // both come from the pose's own monotonic clock, so the authored
             // loop closes on itself and never cuts back to its first frame in
-            // the middle of the lane.
-            Animation::new(Duration::from_secs(60))
-                .repeat()
-                .with_max_fps(30.0),
+            // the middle of the lane. Locking ticks onto the shared 30Hz grid
+            // prevents out-of-phase beating with sidebar/timeline indicators.
+            crate::motion::synced_repeating_animation(Duration::from_secs(60), 30.0),
             move |this, _| {
                 let time = seconds(executor.now(), clock);
                 let shot = motion.shot(guardian, time);
@@ -640,9 +639,7 @@ pub(crate) fn session_surface(
     } else {
         page.with_animation(
             "composer-companion-veil",
-            Animation::new(Duration::from_secs(60))
-                .repeat()
-                .with_max_fps(30.0),
+            crate::motion::synced_repeating_animation(Duration::from_secs(60), 30.0),
             move |this, _| {
                 let opacity = opacity.get();
                 this.opacity(opacity)

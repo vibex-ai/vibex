@@ -1000,6 +1000,30 @@ type AnimatedBuild = Rc<dyn Fn(f32) -> AnyElement>;
 ///
 /// The wrapper the caller drew — `style` and `debug_selector` — moves onto the
 /// host's own root, so the swap moves nothing on screen.
+/// Builds a repeating animation whose phase AND wake schedule are locked to
+/// GPUI's shared `synced_animation_epoch` at `max_fps`.
+///
+/// `gpui::Animation::with_max_fps` schedules each widget's next wake at
+/// `now + 1/max_fps` relative to that widget's own render time, so independent
+/// 30fps animations (sidebar shimmer + activity indicator + timeline shimmer +
+/// spinner + companion) beat out of phase and drive the window to 45–55fps.
+/// Setting `steps = round(duration * max_fps)` alongside `repeat_synced()` makes
+/// `gpui::AnimationElement` compute every wake deadline from the shared
+/// `synced_animation_epoch`, coalescing all repeating animations onto one shared
+/// phase grid while keeping `.max_fps` populated for budget checks.
+pub(crate) fn synced_repeating_animation(duration: Duration, max_fps: f32) -> Animation {
+    let mut animation = Animation::new(duration)
+        .repeat_synced()
+        .with_max_fps(max_fps);
+    if !duration.is_zero() && max_fps.is_finite() && max_fps > 0.0 {
+        let steps = (duration.as_secs_f64() * f64::from(max_fps)).round();
+        if steps >= 1.0 && steps <= usize::MAX as f64 {
+            animation = animation.with_steps(steps as usize);
+        }
+    }
+    animation
+}
+
 pub(crate) struct AnimatedHost {
     style: StyleRefinement,
     debug_selector: Option<SharedString>,
@@ -1394,6 +1418,31 @@ mod tests {
             mark_renders.get() > marks_before_ticks,
             "the cached animated host must keep advancing its own frames"
         );
+    }
+
+    #[test]
+    fn synced_repeating_animation_aligns_all_30hz_and_10hz_cycles_to_one_grid() {
+        for (duration_ms, fps, expected_steps) in [
+            (800u64, 30.0f32, 24usize),
+            (1_200, 30.0, 36),
+            (2_000, 30.0, 60),
+            (2_100, 30.0, 63),
+            (60_000, 30.0, 1_800),
+            (800, 10.0, 8),
+        ] {
+            let animation = synced_repeating_animation(Duration::from_millis(duration_ms), fps);
+            assert!(
+                animation.synced,
+                "must be phase-locked to synced_animation_epoch"
+            );
+            assert!(!animation.oneshot, "must repeat");
+            assert_eq!(animation.max_fps, Some(fps));
+            assert_eq!(
+                animation.steps.map(std::num::NonZeroUsize::get),
+                Some(expected_steps),
+                "duration {duration_ms}ms @ {fps}fps should align to {expected_steps} steps"
+            );
+        }
     }
 
     /// Stand-in owner for the fade store; the tests only care that a fade

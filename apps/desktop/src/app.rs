@@ -63,9 +63,9 @@ mod timeline_tool_detail;
 #[path = "ui_surface_card.rs"]
 mod ui_surface_card;
 use gpui::{
-    AccessibleAction, Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App,
-    AvailableSpace, Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, Context,
-    Decorations, DismissEvent, Div, DragMoveEvent, Element, ElementId, Empty, Entity, EntityId,
+    AccessibleAction, Anchor, AnimationExt as _, AnyElement, AnyWindowHandle, App, AvailableSpace,
+    Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, Context, Decorations,
+    DismissEvent, Div, DragMoveEvent, Element, ElementId, Empty, Entity, EntityId,
     EntityInputHandler, ExternalPaths, FocusHandle, Focusable as _, FontFeatures, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, InspectorElementId, IntoElement,
     KeyBinding, KeyDownEvent, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -8742,6 +8742,15 @@ pub struct SessionView {
     /// moved. A virtual row's box is the height an earlier frame measured, so a
     /// disclosure that has stopped moving still draws against a stale box.
     timeline_disclosure_settle_frames: u8,
+    /// True when the last full `render_agent_workbench_for` render had no
+    /// transient top banners, bottom follow control, conversation find bar,
+    /// empty state, fullscreen composer, or settling disclosure, allowing
+    /// `TimelineView` passthrough frames (streaming / 30fps animations) to
+    /// compose cached child views with zero `workbench.update()` calls.
+    last_timeline_shell_passthrough_safe: bool,
+    /// Timeline revision at which `request_expanded_timeline_details` last
+    /// confirmed there are no unrequested inline-attachment detail candidates.
+    timeline_inline_attachment_scan_revision: Option<u64>,
     /// The moving disclosure was opened with the screen held still, so the
     /// rows stay on their boxes' tops while the extent catches up with them.
     /// See [`Self::timeline_rows_hang_from_bottom`].
@@ -8979,6 +8988,8 @@ impl SessionView {
             timeline_disclosure_animating: false,
             timeline_rows_hang_from_bottom_cached: false,
             timeline_disclosure_settle_frames: 0,
+            last_timeline_shell_passthrough_safe: false,
+            timeline_inline_attachment_scan_revision: None,
             timeline_disclosure_holds_screen: false,
             live_label_frame_gate: timeline_activity::LiveLabelFrameGate::default(),
             timeline_load_updates: Default::default(),
@@ -9154,6 +9165,7 @@ impl SessionView {
         self.timeline_file_diff_previews.clear();
         self.timeline_file_diff_scrolls.clear();
         self.timeline_turn_file_changes.clear();
+        self.timeline_inline_attachment_scan_revision = None;
         self.timeline_item_index.get_mut().invalidate();
     }
 
@@ -13194,6 +13206,46 @@ impl Render for TitleBarView {
     }
 }
 
+/// Cached handles allowing [`SidebarView`] to pass through 30fps sidebar
+/// shimmer/activity ticks without calling `workbench.update(cx)` or rebuilding
+/// [`SidebarHeaderView`].
+struct SidebarShellSnapshot {
+    bot_mode: bool,
+    header_view: Entity<SidebarHeaderView>,
+    list_view: Entity<SidebarListView>,
+    sidebar_scroll: ScrollHandle,
+}
+
+/// Renders the sidebar's top navigation, mode tabs, projects toolbar, and batch
+/// action bar in its own retained boundary so 30fps running-session animations
+/// inside [`SidebarListView`] never rebuild the sidebar chrome.
+struct SidebarHeaderView {
+    workbench: WeakEntity<VibexWorkbench>,
+}
+
+impl SidebarHeaderView {
+    fn new(workbench: &Entity<VibexWorkbench>, cx: &mut Context<Self>) -> Self {
+        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        Self {
+            workbench: workbench.downgrade(),
+        }
+    }
+}
+
+impl Render for SidebarHeaderView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workbench) = self.workbench.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let owner = cx.entity_id();
+        let element = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| this.render_agent_sidebar_header(window, cx))
+        });
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
 /// The sidebar's own render boundary.
 ///
 /// The sidebar is the hottest subtree in the workbench: hover fades, the
@@ -13201,17 +13253,37 @@ impl Render for TitleBarView {
 /// it a view of its own keeps those repaints from rebuilding the timeline and
 /// composer. Hover fades inside it are owned by this view (see
 /// [`motion::with_hover_owner`]) rather than by [`VibexWorkbench`].
+///
+/// Because `.pinned_scrollbar(&self.sidebar_scroll)` lives inside this view,
+/// `gpui-fast`'s `splice_cached` cannot splice across `SidebarView` directly.
+/// On passthrough frames (when only a nested 30fps indicator inside
+/// [`SidebarListView`] notified), `sync_needed` stays `false` and `render`
+/// composes the cached [`SidebarHeaderView`] + [`SidebarListView`] + scrollbar
+/// with zero `workbench.update()` calls, keeping [`SidebarHeaderView`] retained
+/// and letting [`SidebarListView::splice_cached`] splice the animation in place.
 struct SidebarView {
     workbench: WeakEntity<VibexWorkbench>,
+    sync_needed: bool,
+    cached_shell: Option<SidebarShellSnapshot>,
 }
 
 impl SidebarView {
     fn new(workbench: &Entity<VibexWorkbench>, cx: &mut Context<Self>) -> Self {
         // The sidebar renders workbench state, so a workbench notify has to
         // refresh it. Dropping the subscription would freeze it on frame one.
-        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        cx.observe(workbench, |this, _, cx| {
+            this.sync_needed = true;
+            cx.notify();
+        })
+        .detach();
+        cx.observe_self(|this, _| {
+            this.sync_needed = true;
+        })
+        .detach();
         Self {
             workbench: workbench.downgrade(),
+            sync_needed: true,
+            cached_shell: None,
         }
     }
 }
@@ -13221,10 +13293,52 @@ impl Render for SidebarView {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
+        if !self.sync_needed
+            && let Some(snapshot) = self.cached_shell.as_ref()
+            && !snapshot.bot_mode
+        {
+            let blur_target = self.workbench.clone();
+            return v_flex()
+                .id("agent-sidebar")
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(cx.theme().sidebar)
+                .text_color(cx.theme().sidebar_foreground)
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let _ = blur_target.update(cx, |this, cx| {
+                        this.finish_sidebar_rename_on_blur(cx);
+                    });
+                })
+                .child(snapshot.header_view.clone())
+                .child(
+                    div()
+                        .id("sidebar-session-list-container")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .child(
+                            snapshot
+                                .list_view
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .pinned_scrollbar(&snapshot.sidebar_scroll, ScrollbarAxis::Vertical),
+                )
+                .into_any_element();
+        }
+        self.sync_needed = false;
         let owner = cx.entity_id();
-        let element = motion::with_hover_owner(owner, || {
-            workbench.update(cx, |this, cx| this.render_agent_sidebar(window, cx))
+        let (element, snapshot) = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| {
+                let element = this.render_agent_sidebar(window, cx);
+                let snapshot = this.capture_sidebar_shell_snapshot(cx);
+                (element, snapshot)
+            })
         });
+        self.cached_shell = Some(snapshot);
         motion::schedule_hover_frames_for(owner, window);
         element
     }
@@ -13302,6 +13416,121 @@ impl Render for SessionTerminalView {
     }
 }
 
+/// Cached shell handles allowing [`TimelineView`] to pass through streaming
+/// delta frames (`timeline_surface_only`), 30fps transcript animations, and
+/// composer/companion ticks without calling `workbench.update(cx)` — which
+/// would otherwise stamp `VibexWorkbench` as written during `request_layout`
+/// and force unnotified [`ComposerView`] and [`TurnPreviewRailView`] to rebuild.
+struct TimelineShellSnapshot {
+    session_id: Option<VibexSessionId>,
+    passthrough_safe: bool,
+    timeline_scroll: gpui::ListState,
+    surface_view: Entity<TimelineSurfaceView>,
+    composer_view: Entity<ComposerView>,
+    rail_view: Option<Entity<TurnPreviewRailView>>,
+}
+
+fn render_timeline_passthrough_shell(
+    workbench: &WeakEntity<VibexWorkbench>,
+    snapshot: &TimelineShellSnapshot,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let live_session_id = snapshot.session_id.clone();
+    let down_workbench = workbench.clone();
+    let down_session_id = live_session_id.clone();
+    let up_workbench = workbench.clone();
+    let up_session_id = live_session_id.clone();
+    let up_out_workbench = workbench.clone();
+    let up_out_session_id = live_session_id.clone();
+    let timeline_surface = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .capture_any_mouse_down(move |event: &MouseDownEvent, _, cx| {
+            let _ = down_workbench.update(cx, |this, cx| {
+                this.with_session_view_for_render(down_session_id.as_ref(), |this| {
+                    this.begin_timeline_scrollbar_interaction(event, cx)
+                });
+            });
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            let _ = up_workbench.update(cx, |this, cx| {
+                this.with_session_view_for_render(up_session_id.as_ref(), |this| {
+                    this.finish_timeline_scrollbar_interaction(cx)
+                });
+            });
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+            let _ = up_out_workbench.update(cx, |this, cx| {
+                this.with_session_view_for_render(up_out_session_id.as_ref(), |this| {
+                    this.finish_timeline_scrollbar_interaction(cx)
+                });
+            });
+        })
+        .child(
+            snapshot
+                .surface_view
+                .clone()
+                .cached(StyleRefinement::default().size_full()),
+        )
+        .child(crate::gpui_ext::pinned_scrollbar_overlay(
+            ElementId::Name(
+                format!(
+                    "timeline-pinned-scrollbar-{}",
+                    live_session_id
+                        .as_ref()
+                        .map(VibexSessionId::as_str)
+                        .unwrap_or("none")
+                )
+                .into(),
+            ),
+            &snapshot.timeline_scroll,
+            ScrollbarAxis::Vertical,
+            window,
+            cx,
+        ))
+        .into_any_element();
+
+    v_flex()
+        .id("agent-workbench")
+        .size_full()
+        .min_h_0()
+        .min_w_0()
+        .justify_end()
+        .overflow_hidden()
+        .bg(cx.theme().background)
+        .child(
+            v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                // Preserve exact child slot index matching `render_agent_workbench_for`'s
+                // empty `runtime_controls` div so `GlobalElementId`s stay identical across
+                // sync and passthrough frames.
+                .child(div())
+                .child(timeline_surface),
+        )
+        .child(snapshot.composer_view.clone())
+        .when_some(snapshot.rail_view.clone(), |this, rail| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(AGENT_TURN_PREVIEW_RAIL_WIDTH))
+                    .child(rail),
+            )
+        })
+        .into_any_element()
+}
+
 /// The primary timeline's own render boundary.
 ///
 /// The timeline and composer rebuild on every streamed token, and their hover
@@ -13314,6 +13543,9 @@ impl Render for SessionTerminalView {
 /// workbench center uses this one.
 struct TimelineView {
     workbench: WeakEntity<VibexWorkbench>,
+    sync_needed: bool,
+    last_rem_size: Pixels,
+    cached_shell: Option<TimelineShellSnapshot>,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
@@ -13325,9 +13557,20 @@ impl TimelineView {
         // workbench notify that arrives here is a genuine state update (scroll
         // idle, scrollbar release, older-page load, session change) and must
         // refresh this boundary instead of being dropped.
-        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        cx.observe(workbench, |this, _, cx| {
+            this.sync_needed = true;
+            cx.notify();
+        })
+        .detach();
+        cx.observe_self(|this, _| {
+            this.sync_needed = true;
+        })
+        .detach();
         Self {
             workbench: workbench.downgrade(),
+            sync_needed: true,
+            last_rem_size: px(0.0),
+            cached_shell: None,
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -13341,13 +13584,143 @@ impl Render for TimelineView {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
+        let rem_size = window.rem_size();
+        if !self.sync_needed
+            && self.last_rem_size == rem_size
+            && let Some(snapshot) = self.cached_shell.as_ref()
+            && snapshot.passthrough_safe
+        {
+            return render_timeline_passthrough_shell(&self.workbench, snapshot, window, cx);
+        }
+        self.sync_needed = false;
+        self.last_rem_size = rem_size;
         let owner = cx.entity_id();
-        let element = motion::with_hover_owner(owner, || {
-            workbench.update(cx, |this, cx| this.render_agent_workbench(window, cx))
+        let (element, snapshot) = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| {
+                let element = this.render_agent_workbench(window, cx);
+                let snapshot = this.capture_timeline_shell_snapshot(cx);
+                (element, snapshot)
+            })
         });
+        self.cached_shell = Some(snapshot);
         motion::schedule_hover_frames_for(owner, window);
         element
     }
+}
+
+#[derive(Clone)]
+struct ComposerFloatingCompanion {
+    companion: Entity<crate::arena::Companion>,
+    lane_height: f32,
+    inset: f32,
+    content_max_width: Option<f32>,
+}
+
+struct ComposerShellSnapshot {
+    passthrough_safe: bool,
+    floating_companion: Option<ComposerFloatingCompanion>,
+}
+
+/// Renders the composer surface body (input, generation status, plan/queue/goal,
+/// runtime cascade, action buttons) isolated from the 30fps floating
+/// [`crate::arena::Companion`] lane mounted as its sibling inside
+/// [`ComposerView`].
+///
+/// Because `InputState` reads its internal `ScrollHandle::offset()` on every
+/// layout, `gpui-fast`'s `splice_layout` cannot splice across a view containing
+/// both `Input` and the 30fps companion. Splitting the floating companion out
+/// to [`ComposerView`] lets every 30fps companion pose tick reuse this entire
+/// body subtree untouched.
+struct ComposerBodyView {
+    workbench: WeakEntity<VibexWorkbench>,
+    session_id: Option<VibexSessionId>,
+    enabled: bool,
+    pane_focused: bool,
+}
+
+impl ComposerBodyView {
+    fn new(
+        workbench: &Entity<VibexWorkbench>,
+        session_id: Option<VibexSessionId>,
+        enabled: bool,
+        pane_focused: bool,
+    ) -> Self {
+        Self {
+            workbench: workbench.downgrade(),
+            session_id,
+            enabled,
+            pane_focused,
+        }
+    }
+}
+
+impl Render for ComposerBodyView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(workbench) = self.workbench.upgrade() else {
+            return Empty.into_any_element();
+        };
+        let session_id = self.session_id.clone();
+        let enabled = self.enabled;
+        let pane_focused = self.pane_focused;
+        let owner = cx.entity_id();
+        let element = motion::with_hover_owner(owner, || {
+            workbench.update(cx, |this, cx| {
+                motion::with_height_owner(owner, || {
+                    this.with_session_view_for_render(session_id.as_ref(), |this| {
+                        this.composer_skip_floating_companion = true;
+                        let rendered = this.render_composer(window, cx, enabled, pane_focused);
+                        this.composer_skip_floating_companion = false;
+                        rendered
+                    })
+                })
+            })
+        });
+        motion::schedule_height_morph_frames(window);
+        motion::schedule_hover_frames_for(owner, window);
+        element
+    }
+}
+
+fn render_composer_passthrough_shell(
+    body_view: &Entity<ComposerBodyView>,
+    floating_companion: Option<&ComposerFloatingCompanion>,
+) -> AnyElement {
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .child(body_view.clone())
+        .when_some(floating_companion, |this, floating| {
+            this.child(
+                div()
+                    .id("composer-companion-floats")
+                    .debug_selector(|| "composer-companion-floats".into())
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .right_0()
+                    .px(px(floating.inset))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .when_some(floating.content_max_width, |this, max_width| {
+                                this.max_w(px(max_width))
+                            })
+                            .child(
+                                floating.companion.clone().cached(
+                                    StyleRefinement::default()
+                                        .w_full()
+                                        .h(px(floating.lane_height)),
+                                ),
+                            ),
+                    ),
+            )
+        })
+        .into_any_element()
 }
 
 /// The composer's own render boundary.
@@ -13371,6 +13744,9 @@ struct ComposerView {
     /// ring, and the pane frame around it stays a quiet card edge. The
     /// single-session column has no pane to mark, so it stays false there.
     pane_focused: bool,
+    sync_needed: bool,
+    cached_shell: Option<ComposerShellSnapshot>,
+    body_view: Entity<ComposerBodyView>,
     #[cfg(test)]
     render_count: Cell<usize>,
 }
@@ -13383,16 +13759,36 @@ impl ComposerView {
         pane_focused: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let body_view =
+            cx.new(|_| ComposerBodyView::new(workbench, session_id.clone(), enabled, pane_focused));
         // The composer renders workbench state, so a workbench notify has to
         // refresh it. Dropping the subscription would freeze it on frame one.
         // Transcript scroll frames are isolated inside [`TimelineSurfaceView`]
         // and do not notify the workbench.
-        cx.observe(workbench, |_, _, cx| cx.notify()).detach();
+        cx.observe(workbench, |this, _, cx| {
+            this.sync_needed = true;
+            cx.notify();
+        })
+        .detach();
+        cx.observe_self(|this, cx| {
+            this.sync_needed = true;
+            let enabled = this.enabled;
+            let pane_focused = this.pane_focused;
+            this.body_view.update(cx, |body, cx| {
+                body.enabled = enabled;
+                body.pane_focused = pane_focused;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             workbench: workbench.downgrade(),
             session_id,
             enabled,
             pane_focused,
+            sync_needed: true,
+            cached_shell: None,
+            body_view,
             #[cfg(test)]
             render_count: Cell::new(0),
         }
@@ -13406,15 +13802,35 @@ impl Render for ComposerView {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
+        if !self.sync_needed
+            && let Some(snapshot) = self.cached_shell.as_ref()
+            && snapshot.passthrough_safe
+        {
+            return render_composer_passthrough_shell(
+                &self.body_view,
+                snapshot.floating_companion.as_ref(),
+            );
+        }
+        self.sync_needed = false;
         let session_id = self.session_id.clone();
         let enabled = self.enabled;
         let pane_focused = self.pane_focused;
-        // The surface's height morph belongs to this view, not to the
-        // workbench: a glide runs across a dozen frames, and every frame it
-        // asks for is a frame this boundary can paint on its own. Notified as
-        // the workbench, each step rebuilt the sidebar, every pane and the
-        // transcript beside the composer, and the glide arrived at the screen
-        // in steps — the shape of an animation that is too expensive to run.
+        let snapshot = workbench.update(cx, |this, cx| {
+            this.with_session_view_for_render(session_id.as_ref(), |this| {
+                this.sync_composer_shell_snapshot(enabled, window, cx)
+            })
+        });
+        if snapshot.passthrough_safe {
+            let element = render_composer_passthrough_shell(
+                &self.body_view,
+                snapshot.floating_companion.as_ref(),
+            );
+            self.cached_shell = Some(snapshot);
+            return element;
+        }
+        self.cached_shell = Some(snapshot);
+        // Expanded or terminal composer takes the full pane height (`flex_1`)
+        // and mounts any companion inline rather than floating over a timeline.
         let owner = cx.entity_id();
         let element = motion::with_hover_owner(owner, || {
             workbench.update(cx, |this, cx| {
@@ -13425,8 +13841,6 @@ impl Render for ComposerView {
                 })
             })
         });
-        // The tick has to run after the render that armed the morph, or the
-        // first step of a fresh glide waits for somebody else's frame.
         motion::schedule_height_morph_frames(window);
         motion::schedule_hover_frames_for(owner, window);
         element
@@ -15413,9 +15827,20 @@ pub struct VibexWorkbench {
     /// The sidebar's own render boundary, created on first render. See
     /// [`SidebarView`]; `None` only before the first frame.
     sidebar_view: Option<Entity<SidebarView>>,
+    /// The sidebar chrome header's own retained boundary, created on first
+    /// render. See [`SidebarHeaderView`].
+    sidebar_header_view: Option<Entity<SidebarHeaderView>>,
     /// The sidebar session list's own cached render boundary, created on first
     /// render. See [`SidebarListView`]; `None` only before the first frame.
     sidebar_list_view: Option<Entity<SidebarListView>>,
+    /// Last timestamp (ms) at which a rapid non-delta tool/command burst
+    /// triggered a sidebar timestamp repaint for each session, throttling
+    /// sub-second sidebar projection churn during tool bursts.
+    sidebar_last_timestamp_repaint_ms: BTreeMap<String, i64>,
+    /// True while [`ComposerBodyView`] renders the composer so the floating
+    /// companion lane is omitted inline and mounted as a sibling by
+    /// [`ComposerView`] instead.
+    composer_skip_floating_companion: bool,
     /// The focused timeline's own render boundary, created on first render. See
     /// [`TimelineView`]; `None` only before the first frame.
     timeline_view: Option<Entity<TimelineView>>,
@@ -16162,8 +16587,26 @@ impl VibexWorkbench {
     /// travelled, so the prefetch starts about a screen and a half early and
     /// keeps up to two pages in flight.
     fn prefetch_older_timeline_if_needed(&mut self, cx: &mut Context<Self>) {
+        // Short-circuit before reading `logical_scroll_top()` / `scroll_px_offset_for_scrollbar()`
+        // so streaming bottom-following frames and exhausted histories skip both
+        // O(N) distance walks and `gpui-fast` scroll-offset dependency recording.
+        if self.agent_loading
+            || self.timeline_load_updates.upgrade().is_some()
+            || !self.timeline_has_older
+            || self.timeline_older_in_flight >= AGENT_TIMELINE_OLDER_MAX_IN_FLIGHT
+        {
+            return;
+        }
         let viewport = f32::from(self.timeline_scroll.viewport_bounds().size.height);
+        if viewport <= 0.0 {
+            return;
+        }
         let list_item_count = self.timeline_scroll.item_count();
+        let scrollable = self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
+            || timeline_table_is_scrollable(&self.timeline_row_sizes, list_item_count, viewport);
+        if self.timeline_follow.following_bottom && scrollable {
+            return;
+        }
         let distance_to_top = self
             .timeline_distance_to_top()
             .max(timeline_table_distance_to_top(
@@ -16171,8 +16614,6 @@ impl VibexWorkbench {
                 list_item_count,
                 self.timeline_scroll.logical_scroll_top(),
             ));
-        let scrollable = self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
-            || timeline_table_is_scrollable(&self.timeline_row_sizes, list_item_count, viewport);
         if !timeline_should_prefetch_older(TimelineOlderPrefetch {
             distance_to_top,
             viewport_height: viewport,
@@ -16236,7 +16677,9 @@ impl VibexWorkbench {
             .collect::<Vec<_>>();
         let remaining = AGENT_TIMELINE_DETAIL_MAX_IN_FLIGHT
             .saturating_sub(self.timeline_detail_in_flight.len() + candidates.len());
-        if remaining > 0 {
+        if remaining > 0
+            && self.timeline_inline_attachment_scan_revision != Some(self.timeline.revision)
+        {
             let inline_candidates = self
                 .conversation_turns_cache
                 .iter()
@@ -16262,6 +16705,9 @@ impl VibexWorkbench {
                 .map(|row| row.id.clone())
                 .take(remaining)
                 .collect::<Vec<_>>();
+            if inline_candidates.is_empty() && self.timeline_detail_in_flight.is_empty() {
+                self.timeline_inline_attachment_scan_revision = Some(self.timeline.revision);
+            }
             candidates.extend(inline_candidates);
         }
         for row_id in candidates {
@@ -17715,7 +18161,10 @@ impl VibexWorkbench {
             session_view_lru: VecDeque::new(),
             title_bar_view: None,
             sidebar_view: None,
+            sidebar_header_view: None,
             sidebar_list_view: None,
+            sidebar_last_timestamp_repaint_ms: BTreeMap::new(),
+            composer_skip_floating_companion: false,
             timeline_view: None,
             timeline_surface_views: BTreeMap::new(),
             turn_preview_rail_views: BTreeMap::new(),
@@ -50142,7 +50591,27 @@ impl VibexWorkbench {
                 && event.item.timestamp_ms > session.last_message_at_ms
             {
                 session.last_message_at_ms = event.item.timestamp_ms;
-                sidebar_changed = true;
+                let immediate_boundary = matches!(
+                    &event.item.payload,
+                    TimelinePayload::UserMessage(_)
+                        | TimelinePayload::AgentMessage(_)
+                        | TimelinePayload::Error(_)
+                        | TimelinePayload::PermissionRequest(_)
+                        | TimelinePayload::ElicitationRequest(_)
+                );
+                let session_key = event.session_id.as_str();
+                let last_repaint = self
+                    .sidebar_last_timestamp_repaint_ms
+                    .get(session_key)
+                    .copied()
+                    .unwrap_or(0);
+                if immediate_boundary
+                    || event.item.timestamp_ms.saturating_sub(last_repaint) >= 1_000
+                {
+                    self.sidebar_last_timestamp_repaint_ms
+                        .insert(session_key.to_string(), event.item.timestamp_ms);
+                    sidebar_changed = true;
+                }
             }
         }
         if sidebar_changed {
@@ -50934,9 +51403,10 @@ impl VibexWorkbench {
                     .retain(|session_id, _| !removed.contains(session_id));
                 self.side_chat_pane_views
                     .retain(|session_id, _| !removed.contains(session_id));
-                self.ui_state.session.side_chat_sessions.retain(|parent, side| {
-                    !removed.contains(parent) && !removed.contains(side)
-                });
+                self.ui_state
+                    .session
+                    .side_chat_sessions
+                    .retain(|parent, side| !removed.contains(parent) && !removed.contains(side));
                 self.delegated_tree
                     .retain(|session_id, _| !removed.contains(session_id));
                 self.reconcile_sidebar_state();
@@ -51242,18 +51712,33 @@ impl VibexWorkbench {
         }
         let rows = self.timeline_row_sizes.len();
         let count = self.timeline_scroll.item_count();
+        let width = self.timeline_scroll.viewport_bounds().size.width;
+        let width_changed = width != self.timeline_list_seen_width;
+        let hints_missing = width > px(0.0) && self.timeline_list_hint_width != Some(width);
+        // Steady-state fast path: compare turn ids in place without cloning a
+        // fresh `Vec<String>` of every turn id in a long conversation.
+        if !width_changed
+            && rows == count
+            && !hints_missing
+            && self.conversation_turns_cache.len() == self.timeline_list_synced_turn_ids.len()
+            && self
+                .conversation_turns_cache
+                .iter()
+                .zip(self.timeline_list_synced_turn_ids.iter())
+                .all(|(turn, synced_id)| turn.id == *synced_id)
+        {
+            return;
+        }
         let turn_ids: Vec<String> = self
             .conversation_turns_cache
             .iter()
             .map(|turn| turn.id.clone())
             .collect();
-        let width = self.timeline_scroll.viewport_bounds().size.width;
         // `gpui::list` throws every item's height hint away when its width or
         // padding changes, and its first layout always finds one of them
         // changed. Seeding on that same frame only feeds the wipe, and a pane
         // being dragged narrower moves the width on every frame, so the width
         // is taken as settled first and the hints are seeded after it.
-        let width_changed = width != self.timeline_list_seen_width;
         if width_changed {
             self.timeline_list_seen_width = width;
             self.timeline_list_hint_width = None;
@@ -51286,7 +51771,6 @@ impl VibexWorkbench {
             self.timeline_list_synced_turn_ids = turn_ids;
             return;
         }
-        let hints_missing = width > px(0.0) && self.timeline_list_hint_width != Some(width);
         let ids_changed = turn_ids != self.timeline_list_synced_turn_ids;
         if rows == count && !hints_missing && !ids_changed {
             return;
@@ -52658,13 +53142,18 @@ impl VibexWorkbench {
                     this.sync_timeline_duration_tick(true, cx);
                     return;
                 }
-                this.notify_timeline_surfaces(cx);
+                this.notify_timeline_surface_views_only(cx);
                 if this.ui_state.session.show_agent_generation_status {
                     for key in this.visible_timeline_surface_keys() {
                         if let Some(view) = this.composer_views.get(&key) {
                             view.update(cx, |_, cx| cx.notify());
                         }
                     }
+                }
+                // Re-arm directly so the 1s elapsed-time clock keeps running
+                // while `TimelineView` stays on its passthrough fast path.
+                if this.conversation_turns_summary.has_incomplete_turn {
+                    this.sync_timeline_duration_tick(true, cx);
                 }
             });
         }));
@@ -60956,6 +61445,12 @@ impl VibexWorkbench {
     /// its request is settled (a resolution for it is visible in the borrowed
     /// timeline) or when its session is gone.
     fn prune_elicitation_forms(&mut self, cx: &App) {
+        if self.elicitation_form_sessions.is_empty()
+            && self.elicitation_drafts.is_empty()
+            && self.elicitation_inputs.is_empty()
+        {
+            return;
+        }
         let mut settled = BTreeSet::new();
         for item in &self.timeline.items {
             if let TimelinePayload::ElicitationResolution(resolution) = &item.payload {
@@ -63479,12 +63974,14 @@ impl VibexWorkbench {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        let target_session_id = matches!(target, RuntimeFeatureTarget::ActiveSession).then(|| {
-            self.composer_runtime_menu_session_id
-                .clone()
-                .or_else(|| self.view_session_id.clone())
-                .or_else(|| self.selected_session_id.clone())
-        }).flatten();
+        let target_session_id = matches!(target, RuntimeFeatureTarget::ActiveSession)
+            .then(|| {
+                self.composer_runtime_menu_session_id
+                    .clone()
+                    .or_else(|| self.view_session_id.clone())
+                    .or_else(|| self.selected_session_id.clone())
+            })
+            .flatten();
         let apply = |this: &mut Self, cx: &mut Context<Self>| {
             let blocked = match target {
                 RuntimeFeatureTarget::NewSession => this.agent_action_pending,
@@ -63497,10 +63994,12 @@ impl VibexWorkbench {
                 RuntimeFeatureTarget::NewSession => this.new_session_runtime_selection.clone(),
                 RuntimeFeatureTarget::ActiveSession => this.view_runtime_selection(),
             };
-            let (Some(catalog), Some(selection)) = (this.runtime_catalog.as_ref(), selection) else {
+            let (Some(catalog), Some(selection)) = (this.runtime_catalog.as_ref(), selection)
+            else {
                 return;
             };
-            let Some(feature) = runtime_feature_for_selection(catalog, &selection, feature_id) else {
+            let Some(feature) = runtime_feature_for_selection(catalog, &selection, feature_id)
+            else {
                 return;
             };
             if !feature.accepts_value(&value) {
@@ -65196,12 +65695,14 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_session_id = (target == ComposerTarget::Session).then(|| {
-            self.composer_runtime_menu_session_id
-                .clone()
-                .or_else(|| self.view_session_id.clone())
-                .or_else(|| self.selected_session_id.clone())
-        }).flatten();
+        let target_session_id = (target == ComposerTarget::Session)
+            .then(|| {
+                self.composer_runtime_menu_session_id
+                    .clone()
+                    .or_else(|| self.view_session_id.clone())
+                    .or_else(|| self.selected_session_id.clone())
+            })
+            .flatten();
         let commit = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             if this.active_runtime_controls_pending() {
                 return;
@@ -65535,10 +66036,7 @@ impl VibexWorkbench {
         {
             return;
         }
-        let target = self
-            .composer_runtime_menu_session_id
-            .clone()
-            .or(session_id);
+        let target = self.composer_runtime_menu_session_id.clone().or(session_id);
         self.with_session_view_for_render(target.as_ref(), |this| {
             this.set_composer_runtime_menu_open(false, window, cx);
         });
@@ -71930,11 +72428,9 @@ impl VibexWorkbench {
             || !self.child_agent_tabs.is_empty();
         let side_chat_session_id = self.selected_session_side_chat_id();
         let side_chat_active = preview_open
-            && side_chat_session_id.as_deref().is_some_and(|id| {
-                self.code_active_side_chat_session_ids
-                    .borrow()
-                    .contains(id)
-            });
+            && side_chat_session_id
+                .as_deref()
+                .is_some_and(|id| self.code_active_side_chat_session_ids.borrow().contains(id));
         // The insertion line only draws while a drag is in flight, so a
         // finished or cancelled drag cannot leave one behind.
         let drop_target = cx
@@ -72028,9 +72524,11 @@ impl VibexWorkbench {
                                 locale::text("Side Chat", "侧聊", "側聊")
                             })
                             .selected(side_chat_active)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_side_chat_for_selected(window, cx)
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.toggle_side_chat_for_selected(window, cx)
+                                },
+                            )),
                         )
                         .context_menu(move |menu, _, _| {
                             let toggle_entity = menu_entity.clone();
@@ -72058,11 +72556,13 @@ impl VibexWorkbench {
                                         "刪除側聊",
                                     ))
                                     .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = delete_entity.update(cx, |this, cx| {
-                                            this.confirm_or_delete_side_chat(&sid, window, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = delete_entity.update(cx, |this, cx| {
+                                                this.confirm_or_delete_side_chat(&sid, window, cx);
+                                            });
+                                        },
+                                    ),
                                 );
                             }
                             menu
@@ -77804,11 +78304,81 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let strings = self.strings();
+    fn capture_sidebar_shell_snapshot(&mut self, cx: &mut Context<Self>) -> SidebarShellSnapshot {
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
-        let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
         let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let header_view = self.ensure_sidebar_header_view(cx);
+        let list_view = self.ensure_sidebar_list_view(cx);
+        SidebarShellSnapshot {
+            bot_mode,
+            header_view,
+            list_view,
+            sidebar_scroll: self.sidebar_scroll.clone(),
+        }
+    }
+
+    fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
+        let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        if bot_mode {
+            let (top_nav, mode_tabs) =
+                self.render_agent_sidebar_top_nav(vibex_bot_beta, true, window, cx);
+            return v_flex()
+                .id("agent-sidebar")
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(cx.theme().sidebar)
+                .text_color(cx.theme().sidebar_foreground)
+                .child(top_nav)
+                .children(mode_tabs)
+                .child(self.render_bot_nsh_sidebar(window, cx))
+                .into_any_element();
+        }
+        v_flex()
+            .id("agent-sidebar")
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
+            )
+            .child(self.ensure_sidebar_header_view(cx))
+            .child(
+                div()
+                    .id("sidebar-session-list-container")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .child(
+                        self.ensure_sidebar_list_view(cx)
+                            .cached(StyleRefinement::default().size_full()),
+                    )
+                    // The bar rides on the container, not on the list it
+                    // scrolls: a bar inside the scrolling node moves with the
+                    // rows and leaves the viewport. Keeping the bar outside
+                    // `SidebarListView` also keeps scroll-offset reads out of
+                    // `SidebarListView`'s dependencies so `gpui-fast`'s
+                    // `splice_cached` can splice running row shimmers in place.
+                    .pinned_scrollbar(&self.sidebar_scroll, ScrollbarAxis::Vertical),
+            )
+            .into_any_element()
+    }
+
+    fn render_agent_sidebar_top_nav(
+        &mut self,
+        vibex_bot_beta: bool,
+        bot_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Option<AnyElement>) {
+        let strings = self.strings();
+        let repo_hub_beta = self.ui_state.developer.repo_hub_beta;
         let is_aggregated = !bot_mode
             && !self.runtime_registry.runtimes.is_empty()
             && self.ui_state.sidebar.runtime_scope.is_aggregated();
@@ -77965,7 +78535,8 @@ impl VibexWorkbench {
                             }),
                         ),
                 )
-            });
+            })
+            .into_any_element();
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
                 .flex_none()
@@ -77973,20 +78544,22 @@ impl VibexWorkbench {
                 .pt_2()
                 .pb_1()
                 .child(self.render_sidebar_mode_tabs(cx))
+                .into_any_element()
         });
-        if bot_mode {
-            return v_flex()
-                .id("agent-sidebar")
-                .size_full()
-                .min_w_0()
-                .overflow_hidden()
-                .bg(cx.theme().sidebar)
-                .text_color(cx.theme().sidebar_foreground)
-                .child(top_nav)
-                .children(mode_tabs)
-                .child(self.render_bot_nsh_sidebar(window, cx))
-                .into_any_element();
-        }
+        (top_nav, mode_tabs)
+    }
+
+    fn render_agent_sidebar_header(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let strings = self.strings();
+        let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        let (top_nav, mode_tabs) =
+            self.render_agent_sidebar_top_nav(vibex_bot_beta, false, window, cx);
         let toolbar_target_runtime_id = self.sidebar_toolbar_target_runtime_id();
         let toolbar_target_editable = toolbar_target_runtime_id
             .as_deref()
@@ -78080,16 +78653,9 @@ impl VibexWorkbench {
             || (is_aggregated && multi_instance_layout.is_tabs() && !toolbar_target_editable);
 
         v_flex()
-            .id("agent-sidebar")
-            .size_full()
+            .flex_none()
+            .w_full()
             .min_w_0()
-            .overflow_hidden()
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_sidebar_rename_on_blur(cx)),
-            )
             .child(top_nav)
             .children(mode_tabs)
             .child(
@@ -78449,26 +79015,6 @@ impl VibexWorkbench {
                         ),
                 )
             })
-            .child(
-                div()
-                    .id("sidebar-session-list-container")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(
-                        self.ensure_sidebar_list_view(cx)
-                            .cached(StyleRefinement::default().size_full()),
-                    )
-                    // The bar rides on the container, not on the list it
-                    // scrolls: a bar inside the scrolling node moves with the
-                    // rows and leaves the viewport. Keeping the bar outside
-                    // `SidebarListView` also keeps scroll-offset reads out of
-                    // `SidebarListView`'s dependencies so `gpui-fast`'s
-                    // `splice_cached` can splice running row shimmers in place.
-                    .pinned_scrollbar(&self.sidebar_scroll, ScrollbarAxis::Vertical),
-            )
             .into_any_element()
     }
 
@@ -93090,6 +93636,41 @@ impl VibexWorkbench {
         self.render_agent_workbench_for(true, window, cx)
     }
 
+    fn capture_timeline_shell_snapshot(&mut self, cx: &mut Context<Self>) -> TimelineShellSnapshot {
+        let live_session_id = self.timeline.session_id.clone();
+        let surface_view = self.ensure_timeline_surface_view(live_session_id.as_ref(), cx);
+        let composer_view = self.ensure_composer_view(live_session_id.as_ref(), true, false, cx);
+        let rail_view = self
+            .ui_state
+            .session
+            .turn_preview_rail
+            .then(|| self.ensure_turn_preview_rail_view(live_session_id.as_ref(), cx));
+        TimelineShellSnapshot {
+            session_id: live_session_id,
+            passthrough_safe: self.last_timeline_shell_passthrough_safe,
+            timeline_scroll: self.timeline_scroll.clone(),
+            surface_view,
+            composer_view,
+            rail_view,
+        }
+    }
+
+    fn runtime_controls_banner_visible(&self, session_id: Option<&VibexSessionId>) -> bool {
+        let Some(state) = self.runtime_selection.as_ref() else {
+            return false;
+        };
+        if session_id.is_some_and(|session_id| {
+            self.optimistic_runtime_selections
+                .contains_key(session_id.as_str())
+        }) {
+            return false;
+        }
+        if self.agent_turn_pending && state.status == SessionRuntimeSelectionStatus::Preparing {
+            return false;
+        }
+        runtime_status_banner_is_visible(state.status)
+    }
+
     /// Renders the session workbench for whatever view is live.
     ///
     /// `include_composer` is false for a session group pane that is not
@@ -93366,12 +93947,13 @@ impl VibexWorkbench {
                                                                                         });
                                                                                     !has_pending
                                                                                         && view.is_some_and(|view| {
-                                                                                            view.streaming_row_state
-                                                                                                .as_ref()
-                                                                                                .is_none_or(|state| {
-                                                                                                    state.turn_id
-                                                                                                        != measured_turn_id
-                                                                                                })
+                                                                                            (view.timeline_follow.following_bottom
+                                                                                                || view.streaming_row_state
+                                                                                                    .as_ref()
+                                                                                                    .is_none_or(|state| {
+                                                                                                        state.turn_id
+                                                                                                            != measured_turn_id
+                                                                                                    }))
                                                                                                 && !view
                                                                                                     .timeline_streaming_shrink_candidates
                                                                                                     .contains_key(
@@ -93756,6 +94338,15 @@ impl VibexWorkbench {
             None
         };
         let pinned_ui_strip = self.render_pinned_ui_surfaces_strip(cx);
+        self.last_timeline_shell_passthrough_safe = include_composer
+            && !turns.is_empty()
+            && !composer_fullscreen
+            && !pending_permission
+            && !timeline_bottom_control_mounted
+            && pinned_ui_strip.is_none()
+            && conversation_find.is_none()
+            && self.timeline_disclosure_settle_frames == 0
+            && !self.runtime_controls_banner_visible(live_session_id.as_ref());
         v_flex()
             .id("agent-workbench")
             .size_full()
@@ -94690,11 +95281,11 @@ impl VibexWorkbench {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, _| {
-                    this.runtime_menu_trigger_press_was_open =
-                        this.runtime_menu_closing_since.is_some()
-                            && (this.composer_runtime_menu_session_id.is_none()
-                                || this.composer_runtime_menu_session_id
-                                    == trigger_press_session_id);
+                    this.runtime_menu_trigger_press_was_open = this
+                        .runtime_menu_closing_since
+                        .is_some()
+                        && (this.composer_runtime_menu_session_id.is_none()
+                            || this.composer_runtime_menu_session_id == trigger_press_session_id);
                 }),
             )
             .disabled(self.active_runtime_controls_pending());
@@ -95116,8 +95707,7 @@ impl VibexWorkbench {
                         .on_click(cx.listener({
                             let options_session_id = options_session_id.clone();
                             move |this, _, window, cx| {
-                                this.composer_runtime_menu_session_id =
-                                    options_session_id.clone();
+                                this.composer_runtime_menu_session_id = options_session_id.clone();
                                 this.choose_runtime_selection(
                                     ComposerTarget::Session,
                                     selection.clone(),
@@ -95129,8 +95719,7 @@ impl VibexWorkbench {
                                 // start over.
                                 this.runtime_menu_closing_since = None;
                                 this.composer_runtime_menu_open = true;
-                                this.composer_runtime_menu_session_id =
-                                    options_session_id.clone();
+                                this.composer_runtime_menu_session_id = options_session_id.clone();
                                 cx.notify();
                             }
                         }))
@@ -95176,8 +95765,7 @@ impl VibexWorkbench {
                         .on_click(cx.listener({
                             let options_session_id = options_session_id.clone();
                             move |this, _, window, cx| {
-                                this.composer_runtime_menu_session_id =
-                                    options_session_id.clone();
+                                this.composer_runtime_menu_session_id = options_session_id.clone();
                                 this.choose_runtime_selection(
                                     ComposerTarget::Session,
                                     selection.clone(),
@@ -95186,8 +95774,7 @@ impl VibexWorkbench {
                                 );
                                 this.runtime_menu_closing_since = None;
                                 this.composer_runtime_menu_open = true;
-                                this.composer_runtime_menu_session_id =
-                                    options_session_id.clone();
+                                this.composer_runtime_menu_session_id = options_session_id.clone();
                                 cx.notify();
                             }
                         }))
@@ -101372,23 +101959,19 @@ impl VibexWorkbench {
             let hide_session_id = context.session_id.clone();
             let hide_turn_id = context.turn_id.clone();
             menu = menu.item(
-                PopupMenuItem::new(locale::text(
-                    "Hide Translation",
-                    "隐藏译文",
-                    "隱藏譯文",
-                ))
-                .on_click(move |_, _, cx| {
-                    let turn_id = hide_turn_id.clone();
-                    let sid = hide_session_id.clone();
-                    let _ = hide_entity.update(cx, |this, cx| {
-                        if let Some(sid) = sid.as_ref() {
-                            this.translation_state
-                                .clear_turn_translations(sid.as_str(), &turn_id);
-                            this.notify_timeline_surface_views_only(cx);
-                            cx.notify();
-                        }
-                    });
-                }),
+                PopupMenuItem::new(locale::text("Hide Translation", "隐藏译文", "隱藏譯文"))
+                    .on_click(move |_, _, cx| {
+                        let turn_id = hide_turn_id.clone();
+                        let sid = hide_session_id.clone();
+                        let _ = hide_entity.update(cx, |this, cx| {
+                            if let Some(sid) = sid.as_ref() {
+                                this.translation_state
+                                    .clear_turn_translations(sid.as_str(), &turn_id);
+                                this.notify_timeline_surface_views_only(cx);
+                                cx.notify();
+                            }
+                        });
+                    }),
             );
         }
 
@@ -109724,20 +110307,21 @@ impl VibexWorkbench {
         // handed down through the lane.
         let companion_best = companion_reward.and_then(|key| self.ui_state.arena.best_time(key));
         let reduced_motion = motion::reduced_motion(cx);
-        let composer_companion = if enabled {
-            crate::arena::companion_lane(
-                &self.session_companion,
-                &self.session_companion_lane_mirror,
-                companion_reward,
-                companion_best,
-                session_running,
-                Some(companion_focus),
-                reduced_motion,
-                cx,
-            )
-        } else {
-            None
-        };
+        let composer_companion =
+            if enabled && (!self.composer_skip_floating_companion || self.composer_expanded) {
+                crate::arena::companion_lane(
+                    &self.session_companion,
+                    &self.session_companion_lane_mirror,
+                    companion_reward,
+                    companion_best,
+                    session_running,
+                    Some(companion_focus),
+                    reduced_motion,
+                    cx,
+                )
+            } else {
+                None
+            };
         // The floating lane is anchored to the composer's own edge and keeps the
         // timeline's content spine, so it needs both the inset and the state the
         // row it replaces used to read from the composer's own box.
@@ -109979,47 +110563,46 @@ impl VibexWorkbench {
                     "启用此 Agent 后即可开始使用",
                     "啟用此 Agent 後即可開始使用",
                 );
-                let cascade =
-                    Button::new("composer-runtime-initialize")
-                        .xsmall()
-                        .ghost()
-                        .h(px(32.0))
-                        .px_2()
-                        .tooltip(enable_label)
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(Icon::new(IconName::Info).size(px(14.0)).text_color(
+                let cascade = Button::new("composer-runtime-initialize")
+                    .xsmall()
+                    .ghost()
+                    .h(px(32.0))
+                    .px_2()
+                    .tooltip(enable_label)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(IconName::Info).size(px(14.0)).text_color(
                                     theme::semantic_color("warning", cx.theme().is_dark()),
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().foreground.opacity(0.72))
-                                        .child(enable_label),
                                 ),
-                        )
-                        .on_click(cx.listener({
-                            let init_session_id = self.view_session_id.clone();
-                            move |this, _, _, cx| {
-                                this.with_session_view_for_render(init_session_id.as_ref(), |this| {
-                                    if let Some(selection) = this.view_runtime_selection() {
-                                        this.initialize_uninitialized_session_runtime(
-                                            selection, cx,
-                                        );
-                                    }
-                                    if let Some(agent_id) = init_session_id
-                                        .as_ref()
-                                        .or(this.selected_session_id.as_ref())
-                                        .and_then(|session_id| this.session_agent_id(session_id))
-                                    {
-                                        this.open_agent_auth_management(agent_id, cx);
-                                    }
-                                });
-                                cx.notify();
-                            }
-                        }))
-                        .into_any_element();
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground.opacity(0.72))
+                                    .child(enable_label),
+                            ),
+                    )
+                    .on_click(cx.listener({
+                        let init_session_id = self.view_session_id.clone();
+                        move |this, _, _, cx| {
+                            this.with_session_view_for_render(init_session_id.as_ref(), |this| {
+                                if let Some(selection) = this.view_runtime_selection() {
+                                    this.initialize_uninitialized_session_runtime(selection, cx);
+                                }
+                                if let Some(agent_id) = init_session_id
+                                    .as_ref()
+                                    .or(this.selected_session_id.as_ref())
+                                    .and_then(|session_id| this.session_agent_id(session_id))
+                                {
+                                    this.open_agent_auth_management(agent_id, cx);
+                                }
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element();
                 (cascade, Vec::new())
             } else {
                 (Empty.into_any_element(), Vec::new())
@@ -112471,6 +113054,16 @@ impl VibexWorkbench {
         view
     }
 
+    fn ensure_sidebar_header_view(&mut self, cx: &mut Context<Self>) -> Entity<SidebarHeaderView> {
+        if let Some(view) = self.sidebar_header_view.as_ref() {
+            return view.clone();
+        }
+        let workbench = cx.entity();
+        let view = cx.new(|cx| SidebarHeaderView::new(&workbench, cx));
+        self.sidebar_header_view = Some(view.clone());
+        view
+    }
+
     fn ensure_sidebar_list_view(&mut self, cx: &mut Context<Self>) -> Entity<SidebarListView> {
         if let Some(view) = self.sidebar_list_view.as_ref() {
             return view.clone();
@@ -112557,6 +113150,70 @@ impl VibexWorkbench {
         let view = cx.new(|cx| TimelineView::new(&workbench, cx));
         self.timeline_view = Some(view.clone());
         view
+    }
+
+    /// Syncs the floating companion lane mirror for [`ComposerView`] so the
+    /// 30fps companion mounts as a sibling outside [`ComposerBodyView`].
+    fn sync_composer_shell_snapshot(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ComposerShellSnapshot {
+        let passthrough_safe = !self.composer_terminal_mode && !self.composer_expanded;
+        if !passthrough_safe {
+            return ComposerShellSnapshot {
+                passthrough_safe: false,
+                floating_companion: None,
+            };
+        }
+        let composer_input = self.ensure_composer_input(window, cx);
+        let selected_runtime = self.view_runtime_selection();
+        let session_state = self.live_agent_session_state();
+        let session_running = agent_turn_is_active(self.agent_turn_pending, session_state);
+        let content_max_width = session_content_max_width(self.ui_state.session.content_width);
+        let content_insets = self.session_content_insets();
+        let companion_focus = composer_input.read(cx).focus_handle(cx);
+        let companion_reward = selected_runtime
+            .as_ref()
+            .and_then(|selection| crate::arena::reward_key(selection.agent_id.as_str()))
+            .filter(|key| self.ui_state.arena.is_unlocked(key));
+        let companion_best = companion_reward.and_then(|key| self.ui_state.arena.best_time(key));
+        let reduced_motion = motion::reduced_motion(cx);
+        let floating_companion = if enabled {
+            let active = session_running && !reduced_motion;
+            if !self.session_companion_lane_mirror.matches_render_inputs(
+                companion_reward,
+                active,
+                companion_best,
+                Some(&companion_focus),
+            ) {
+                let _ = crate::arena::companion_lane(
+                    &self.session_companion,
+                    &self.session_companion_lane_mirror,
+                    companion_reward,
+                    companion_best,
+                    session_running,
+                    Some(companion_focus),
+                    reduced_motion,
+                    cx,
+                );
+            }
+            self.session_companion_lane_mirror
+                .visible_lane_height(reduced_motion)
+                .map(|lane_height| ComposerFloatingCompanion {
+                    companion: self.session_companion.clone(),
+                    lane_height,
+                    inset: content_insets.horizontal,
+                    content_max_width,
+                })
+        } else {
+            None
+        };
+        ComposerShellSnapshot {
+            passthrough_safe: true,
+            floating_companion,
+        }
     }
 
     fn composer_view_key(session_id: Option<&VibexSessionId>) -> String {
@@ -112718,6 +113375,9 @@ impl VibexWorkbench {
     /// Repaints the sidebar surface alone.
     fn notify_sidebar_surface(&self, cx: &mut Context<Self>) {
         if let Some(view) = self.sidebar_view.as_ref() {
+            view.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(view) = self.sidebar_header_view.as_ref() {
             view.update(cx, |_, cx| cx.notify());
         }
         if let Some(view) = self.sidebar_list_view.as_ref() {
@@ -124703,22 +125363,21 @@ fn mobile_pair_icon(hovered: bool, cx: &App) -> AnyElement {
         .relative()
         .w(width)
         .h(height)
-        .child(
-            div().absolute().inset_0().rounded(radius).with_animation(
-                "mobile-pair-gradient",
-                Animation::new(MOBILE_PAIR_GRADIENT_DURATION)
-                    .repeat()
-                    .with_max_fps(REPEATING_ANIMATION_MAX_FPS),
-                move |this, delta| {
-                    let position = delta * MOBILE_PAIR_GRADIENT.len() as f32;
-                    this.bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(mobile_pair_gradient_color(position), 0.0),
-                        linear_color_stop(mobile_pair_gradient_color(position + 1.0), 1.0),
-                    ))
-                },
+        .child(div().absolute().inset_0().rounded(radius).with_animation(
+            "mobile-pair-gradient",
+            motion::synced_repeating_animation(
+                MOBILE_PAIR_GRADIENT_DURATION,
+                REPEATING_ANIMATION_MAX_FPS,
             ),
-        )
+            move |this, delta| {
+                let position = delta * MOBILE_PAIR_GRADIENT.len() as f32;
+                this.bg(linear_gradient(
+                    135.0,
+                    linear_color_stop(mobile_pair_gradient_color(position), 0.0),
+                    linear_color_stop(mobile_pair_gradient_color(position + 1.0), 1.0),
+                ))
+            },
+        ))
         .child(
             div()
                 .absolute()
@@ -131709,9 +132368,10 @@ fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
     container
         .with_animation(
             "startup-wordmark-shimmer",
-            Animation::new(STARTUP_WORDMARK_SHIMMER_DURATION)
-                .repeat()
-                .with_max_fps(REPEATING_ANIMATION_MAX_FPS),
+            motion::synced_repeating_animation(
+                STARTUP_WORDMARK_SHIMMER_DURATION,
+                REPEATING_ANIMATION_MAX_FPS,
+            ),
             move |this, delta| this.child(wordmark(Some(shimmer_scan_position(delta, 0.0, 1.0)))),
         )
         .into_any_element()
@@ -131990,8 +132650,11 @@ impl Render for VibexWorkbench {
                             self.pinned_side_chat_session_ids()
                                 .into_iter()
                                 .find_map(|sid| {
-                                    let context =
-                                        self.session_views.get(&sid)?.suggestion_context.as_ref()?;
+                                    let context = self
+                                        .session_views
+                                        .get(&sid)?
+                                        .suggestion_context
+                                        .as_ref()?;
                                     let parsed = VibexSessionId::parse(sid).ok()?;
                                     Some((Some(parsed), context.target))
                                 })
@@ -132402,16 +133065,18 @@ impl Render for VibexWorkbench {
                     |bounds, _, _| bounds,
                     move |_, _, window, _| {
                         let entity = mouse_up_entity.clone();
-                        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
-                            if phase == gpui::DispatchPhase::Capture
-                                && event.button == MouseButton::Left
-                            {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.selection_menu.end_drag();
-                                    this.schedule_selection_menu_settle(window, cx);
-                                });
-                            }
-                        });
+                        window.on_mouse_event(
+                            move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && event.button == MouseButton::Left
+                                {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.selection_menu.end_drag();
+                                        this.schedule_selection_menu_settle(window, cx);
+                                    });
+                                }
+                            },
+                        );
                     },
                 )
                 .absolute()
@@ -144935,7 +145600,7 @@ mod tests {
         assert!(resolve.contains("span.overlap(turn.first_sequence, turn.last_sequence)"));
 
         let workbench = source
-            .split_once("    fn render_agent_workbench(")
+            .split_once("    fn render_agent_workbench_for(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_controls("))
             .map(|(body, _)| body)
             .expect("agent workbench renderer should remain inspectable");
@@ -151146,7 +151811,7 @@ mod tests {
             .expect("timeline duration scheduler should remain inspectable");
         assert!(scheduler.contains(".timer(AGENT_TURN_DURATION_TICK_INTERVAL)"));
         assert!(scheduler.contains("this.timeline_duration_tick_task = None;"));
-        assert!(scheduler.contains("this.notify_timeline_surfaces(cx);"));
+        assert!(scheduler.contains("this.notify_timeline_surface_views_only(cx);"));
 
         let workbench = source
             .split_once("    fn render_agent_workbench(")
@@ -180656,6 +181321,7 @@ mod route_picker_tests {
             "expanding a side chat or split pane composer must collapse only that pane's conversation"
         );
 
+        let features_source = include_str!("session_features.rs");
         assert!(
             features_source.contains("可以询问主聊天的内容，不打断当前的主聊天"),
             "side chat empty state must display its dedicated prompt copy"

@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, App, ElementId, Hsla, IntoElement, ParentElement as _, RenderOnce, StyleRefinement,
+    App, ElementId, Hsla, IntoElement, ParentElement as _, RenderOnce, StyleRefinement,
     Styled as _, Transformation, Window, div, ease_in_out, percentage, prelude::FluentBuilder as _,
 };
 use gpui_component::{Icon, IconName, Sizable, Size};
@@ -177,10 +177,7 @@ impl RenderOnce for Spinner {
                     .justify_center(),
                 None,
                 host_id,
-                Animation::new(speed)
-                    .repeat()
-                    .with_easing(easing)
-                    .with_max_fps(max_fps),
+                motion::synced_repeating_animation(speed, max_fps).with_easing(easing),
                 move |delta| {
                     icon.clone()
                         .transform(Transformation::rotate(percentage(delta)))
