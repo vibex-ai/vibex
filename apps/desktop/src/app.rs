@@ -31213,9 +31213,9 @@ impl VibexWorkbench {
 
     /// The sidebar top instance switcher trigger and anchored NSH popover.
     ///
-    /// Renders a framed, distinctly elevated workbench host bar with a live
-    /// status dot, monochrome host glyph, active instance/scope title, compact
-    /// transport/telemetry pill, and directional chevron.
+    /// Renders a borderless row aligned with the sidebar top navigation links
+    /// in normal healthy states, and switches to a tinted alert frame with a
+    /// leading status dot when the active host is unhealthy or reconnecting.
     fn render_runtime_manager_trigger(
         &mut self,
         window: &mut Window,
@@ -31278,13 +31278,9 @@ impl VibexWorkbench {
             .unwrap_or_else(|| self.runtime_registry.active_runtime_id());
         let is_wsl = is_remote && self.wsl_runtime_labels.contains_key(active_or_pending_id);
         let is_ssh = is_remote && self.ssh_profile_for_runtime(active_or_pending_id).is_some();
-        let state_cue = (!aggregated_scope && state != RuntimeStatePresentation::Ready)
-            .then(|| runtime_state_label(state));
-        let dot = if aggregated_scope {
-            cx.theme().success
-        } else {
-            runtime_state_color(state, cx)
-        };
+        let is_abnormal = !aggregated_scope && state != RuntimeStatePresentation::Ready;
+        let state_cue = is_abnormal.then(|| runtime_state_label(state));
+        let owns_fill = is_abnormal || open;
 
         let accent = match state {
             RuntimeStatePresentation::Ready => cx.theme().primary,
@@ -31301,43 +31297,7 @@ impl VibexWorkbench {
             }
         };
 
-        // Lift the trigger cleanly above `cx.theme().sidebar` with an explicit
-        // 1px hairline border so it never blends into the sidebar column.
-        let rest_bg = if is_dark {
-            crate::motion::mix(
-                cx.theme().sidebar,
-                cx.theme().foreground,
-                if is_remote || aggregated_scope {
-                    0.075
-                } else {
-                    0.055
-                },
-            )
-        } else {
-            cx.theme().background
-        };
-        let hover_bg = if is_dark {
-            crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.10)
-        } else {
-            crate::motion::mix(cx.theme().background, cx.theme().foreground, 0.035)
-        };
-        let open_bg = if is_dark {
-            crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.115)
-        } else {
-            cx.theme().background
-        };
-
-        let trigger_border = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
-            accent.opacity(0.45)
-        } else if open {
-            cx.theme()
-                .foreground
-                .opacity(if is_dark { 0.24 } else { 0.22 })
-        } else {
-            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 })
-        };
-
-        let trigger_surface = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
+        let trigger_surface = if is_abnormal {
             ButtonCustomVariant::new(cx)
                 .color(accent.opacity(0.10))
                 .foreground(cx.theme().foreground)
@@ -31345,38 +31305,23 @@ impl VibexWorkbench {
                 .active(accent.opacity(0.22))
         } else if open {
             ButtonCustomVariant::new(cx)
-                .color(open_bg)
+                .color(cx.theme().secondary_active)
                 .foreground(cx.theme().foreground)
-                .hover(open_bg)
-                .active(open_bg)
+                .hover(cx.theme().secondary_active)
+                .active(cx.theme().secondary_active)
         } else {
-            ButtonCustomVariant::new(cx)
-                .color(rest_bg)
-                .foreground(cx.theme().foreground)
-                .hover(hover_bg)
-                .active(open_bg)
+            sidebar_nav_ghost_variant(cx)
         };
 
-        let glyph_fg = if !aggregated_scope && state != RuntimeStatePresentation::Ready {
-            runtime_state_text_color(state, cx)
-        } else {
-            cx.theme().muted_foreground
-        };
         let active_os_kind = if is_remote {
             self.remote_runtime_os_kind(active_or_pending_id)
         } else {
             self.local_runtime_os_kind()
         };
-        let host_icon = if aggregated_scope {
-            Icon::default()
-                .path("icons/vibex/layers.svg")
-                .size(px(14.0))
-                .text_color(glyph_fg)
+        let host_icon_path = if aggregated_scope {
+            "icons/vibex/layers.svg"
         } else {
-            Icon::default()
-                .path(runtime_os_icon_path(active_os_kind, !is_remote))
-                .size(px(14.0))
-                .text_color(glyph_fg)
+            runtime_os_icon_path(active_os_kind, !is_remote)
         };
 
         let quiet_pill_bg = cx
@@ -31417,27 +31362,42 @@ impl VibexWorkbench {
             .small()
             .custom(trigger_surface)
             .w_full()
-            .h(px(36.0))
-            .px(px(10.0))
+            .h(px(32.0))
             .justify_start()
-            .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-            .border_1()
-            .border_color(trigger_border)
+            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .when(is_abnormal, |this| {
+                this.border_1().border_color(accent.opacity(0.45))
+            })
             .tooltip(tooltip)
+            .when(!is_abnormal, |this| {
+                this.icon(Icon::default().path(host_icon_path).mr_2())
+            })
             .child(
                 h_flex()
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .items_center()
                     .gap_2()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().size(px(7.0)).rounded_full().bg(dot))
-                            .child(host_icon),
-                    )
+                    .when(is_abnormal, |this| {
+                        this.child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .size(px(7.0))
+                                        .rounded_full()
+                                        .bg(runtime_state_color(state, cx)),
+                                )
+                                .child(
+                                    Icon::default()
+                                        .path(host_icon_path)
+                                        .size(px(14.0))
+                                        .text_color(runtime_state_text_color(state, cx)),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -31483,57 +31443,74 @@ impl VibexWorkbench {
         let panel = self.render_runtime_manager_panel(window, cx);
         let trigger_width_entity = cx.weak_entity();
         div()
+            .id("sidebar-top-nav-item-instance-switcher")
             .w_full()
-            .on_children_prepainted(move |bounds, window, cx| {
-                let Some(measured) = bounds.first().map(|b| f32::from(b.size.width)) else {
-                    return;
-                };
-                if measured <= 1.0 {
-                    return;
-                }
-                let entity = trigger_width_entity.clone();
-                window.defer(cx, move |_window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        let changed = this
-                            .runtime_manager_trigger_width
-                            .is_none_or(|prev| (prev - measured).abs() >= 0.5);
-                        if changed {
-                            this.runtime_manager_trigger_width = Some(measured);
-                            if this.runtime_manager_open
-                                || this.runtime_manager_closing_since.is_some()
-                            {
-                                cx.notify();
-                            }
-                        }
-                    });
-                });
-            })
+            .on_hover(motion::hover_track_row_listener(
+                cx.entity_id(),
+                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                "sidebar-instance-switcher",
+                owns_fill,
+            ))
+            .on_prepaint(motion::hover_track_row_prepaint(
+                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                "sidebar-instance-switcher",
+                8.0,
+                owns_fill,
+            ))
             .child(
-                Popover::new("runtime-manager-popover")
-                    .anchor(Anchor::TopLeft)
-                    .appearance(false)
-                    .open(popover_mounted)
-                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
-                        if *open {
-                            this.begin_sidebar_menu_hover(cx);
-                            // The popover opens the same panel the command
-                            // does, so it takes the same path: one entry point
-                            // keeps the two from disagreeing about what a
-                            // freshly opened manager shows.
-                            if !this.runtime_manager_open
-                                || this.runtime_manager_closing_since.is_some()
-                            {
-                                this.open_runtime_manager(cx);
-                            }
-                            cx.notify();
-                        } else {
-                            this.end_sidebar_menu_hover(window, cx);
-                            this.begin_runtime_manager_close(window, cx);
+                div()
+                    .w_full()
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        let Some(measured) = bounds.first().map(|b| f32::from(b.size.width)) else {
+                            return;
+                        };
+                        if measured <= 1.0 {
+                            return;
                         }
-                    }))
-                    .trigger(trigger)
-                    .child(panel)
-                    .top(px(6.0)),
+                        let entity = trigger_width_entity.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                let changed = this
+                                    .runtime_manager_trigger_width
+                                    .is_none_or(|prev| (prev - measured).abs() >= 0.5);
+                                if changed {
+                                    this.runtime_manager_trigger_width = Some(measured);
+                                    if this.runtime_manager_open
+                                        || this.runtime_manager_closing_since.is_some()
+                                    {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        });
+                    })
+                    .child(
+                        Popover::new("runtime-manager-popover")
+                            .anchor(Anchor::TopLeft)
+                            .appearance(false)
+                            .open(popover_mounted)
+                            .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                                if *open {
+                                    this.begin_sidebar_menu_hover(cx);
+                                    // The popover opens the same panel the command
+                                    // does, so it takes the same path: one entry point
+                                    // keeps the two from disagreeing about what a
+                                    // freshly opened manager shows.
+                                    if !this.runtime_manager_open
+                                        || this.runtime_manager_closing_since.is_some()
+                                    {
+                                        this.open_runtime_manager(cx);
+                                    }
+                                    cx.notify();
+                                } else {
+                                    this.end_sidebar_menu_hover(window, cx);
+                                    this.begin_runtime_manager_close(window, cx);
+                                }
+                            }))
+                            .trigger(trigger)
+                            .child(panel)
+                            .top(px(6.0)),
+                    ),
             )
             .into_any_element()
     }
@@ -78432,11 +78409,6 @@ impl VibexWorkbench {
             .px_4()
             .pt_3()
             .child(
-                div()
-                    .mb_1()
-                    .child(self.render_sidebar_instance_switcher(window, cx)),
-            )
-            .child(
                 v_flex()
                     .id("sidebar-top-nav-links")
                     .relative()
@@ -78451,6 +78423,7 @@ impl VibexWorkbench {
                         nav_hover_wash,
                         nav_suppressed,
                     ))
+                    .child(self.render_sidebar_instance_switcher(window, cx))
                     .child(
                         div()
                             .id("sidebar-top-nav-item-new-session")
@@ -168216,6 +168189,12 @@ Intro paragraph.
         assert!(
             trigger.contains(".anchor(Anchor::TopLeft)"),
             "the sidebar instance switcher popover must anchor TopLeft"
+        );
+        assert!(
+            trigger.contains(".when(is_abnormal, |this| {\n                this.border_1()")
+                && trigger.contains(".when(!is_abnormal, |this| {\n                this.icon(")
+                && trigger.contains("SIDEBAR_TOP_NAV_HOVER_TRACK"),
+            "normal state must render borderless without a leading status dot and align with sidebar top-nav links"
         );
 
         let open = source
