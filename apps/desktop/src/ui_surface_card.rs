@@ -92,25 +92,38 @@ impl VibexWorkbench {
         surfaces
     }
 
-    pub(super) fn ui_surface_for_row(&self, row: &TimelineRow) -> Option<ResolvedUiSurface> {
-        let resolved = self.resolved_ui_surfaces_cached();
+    pub(super) fn ui_surface_in_resolved<'a>(
+        &self,
+        resolved: &'a std::collections::BTreeMap<vibex_core::UiSurfaceId, ResolvedUiSurface>,
+        row: &TimelineRow,
+    ) -> Option<&'a ResolvedUiSurface> {
         if let Some(surface_id_str) = row.id.strip_prefix("ui-surface:")
             && let Ok(surface_id) = vibex_core::UiSurfaceId::parse(surface_id_str.to_string())
             && let Some(entry) = resolved.get(&surface_id)
         {
+            return Some(entry);
+        }
+        let item = self.timeline_row_latest_item(row)?;
+        let TimelinePayload::UiSurface(surface) = &item.payload else {
+            return None;
+        };
+        resolved.get(&surface.surface_id)
+    }
+
+    pub(super) fn ui_surface_for_row(&self, row: &TimelineRow) -> Option<ResolvedUiSurface> {
+        let resolved = self.resolved_ui_surfaces_cached();
+        if let Some(entry) = self.ui_surface_in_resolved(&resolved, row) {
             return Some(entry.clone());
         }
         let item = self.timeline_row_latest_item(row)?;
         let TimelinePayload::UiSurface(surface) = &item.payload else {
             return None;
         };
-        resolved.get(&surface.surface_id).cloned().or_else(|| {
-            Some(ResolvedUiSurface {
-                effective_status: surface.status,
-                payload: surface.clone(),
-                action: None,
-                latest_sequence: item.sequence,
-            })
+        Some(ResolvedUiSurface {
+            effective_status: surface.status,
+            payload: surface.clone(),
+            action: None,
+            latest_sequence: item.sequence,
         })
     }
 

@@ -42,7 +42,8 @@ use vibex_core::{
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
     GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility,
     GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
-    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest,
+    GitStashResult, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
     GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
@@ -1535,7 +1536,8 @@ impl SidebarBackend for NativeBackend {
             let state = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
-            snapshot.vibex_bot_enabled = state.state.developer.vibex_bot_beta;
+            snapshot.vibex_bot_enabled =
+                state.state.developer.vibex_bot_beta && state.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = state.state.developer.repo_hub_beta;
             Ok(snapshot)
         })
@@ -1800,7 +1802,8 @@ impl SidebarBackend for NativeBackend {
             let saved = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
-            snapshot.vibex_bot_enabled = saved.state.developer.vibex_bot_beta;
+            snapshot.vibex_bot_enabled =
+                saved.state.developer.vibex_bot_beta && saved.state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = saved.state.developer.repo_hub_beta;
             Ok(snapshot)
         })
@@ -2531,6 +2534,28 @@ impl GitBackend for NativeBackend {
             runtime.ensure_accepting_actions()?;
             runtime.git().rebase(&request.payload).map_err(Into::into)
         })
+    }
+
+    fn git_stash(
+        &self,
+        request: MutationRequest<GitStashRequest>,
+    ) -> BackendFuture<'_, GitStashResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            if request.payload.action != GitStashAction::List {
+                request.validate()?;
+                runtime.ensure_accepting_actions()?;
+            }
+            runtime.git().stash(&request.payload).map_err(Into::into)
+        })
+    }
+
+    fn git_stash_detail(
+        &self,
+        request: GitStashDetailRequest,
+    ) -> BackendFuture<'_, GitStashDetail> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move { runtime.git().stash_detail(&request).map_err(Into::into) })
     }
 }
 

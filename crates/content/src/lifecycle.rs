@@ -12,6 +12,7 @@ pub enum ContentSurfaceKind {
     Media,
     GitDiff,
     GitCommit,
+    GitStash,
     Terminal,
     Browser,
     SideChat,

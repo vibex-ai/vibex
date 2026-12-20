@@ -206,9 +206,12 @@ pub fn is_agent_enabled_group(item: &AgentSidebarItem) -> bool {
     item.added && item.enabled
 }
 
-/// Returns true when a managed Agent has an available runtime update.
+/// Returns true when a managed Agent has an actionable runtime update that
+/// is neither pinned nor skipped at its available version.
 pub fn has_agent_update(item: &AgentSidebarItem) -> bool {
     item.managed_status == AgentManagedInstallStatus::UpdateAvailable
+        && !item.update_pinned
+        && !item.update_suppressed
 }
 
 /// Filter visible Agent overview items by search query, tab selection, and
@@ -669,9 +672,13 @@ fn render_agent_status_card(
     let update_available = has_agent_update(item);
     let row_disabled = global_busy || item.pending;
 
-    let title_badge = update_available.then(|| {
-        status_badge(locale.tr("Update", "可更新", "可更新"), theme.success).into_element()
-    });
+    let title_badge = if item.update_pinned {
+        Some(status_badge(locale.tr("Pinned", "已固定", "已固定"), theme.warning).into_element())
+    } else if update_available {
+        Some(status_badge(locale.tr("Update", "可更新", "可更新"), theme.success).into_element())
+    } else {
+        None
+    };
 
     let trailing: AnyElement = if !item.added {
         let b = bridge.clone();
@@ -1113,25 +1120,46 @@ fn render_agent_identity_hero(
         locale.tr("Local CLI Agent", "本地 CLI Agent", "本機 CLI Agent")
     };
 
-    let title_badge = (detail.install.managed_status == AgentManagedInstallStatus::UpdateAvailable)
+    let update_suppressed = detail.install.can_configure_update_policy
+        && detail
+            .install
+            .latest_version
+            .as_deref()
+            .is_some_and(|latest| {
+                detail.install.update_policy.ignored_version.as_deref() == Some(latest)
+            });
+    let title_badge = (detail.install.managed
+        && detail.install.can_configure_update_policy
+        && detail.install.update_policy.pinned)
         .then(|| {
-            let label = match detail
-                .install
-                .latest_version
-                .as_deref()
-                .filter(|v| !v.is_empty() && v.len() <= 14)
-            {
-                Some(ver) => locale.tr_fmt(
-                    "Update v{ver}",
-                    "可更新 v{ver}",
-                    "可更新 v{ver}",
-                    &[("ver", ver.to_string())],
-                ),
-                None => locale
-                    .tr("Update available", "可更新", "可更新")
-                    .to_string(),
-            };
-            status_badge(label, theme.success).into_element()
+            status_badge(
+                locale.tr("Pinned", "已固定版本", "已固定版本"),
+                theme.warning,
+            )
+            .into_element()
+        })
+        .or_else(|| {
+            (detail.install.managed_status == AgentManagedInstallStatus::UpdateAvailable
+                && !update_suppressed)
+                .then(|| {
+                    let label = match detail
+                        .install
+                        .latest_version
+                        .as_deref()
+                        .filter(|v| !v.is_empty() && v.len() <= 14)
+                    {
+                        Some(ver) => locale.tr_fmt(
+                            "Update v{ver}",
+                            "可更新 v{ver}",
+                            "可更新 v{ver}",
+                            &[("ver", ver.to_string())],
+                        ),
+                        None => locale
+                            .tr("Update available", "可更新", "可更新")
+                            .to_string(),
+                    };
+                    status_badge(label, theme.success).into_element()
+                })
         })
         .or_else(|| {
             detail.is_custom.then(|| {

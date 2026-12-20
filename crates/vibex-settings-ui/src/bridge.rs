@@ -8,16 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy, IntelligentUiMode};
+use vibex_core::{
+    AgentAutoUpdateMode, AgentUpdateCheckInterval, BrowserCaptureQuality, ComputerApprovalPolicy,
+    IntelligentUiMode,
+};
 use vibex_desktop_model::{
     AppearanceUiState, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage, BrowserUiState,
     CloseBehavior, ComposerQueueSendMode, ComputerPanelMode, ComputerUiState,
     DesktopBehaviorUiState, DeveloperUiState, EditorAutosaveMode, HelperAiSource, HelperAiUiState,
     LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
-    ReasoningExpansionMode, SessionContentWidthMode, SessionUiState, SidebarHierarchyMode,
-    StartupDestination, TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory,
-    ThemeMode, UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
+    ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
+    SidebarHierarchyMode, StartupDestination, TerminalOpenMode, TerminalPreferencesUiState,
+    TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference, WorkbenchUiState,
+    WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -44,6 +48,8 @@ pub enum SettingsSection {
     Session,
     Archived,
     HelperAi,
+    Bot,
+    RepoHub,
     Terminal,
     Browser,
     Computer,
@@ -56,7 +62,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -64,6 +70,8 @@ impl SettingsSection {
         Self::Session,
         Self::Archived,
         Self::HelperAi,
+        Self::Bot,
+        Self::RepoHub,
         Self::Terminal,
         Self::Browser,
         Self::Computer,
@@ -86,6 +94,8 @@ impl SettingsSection {
             Self::Session => locale.tr("Session", "会话", "工作階段"),
             Self::Archived => locale.tr("Archived", "归档", "封存"),
             Self::HelperAi => locale.tr("Helper AI", "辅助 AI", "輔助 AI"),
+            Self::Bot => locale.tr("Bot", "Bot", "Bot"),
+            Self::RepoHub => locale.tr("Repo Hub", "仓库中心", "倉庫中心"),
             Self::Terminal => locale.tr("Terminal", "终端", "終端機"),
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
@@ -123,6 +133,8 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Session,
             SettingsSection::Archived,
             SettingsSection::HelperAi,
+            SettingsSection::Bot,
+            SettingsSection::RepoHub,
         ],
     },
     NavGroupSpec {
@@ -957,6 +969,11 @@ pub struct AboutSettingsSnapshot {
     pub docs_url: String,
     pub license_url: String,
     pub source_url: String,
+    pub agent_updates_local_available: bool,
+    pub agent_updates_checking: bool,
+    pub agent_updates_last_checked_at_ms: Option<i64>,
+    pub agent_updates_managed_count: u32,
+    pub agent_updates_actionable_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1003,15 @@ pub struct SettingsSnapshot {
     pub network_proxy: NetworkProxyUiState,
     pub workbench: WorkbenchUiState,
     pub sidebar_hierarchy: SidebarHierarchyMode,
+    pub sidebar_top_nav_customized: bool,
+    pub repo_hub_sidebar_disabled: bool,
+    pub bot_workspace_enabled: bool,
+    pub show_bot_created_worktrees: bool,
+    pub bot_show_unread_badge: bool,
+    pub bot_inspector_width: u32,
+    pub bot_sidebar_has_organization: bool,
+    pub bot_sidebar_pinned_count: usize,
+    pub bot_sidebar_group_count: usize,
     pub editor_autosave: EditorAutosaveMode,
     pub editor_autosave_delay_ms: u64,
     pub project_location_override_count: usize,
@@ -1052,6 +1078,15 @@ impl Default for SettingsSnapshot {
             network_proxy: NetworkProxyUiState::default(),
             workbench: WorkbenchUiState::default(),
             sidebar_hierarchy: SidebarHierarchyMode::default(),
+            sidebar_top_nav_customized: false,
+            repo_hub_sidebar_disabled: false,
+            bot_workspace_enabled: true,
+            show_bot_created_worktrees: false,
+            bot_show_unread_badge: true,
+            bot_inspector_width: 360,
+            bot_sidebar_has_organization: false,
+            bot_sidebar_pinned_count: 0,
+            bot_sidebar_group_count: 0,
             editor_autosave: EditorAutosaveMode::default(),
             editor_autosave_delay_ms: 1000,
             project_location_override_count: 0,
@@ -1168,6 +1203,7 @@ pub enum SettingsCommand {
 
     // Workbench
     SetSidebarHierarchy(SidebarHierarchyMode),
+    ResetSidebarTopNavOrder,
     SetShowGitChangeCount(bool),
     SetDefaultNewSessionLocation(NewSessionLocation),
     ClearProjectLocationOverrides,
@@ -1177,6 +1213,15 @@ pub enum SettingsCommand {
     ResetWorkbenchLayout,
     SetEditorAutosaveMode(EditorAutosaveMode),
     SetEditorAutosaveDelayMs(u64),
+    SetBotWorkspaceEnabled(bool),
+    SetShowBotCreatedWorktrees(bool),
+    SetBotShowUnreadBadge(bool),
+    SetBotInspectorWidth(u32),
+    ResetBotSidebarOrganization,
+    SetRepoHubSidebarDisabled(bool),
+    SetRepoHubDefaultTab(RepoHubDefaultTab),
+    SetRepoHubComposerReferences(bool),
+    SetRepoHubGitBranchCard(bool),
 
     // Session
     SetTurnPreviewRail(bool),
@@ -1418,6 +1463,12 @@ pub enum SettingsCommand {
     SetUpdateChannel(UpdateChannelPreference),
     SetAutoUpdate(bool),
     SetShowUpdatePrompts(bool),
+    SetAgentUpdatesAutoCheck(bool),
+    SetAgentUpdatesCheckInterval(AgentUpdateCheckInterval),
+    SetAgentUpdatesShowPrompts(bool),
+    SetAgentUpdatesNotifyOs(bool),
+    SetAgentUpdatesAutoMode(AgentAutoUpdateMode),
+    CheckAgentUpdatesNow,
 }
 
 // ---------------------------------------------------------------------------

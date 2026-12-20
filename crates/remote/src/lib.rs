@@ -15,9 +15,9 @@ use vibex_agent::{
 };
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
-    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, McpAppBridgeRequest,
-    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
-    RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
+    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, GitStashAction,
+    McpAppBridgeRequest, McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary,
+    RemoteActionClass, RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentComposerDraftResponse,
     RemoteAgentContinueTurnResponse, RemoteAgentCreateSessionResponse,
     RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveResponse,
@@ -55,19 +55,19 @@ use vibex_core::{
     RemoteGitBlameResponse, RemoteGitBranchListResponse, RemoteGitCommitDetailResponse,
     RemoteGitCommitResponse, RemoteGitDiffResponse, RemoteGitHistoryResponse,
     RemoteGitMergeResponse, RemoteGitRebaseResponse, RemoteGitRemoteActionResponse,
-    RemoteGitStatusMutationResponse, RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse,
-    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeMergePlanResponse,
-    RemoteGitWorktreeOperationResponse, RemoteGitWorktreePreflightResponse,
-    RemoteGitWorktreeReadinessResponse, RemoteGitWorktreeRenameBranchResponse,
-    RemoteGitWorktreeSnapshotResponse, RemoteHandshakeResponse, RemoteHealthState,
-    RemoteHealthStatus, RemoteLiveEventChannel, RemoteLiveEventEnvelope, RemoteOperationKind,
-    RemotePairingCode, RemoteProtocolVersion, RemoteProviderFailoverRecommendationListResponse,
-    RemoteProviderHealthSummaryListResponse, RemoteProviderInjectionPreviewResponse,
-    RemoteProviderProfileListResponse, RemoteProviderRequest,
-    RemoteProviderRunHealthProbesResponse, RemoteProviderUsageSummaryListResponse,
-    RemoteRenameDeviceRequest, RemoteRequestEnvelope, RemoteResponseEnvelope,
-    RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest, RemoteServiceInfo,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
+    RemoteGitStashDetailResponse, RemoteGitStashResponse, RemoteGitStatusMutationResponse,
+    RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
+    RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeOperationResponse,
+    RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessResponse,
+    RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeSnapshotResponse,
+    RemoteHandshakeResponse, RemoteHealthState, RemoteHealthStatus, RemoteLiveEventChannel,
+    RemoteLiveEventEnvelope, RemoteOperationKind, RemotePairingCode, RemoteProtocolVersion,
+    RemoteProviderFailoverRecommendationListResponse, RemoteProviderHealthSummaryListResponse,
+    RemoteProviderInjectionPreviewResponse, RemoteProviderProfileListResponse,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesResponse,
+    RemoteProviderUsageSummaryListResponse, RemoteRenameDeviceRequest, RemoteRequestEnvelope,
+    RemoteResponseEnvelope, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest,
+    RemoteServiceInfo, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
     RemoteSidebarOrganizationSnapshot, RemoteTerminalCreateResponse, RemoteTerminalKillResponse,
     RemoteTerminalListResponse, RemoteTerminalResizeResponse, RemoteTerminalSnapshotResponse,
     RemoteTerminalWriteResponse, RemoteWorkbenchBrowseDirectoriesResponse,
@@ -8559,6 +8559,54 @@ async fn dispatch_workbench_request(
                 persist_git_snapshot_for_status(runtime, status)?;
             }
             serde_json::to_value(RemoteGitRebaseResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::GitStash(request) => {
+            let is_read_only = request.request.action == GitStashAction::List;
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                if is_read_only {
+                    RemoteActionClass::ReadProject
+                } else {
+                    RemoteActionClass::MutateGit
+                },
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let result =
+                vibex_git::stash(request.request.workspace_id.clone(), root, &request.request);
+            if !is_read_only {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::Git,
+                    "git_stash",
+                    format!("Git stash action: {:?}", request.request.action),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            let result = result?;
+            if let Some(status) = result.status_after.as_ref() {
+                persist_git_snapshot_for_status(runtime, status)?;
+            }
+            serde_json::to_value(RemoteGitStashResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::GitStashDetail(request) => {
+            authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let detail = vibex_git::stash_detail(root, &request.request)?;
+            serde_json::to_value(RemoteGitStashDetailResponse { detail })
                 .map_err(remote_payload_encode_error)
         }
         RemoteWorkbenchRequest::GitRemoteAction(request) => {

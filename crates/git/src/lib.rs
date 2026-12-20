@@ -14,11 +14,12 @@ use vibex_core::{
     GitHistoryRequest, GitHistoryResponse, GitMergeAction, GitMergeRequest, GitMergeResult,
     GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRebaseResult, GitRemoteActionKind,
     GitRemoteActionRequest, GitRemoteActionResult, GitRemoteSummary, GitStageRequest,
-    GitStashAction, GitStashEntry, GitStashRequest, GitStashResult, GitStatusSummary,
-    GitWorktreeChangeSummary, GitWorktreeConflictFile, GitWorktreeConflictKind,
-    GitWorktreeConflictVersion, GitWorktreeCreateRequest, GitWorktreeDiscardRequest,
-    GitWorktreeListResponse, GitWorktreeMergeRequest, GitWorktreeMergeStrategy, GitWorktreeSummary,
-    VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
+    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashEntry, GitStashRequest,
+    GitStashResult, GitStatusSummary, GitWorktreeChangeSummary, GitWorktreeConflictFile,
+    GitWorktreeConflictKind, GitWorktreeConflictVersion, GitWorktreeCreateRequest,
+    GitWorktreeDiscardRequest, GitWorktreeListResponse, GitWorktreeMergeRequest,
+    GitWorktreeMergeStrategy, GitWorktreeSummary, VibexError, VibexResult, WorkspaceId,
+    unix_timestamp_ms,
 };
 
 mod identity;
@@ -1768,10 +1769,18 @@ pub fn stash(
             summary,
             entries,
             status_after: None,
+            conflicted: false,
+            conflicts: Vec::new(),
         });
     }
 
     let _mutation = GitMutationGuard::claim(&root)?;
+    let before_top_oid = if request.action == GitStashAction::Push {
+        run_git_optional(&root, &["rev-parse", "--verify", "--quiet", "refs/stash"])?
+            .map(|value| value.trim().to_string())
+    } else {
+        None
+    };
     let mut args = vec!["stash".to_string()];
     match request.action {
         GitStashAction::List => unreachable!(),
@@ -1789,22 +1798,67 @@ pub fn stash(
                 args.push("-m".to_string());
                 args.push(message.to_string());
             }
+            if !request.paths.is_empty() {
+                let mut clean_paths = Vec::with_capacity(request.paths.len());
+                for path in &request.paths {
+                    let trimmed = path.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    validate_git_path(trimmed)?;
+                    clean_paths.push(trimmed.to_string());
+                }
+                if !clean_paths.is_empty() {
+                    args.push("--".to_string());
+                    args.extend(clean_paths);
+                }
+            }
         }
         GitStashAction::Apply => {
+            let stash_ref = validate_optional_stash_ref(request.stash_ref.as_deref())?;
+            verify_expected_stash_oid(&root, stash_ref, request.expected_oid.as_deref())?;
             args.push("apply".to_string());
-            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+            if let Some(stash_ref) = stash_ref {
                 args.push(stash_ref.to_string());
             }
         }
         GitStashAction::Pop => {
+            let stash_ref = validate_optional_stash_ref(request.stash_ref.as_deref())?;
+            verify_expected_stash_oid(&root, stash_ref, request.expected_oid.as_deref())?;
             args.push("pop".to_string());
-            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+            if let Some(stash_ref) = stash_ref {
                 args.push(stash_ref.to_string());
             }
         }
         GitStashAction::Drop => {
+            let stash_ref = validate_optional_stash_ref(request.stash_ref.as_deref())?;
+            verify_expected_stash_oid(&root, stash_ref, request.expected_oid.as_deref())?;
             args.push("drop".to_string());
-            if let Some(stash_ref) = validate_optional_stash_ref(request.stash_ref.as_deref())? {
+            if let Some(stash_ref) = stash_ref {
+                args.push(stash_ref.to_string());
+            }
+        }
+        GitStashAction::Clear => {
+            args.push("clear".to_string());
+        }
+        GitStashAction::Branch => {
+            let branch_name = request
+                .branch_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "git_stash_branch_required",
+                        "branch name is required to create a branch from a stash",
+                    )
+                })?;
+            validate_branch_name(&root, branch_name)?;
+            let stash_ref = validate_optional_stash_ref(request.stash_ref.as_deref())?;
+            verify_expected_stash_oid(&root, stash_ref, request.expected_oid.as_deref())?;
+            args.push("branch".to_string());
+            args.push(branch_name.to_string());
+            if let Some(stash_ref) = stash_ref {
                 args.push(stash_ref.to_string());
             }
         }
@@ -1813,6 +1867,26 @@ pub fn stash(
     let output = run_git_non_interactive(&root, &args)?;
     let combined = combine_git_output(&output);
     if !output.status.success() {
+        if matches!(request.action, GitStashAction::Apply | GitStashAction::Pop) {
+            let conflicts = worktree_conflicts(&root).unwrap_or_default();
+            if !conflicts.is_empty() {
+                let entries = stash_list_entries(&root).unwrap_or_default();
+                let status_after = status(workspace_id.clone(), &root).ok();
+                return Ok(GitStashResult {
+                    workspace_id,
+                    action: request.action,
+                    summary: if combined.is_empty() {
+                        "Stash applied with merge conflicts; the stash entry was kept.".to_string()
+                    } else {
+                        combined
+                    },
+                    entries,
+                    status_after,
+                    conflicted: true,
+                    conflicts,
+                });
+            }
+        }
         return Err(git_command_error(
             "git_stash_failed",
             "git stash command failed",
@@ -1821,6 +1895,14 @@ pub fn stash(
     }
 
     let entries = stash_list_entries(&root)?;
+    if request.action == GitStashAction::Push
+        && entries.first().and_then(|entry| entry.oid.as_deref()) == before_top_oid.as_deref()
+    {
+        return Err(VibexError::validation(
+            "git_stash_nothing_to_save",
+            "No local changes to stash. Enable include untracked files to stash untracked changes.",
+        ));
+    }
     let status_after = status(workspace_id.clone(), &root).ok();
     Ok(GitStashResult {
         workspace_id,
@@ -1832,7 +1914,127 @@ pub fn stash(
         },
         entries,
         status_after,
+        conflicted: false,
+        conflicts: Vec::new(),
     })
+}
+
+pub fn stash_detail(
+    repo_path: impl AsRef<Path>,
+    request: &GitStashDetailRequest,
+) -> VibexResult<GitStashDetail> {
+    let root = repo_root(repo_path.as_ref())?;
+    let stash_ref = request.stash_ref.trim();
+    if stash_ref.is_empty() {
+        return Err(VibexError::validation(
+            "git_stash_ref_required",
+            "stash reference is required",
+        ));
+    }
+    validate_ref_arg(stash_ref)?;
+    verify_expected_stash_oid(&root, Some(stash_ref), request.expected_oid.as_deref())?;
+
+    let entries = stash_list_entries(&root)?;
+    let entry = entries
+        .into_iter()
+        .find(|candidate| {
+            candidate.reference == stash_ref
+                || request
+                    .expected_oid
+                    .as_deref()
+                    .is_some_and(|oid| candidate.oid.as_deref() == Some(oid))
+        })
+        .ok_or_else(|| {
+            VibexError::validation("git_stash_not_found", "stash entry was not found")
+        })?;
+
+    let files = stash_file_changes(&root, &entry.reference)?;
+    let (patch, patch_truncated) = if request.include_patch {
+        let raw = run_git_owned(
+            &root,
+            &[
+                "-c".to_string(),
+                "core.quotePath=false".to_string(),
+                "stash".to_string(),
+                "show".to_string(),
+                "--include-untracked".to_string(),
+                "--patch".to_string(),
+                "--no-ext-diff".to_string(),
+                "--find-renames".to_string(),
+                entry.reference.clone(),
+            ],
+        )?;
+        let (patch, truncated) = truncate_diff(raw);
+        (Some(patch), truncated)
+    } else {
+        (None, false)
+    };
+
+    Ok(GitStashDetail {
+        workspace_id: request.workspace_id.clone(),
+        entry,
+        files,
+        patch,
+        patch_truncated,
+    })
+}
+
+fn stash_file_changes(root: &Path, stash_ref: &str) -> VibexResult<Vec<GitCommitFileChange>> {
+    let numstat = run_git_owned(
+        root,
+        &[
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "stash".to_string(),
+            "show".to_string(),
+            "--include-untracked".to_string(),
+            "--numstat".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            stash_ref.to_string(),
+        ],
+    )?;
+    let name_status = run_git_owned(
+        root,
+        &[
+            "-c".to_string(),
+            "core.quotePath=false".to_string(),
+            "stash".to_string(),
+            "show".to_string(),
+            "--include-untracked".to_string(),
+            "--name-status".to_string(),
+            "-z".to_string(),
+            "-M".to_string(),
+            stash_ref.to_string(),
+        ],
+    )?;
+    let status_by_path = parse_name_status(&name_status);
+    Ok(parse_numstat(&numstat, &status_by_path))
+}
+
+fn verify_expected_stash_oid(
+    root: &Path,
+    stash_ref: Option<&str>,
+    expected_oid: Option<&str>,
+) -> VibexResult<()> {
+    let Some(expected) = expected_oid
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    validate_commitish(expected)?;
+    let target = stash_ref.unwrap_or("stash@{0}");
+    let spec = format!("{target}^{{commit}}");
+    let actual = run_git_optional(root, &["rev-parse", "--verify", "--quiet", &spec])?
+        .map(|value| value.trim().to_string());
+    if actual.as_deref() != Some(expected) {
+        return Err(VibexError::conflict(
+            "git_stash_oid_mismatch",
+            "stash entry changed before operation; refresh stashes and try again",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_optional_stash_ref(value: Option<&str>) -> VibexResult<Option<&str>> {
@@ -1849,12 +2051,17 @@ fn stash_list_entries(root: &Path) -> VibexResult<Vec<GitStashEntry>> {
         &[
             "stash".to_string(),
             "list".to_string(),
-            "--format=%gd%x1f%ct%x1f%gs".to_string(),
+            "--format=%H%x1f%gd%x1f%ct%x1f%gs".to_string(),
         ],
     )?;
     let mut entries = Vec::new();
     for line in output.lines().filter(|line| !line.trim().is_empty()) {
-        let mut parts = line.splitn(3, '\u{1f}');
+        let mut parts = line.splitn(4, '\u{1f}');
+        let oid = parts
+            .next()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let reference = parts.next().unwrap_or_default().trim().to_string();
         let created_at_ms = parts
             .next()
@@ -1864,6 +2071,7 @@ fn stash_list_entries(root: &Path) -> VibexResult<Vec<GitStashEntry>> {
         if !reference.is_empty() {
             entries.push(GitStashEntry {
                 reference,
+                oid,
                 summary,
                 branch,
                 created_at_ms,
@@ -5424,11 +5632,15 @@ mod tests {
                 message: Some("save wip".to_string()),
                 include_untracked: false,
                 stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
             },
         )
         .unwrap();
         assert_eq!(pushed.entries.len(), 1);
         assert!(pushed.entries[0].summary.contains("save wip"));
+        assert!(pushed.entries[0].oid.is_some());
 
         let listed = stash(
             ws.clone(),
@@ -5439,6 +5651,9 @@ mod tests {
                 message: None,
                 include_untracked: false,
                 stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
             },
         )
         .unwrap();
@@ -5453,10 +5668,14 @@ mod tests {
                 message: None,
                 include_untracked: false,
                 stash_ref: Some("stash@{0}".to_string()),
+                expected_oid: listed.entries[0].oid.clone(),
+                paths: Vec::new(),
+                branch_name: None,
             },
         )
         .unwrap();
         assert!(popped.entries.is_empty());
+        assert!(!popped.conflicted);
         assert_eq!(
             std::fs::read_to_string(dir.join("note.txt")).unwrap(),
             "base\nwip\n"
@@ -5673,5 +5892,232 @@ mod tests {
         assert_eq!(current_branch_fast(&malformed), None);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stash_paths_detail_oid_guard_conflict_branch_and_clear() {
+        let dir = temp_repo("stash-full-workflow");
+        std::fs::create_dir_all(&dir).unwrap();
+        init_repo_with_commit(&dir, "a.txt", "line1\n", "initial");
+        std::fs::write(dir.join("b.txt"), "b-base\n").unwrap();
+        run_raw(&dir, &["add", "b.txt"]).unwrap();
+        run_raw(&dir, &["commit", "-m", "add b"]).unwrap();
+        let ws = WorkspaceId::new();
+
+        // Modify both a.txt and b.txt plus an untracked file; stash only a.txt + c.txt.
+        std::fs::write(dir.join("a.txt"), "line1\na-wip\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "b-base\nb-keep\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "new-untracked\n").unwrap();
+
+        let pushed = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("partial stash".to_string()),
+                include_untracked: true,
+                stash_ref: None,
+                expected_oid: None,
+                paths: vec!["a.txt".to_string(), "c.txt".to_string()],
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed.entries.len(), 1);
+        let first_oid = pushed.entries[0].oid.clone().expect("stash oid");
+        // b.txt remained dirty in the working tree; a.txt & c.txt were stashed.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "line1\n"
+        );
+        assert!(!dir.join("c.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "b-base\nb-keep\n"
+        );
+
+        // Stash detail includes both tracked and untracked files plus patch.
+        let detail = stash_detail(
+            &dir,
+            &GitStashDetailRequest {
+                workspace_id: ws.clone(),
+                stash_ref: "stash@{0}".to_string(),
+                expected_oid: Some(first_oid.clone()),
+                include_patch: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(detail.entry.oid.as_deref(), Some(first_oid.as_str()));
+        assert!(detail.files.iter().any(|f| f.path == "a.txt"));
+        assert!(detail.files.iter().any(|f| f.path == "c.txt"));
+        let patch = detail.patch.as_deref().unwrap_or_default();
+        assert!(patch.contains("a-wip"));
+        assert!(patch.contains("new-untracked"));
+
+        // Push a second stash so stash@{0} shifts; using old OID against stash@{0} must fail.
+        let pushed_second = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("second stash".to_string()),
+                include_untracked: false,
+                stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed_second.entries.len(), 2);
+
+        let mismatch_err = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Drop,
+                message: None,
+                include_untracked: false,
+                stash_ref: Some("stash@{0}".to_string()),
+                expected_oid: Some(first_oid.clone()),
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, "git_stash_oid_mismatch");
+
+        // Create branch from stash@{0} (second stash).
+        let second_oid = pushed_second.entries[0].oid.clone();
+        let branched = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Branch,
+                message: None,
+                include_untracked: false,
+                stash_ref: Some("stash@{0}".to_string()),
+                expected_oid: second_oid,
+                paths: Vec::new(),
+                branch_name: Some("feat/from-stash".to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(branched.entries.len(), 1);
+        assert_eq!(
+            branched
+                .status_after
+                .as_ref()
+                .and_then(|s| s.branch.as_deref()),
+            Some("feat/from-stash")
+        );
+        // Commit b.txt change cleanly, then make a conflicting commit on a.txt.
+        run_raw(&dir, &["add", "b.txt"]).unwrap();
+        run_raw(&dir, &["commit", "-m", "commit b"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "line1\na-conflict\n").unwrap();
+        run_raw(&dir, &["add", "a.txt"]).unwrap();
+        run_raw(&dir, &["commit", "-m", "conflict a"]).unwrap();
+
+        // Popping stash@{0} (a-wip) must report conflicted=true and preserve the stash entry.
+        let popped_conflict = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Pop,
+                message: None,
+                include_untracked: false,
+                stash_ref: Some("stash@{0}".to_string()),
+                expected_oid: Some(first_oid),
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert!(popped_conflict.conflicted);
+        assert!(!popped_conflict.conflicts.is_empty());
+        assert_eq!(popped_conflict.entries.len(), 1);
+
+        // Clear all stashes.
+        let cleared = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Clear,
+                message: None,
+                include_untracked: false,
+                stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert!(cleared.entries.is_empty());
+
+        // Untracked-only file without include_untracked must report git_stash_nothing_to_save.
+        run_raw(&dir, &["reset", "--hard", "HEAD"]).unwrap();
+        let _ = std::fs::remove_file(dir.join("c.txt"));
+        std::fs::write(dir.join("only_untracked.txt"), "brand new\n").unwrap();
+        let nothing_err = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("should fail without -u".to_string()),
+                include_untracked: false,
+                stash_ref: None,
+                expected_oid: None,
+                paths: Vec::new(),
+                branch_name: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(nothing_err.code, "git_stash_nothing_to_save");
+
+        // With include_untracked, untracked-only stash succeeds and stash_detail inspects it.
+        let untracked_pushed = stash(
+            ws.clone(),
+            &dir,
+            &GitStashRequest {
+                workspace_id: ws.clone(),
+                action: GitStashAction::Push,
+                message: Some("only untracked".to_string()),
+                include_untracked: true,
+                stash_ref: None,
+                expected_oid: None,
+                paths: vec!["only_untracked.txt".to_string()],
+                branch_name: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(untracked_pushed.entries.len(), 1);
+        let untracked_detail = stash_detail(
+            &dir,
+            &GitStashDetailRequest {
+                workspace_id: ws,
+                stash_ref: "stash@{0}".to_string(),
+                expected_oid: untracked_pushed.entries[0].oid.clone(),
+                include_patch: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(untracked_detail.files.len(), 1);
+        assert_eq!(untracked_detail.files[0].path, "only_untracked.txt");
+        assert!(
+            untracked_detail
+                .patch
+                .as_deref()
+                .unwrap_or_default()
+                .contains("brand new")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

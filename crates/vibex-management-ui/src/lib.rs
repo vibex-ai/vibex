@@ -23,7 +23,10 @@ pub mod skills;
 
 use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshTheme, apply_ui_font, begin_page_render, use_bridge_snapshot};
+use vibex_nsh_ui::{
+    CardGridReveal, NshTheme, StaggeredReveal, apply_ui_font, begin_page_render,
+    page_reveal_motion_spec, play_motion_from_start, use_bridge_snapshot,
+};
 
 pub use bridge::{
     AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
@@ -86,6 +89,38 @@ impl Component for ManagementRoot {
 
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
         let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let nav_motion = motion();
+        let card_reveal = StaggeredReveal::new();
+        provide_context(CardGridReveal(card_reveal));
+        let last_enter_seq = stored(0_u64);
+        let last_section = stored(snap_sig.get_untracked().active_section);
+        effect(move || {
+            let (enter_seq, active_section) =
+                snap_sig.with(|snap| (snap.enter_seq, snap.active_section));
+            let enter_bumped = enter_seq > 0
+                && last_enter_seq.with(|slot| {
+                    if *slot == enter_seq {
+                        false
+                    } else {
+                        *slot = enter_seq;
+                        true
+                    }
+                });
+            let section_changed = last_section.with(|slot| {
+                if *slot == active_section {
+                    false
+                } else {
+                    *slot = active_section;
+                    true
+                }
+            });
+            if enter_bumped {
+                play_motion_from_start(&nav_motion, page_reveal_motion_spec());
+                card_reveal.play();
+            } else if section_changed {
+                card_reveal.play();
+            }
+        });
         let agents_local = AgentsLocalState::init();
         let providers_local = ProvidersLocalState::init();
         let mcp_local = McpLocalState::init();
@@ -280,7 +315,7 @@ impl Component for ManagementRoot {
                 .flex_col()
                 .min_h(px(0.0))
                 .min_w(px(0.0))
-                .child(top_nav)
+                .child(view().w_full().bind_motion(&nav_motion).child(top_nav))
                 .child(workspace);
 
             let container = apply_ui_font(
@@ -577,12 +612,25 @@ mod tests {
             provider_profile_count: 2,
             show_install_prompt: false,
             pending: false,
+            update_pinned: false,
+            update_suppressed: false,
             tools: vec![],
         };
         assert!(agent_matches_search(&item, ""));
         assert!(agent_matches_search(&item, "claude"));
         assert!(agent_matches_search(&item, "anthropic"));
         assert!(!agent_matches_search(&item, "codex"));
+
+        let mut pinned_update = item.clone();
+        pinned_update.managed_status = vibex_core::AgentManagedInstallStatus::UpdateAvailable;
+        assert!(crate::agents::has_agent_update(&pinned_update));
+        pinned_update.update_pinned = true;
+        assert!(!crate::agents::has_agent_update(&pinned_update));
+
+        let mut skipped_update = item.clone();
+        skipped_update.managed_status = vibex_core::AgentManagedInstallStatus::UpdateAvailable;
+        skipped_update.update_suppressed = true;
+        assert!(!crate::agents::has_agent_update(&skipped_update));
 
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         assert_eq!(reorder_ids_by_step(&ids, 0, true), None);
@@ -621,6 +669,8 @@ mod tests {
                 provider_profile_count: 1,
                 show_install_prompt: false,
                 pending: false,
+                update_pinned: false,
+                update_suppressed: false,
                 tools: vec![],
             }
         };

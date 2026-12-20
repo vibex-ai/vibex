@@ -2646,7 +2646,7 @@ impl VibexWorkbench {
     /// Opens a Bot by id directly inside the NSH Bots tab (used by `@Bot`
     /// inline token activations).
     pub(super) fn select_bot_by_id(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return;
         }
         if !self.bot_shell.bot_mode {
@@ -3907,7 +3907,11 @@ impl VibexWorkbench {
 
         let projects_unread_badge =
             Self::render_mode_tab_unread_badge(projects_unread, !bot_mode, theme);
-        let bots_unread_badge = Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme);
+        let bots_unread_badge = if self.ui_state.bot_sidebar.show_unread_badge {
+            Self::render_mode_tab_unread_badge(bots_unread, bot_mode, theme)
+        } else {
+            None
+        };
 
         let projects_content = h_flex()
             .items_center()
@@ -3978,7 +3982,7 @@ impl VibexWorkbench {
 
     /// Switches the workbench into the `Bots` tab.
     pub(super) fn enter_bot_mode(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return;
         }
         if !self.bot_shell.bot_mode {
@@ -4028,7 +4032,7 @@ impl VibexWorkbench {
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_idle_review_open = false;
-        if self.ui_state.developer.vibex_bot_beta {
+        if self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled {
             self.pause_bot_nsh_host();
         } else {
             self.stop_bot_nsh_host(cx);
@@ -5150,7 +5154,7 @@ impl VibexWorkbench {
         &self,
         session_id: &VibexSessionId,
     ) -> Option<(&BotRecord, &BotManagedSessionSummary)> {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return None;
         }
         let mut paused_match: Option<(&BotRecord, &BotManagedSessionSummary)> = None;
@@ -5176,7 +5180,7 @@ impl VibexWorkbench {
     }
 
     fn active_bots_for_handover(&self) -> Vec<BotRecord> {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return Vec::new();
         }
         let mut bots: Vec<BotRecord> = self
@@ -5386,6 +5390,7 @@ impl VibexWorkbench {
         let state = entity
             .read_with(cx, |this, _| {
                 if !this.ui_state.developer.vibex_bot_beta
+                    || !this.ui_state.bot_sidebar.enabled
                     || this.bot_shell.session_to_bot.contains_key(&session_id)
                 {
                     return None;

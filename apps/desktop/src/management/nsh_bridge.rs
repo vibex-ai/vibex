@@ -117,6 +117,7 @@ impl Default for AgentProviderModalHostState {
 #[derive(Default)]
 pub(super) struct ManagementNshState {
     pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
+    pub enter_seq: u64,
     pub agent_detail_open: bool,
     pub custom_agent_editor_nonce: u64,
     pub auth_callback_handoff_nonce: u64,
@@ -273,6 +274,13 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
 }
 
 impl ManagementCenter {
+    /// Advances the entrance animation sequence so Config Center replays its
+    /// staggered page reveal whenever the user navigates into it from the
+    /// sidebar.
+    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.nsh.enter_seq = self.nsh.enter_seq.saturating_add(1);
+        cx.notify();
+    }
     /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
     pub(super) fn render_nsh_surface(
         &mut self,
@@ -601,6 +609,7 @@ impl ManagementCenter {
 
         ManagementSnapshot {
             revision,
+            enter_seq: self.nsh.enter_seq,
             theme,
             appearance,
             locale,
@@ -1008,6 +1017,18 @@ impl ManagementCenter {
                 let supports_model_providers = self.model_provider_agent_ids.contains(&id);
                 let provider_profile_count = self.visible_provider_profiles_for_agent(&id).len();
                 let tools = self.build_agent_builtin_tools(&id);
+                let local_authority = self.runtime.is_some();
+                let update_pinned =
+                    local_authority && managed && self.agent_update_settings.is_pinned(&id);
+                let update_suppressed = local_authority
+                    && managed
+                    && agent
+                        .managed_install
+                        .available_version
+                        .as_deref()
+                        .is_some_and(|version| {
+                            self.agent_update_settings.is_version_ignored(&id, version)
+                        });
 
                 AgentSidebarItem {
                     id,
@@ -1025,6 +1046,8 @@ impl ManagementCenter {
                     provider_profile_count,
                     show_install_prompt,
                     pending,
+                    update_pinned,
+                    update_suppressed,
                     tools,
                 }
             })
@@ -1304,6 +1327,14 @@ impl ManagementCenter {
             resolved_origin_summary,
             user_cli_upgrade_command: management_user_cli_upgrade_command(agent),
             program_preference: agent.program_preference,
+            can_configure_update_policy: self.runtime.is_some(),
+            global_auto_update_mode: self.agent_update_settings.auto_update_mode,
+            update_policy: self
+                .agent_update_settings
+                .agent_overrides
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
             last_error_message: state.last_error_message.clone(),
             installing_or_upgrading: matches!(
                 mutation,

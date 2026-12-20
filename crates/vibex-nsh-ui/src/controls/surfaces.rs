@@ -350,8 +350,10 @@ pub fn card_grid_columns(available_width_px: f32) -> usize {
 /// identical width and crisp column alignment.
 pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
     let cols = columns.clamp(1, 3);
+    let card_reveal = use_context::<crate::motion::CardGridReveal>().map(|r| r.0);
     let mut grid = view().w_full().flex_col().gap(px(gap_px));
     let mut iter = items.into_iter();
+    let mut card_index = 0_usize;
 
     loop {
         let mut row_items: Vec<AnyElement> = Vec::with_capacity(cols);
@@ -368,7 +370,12 @@ pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
         let missing = cols.saturating_sub(row_items.len());
         let mut row = view().w_full().flex_row().items_stretch().gap(px(gap_px));
         for item in row_items {
-            row = row.child(view().flex_1().min_w(px(0.0)).child(item));
+            let mut cell = view().flex_1().min_w(px(0.0)).child(item);
+            if let Some(slot_motion) = card_reveal.and_then(|r| r.slot(card_index + 1)) {
+                cell = cell.bind_motion(&slot_motion);
+            }
+            card_index += 1;
+            row = row.child(cell);
         }
         for _ in 0..missing {
             row = row.child(view().flex_1().min_w(px(0.0)));
