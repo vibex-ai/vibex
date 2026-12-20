@@ -59,6 +59,12 @@ pub fn bot() -> ImageSrc {
     )
 }
 
+pub fn git_branch() -> ImageSrc {
+    make(
+        r#"<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>"#,
+    )
+}
+
 pub fn archive() -> ImageSrc {
     make(
         r#"<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>"#,

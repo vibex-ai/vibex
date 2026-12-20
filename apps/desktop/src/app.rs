@@ -23334,7 +23334,8 @@ impl VibexWorkbench {
         } else {
             view.to_remote()
         };
-        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+        snapshot.vibex_bot_enabled =
+            self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
         if matches!(outcome, SidebarMutationOutcome::Applied(_))
             && self
@@ -24017,7 +24018,8 @@ impl VibexWorkbench {
         match request {
             SidebarOrganizationRequest::Snapshot { .. } => {
                 let mut snapshot = self.sidebar_organization_view_for(authority).to_remote();
-                snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                snapshot.vibex_bot_enabled =
+                    self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
                 snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                 request.respond(Ok(snapshot));
             }
@@ -24164,7 +24166,8 @@ impl VibexWorkbench {
                         }
                         let mut snapshot =
                             self.sidebar_organization_view_for(authority).to_remote();
-                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta
+                            && self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         if self
                             .sidebar_mirrors
@@ -24180,7 +24183,8 @@ impl VibexWorkbench {
                     Ok(SidebarMutationOutcome::AlreadyApplied) => {
                         let mut snapshot =
                             self.sidebar_organization_view_for(authority).to_remote();
-                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta
+                            && self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
                     }
@@ -24602,7 +24606,8 @@ impl VibexWorkbench {
                         cx.notify();
                         let mut snapshot =
                             self.sidebar_organization_view_for(authority).to_remote();
-                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta
+                            && self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
                         self.run_deferred_queue_work(deferred_queue_work, cx);
@@ -24615,7 +24620,8 @@ impl VibexWorkbench {
                     Ok(SidebarMutationOutcome::AlreadyApplied) => {
                         let mut snapshot =
                             self.sidebar_organization_view_for(authority).to_remote();
-                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+                        snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta
+                            && self.ui_state.bot_sidebar.enabled;
                         snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
                         request.respond(Ok(snapshot));
                     }
@@ -34824,7 +34830,8 @@ impl VibexWorkbench {
             let mut snapshot = self
                 .sidebar_organization_view_for(SidebarUiState::LOCAL_AUTHORITY)
                 .to_remote();
-            snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+            snapshot.vibex_bot_enabled =
+                self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
@@ -34862,7 +34869,8 @@ impl VibexWorkbench {
             let mut snapshot = self
                 .sidebar_organization_view_for(SidebarUiState::LOCAL_AUTHORITY)
                 .to_remote();
-            snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
+            snapshot.vibex_bot_enabled =
+                self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
             snapshot.repo_hub_enabled = self.ui_state.developer.repo_hub_beta;
             self.sidebar_mirrors
                 .update_organization(LOCAL_RUNTIME_ID, snapshot);
@@ -49893,6 +49901,7 @@ impl VibexWorkbench {
 
     fn select_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
         if self.ui_state.developer.vibex_bot_beta
+            && self.ui_state.bot_sidebar.enabled
             && !self.bot_shell.bot_mode
             && let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone())
         {
@@ -78153,7 +78162,9 @@ impl VibexWorkbench {
             self.settings_snapshot = None;
         }
         let strings = self.strings();
-        let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
+        let bot_mode = self.ui_state.developer.vibex_bot_beta
+            && self.ui_state.bot_sidebar.enabled
+            && self.bot_shell.bot_mode;
         let selected_session = self.selected_session().cloned();
         let show_session_context = !bot_mode
             && title_bar_session_context_visible(
@@ -79424,7 +79435,8 @@ impl VibexWorkbench {
                 let _ = all_entity.update(cx, |this, cx| this.clear_sidebar_session_filters(cx));
             });
 
-        let show_control_scope_filters = self.ui_state.developer.vibex_bot_beta
+        let show_control_scope_filters = (self.ui_state.developer.vibex_bot_beta
+            && self.ui_state.bot_sidebar.enabled)
             || self.bot_shell.has_any_bot_linked_sessions()
             || self.sidebar_mirrors.has_any_bot_linked_sessions()
             || filters.contains(SidebarSessionFilter::UserSessions)
@@ -79565,7 +79577,8 @@ impl VibexWorkbench {
 
     fn capture_sidebar_shell_snapshot(&mut self, cx: &mut Context<Self>) -> SidebarShellSnapshot {
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
-        let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let bot_mode =
+            vibex_bot_beta && self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         let header_view = self.ensure_sidebar_header_view(cx);
         let list_view = self.ensure_sidebar_list_view(cx);
         SidebarShellSnapshot {
@@ -79578,7 +79591,8 @@ impl VibexWorkbench {
 
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
-        let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let bot_mode =
+            vibex_bot_beta && self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         if bot_mode {
             let (top_nav, mode_tabs) =
                 self.render_agent_sidebar_top_nav(vibex_bot_beta, true, window, cx);
@@ -79757,6 +79771,23 @@ impl VibexWorkbench {
             hub.set_default_tab(resolved, cx);
         });
         self.queue_ui_state();
+        cx.notify();
+    }
+
+    fn set_bot_workspace_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.ui_state.bot_sidebar.enabled == enabled {
+            return;
+        }
+        self.ui_state.bot_sidebar.enabled = enabled;
+        if !enabled {
+            if self.bot_shell.bot_mode {
+                self.exit_bot_mode(cx);
+            } else {
+                self.stop_bot_nsh_host(cx);
+            }
+        }
+        self.queue_ui_state();
+        self.publish_sidebar_invalidation();
         cx.notify();
     }
 
@@ -80019,7 +80050,10 @@ impl VibexWorkbench {
                         .label(top_action_label)
                         .child(div().flex_1())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
+                            if this.ui_state.developer.vibex_bot_beta
+                                && this.ui_state.bot_sidebar.enabled
+                                && this.bot_shell.bot_mode
+                            {
                                 this.open_create_bot_home(cx);
                             } else {
                                 this.open_new_session(None, window, cx);
@@ -80251,7 +80285,8 @@ impl VibexWorkbench {
             .pt_3()
             .child(nav_links)
             .into_any_element();
-        let mode_tabs = vibex_bot_beta.then(|| {
+        let bot_tabs_visible = vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
+        let mode_tabs = bot_tabs_visible.then(|| {
             div()
                 .flex_none()
                 .px_4()
@@ -80739,7 +80774,8 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let strings = self.strings();
         let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;
-        let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
+        let bot_mode =
+            vibex_bot_beta && self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
         let is_aggregated = !bot_mode
             && !self.runtime_registry.runtimes.is_empty()
             && self.ui_state.sidebar.runtime_scope.is_aggregated();
@@ -90408,7 +90444,7 @@ impl VibexWorkbench {
         session_id: &VibexSessionId,
         cx: &App,
     ) -> Option<AnyElement> {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
             return None;
         }
         let managed = self
@@ -116519,6 +116555,8 @@ impl VibexWorkbench {
             let settings = settings_candidates_without_disabled_betas(
                 settings_search_candidates_for_query(query, strings),
                 self.ui_state.developer.im_channels_beta,
+                self.ui_state.developer.vibex_bot_beta,
+                self.ui_state.developer.repo_hub_beta,
             )
             .into_iter()
             .map(CommandPaletteEntry::Setting)
@@ -117276,11 +117314,13 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode {
+        let bot_enabled =
+            self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled;
+        if !bot_enabled && self.bot_shell.bot_mode {
             self.exit_bot_mode(cx);
         }
-        let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
-        if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.nsh_host.is_some() {
+        let bot_mode = bot_enabled && self.bot_shell.bot_mode;
+        if !bot_enabled && self.bot_shell.nsh_host.is_some() {
             self.stop_bot_nsh_host(cx);
         } else if !bot_mode && self.bot_shell.nsh_host.is_some() {
             self.pause_bot_nsh_host();
@@ -128076,6 +128116,8 @@ impl SettingsSectionScopeExt for SettingsSection {
             Self::General
             | Self::Appearance
             | Self::Workbench
+            | Self::Bot
+            | Self::RepoHub
             | Self::Connections
             | Self::Shortcuts
             | Self::Developer
@@ -128906,6 +128948,8 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
         SettingsSection::Archived => locale::text("Archived sessions", "已归档会话", "已封存會話"),
         SettingsSection::HelperAi => locale::text("Helper AI", "辅助 AI", "輔助 AI"),
+        SettingsSection::Bot => locale::text("Bot", "Bot", "Bot"),
+        SettingsSection::RepoHub => locale::text("Repo Hub", "仓库中心", "倉庫中心"),
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
@@ -128959,13 +129003,16 @@ fn settings_search_candidates_for_query(
 fn settings_candidates_without_disabled_betas(
     candidates: Vec<SettingsSearchCandidate>,
     im_channels_beta: bool,
+    vibex_bot_beta: bool,
+    repo_hub_beta: bool,
 ) -> Vec<SettingsSearchCandidate> {
-    if im_channels_beta {
-        return candidates;
-    }
     candidates
         .into_iter()
-        .filter(|candidate| candidate.section != SettingsSection::Channels)
+        .filter(|candidate| {
+            (im_channels_beta || candidate.section != SettingsSection::Channels)
+                && (vibex_bot_beta || candidate.section != SettingsSection::Bot)
+                && (repo_hub_beta || candidate.section != SettingsSection::RepoHub)
+        })
         .collect()
 }
 
@@ -133157,6 +133204,7 @@ impl FoundationSettings {
                 let sidebar_top_nav_customized =
                     !SidebarTopNavItem::is_default_order(&wb.ui_state.sidebar.top_nav_order);
                 let repo_hub_sidebar_disabled = wb.ui_state.sidebar.repo_hub_sidebar_disabled;
+                let bot_workspace_enabled = wb.ui_state.bot_sidebar.enabled;
                 let show_bot_created_worktrees =
                     wb.ui_state.sidebar.organization.show_bot_created_worktrees;
                 let bot_show_unread_badge = wb.ui_state.bot_sidebar.show_unread_badge;
@@ -133254,6 +133302,7 @@ impl FoundationSettings {
                     sidebar_hierarchy,
                     sidebar_top_nav_customized,
                     repo_hub_sidebar_disabled,
+                    bot_workspace_enabled,
                     show_bot_created_worktrees,
                     bot_show_unread_badge,
                     bot_inspector_width,
@@ -133310,6 +133359,7 @@ impl FoundationSettings {
             sidebar_hierarchy,
             sidebar_top_nav_customized,
             repo_hub_sidebar_disabled,
+            bot_workspace_enabled,
             show_bot_created_worktrees,
             bot_show_unread_badge,
             bot_inspector_width,
@@ -133359,13 +133409,16 @@ impl FoundationSettings {
             return SettingsSnapshot::default();
         };
 
-        // Guard active section if IM Channels beta was toggled off
-        let active_section =
-            if self.active_section == SettingsSection::Channels && !developer.im_channels_beta {
-                SettingsSection::General
-            } else {
-                self.active_section
-            };
+        // Guard active section if a beta feature was toggled off
+        let active_section = if (self.active_section == SettingsSection::Channels
+            && !developer.im_channels_beta)
+            || (self.active_section == SettingsSection::Bot && !developer.vibex_bot_beta)
+            || (self.active_section == SettingsSection::RepoHub && !developer.repo_hub_beta)
+        {
+            SettingsSection::General
+        } else {
+            self.active_section
+        };
 
         let ui_appearance = SettingsUiAppearance {
             interface_font_size_px: appearance.interface_font.size,
@@ -133652,6 +133705,7 @@ impl FoundationSettings {
             sidebar_hierarchy,
             sidebar_top_nav_customized,
             repo_hub_sidebar_disabled,
+            bot_workspace_enabled,
             show_bot_created_worktrees,
             bot_show_unread_badge,
             bot_inspector_width,
@@ -134115,6 +134169,12 @@ impl FoundationSettings {
             }
             SettingsCommand::SetEditorAutosaveDelayMs(delay_ms) => {
                 self.set_editor_autosave_delay_ms(delay_ms, cx);
+            }
+            SettingsCommand::SetBotWorkspaceEnabled(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_bot_workspace_enabled(enabled, cx);
+                });
+                cx.notify();
             }
             SettingsCommand::SetShowBotCreatedWorktrees(show) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
@@ -167395,6 +167455,8 @@ mod tests {
             "SettingsSection::Session",
             "SettingsSection::Archived",
             "SettingsSection::HelperAi",
+            "SettingsSection::Bot",
+            "SettingsSection::RepoHub",
             "SettingsSection::Terminal",
             "SettingsSection::Browser",
             "SettingsSection::Computer",
@@ -167956,7 +168018,10 @@ mod tests {
             .map(|(body, _)| body)
             .expect("agent sidebar should remain inspectable");
         assert!(sidebar.contains("let vibex_bot_beta = self.ui_state.developer.vibex_bot_beta;"));
-        assert!(sidebar.contains("vibex_bot_beta.then(||"));
+        assert!(sidebar.contains(
+            "let bot_tabs_visible = vibex_bot_beta && self.ui_state.bot_sidebar.enabled;"
+        ));
+        assert!(sidebar.contains("bot_tabs_visible.then(||"));
         assert!(sidebar.contains(".children(mode_tabs)"));
 
         let shell = source
@@ -167964,9 +168029,10 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n        let management_open ="))
             .map(|(body, _)| body)
             .expect("workbench shell should remain inspectable");
-        assert!(
-            shell.contains("if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode")
-        );
+        assert!(shell.contains(
+            "self.ui_state.developer.vibex_bot_beta && self.ui_state.bot_sidebar.enabled"
+        ));
+        assert!(shell.contains("if !bot_enabled && self.bot_shell.bot_mode"));
         assert!(shell.contains("self.exit_bot_mode(cx)"));
 
         let bot_wiring = include_str!("bot_wiring.rs");
@@ -170786,6 +170852,11 @@ Intro paragraph.
             (SettingsSection::Session, IconName::Bot.path()),
             (SettingsSection::Archived, "icons/vibex/archive.svg".into()),
             (SettingsSection::HelperAi, "icons/vibex/sparkles.svg".into()),
+            (SettingsSection::Bot, IconName::Bot.path()),
+            (
+                SettingsSection::RepoHub,
+                "icons/vibex/git-branch.svg".into(),
+            ),
             (SettingsSection::Terminal, IconName::SquareTerminal.path()),
             (SettingsSection::Browser, IconName::Globe.path()),
             (SettingsSection::Computer, "icons/vibex/monitor.svg".into()),
@@ -171189,11 +171260,13 @@ Intro paragraph.
 
     #[test]
     fn phase4_three_tier_config_scope_picker_and_cross_instance_search() {
-        // Exhaustive check of all 18 SettingsSection variants: 7 ClientLocal + 11 InstanceScoped.
+        // Exhaustive check of all 20 SettingsSection variants: 9 ClientLocal + 11 InstanceScoped.
         let client_local = [
             SettingsSection::General,
             SettingsSection::Appearance,
             SettingsSection::Workbench,
+            SettingsSection::Bot,
+            SettingsSection::RepoHub,
             SettingsSection::Connections,
             SettingsSection::Shortcuts,
             SettingsSection::Developer,

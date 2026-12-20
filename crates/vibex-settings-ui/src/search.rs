@@ -911,7 +911,25 @@ pub fn settings_search_candidates_with_visibility(
 
     if visibility.vibex_bot {
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::Bot,
+            title: t("Enable Bot", "启用 Bot", "啟用 Bot"),
+            description: t(
+                "Enable or disable Bot workspace mode and sidebar switcher",
+                "开启或关闭 Bot 工作区模式与侧栏切换入口",
+                "開啟或關閉 Bot 工作區模式與側邊欄切換入口",
+            ),
+            keywords: &[
+                "bot",
+                "enable",
+                "disable",
+                "toggle",
+                "启用",
+                "关闭",
+                "工作区",
+            ],
+        });
+        out.push(SettingsSearchCandidate {
+            section: SettingsSection::Bot,
             title: t(
                 "Show Bot-created worktrees",
                 "显示 Bot 创建的 Worktree",
@@ -925,7 +943,7 @@ pub fn settings_search_candidates_with_visibility(
             keywords: &["bot", "worktree", "sidebar", "workspace", "工作区"],
         });
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::Bot,
             title: t(
                 "Show Bot unread badge",
                 "显示 Bot 未读角标",
@@ -939,7 +957,7 @@ pub fn settings_search_candidates_with_visibility(
             keywords: &["bot", "unread", "badge", "sidebar", "未读", "角标"],
         });
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::Bot,
             title: t(
                 "Bot inspector width",
                 "Bot 详情面板宽度",
@@ -956,7 +974,7 @@ pub fn settings_search_candidates_with_visibility(
 
     if visibility.repo_hub {
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::RepoHub,
             title: t(
                 "Show Repo Hub in sidebar",
                 "在侧栏显示仓库中心",
@@ -978,7 +996,7 @@ pub fn settings_search_candidates_with_visibility(
             ],
         });
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::RepoHub,
             title: t(
                 "Default Repo Hub tab",
                 "仓库中心默认标签页",
@@ -1001,7 +1019,7 @@ pub fn settings_search_candidates_with_visibility(
             ],
         });
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::RepoHub,
             title: t(
                 "Composer Forge references",
                 "输入框 PR / Issue 引用提示",
@@ -1024,7 +1042,7 @@ pub fn settings_search_candidates_with_visibility(
             ],
         });
         out.push(SettingsSearchCandidate {
-            section: SettingsSection::Workbench,
+            section: SettingsSection::RepoHub,
             title: t(
                 "Git branch PR status card",
                 "Git 面板分支 PR 状态卡片",

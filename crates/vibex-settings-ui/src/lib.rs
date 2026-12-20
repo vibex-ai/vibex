@@ -93,6 +93,8 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
         SettingsSection::Session => icons::bot(),
         SettingsSection::Archived => icons::archive(),
         SettingsSection::HelperAi => icons::sparkles(),
+        SettingsSection::Bot => icons::bot(),
+        SettingsSection::RepoHub => icons::git_branch(),
         SettingsSection::Terminal => icons::square_terminal(),
         SettingsSection::Browser => icons::globe(),
         SettingsSection::Computer => icons::monitor(),
@@ -111,8 +113,20 @@ fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
     vibex_nsh_ui::use_bridge_snapshot()
 }
 
+fn section_visible(section: SettingsSection, visibility: SettingsSearchVisibility) -> bool {
+    match section {
+        SettingsSection::Channels => visibility.im_channels,
+        SettingsSection::Bot => visibility.vibex_bot,
+        SettingsSection::RepoHub => visibility.repo_hub,
+        _ => true,
+    }
+}
+
 fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
-    if snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta {
+    if (snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta)
+        || (snap.active_section == SettingsSection::Bot && !snap.developer.vibex_bot_beta)
+        || (snap.active_section == SettingsSection::RepoHub && !snap.developer.repo_hub_beta)
+    {
         SettingsSection::General
     } else {
         snap.active_section
@@ -733,6 +747,22 @@ pub fn SettingsRoot() -> impl IntoElement {
                                         b_inner.clone(),
                                     )
                                 }
+                                SettingsSection::Bot => sections_workspace::render_bot_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::RepoHub => {
+                                    sections_workspace::render_repo_hub_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
                                 SettingsSection::Terminal => sections_tools::render_terminal_page(
                                     &snap,
                                     stacked_rows,
@@ -946,7 +976,6 @@ fn render_wide_sidebar(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let im_visible = search_visibility.im_channels;
     let b_body = bridge.clone();
     let search_active = signal(!signals.search_query.get_untracked().trim().is_empty());
     effect(move || {
@@ -1006,7 +1035,7 @@ fn render_wide_sidebar(
                 .sections
                 .iter()
                 .copied()
-                .filter(|s| *s != SettingsSection::Channels || im_visible)
+                .filter(|&s| section_visible(s, search_visibility))
                 .collect();
             if visible_sections.is_empty() {
                 continue;
@@ -1137,7 +1166,6 @@ fn render_compact_nav(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let im_visible = search_visibility.im_channels;
     let b_body = bridge.clone();
     let body = dynamic(move || {
         if !signals.search_query.get().trim().is_empty() {
@@ -1164,7 +1192,7 @@ fn render_compact_nav(
             .gap(px(4.0));
 
         for section in SettingsSection::ALL {
-            if section == SettingsSection::Channels && !im_visible {
+            if !section_visible(section, search_visibility) {
                 continue;
             }
             let active = section == active_section;
@@ -1730,11 +1758,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(
-            bot_on
-                .iter()
-                .any(|c| c.section == SettingsSection::Workbench)
-        );
+        assert!(bot_on.iter().any(|c| c.section == SettingsSection::Bot));
 
         let repo_off = search_candidates_for_query_with_visibility(
             "仓库中心",
@@ -1744,7 +1768,7 @@ mod tests {
         assert!(
             !repo_off
                 .iter()
-                .any(|c| c.section == SettingsSection::Workbench)
+                .any(|c| c.section == SettingsSection::RepoHub)
         );
         let repo_on = search_candidates_for_query_with_visibility(
             "仓库中心",
@@ -1757,7 +1781,7 @@ mod tests {
         assert!(
             repo_on
                 .iter()
-                .any(|c| c.section == SettingsSection::Workbench)
+                .any(|c| c.section == SettingsSection::RepoHub)
         );
 
         assert_eq!(wrap_search_selection(0, -1, 5), 4);
@@ -1766,13 +1790,13 @@ mod tests {
     }
 
     #[test]
-    fn all_eighteen_sections_covered_by_nav_groups() {
+    fn all_twenty_sections_covered_by_nav_groups() {
         let mut count = 0;
         for group in NAV_GROUPS {
             count += group.sections.len();
         }
         assert_eq!(count, SettingsSection::ALL.len());
-        assert_eq!(SettingsSection::ALL.len(), 18);
+        assert_eq!(SettingsSection::ALL.len(), 20);
     }
 
     #[test]

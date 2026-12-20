@@ -2606,12 +2606,16 @@ pub struct BotCustomGroupState {
     pub collapsed: bool,
 }
 
-/// Persisted organization preferences for the Bots sidebar (pinned favorites,
-/// custom Bot groups, per-Bot group assignment, short Bot tags, unread badge
-/// visibility, and right inspector drawer width).
+/// Persisted organization preferences for the Bots sidebar (workspace enable
+/// switch, pinned favorites, custom Bot groups, per-Bot group assignment, short
+/// Bot tags, unread badge visibility, and right inspector drawer width).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarUiState {
+    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
+    /// Developer Bot beta flag is active).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub pinned_keys: Vec<String>,
     #[serde(default)]
@@ -2631,6 +2635,7 @@ pub struct BotSidebarUiState {
 impl Default for BotSidebarUiState {
     fn default() -> Self {
         Self {
+            enabled: true,
             pinned_keys: Vec::new(),
             groups: Vec::new(),
             bot_group_assignments: BTreeMap::new(),
@@ -6729,6 +6734,7 @@ mod tests {
             SidebarTopNavItem::ConfigCenter,
         ];
         state.sidebar.repo_hub_sidebar_disabled = true;
+        state.bot_sidebar.enabled = false;
         state.bot_sidebar.show_unread_badge = false;
         state.workbench.repo_hub_composer_references = false;
         state.workbench.repo_hub_git_branch_card = false;
@@ -6746,6 +6752,7 @@ mod tests {
             ]
         );
         assert!(reloaded.sidebar.repo_hub_sidebar_disabled);
+        assert!(!reloaded.bot_sidebar.enabled);
         assert!(!reloaded.bot_sidebar.show_unread_badge);
         assert!(!reloaded.workbench.repo_hub_composer_references);
         assert!(!reloaded.workbench.repo_hub_git_branch_card);

@@ -48,6 +48,8 @@ pub enum SettingsSection {
     Session,
     Archived,
     HelperAi,
+    Bot,
+    RepoHub,
     Terminal,
     Browser,
     Computer,
@@ -60,7 +62,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -68,6 +70,8 @@ impl SettingsSection {
         Self::Session,
         Self::Archived,
         Self::HelperAi,
+        Self::Bot,
+        Self::RepoHub,
         Self::Terminal,
         Self::Browser,
         Self::Computer,
@@ -90,6 +94,8 @@ impl SettingsSection {
             Self::Session => locale.tr("Session", "会话", "工作階段"),
             Self::Archived => locale.tr("Archived", "归档", "封存"),
             Self::HelperAi => locale.tr("Helper AI", "辅助 AI", "輔助 AI"),
+            Self::Bot => locale.tr("Bot", "Bot", "Bot"),
+            Self::RepoHub => locale.tr("Repo Hub", "仓库中心", "倉庫中心"),
             Self::Terminal => locale.tr("Terminal", "终端", "終端機"),
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
@@ -127,6 +133,8 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Session,
             SettingsSection::Archived,
             SettingsSection::HelperAi,
+            SettingsSection::Bot,
+            SettingsSection::RepoHub,
         ],
     },
     NavGroupSpec {
@@ -997,6 +1005,7 @@ pub struct SettingsSnapshot {
     pub sidebar_hierarchy: SidebarHierarchyMode,
     pub sidebar_top_nav_customized: bool,
     pub repo_hub_sidebar_disabled: bool,
+    pub bot_workspace_enabled: bool,
     pub show_bot_created_worktrees: bool,
     pub bot_show_unread_badge: bool,
     pub bot_inspector_width: u32,
@@ -1071,6 +1080,7 @@ impl Default for SettingsSnapshot {
             sidebar_hierarchy: SidebarHierarchyMode::default(),
             sidebar_top_nav_customized: false,
             repo_hub_sidebar_disabled: false,
+            bot_workspace_enabled: true,
             show_bot_created_worktrees: false,
             bot_show_unread_badge: true,
             bot_inspector_width: 360,
@@ -1203,6 +1213,7 @@ pub enum SettingsCommand {
     ResetWorkbenchLayout,
     SetEditorAutosaveMode(EditorAutosaveMode),
     SetEditorAutosaveDelayMs(u64),
+    SetBotWorkspaceEnabled(bool),
     SetShowBotCreatedWorktrees(bool),
     SetBotShowUnreadBadge(bool),
     SetBotInspectorWidth(u32),
