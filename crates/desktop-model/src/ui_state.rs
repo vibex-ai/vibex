@@ -2206,6 +2206,8 @@ pub struct DesktopBehaviorUiState {
     pub auto_update: bool,
     #[serde(default)]
     pub update_channel: Option<UpdateChannelPreference>,
+    #[serde(default)]
+    pub agent_updates: vibex_core::AgentUpdateSettings,
 }
 
 impl Default for DesktopBehaviorUiState {
@@ -2221,6 +2223,7 @@ impl Default for DesktopBehaviorUiState {
             show_update_prompts: default_update_prompts_enabled(),
             auto_update: default_auto_update_enabled(),
             update_channel: None,
+            agent_updates: vibex_core::AgentUpdateSettings::default(),
         }
     }
 }

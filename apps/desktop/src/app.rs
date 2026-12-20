@@ -140,6 +140,7 @@ mod team_tests;
 #[cfg(test)]
 #[path = "timeline_tests.rs"]
 mod timeline_tests;
+use crate::agent_updates::{self, AgentUpdatePanelAction};
 use crate::settings_nsh_host::{
     ImChannelsController, OperatorAccessController, SettingsHostAccess, archived_session_id,
     build_archived_snapshot, build_settings_nsh_theme_overrides_json, build_settings_theme_palette,
@@ -164,14 +165,15 @@ use vibex_computer::ComputerServiceEvent;
 use vibex_core::{
     AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
     AgentAuthContextStatus, AgentAuthContextVerifyRequest, AgentAuthMethodEffect,
-    AgentAuthMethodKind, AgentAuthenticationOperationId, AgentBuiltinTool,
+    AgentAuthMethodKind, AgentAuthenticationOperationId, AgentAutoUpdateMode, AgentBuiltinTool,
     AgentCommandDiscoverRequest, AgentCommandEntry, AgentCommandExecuteRequest,
     AgentCommandExecutionBehavior, AgentCommandSourceKind, AgentCommandTrigger,
     AgentGoalControlRequest, AgentId, AgentListRequest, AgentManagedInstallStatus,
     AgentMessagePhase, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionSafety,
     AgentSessionState, AgentSnapshotEntry, AgentTimelineDisplaySettings,
-    AgentTimelineReasoningDisplayMode, AgentTokenUsage, AgentToolPreferences, AttachRuntimeRequest,
-    BrowserCaptureQuality, BrowserDataClearReport, BrowserLoginImportReport,
+    AgentTimelineReasoningDisplayMode, AgentTokenUsage, AgentToolPreferences,
+    AgentUpdateCheckInterval, AgentUpdateCheckReason, AgentUpdateSummarySnapshot,
+    AttachRuntimeRequest, BrowserCaptureQuality, BrowserDataClearReport, BrowserLoginImportReport,
     BrowserLoginImportRequest, BrowserProfileSource, CancelAgentSessionRuntimeSwitchRequest,
     ComputerAvailability, ComputerUnavailableReason, ContinueAgentTurnRequest,
     CreateAgentSessionRequest, DetachRuntimeRequest, ElicitationField, ElicitationFieldKind,
@@ -15326,6 +15328,10 @@ pub struct VibexWorkbench {
     update_auto_download_version: Option<String>,
     update_status_task: Option<Task<()>>,
     update_action_task: Option<Task<()>>,
+    agent_update_snapshot: AgentUpdateSummarySnapshot,
+    agent_update_status_task: Option<Task<()>>,
+    agent_update_action_task: Option<Task<()>>,
+    agent_update_last_handled_notice_seq: u64,
     /// The staged RC-data import that the settings page requested.
     rc_import_task: Option<Task<()>>,
     /// The session whose Agent raised each elicitation request, keyed by
@@ -18073,6 +18079,10 @@ impl VibexWorkbench {
             update_auto_download_version: None,
             update_status_task: None,
             update_action_task: None,
+            agent_update_snapshot: AgentUpdateSummarySnapshot::default(),
+            agent_update_status_task: None,
+            agent_update_action_task: None,
+            agent_update_last_handled_notice_seq: 0,
             rc_import_task: None,
             elicitation_form_sessions: BTreeMap::new(),
             elicitation_inputs: BTreeMap::new(),
@@ -24626,6 +24636,37 @@ impl VibexWorkbench {
                 let _ = runner.await;
             },
         ));
+
+        let agent_monitor = runtime.agent_updates();
+        agent_monitor.set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
+        let _ = agent_monitor.start_background_loop();
+        let mut agent_updates = agent_monitor.subscribe();
+        self.apply_agent_update_snapshot(agent_updates.borrow_and_update().clone(), cx);
+        let (agent_signal_tx, mut agent_signal_rx) = mpsc::channel(8);
+        let agent_runner = gpui_tokio::Tokio::spawn(cx, async move {
+            while agent_updates.changed().await.is_ok() {
+                let snapshot = agent_updates.borrow_and_update().clone();
+                if agent_signal_tx.send(snapshot).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.agent_update_status_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some(snapshot) = agent_signal_rx.recv().await {
+                    if entity
+                        .update(cx, |this, cx| {
+                            this.apply_agent_update_snapshot(snapshot, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drop(agent_signal_rx);
+                let _ = agent_runner.await;
+            },
+        ));
     }
 
     fn apply_update_snapshot(&mut self, snapshot: UpdateSnapshot, cx: &mut Context<Self>) {
@@ -24636,6 +24677,177 @@ impl VibexWorkbench {
         self.sync_update_panel(cx);
         self.maybe_auto_download(cx);
         cx.notify();
+    }
+
+    fn apply_agent_update_snapshot(
+        &mut self,
+        snapshot: AgentUpdateSummarySnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if snapshot.seq < self.agent_update_snapshot.seq {
+            return;
+        }
+        let pending_notice = snapshot
+            .last_notice
+            .clone()
+            .filter(|notice| notice.notice_seq > self.agent_update_last_handled_notice_seq);
+        if let Some(notice) = pending_notice.as_ref() {
+            self.agent_update_last_handled_notice_seq = notice.notice_seq;
+        }
+        self.agent_update_snapshot = snapshot.clone();
+        self.sync_update_panel(cx);
+
+        if let Some(notice) = pending_notice {
+            if notice.from_manual_check {
+                let (tone, message) = agent_updates::format_manual_check_toast(&snapshot, &notice);
+                self.push_agent_update_toast(tone, message, cx);
+            } else {
+                if let Some((tone, message)) = agent_updates::format_background_toast(&notice) {
+                    self.push_agent_update_toast(tone, message, cx);
+                }
+                if cx.active_window().is_none()
+                    && self.ui_state.desktop_behavior.notifications_enabled
+                    && self
+                        .ui_state
+                        .desktop_behavior
+                        .agent_updates
+                        .notify_os_enabled
+                    && let Some(body) =
+                        agent_updates::format_os_notification_body(&notice.newly_available)
+                {
+                    cx.show_system_notification(SystemNotification {
+                        tag: SharedString::from("vibex-managed-agent-updates"),
+                        title: SharedString::from("Vibex"),
+                        body: SharedString::from(body),
+                        actions: Vec::new(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn push_agent_update_toast(
+        &self,
+        tone: NotificationType,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target_window = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next());
+        if let Some(handle) = target_window {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                hint_layer::push(window, hint_notification(tone, message), cx);
+            });
+        }
+    }
+
+    fn sync_agent_update_settings(&self) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime
+                .agent_updates()
+                .set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
+        }
+    }
+
+    fn agent_update_surfaces_enabled(&self) -> bool {
+        self.ui_state
+            .desktop_behavior
+            .agent_updates
+            .show_update_prompts
+    }
+
+    fn request_agent_update_check(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            runtime
+                .agent_updates()
+                .check_all(AgentUpdateCheckReason::ManualAll)
+                .await
+        });
+        self.spawn_agent_update_action_task(runner, cx);
+    }
+
+    fn handle_agent_update_panel_action(
+        &mut self,
+        action: AgentUpdatePanelAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        match action {
+            AgentUpdatePanelAction::SkipVersion { agent_id, version } => {
+                self.ui_state
+                    .desktop_behavior
+                    .agent_updates
+                    .ignore_version(agent_id.as_str(), version.clone());
+                self.queue_ui_state();
+                runtime.agent_updates().skip_version(&agent_id, version);
+                self.sync_update_panel(cx);
+                cx.notify();
+            }
+            AgentUpdatePanelAction::CancelPending(agent_id) => {
+                runtime.agent_updates().cancel_pending(&agent_id);
+                cx.notify();
+            }
+            AgentUpdatePanelAction::UpdateAll => {
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    runtime.agent_updates().update_all().await
+                });
+                self.spawn_agent_update_action_task(runner, cx);
+            }
+            AgentUpdatePanelAction::UpdateOne(agent_id) => {
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    runtime.agent_updates().update_agent(agent_id).await
+                });
+                self.spawn_agent_update_action_task(runner, cx);
+            }
+            AgentUpdatePanelAction::Rollback(agent_id) => {
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    runtime.agent_updates().rollback_agent(agent_id).await
+                });
+                self.spawn_agent_update_action_task(runner, cx);
+            }
+        }
+    }
+
+    fn spawn_agent_update_action_task(
+        &mut self,
+        runner: Task<
+            Result<vibex_core::VibexResult<AgentUpdateSummarySnapshot>, gpui_tokio::JoinError>,
+        >,
+        cx: &mut Context<Self>,
+    ) {
+        self.agent_update_action_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.agent_update_action_task = None;
+                    match outcome {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            this.push_agent_update_toast(
+                                NotificationType::Error,
+                                format!("{}: {}", error.code, error.message),
+                                cx,
+                            );
+                        }
+                        Err(error) => {
+                            this.push_agent_update_toast(
+                                NotificationType::Error,
+                                format!("Managed Agent update task failed: {error}"),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        ));
     }
 
     /// Whether update surfaces may appear at all.
@@ -24655,7 +24867,10 @@ impl VibexWorkbench {
     /// the release therefore leaves the user's open/closed choice alone.
     fn sync_update_panel(&mut self, cx: &mut Context<Self>) {
         let has_release = self.update_snapshot.state.release().is_some();
-        if (!has_release || !self.update_surfaces_enabled()) && self.update_panel_open {
+        let has_app_surface = has_release && self.update_surfaces_enabled();
+        let has_agent_surface =
+            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+        if !has_app_surface && !has_agent_surface && self.update_panel_open {
             self.update_panel_open = false;
             cx.notify();
         }
@@ -30146,6 +30361,8 @@ impl VibexWorkbench {
         self.agent_load_task = None;
         self.agent_projection_task = None;
         self.update_status_task = None;
+        self.agent_update_status_task = None;
+        self.agent_update_action_task = None;
         self.event_task = None;
         // The sidebar bridge stays attached: it answers the embedded runtime's
         // own clients, and that runtime is still running. It reads the parked
@@ -76308,6 +76525,7 @@ impl VibexWorkbench {
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
         self.rebuild_timeline_sizes();
+        self.sync_agent_update_settings();
         self.sync_update_panel(cx);
         self.queue_ui_state();
         cx.notify();
@@ -76426,6 +76644,19 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn open_agent_update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.open_settings(window, cx);
+        }
+        let title = locale::text("Agent updates", "Agent 更新", "Agent 更新");
+        self.settings_view.update(cx, |settings, cx| {
+            settings.activate_settings_section(SettingsSection::About, cx);
+            settings.shortcut_note = None;
+            settings.set_scroll_to_target(title.to_string(), cx);
+        });
+        cx.notify();
+    }
+
     /// Open About and scroll to the update card, which carries the full
     /// release notes for the release the title-bar panel describes.
     fn open_update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -76458,29 +76689,57 @@ impl VibexWorkbench {
     fn render_update_entry(&mut self, version: &str, cx: &mut Context<Self>) -> AnyElement {
         let open = self.update_panel_open;
         let panel = open.then(|| self.render_update_panel(cx));
-        let tooltip = if version.is_empty() {
-            locale::text("Update available", "有可用更新", "有可用更新").to_string()
+        let app_visible =
+            self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
+        let agent_actionable = if self.agent_update_surfaces_enabled() {
+            self.agent_update_snapshot.actionable_count()
         } else {
-            format!(
-                "{} {version}",
-                locale::text("Update available", "有可用更新", "有可用更新")
-            )
+            0
         };
-        let trigger = Button::new("open-update")
+        let tooltip = agent_updates::update_trigger_tooltip(version, app_visible, agent_actionable);
+        let mut trigger = Button::new("open-update")
             .small()
             .ghost()
             .compact()
-            .size(px(32.0))
-            .px_0()
+            .h(px(32.0))
             .selected(open)
-            .tooltip(tooltip)
-            // Green marks the entry as "an update is waiting", which is the only
-            // state this trigger is rendered in.
-            .child(
-                Icon::new(IconName::ArrowDown)
-                    .size(px(18.0))
-                    .text_color(cx.theme().success),
-            )
+            .tooltip(tooltip);
+        if agent_actionable > 0 {
+            let count_label = if agent_actionable > 99 {
+                "99+".to_string()
+            } else {
+                agent_actionable.to_string()
+            };
+            trigger = trigger.px_1p5().child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Icon::new(IconName::ArrowDown)
+                            .size(px(16.0))
+                            .text_color(cx.theme().success),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().success)
+                            .child(count_label),
+                    ),
+            );
+        } else {
+            trigger = trigger
+                .size(px(32.0))
+                .px_0()
+                // Green marks the entry as "an update is waiting", which is the only
+                // state this trigger is rendered in.
+                .child(
+                    Icon::new(IconName::ArrowDown)
+                        .size(px(18.0))
+                        .text_color(cx.theme().success),
+                );
+        }
+        let trigger = trigger
             .on_click(cx.listener(|this, _, _, cx| {
                 let open = this.update_panel_open;
                 this.set_update_panel_open(!open, cx);
@@ -76750,8 +77009,13 @@ impl VibexWorkbench {
             }
         };
 
+        let app_visible =
+            self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
+        let agent_visible =
+            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+
         let mut body = v_flex().w_full().min_w_0().gap_3();
-        if let Some(release) = release.as_ref() {
+        if app_visible && let Some(release) = release.as_ref() {
             body = body.child(
                 v_flex()
                     .w_full()
@@ -76774,10 +77038,95 @@ impl VibexWorkbench {
             );
         }
 
-        v_flex()
+        if app_visible && release.is_some() && agent_visible {
+            body = body.child(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .bg(cx.theme().border.opacity(0.60)),
+            );
+        }
+
+        if agent_visible {
+            let weak_workbench = cx.weak_entity();
+            body = body.child(agent_updates::render_managed_agent_updates_section(
+                &self.agent_update_snapshot,
+                move |action, _window, cx| {
+                    let _ = weak_workbench.update(cx, |this, cx| {
+                        this.handle_agent_update_panel_action(action, cx);
+                    });
+                },
+                cx,
+            ));
+        }
+
+        let panel_title = match (app_visible && release.is_some(), agent_visible) {
+            (true, true) => locale::text("Updates", "更新", "更新"),
+            (false, true) => locale::text("Agent updates", "Agent 更新", "Agent 更新"),
+            _ => locale::text("Software update", "软件更新", "軟體更新"),
+        };
+
+        let mut footer = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2();
+
+        if agent_visible {
+            footer = footer.child(
+                h_flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("open-agent-management-from-update")
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Manage Agents", "管理 Agent", "管理 Agent"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_update_panel_open(false, cx);
+                                this.open_management(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("open-agent-update-settings")
+                            .xsmall()
+                            .ghost()
+                            .label(locale::text("Update settings", "更新设置", "更新設定"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_update_panel_open(false, cx);
+                                this.open_agent_update_settings(window, cx);
+                            })),
+                    ),
+            );
+        } else {
+            footer = footer.child(div().flex_1());
+        }
+
+        if app_visible || !agent_visible {
+            footer = footer.child(
+                Button::new("open-update-notes")
+                    .small()
+                    .ghost()
+                    .icon(IconName::BookOpen)
+                    .label(locale::text("Release notes", "更新日志", "更新日誌"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_update_panel_open(false, cx);
+                        this.open_update_settings(window, cx);
+                    })),
+            );
+        }
+
+        let mut panel_shell = v_flex()
             .id("update-panel")
-            .debug_selector(|| "update-panel".to_string())
-            .w_80()
+            .debug_selector(|| "update-panel".to_string());
+        panel_shell = if agent_visible {
+            panel_shell.w_96()
+        } else {
+            panel_shell.w_80()
+        };
+
+        panel_shell
             .min_w_0()
             .rounded(cx.theme().radius)
             .border_1()
@@ -76794,11 +77143,7 @@ impl VibexWorkbench {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(div().text_sm().font_medium().child(locale::text(
-                        "Software update",
-                        "软件更新",
-                        "軟體更新",
-                    )))
+                    .child(div().text_sm().font_medium().child(panel_title))
                     .child(
                         Button::new("close-update-panel")
                             .small()
@@ -76815,19 +77160,7 @@ impl VibexWorkbench {
                     ),
             )
             .child(body)
-            .child(
-                h_flex().w_full().min_w_0().justify_end().child(
-                    Button::new("open-update-notes")
-                        .small()
-                        .ghost()
-                        .icon(IconName::BookOpen)
-                        .label(locale::text("Release notes", "更新日志", "更新日誌"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_update_panel_open(false, cx);
-                            this.open_update_settings(window, cx);
-                        })),
-                ),
-            )
+            .child(footer)
             .into_any_element()
     }
 
@@ -77322,8 +77655,11 @@ impl VibexWorkbench {
         // desktop's own layout.
         let window_controls = window_control_layout(window);
         let window_controls_maximized = window.is_maximized();
-        let show_update_entry =
+        let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
+        let show_agent_update_entry =
+            self.agent_update_surfaces_enabled() && self.agent_update_snapshot.should_show_entry();
+        let show_update_entry = show_app_update_entry || show_agent_update_entry;
         let update_version = self
             .update_snapshot
             .state
@@ -78719,6 +79055,25 @@ impl VibexWorkbench {
                                     .icon(Icon::new(IconName::Settings).mr_2())
                                     .label(strings.sidebar_providers)
                                     .child(div().flex_1())
+                                    .when(
+                                        self.agent_update_surfaces_enabled()
+                                            && self.agent_update_snapshot.actionable_count() > 0,
+                                        |btn| {
+                                            let count =
+                                                self.agent_update_snapshot.actionable_count();
+                                            btn.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(cx.theme().success.opacity(0.16))
+                                                    .text_color(cx.theme().success)
+                                                    .text_size(px(10.5))
+                                                    .font_semibold()
+                                                    .child(count.to_string()),
+                                            )
+                                        },
+                                    )
                                     .on_click(
                                         cx.listener(|this, _, _, cx| this.open_management(cx)),
                                     ),
@@ -129141,6 +129496,80 @@ impl FoundationSettings {
         cx.notify();
     }
 
+    fn set_agent_updates_auto_check(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state
+                .desktop_behavior
+                .agent_updates
+                .auto_check_enabled = enabled;
+            this.sync_agent_update_settings();
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_agent_updates_check_interval(
+        &mut self,
+        interval: AgentUpdateCheckInterval,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state.desktop_behavior.agent_updates.check_interval = interval;
+            this.sync_agent_update_settings();
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_agent_updates_show_prompts(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state
+                .desktop_behavior
+                .agent_updates
+                .show_update_prompts = enabled;
+            this.sync_agent_update_settings();
+            this.sync_update_panel(cx);
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_agent_updates_notify_os(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state
+                .desktop_behavior
+                .agent_updates
+                .notify_os_enabled = enabled;
+            this.sync_agent_update_settings();
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_agent_updates_auto_mode(&mut self, mode: AgentAutoUpdateMode, cx: &mut Context<Self>) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.ui_state
+                .desktop_behavior
+                .agent_updates
+                .auto_update_mode = mode;
+            this.sync_agent_update_settings();
+            this.queue_ui_state();
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn check_agent_updates_now(&mut self, cx: &mut Context<Self>) {
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.request_agent_update_check(cx));
+        cx.notify();
+    }
+
     fn set_update_channel(&mut self, preference: UpdateChannelPreference, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.desktop_behavior.update_channel = Some(preference);
@@ -130985,6 +131414,7 @@ impl FoundationSettings {
         desktop_behavior: &DesktopBehaviorUiState,
         installation: Option<vibex_app_update::Installation>,
         update_snapshot: &vibex_app_update::UpdateSnapshot,
+        agent_update_snapshot: &AgentUpdateSummarySnapshot,
         resolved_locale: locale::ResolvedLocale,
     ) -> AboutSettingsSnapshot {
         let build_channel = release_channel().unwrap_or(ReleaseChannel::Preview);
@@ -131270,6 +131700,10 @@ impl FoundationSettings {
             docs_url: "https://vibex.peatboy.com/docs".to_string(),
             license_url: "https://www.gnu.org/licenses/agpl-3.0.html".to_string(),
             source_url: "https://github.com/vibex-ai/vibex".to_string(),
+            agent_updates_checking: agent_update_snapshot.checking,
+            agent_updates_last_checked_at_ms: agent_update_snapshot.last_checked_at_ms,
+            agent_updates_managed_count: agent_update_snapshot.managed_installed_count,
+            agent_updates_actionable_count: agent_update_snapshot.actionable_count(),
         }
     }
 
@@ -131362,6 +131796,7 @@ impl FoundationSettings {
                     .as_ref()
                     .map(|runtime| runtime.app_update().installation().clone());
                 let update_snapshot = wb.update_snapshot.clone();
+                let agent_update_snapshot = wb.agent_update_snapshot.clone();
                 (
                     appearance,
                     desktop_behavior,
@@ -131405,6 +131840,7 @@ impl FoundationSettings {
                     agent_brands,
                     installation,
                     update_snapshot,
+                    agent_update_snapshot,
                 )
             })
             .ok();
@@ -131452,6 +131888,7 @@ impl FoundationSettings {
             agent_brands,
             installation,
             update_snapshot,
+            agent_update_snapshot,
         )) = wb_data
         else {
             return SettingsSnapshot::default();
@@ -131726,6 +132163,7 @@ impl FoundationSettings {
             &desktop_behavior,
             installation,
             &update_snapshot,
+            &agent_update_snapshot,
             resolved_locale,
         ));
 
@@ -132984,6 +133422,24 @@ impl FoundationSettings {
             SettingsCommand::SetShowUpdatePrompts(enabled) => {
                 self.set_show_update_prompts(enabled, cx);
             }
+            SettingsCommand::SetAgentUpdatesAutoCheck(enabled) => {
+                self.set_agent_updates_auto_check(enabled, cx);
+            }
+            SettingsCommand::SetAgentUpdatesCheckInterval(interval) => {
+                self.set_agent_updates_check_interval(interval, cx);
+            }
+            SettingsCommand::SetAgentUpdatesShowPrompts(enabled) => {
+                self.set_agent_updates_show_prompts(enabled, cx);
+            }
+            SettingsCommand::SetAgentUpdatesNotifyOs(enabled) => {
+                self.set_agent_updates_notify_os(enabled, cx);
+            }
+            SettingsCommand::SetAgentUpdatesAutoMode(mode) => {
+                self.set_agent_updates_auto_mode(mode, cx);
+            }
+            SettingsCommand::CheckAgentUpdatesNow => {
+                self.check_agent_updates_now(cx);
+            }
         }
     }
 }
@@ -133759,6 +134215,9 @@ impl Render for VibexWorkbench {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.runtime_manager_open && event.keystroke.key == "escape" {
                     this.runtime_manager_dismiss_one_level(window, cx);
+                    cx.stop_propagation();
+                } else if this.update_panel_open && event.keystroke.key == "escape" {
+                    this.set_update_panel_open(false, cx);
                     cx.stop_propagation();
                 } else if this.conversation_find_open && event.keystroke.key == "escape" {
                     this.close_conversation_find(window, cx);

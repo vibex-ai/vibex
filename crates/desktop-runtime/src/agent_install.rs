@@ -442,9 +442,17 @@ impl AgentInstallService {
     }
 
     pub async fn install(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
-        let _guard = self.acquire_agent_operation(&agent_id).await;
-        self.install_locked(agent_id, ManagedInstallTarget::Latest)
+        self.install_target(agent_id, ManagedInstallTarget::Latest)
             .await
+    }
+
+    pub(crate) async fn install_target(
+        &self,
+        agent_id: AgentId,
+        target: ManagedInstallTarget,
+    ) -> VibexResult<AgentManagedInstallState> {
+        let _guard = self.acquire_agent_operation(&agent_id).await;
+        self.install_locked(agent_id, target).await
     }
 
     /// Installs the Adapter version Vibex verified for this Agent, replacing a
@@ -453,8 +461,7 @@ impl AgentInstallService {
     /// This is the only install path that may move an installation backwards,
     /// and it is deliberately explicit: nothing calls it on the user's behalf.
     pub async fn rollback(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
-        let _guard = self.acquire_agent_operation(&agent_id).await;
-        self.install_locked(agent_id, ManagedInstallTarget::Verified)
+        self.install_target(agent_id, ManagedInstallTarget::Verified)
             .await
     }
 
@@ -486,9 +493,61 @@ impl AgentInstallService {
     }
 
     pub async fn check_update(&self, agent_id: AgentId) -> VibexResult<AgentManagedInstallState> {
+        self.check_update_with_options(agent_id, true, ManagedInstallTarget::Latest)
+            .await
+    }
+
+    pub(crate) async fn refresh_registry_cache(&self) -> VibexResult<()> {
+        self.load_registry(true).await.map(|_| ())
+    }
+
+    pub(crate) fn list_installed_managed_records(
+        &self,
+    ) -> VibexResult<Vec<AgentManagedInstallationRecord>> {
+        let mut conn = self.open_connection()?;
+        apply_migrations(&mut conn)?;
+        let records = AgentManagedInstallationRepository::list(&conn)?;
+        Ok(records
+            .into_iter()
+            .filter(|record| {
+                record.state.installed_version.is_some()
+                    && record.state.status != AgentManagedInstallStatus::NotInstalled
+                    && record_has_usable_installation(record)
+            })
+            .collect())
+    }
+
+    pub(crate) fn read_managed_record(
+        &self,
+        agent_id: &AgentId,
+    ) -> VibexResult<Option<AgentManagedInstallationRecord>> {
+        self.read_record(agent_id)
+    }
+
+    pub(crate) fn agent_display_label(&self, agent_id: &AgentId) -> String {
+        if let Ok(list) = self.config_service.list_agents(AgentListRequest {
+            include_disabled: true,
+        }) && let Some(agent) = list.agents.into_iter().find(|item| &item.id == agent_id)
+            && !agent.label.trim().is_empty()
+        {
+            return agent.label;
+        }
+        vibex_core::acp_agent_catalog_entries()
+            .iter()
+            .find(|entry| entry.id == agent_id.as_str())
+            .map(|entry| entry.label.to_string())
+            .unwrap_or_else(|| agent_id.as_str().to_string())
+    }
+
+    pub(crate) async fn check_update_with_options(
+        &self,
+        agent_id: AgentId,
+        force_registry_refresh: bool,
+        target: ManagedInstallTarget,
+    ) -> VibexResult<AgentManagedInstallState> {
         let _guard = self.acquire_agent_operation(&agent_id).await;
         let (registry_id, entry) = self
-            .load_install_entry(&agent_id, true, ManagedInstallTarget::Latest)
+            .load_install_entry(&agent_id, force_registry_refresh, target)
             .await?;
         let distribution = resolve_distribution(&entry)?;
         let now = unix_timestamp_ms();
@@ -3538,6 +3597,10 @@ fn require_registry_id(agent_id: &AgentId) -> VibexResult<&'static str> {
     })
 }
 
+pub(crate) fn agent_requires_node_24(agent_id: &AgentId) -> bool {
+    minimum_node_version(agent_id).major >= 24
+}
+
 fn minimum_node_version(agent_id: &AgentId) -> semver::Version {
     match agent_id.as_str() {
         "dirac" => DIRAC_MINIMUM_NODE_VERSION,
@@ -3629,7 +3692,7 @@ fn managed_npm_companion_for_registry_id(registry_agent_id: &str) -> Option<&'st
 
 /// Which Adapter version an install request targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManagedInstallTarget {
+pub(crate) enum ManagedInstallTarget {
     /// Whatever the Agent's own release channel currently publishes.
     Latest,
     /// The version Vibex verified and pinned in its catalog.
@@ -5775,7 +5838,7 @@ fn reject_semver_downgrade(installed: &str, available: &str) -> VibexResult<()> 
     Ok(())
 }
 
-fn version_is_newer(installed: &str, available: &str) -> bool {
+pub(crate) fn version_is_newer(installed: &str, available: &str) -> bool {
     match release_versions(installed, available) {
         Some((installed, available)) => available > installed,
         None => installed != available,

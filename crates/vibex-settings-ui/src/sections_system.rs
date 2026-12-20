@@ -3,15 +3,17 @@
 use std::sync::Arc;
 
 use nsh_core::prelude::*;
+use vibex_core::{AgentAutoUpdateMode, AgentUpdateCheckInterval};
 use vibex_desktop_model::UpdateChannelPreference;
 
 use crate::bridge::{
-    AboutUpdatePhase, SettingsBridge, SettingsCommand, SettingsSnapshot, StorageUsageSnapshot,
+    AboutUpdatePhase, SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot,
+    StorageUsageSnapshot,
 };
 use crate::controls::{
-    SegmentItem, callout_banner, card_block, danger_btn, format_bytes, ghost_btn,
-    inline_confirm_strip, markdown_view, muted_pill, secondary_btn, segmented_control, setting_row,
-    settings_card, status_badge, toggle_switch,
+    DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, format_bytes, ghost_btn,
+    inline_confirm_strip, markdown_view, muted_pill, secondary_btn, segmented_control,
+    select_dropdown, setting_row, settings_card, status_badge, toggle_switch,
 };
 use crate::icons;
 use crate::state::{ActiveSettingsModal, SettingsUiSignals};
@@ -1080,6 +1082,339 @@ pub fn render_about_section(
     ));
 
     // -----------------------------------------------------------------------
+    // Group 1b: Managed Agent updates (Desktop-only)
+    // -----------------------------------------------------------------------
+    let agent_cfg = &snap.desktop_behavior.agent_updates;
+    let agent_card_title = loc.tr("Agent updates", "Agent 更新", "Agent 更新");
+    let mut agent_update_rows: Vec<AnyElement> = Vec::new();
+
+    {
+        let (agent_badge_label, agent_badge_color) = if about.agent_updates_checking {
+            (
+                loc.tr("Checking", "正在检查", "正在檢查").to_string(),
+                theme.primary,
+            )
+        } else if about.agent_updates_actionable_count > 0 {
+            let count = about.agent_updates_actionable_count;
+            let label = match loc {
+                SettingsLocale::ZhCn => format!("{count} 个可更新"),
+                SettingsLocale::ZhTw => format!("{count} 個可更新"),
+                _ => format!("{count} available"),
+            };
+            (label, theme.success)
+        } else if about.agent_updates_managed_count == 0 {
+            (
+                loc.tr("No managed Agents", "暂无托管 Agent", "暫無託管 Agent")
+                    .to_string(),
+                theme.fg_muted,
+            )
+        } else {
+            (
+                loc.tr("Up to date", "已是最新", "已是最新").to_string(),
+                theme.fg_muted,
+            )
+        };
+
+        let last_checked_text =
+            format_relative_checked_at(about.agent_updates_last_checked_at_ms, snap.now_ms, loc);
+        let scope_note = if about.agent_updates_managed_count > 0 {
+            let count = about.agent_updates_managed_count;
+            match loc {
+                SettingsLocale::ZhCn => {
+                    format!("{last_checked_text} · 仅检查 {count} 个 Vibex 托管 Agent")
+                }
+                SettingsLocale::ZhTw => {
+                    format!("{last_checked_text} · 僅檢查 {count} 個 Vibex 託管 Agent")
+                }
+                _ => {
+                    format!("{last_checked_text} · {count} Vibex-managed only")
+                }
+            }
+        } else {
+            match loc {
+                SettingsLocale::ZhCn => {
+                    format!("{last_checked_text} · 仅检查 Vibex 托管安装的 Agent")
+                }
+                SettingsLocale::ZhTw => {
+                    format!("{last_checked_text} · 僅檢查 Vibex 託管安裝的 Agent")
+                }
+                _ => {
+                    format!("{last_checked_text} · Vibex-managed Agents only")
+                }
+            }
+        };
+
+        let b_check = bridge.clone();
+        let summary_block = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                text(agent_card_title)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                            )
+                            .child(status_badge(agent_badge_label, agent_badge_color)),
+                    )
+                    .child(
+                        text(scope_note)
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(secondary_btn(
+                loc.tr("Check now", "立即检查", "立即檢查"),
+                Some(icons::refresh()),
+                about.agent_updates_checking,
+                false,
+                28.0,
+                theme,
+                move || b_check.send(SettingsCommand::CheckAgentUpdatesNow),
+            ));
+
+        agent_update_rows.push(card_block(
+            summary_block.into_element(),
+            is_highlighted(agent_card_title, signals),
+            theme,
+        ));
+    }
+
+    // Automatic update checks
+    {
+        let title = loc.tr("Automatic update checks", "自动检查更新", "自動檢查更新");
+        let cur = agent_cfg.auto_check_enabled;
+        let b = bridge.clone();
+        agent_update_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Periodically check Vibex-managed Agents in the background. Externally installed CLIs on PATH are never modified.",
+                    "定期在后台检查 Vibex 托管安装的 Agent 更新，不会改动本机 PATH 中的外部 CLI。",
+                    "定期在背景檢查 Vibex 託管安裝的 Agent 更新，不會更動本機 PATH 中的外部 CLI。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetAgentUpdatesAutoCheck(!cur));
+            }),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    // Check frequency
+    {
+        let title = loc.tr("Check frequency", "检查频率", "檢查頻率");
+        let cur = agent_cfg.check_interval;
+        let selected_label = agent_check_interval_label(cur, loc);
+        let options = AgentUpdateCheckInterval::ALL
+            .into_iter()
+            .map(|interval| {
+                DropdownOption::new(interval.as_str(), agent_check_interval_label(interval, loc))
+            })
+            .collect::<Vec<_>>();
+        let b = bridge.clone();
+        agent_update_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "How often Vibex checks the ACP Registry and release channels for managed Agents.",
+                    "设置检查托管 Agent 新版本的时间间隔。",
+                    "設定檢查託管 Agent 新版本的時間間隔。",
+                )
+                .to_string(),
+            ),
+            select_dropdown(
+                "agent-update-check-interval",
+                selected_label,
+                cur.as_str(),
+                options,
+                false,
+                !agent_cfg.auto_check_enabled,
+                168.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                loc,
+                theme,
+                move |key| {
+                    b.send(SettingsCommand::SetAgentUpdatesCheckInterval(
+                        AgentUpdateCheckInterval::from_key(&key),
+                    ));
+                },
+            ),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    // Update prompts
+    {
+        let title = loc.tr("Update prompts", "更新提示", "更新提示");
+        let cur = agent_cfg.show_update_prompts;
+        let b = bridge.clone();
+        agent_update_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Show pending managed Agent updates in the title-bar update panel and sidebar badge.",
+                    "在标题栏更新面板和侧边栏角标中显示可用的托管 Agent 更新。",
+                    "在標題列更新面板與側邊欄角標中顯示可用的託管 Agent 更新。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetAgentUpdatesShowPrompts(!cur));
+            }),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    // System notifications
+    {
+        let title = loc.tr("System notifications", "系统通知", "系統通知");
+        let global_notifications = snap.desktop_behavior.notifications_enabled;
+        let cur = agent_cfg.notify_os_enabled;
+        let b = bridge.clone();
+        let desc = if global_notifications {
+            loc.tr(
+                "Send one aggregated desktop notification when Vibex is in the background and new managed Agent versions are found.",
+                "当 Vibex 处于后台且发现新的托管 Agent 版本时，发送一条聚合系统通知。",
+                "當 Vibex 處於背景且發現新的託管 Agent 版本時，發送一則彙總系統通知。",
+            )
+        } else {
+            loc.tr(
+                "Turn on System notifications in General to receive background desktop alerts for Agent updates.",
+                "请先在「通用」中开启系统通知，以在后台接收托管 Agent 更新提醒。",
+                "請先在「一般」中開啟系統通知，以在背景接收託管 Agent 更新提醒。",
+            )
+        };
+        agent_update_rows.push(setting_row(
+            title,
+            Some(desc.to_string()),
+            toggle_switch(
+                cur && global_notifications,
+                !global_notifications,
+                theme,
+                move || {
+                    b.send(SettingsCommand::SetAgentUpdatesNotifyOs(!cur));
+                },
+            ),
+            false,
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    // Automatic updates policy
+    {
+        let title = loc.tr("Agent automatic updates", "自动更新策略", "自動更新策略");
+        let cur_mode = agent_cfg.auto_update_mode;
+        let cur_idx = match cur_mode {
+            AgentAutoUpdateMode::Off => 0,
+            AgentAutoUpdateMode::VerifiedOnly => 1,
+            AgentAutoUpdateMode::Latest => 2,
+        };
+        let mode_desc = match cur_mode {
+            AgentAutoUpdateMode::Off => loc.tr(
+                "Notify only. Managed Agents are updated only when you click Update.",
+                "仅通知提醒，仅在你手动点击「更新」时安装托管 Agent 新版本。",
+                "僅通知提醒，僅在你手動點擊「更新」時安裝託管 Agent 新版本。",
+            ),
+            AgentAutoUpdateMode::VerifiedOnly => loc.tr(
+                "Automatically upgrade idle managed Agents up to Vibex's verified version pin. Active sessions are never interrupted.",
+                "当托管 Agent 无活跃会话时自动升级到 Vibex 已验证兼容版本；运行中的会话不会被中断。",
+                "當託管 Agent 無使用中工作階段時自動升級到 Vibex 已驗證相容版本；執行中的工作階段不會被中斷。",
+            ),
+            AgentAutoUpdateMode::Latest => loc.tr(
+                "Automatically upgrade idle managed Agents to the latest upstream release. Active sessions are never interrupted and rollback stays available.",
+                "当托管 Agent 无活跃会话时自动升级到上游最新版；运行中的会话不会被中断，随时可一键回滚到已验证版本。",
+                "當託管 Agent 無使用中工作階段時自動升級到上游最新版；執行中的工作階段不會被中斷，隨時可一鍵還原到已驗證版本。",
+            ),
+        };
+        let b = bridge.clone();
+        let mode_block = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .child(
+                        text(title)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        text(mode_desc)
+                            .text_size(px(11.5))
+                            .line_height(px(16.5))
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(segmented_control(
+                vec![
+                    SegmentItem::text(loc.tr("Notify only", "仅通知", "僅通知")),
+                    SegmentItem::text(loc.tr("Verified", "已验证", "已驗證")),
+                    SegmentItem::text(loc.tr("Latest", "最新版", "最新版")),
+                ],
+                cur_idx,
+                true,
+                30.0,
+                false,
+                theme,
+                move |idx| {
+                    let next = match idx {
+                        1 => AgentAutoUpdateMode::VerifiedOnly,
+                        2 => AgentAutoUpdateMode::Latest,
+                        _ => AgentAutoUpdateMode::Off,
+                    };
+                    b.send(SettingsCommand::SetAgentUpdatesAutoMode(next));
+                },
+            ));
+        agent_update_rows.push(card_block(
+            mode_block.into_element(),
+            is_highlighted(title, signals),
+            theme,
+        ));
+    }
+
+    stack = stack.child(settings_card(
+        Some(agent_card_title),
+        None,
+        None,
+        agent_update_rows,
+        theme,
+    ));
+
+    // -----------------------------------------------------------------------
     // Group 2: Contact & feedback
     // -----------------------------------------------------------------------
     let mut contact_rows: Vec<AnyElement> = Vec::new();
@@ -1329,4 +1664,56 @@ pub fn render_about_section(
     ));
 
     stack.into_element()
+}
+
+fn agent_check_interval_label(
+    interval: AgentUpdateCheckInterval,
+    loc: SettingsLocale,
+) -> &'static str {
+    match interval {
+        AgentUpdateCheckInterval::Every6Hours => loc.tr("Every 6 hours", "每 6 小时", "每 6 小時"),
+        AgentUpdateCheckInterval::Every12Hours => {
+            loc.tr("Every 12 hours", "每 12 小时", "每 12 小時")
+        }
+        AgentUpdateCheckInterval::Daily => loc.tr("Daily", "每天", "每天"),
+        AgentUpdateCheckInterval::Weekly => loc.tr("Weekly", "每周", "每週"),
+    }
+}
+
+fn format_relative_checked_at(
+    last_checked_at_ms: Option<i64>,
+    now_ms: i64,
+    loc: SettingsLocale,
+) -> String {
+    let Some(checked_ms) = last_checked_at_ms else {
+        return loc.tr("Never checked", "尚未检查", "尚未檢查").to_string();
+    };
+    let elapsed_secs = now_ms.saturating_sub(checked_ms).max(0) / 1_000;
+    if elapsed_secs < 60 {
+        return loc
+            .tr("Checked just now", "刚刚检查", "剛才檢查")
+            .to_string();
+    }
+    let elapsed_mins = elapsed_secs / 60;
+    if elapsed_mins < 60 {
+        return match loc {
+            SettingsLocale::ZhCn => format!("上次检查：{elapsed_mins} 分钟前"),
+            SettingsLocale::ZhTw => format!("上次檢查：{elapsed_mins} 分鐘前"),
+            _ => format!("Last checked {elapsed_mins}m ago"),
+        };
+    }
+    let elapsed_hours = elapsed_mins / 60;
+    if elapsed_hours < 24 {
+        return match loc {
+            SettingsLocale::ZhCn => format!("上次检查：{elapsed_hours} 小时前"),
+            SettingsLocale::ZhTw => format!("上次檢查：{elapsed_hours} 小時前"),
+            _ => format!("Last checked {elapsed_hours}h ago"),
+        };
+    }
+    let elapsed_days = elapsed_hours / 24;
+    match loc {
+        SettingsLocale::ZhCn => format!("上次检查：{elapsed_days} 天前"),
+        SettingsLocale::ZhTw => format!("上次檢查：{elapsed_days} 天前"),
+        _ => format!("Last checked {elapsed_days}d ago"),
+    }
 }

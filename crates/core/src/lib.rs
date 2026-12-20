@@ -10,6 +10,7 @@ pub mod agent_config;
 pub mod agent_model_source;
 pub mod agent_provider_runtime;
 pub mod agent_quota;
+pub mod agent_update;
 pub mod automation_graph;
 pub mod bot;
 pub mod browser;
@@ -131,6 +132,11 @@ pub use agent_quota::{
     AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaLimitNotice, AgentQuotaLimitNoticeKind,
     AgentQuotaStatus, AgentQuotaWindow, AgentQuotaWindowKind, AgentSubscriptionQuota,
     AgentSubscriptionQuotaList,
+};
+pub use agent_update::{
+    AgentAutoUpdateMode, AgentPerAgentUpdatePolicy, AgentUpdateBatchNotice,
+    AgentUpdateCheckInterval, AgentUpdateCheckReason, AgentUpdateItem, AgentUpdateItemLifecycle,
+    AgentUpdateSettings, AgentUpdateSummarySnapshot,
 };
 pub use automation_graph::{
     AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdge,

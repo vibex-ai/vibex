@@ -781,6 +781,41 @@ pub fn settings_search_candidates(
         },
         SettingsSearchCandidate {
             section: SettingsSection::About,
+            title: t("Agent updates", "Agent 更新", "Agent 更新"),
+            description: t(
+                "Check, notify, and automatically update Vibex-managed Agents",
+                "检查、通知并自动更新 Vibex 托管安装的 Agent",
+                "檢查、通知並自動更新 Vibex 託管安裝的 Agent",
+            ),
+            keywords: &[
+                "agent",
+                "update",
+                "managed",
+                "acp",
+                "auto update",
+                "更新",
+                "托管",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
+            title: t("Agent automatic updates", "自动更新策略", "自動更新策略"),
+            description: t(
+                "Choose notify-only, verified releases, or latest releases for idle managed Agents",
+                "设置空闲托管 Agent 的自动更新策略：仅通知、已验证版本或最新版",
+                "設定閒置託管 Agent 的自動更新策略：僅通知、已驗證版本或最新版",
+            ),
+            keywords: &[
+                "agent",
+                "auto update",
+                "verified",
+                "latest",
+                "自动更新",
+                "策略",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::About,
             title: t("Issues & feedback", "问题与反馈", "問題與意見回饋"),
             description: t(
                 "Report bugs or request features on GitHub",

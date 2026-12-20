@@ -3,6 +3,7 @@ use serde::Serialize;
 pub mod actions;
 mod activity_indicator;
 mod agent_auth_bridge;
+mod agent_updates;
 pub mod app;
 mod appearance_background;
 pub mod appearance_theme;

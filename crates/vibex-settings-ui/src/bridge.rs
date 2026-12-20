@@ -8,7 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy, IntelligentUiMode};
+use vibex_core::{
+    AgentAutoUpdateMode, AgentUpdateCheckInterval, BrowserCaptureQuality, ComputerApprovalPolicy,
+    IntelligentUiMode,
+};
 use vibex_desktop_model::{
     AppearanceUiState, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage, BrowserUiState,
     CloseBehavior, ComposerQueueSendMode, ComputerPanelMode, ComputerUiState,
@@ -957,6 +960,10 @@ pub struct AboutSettingsSnapshot {
     pub docs_url: String,
     pub license_url: String,
     pub source_url: String,
+    pub agent_updates_checking: bool,
+    pub agent_updates_last_checked_at_ms: Option<i64>,
+    pub agent_updates_managed_count: u32,
+    pub agent_updates_actionable_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -1418,6 +1425,12 @@ pub enum SettingsCommand {
     SetUpdateChannel(UpdateChannelPreference),
     SetAutoUpdate(bool),
     SetShowUpdatePrompts(bool),
+    SetAgentUpdatesAutoCheck(bool),
+    SetAgentUpdatesCheckInterval(AgentUpdateCheckInterval),
+    SetAgentUpdatesShowPrompts(bool),
+    SetAgentUpdatesNotifyOs(bool),
+    SetAgentUpdatesAutoMode(AgentAutoUpdateMode),
+    CheckAgentUpdatesNow,
 }
 
 // ---------------------------------------------------------------------------
