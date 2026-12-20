@@ -59,17 +59,17 @@ mod tests {
 
         let management_mcp = include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs");
         assert!(management_mcp.contains("if mcp.loading && mcp.servers.is_empty() {"));
-        assert!(management_mcp.contains("card_grid(skeletons, columns, 14.0)"));
+        assert!(management_mcp.contains("card_grid(skeletons, columns, 16.0)"));
 
         let management_skills =
             include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs");
         assert!(management_skills.contains("if skills.loading && skills.skills.is_empty() {"));
-        assert!(management_skills.contains("card_grid(skeletons, columns, 14.0)"));
+        assert!(management_skills.contains("card_grid(skeletons, columns, 16.0)"));
 
         let management_prompts =
             include_str!("../../../crates/vibex-management-ui/src/prompts/mod.rs");
         assert!(management_prompts.contains("if prompts.loading && prompts.prompts.is_empty() {"));
-        assert!(management_prompts.contains("resource_sidebar_skeleton("));
+        assert!(management_prompts.contains("card_grid(skeletons, columns, 16.0)"));
 
         let code_workbench = include_str!("code_workbench.rs");
         assert!(code_workbench.contains("item_count == 0 && loading"));

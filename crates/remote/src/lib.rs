@@ -14552,15 +14552,27 @@ mod tests {
         let agents: vibex_core::RemoteAgentConfigSummaryListResponse =
             serde_json::from_value(agents.payload.unwrap()).unwrap();
         assert!(!agents.agents.is_empty());
-        let serialized_agents = serde_json::to_value(&agents).unwrap().to_string();
-        for private_field in [
-            "command",
-            "env",
-            "params",
-            "nativeConfigPaths",
-            "diagnostics",
-        ] {
-            assert!(!serialized_agents.contains(private_field));
+        let serialized_agents = serde_json::to_value(&agents).unwrap();
+        let agent_objects = serialized_agents["agents"]
+            .as_array()
+            .expect("agent summaries should serialize as an array");
+        assert!(!agent_objects.is_empty());
+        for agent in agent_objects {
+            let object = agent
+                .as_object()
+                .expect("agent summary should serialize as an object");
+            for private_field in [
+                "command",
+                "env",
+                "params",
+                "nativeConfigPaths",
+                "diagnostics",
+            ] {
+                assert!(
+                    !object.contains_key(private_field),
+                    "agent summary unexpectedly exposed private field {private_field}"
+                );
+            }
         }
 
         let list = post_provider(

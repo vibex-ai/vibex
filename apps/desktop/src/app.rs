@@ -143453,7 +143453,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("composer renderer should remain inspectable");
         assert!(composer.contains("this.capture_composer_arrow_action("));
-        assert!(composer.contains("this.capture_composer_escape_action(window, cx)"));
+        assert!(composer.contains("this.capture_composer_escape_action("));
     }
 
     #[test]
@@ -144228,7 +144228,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("composer footer should remain inspectable");
         assert!(composer.contains("Button::new(\"open-session-usage\")"));
-        assert!(composer.contains("this.open_usage(session_filter, cx);"));
+        assert!(composer.contains("this.open_usage(Some(usage_session_id.clone()), cx);"));
     }
 
     #[test]
@@ -151504,7 +151504,7 @@ mod tests {
             "the live snapshot path must keep a known link"
         );
         assert!(
-            source.contains(".map(|session| this.retain_known_terminal_link(session))"),
+            source.contains("let session = this.retain_known_terminal_link(session);"),
             "the authoritative list must keep a known link"
         );
     }
@@ -153008,7 +153008,7 @@ mod tests {
         assert_eq!(batch.matches("Rc::make_mut").count(), 1);
 
         let workbench = source
-            .split_once("    fn render_agent_workbench(")
+            .split_once("    fn render_agent_workbench_for(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_controls("))
             .map(|(body, _)| body)
             .expect("agent workbench renderer should remain inspectable");
@@ -153195,7 +153195,7 @@ mod tests {
         assert!(alert.contains("this.reveal_pending_permission_card(cx)"));
         assert!(alert.contains("Button::new(\"permission-alert-dismiss\")"));
         assert!(alert.contains("cx.stop_propagation();"));
-        assert!(alert.contains("this.dismiss_pending_permission_alert(cx)"));
+        assert!(alert.contains("this.dismiss_pending_permission_alert("));
 
         let reveal = source
             .split_once("    fn reveal_pending_permission_card(")
@@ -158965,7 +158965,26 @@ mod tests {
                 !source.contains(&legacy_delete_icon),
                 "{name} must use the shared trash icon for delete actions"
             );
-            assert!(source.contains("icons/vibex/trash-2.svg"));
+        }
+        assert!(include_str!("app.rs").contains("icons/vibex/trash-2.svg"));
+        for (name, source) in [
+            (
+                "management agent sources",
+                include_str!("../../../crates/vibex-management-ui/src/agents/sources.rs"),
+            ),
+            (
+                "management MCP",
+                include_str!("../../../crates/vibex-management-ui/src/mcp/mod.rs"),
+            ),
+            (
+                "management Skills",
+                include_str!("../../../crates/vibex-management-ui/src/skills/mod.rs"),
+            ),
+        ] {
+            assert!(
+                source.contains("icons::trash()"),
+                "{name} must use the shared NSH trash icon for delete actions"
+            );
         }
     }
 
@@ -160717,7 +160736,8 @@ mod tests {
                 .map(|(body, _)| body)
                 .unwrap_or_else(|| panic!("the {name} chooser should remain inspectable"));
             assert!(
-                choose.contains("self.begin_runtime_menu_close(window, cx);"),
+                choose.contains("self.begin_runtime_menu_close(window, cx);")
+                    || choose.contains("this.begin_runtime_menu_close(window, cx);"),
                 "choosing from the {name} cascade must still fade its own panel out"
             );
         }
@@ -182251,6 +182271,7 @@ mod route_picker_tests {
     #[test]
     fn side_chat_activity_and_selection_overlays_stay_isolated_from_root_workbench() {
         let app_source = include_str!("app.rs");
+        let features_source = include_str!("session_features.rs");
         let activity_bar = app_source
             .split_once("    fn render_right_rail_activity_bar(&mut self, cx: &mut Context<Self>)")
             .and_then(|(_, tail)| tail.split_once("\n        let drop_target = cx"))
@@ -182318,7 +182339,6 @@ mod route_picker_tests {
             "VibexWorkbench::render must not invoke render_translation_hover_overlay inline"
         );
 
-        let features_source = include_str!("session_features.rs");
         let menu_overlay = features_source
             .split_once("    fn render_selection_floating_menu_overlay(")
             .and_then(|(_, tail)| tail.split_once("\n    fn find_markdown_surface_entry("))

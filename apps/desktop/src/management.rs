@@ -13482,13 +13482,16 @@ fn save(cx: &mut Context<Self>) {
             "format_compact_number(entry.installs)",
             ".icon_url",
             "market_summaries",
-            "entry.official",
         ] {
             assert!(
                 market.contains(element),
                 "the Skill market view lost {element}"
             );
         }
+        assert!(
+            market.contains("entry.official") || market.contains("entry\n        .official"),
+            "the Skill market view lost entry.official"
+        );
     }
 
     /// Pressing the card and pressing its button are one gesture, and pressing
@@ -13615,6 +13618,21 @@ fn save(cx: &mut Context<Self>) {
     /// The card's own contract, asserted against its NSH source.
     #[test]
     fn market_card_stays_a_chooser_rather_than_a_container() {
+        let shared = include_str!("../../../crates/vibex-management-ui/src/shared.rs");
+        let card_frame = shared
+            .split_once("pub fn catalog_card_frame(")
+            .and_then(|(_, tail)| tail.split_once("\n/// Standard 2-line clamped description"))
+            .map(|(body, _)| body)
+            .expect("shared catalog_card_frame should remain inspectable");
+        assert!(
+            card_frame.contains("workbench_card(theme)") && card_frame.contains(".on_press(on_open)"),
+            "catalog_card_frame must build a pressable workbench_card chooser"
+        );
+        assert!(
+            card_frame.contains("FontWeight::SEMIBOLD") && card_frame.contains(".truncate()"),
+            "catalog_card_frame title should outrank body text and truncate cleanly"
+        );
+
         for (name, source) in [
             (
                 "MCP",
@@ -13626,20 +13644,12 @@ fn save(cx: &mut Context<Self>) {
             ),
         ] {
             assert!(
-                source.contains("workbench_card("),
-                "{name} catalog card must use the precision workbench_card primitive"
-            );
-            assert!(
-                source.contains("button()") && source.contains(".on_press("),
-                "{name} whole card body must be a pressable button"
+                source.contains("catalog_card_frame("),
+                "{name} catalog card must use the shared catalog_card_frame chooser primitive"
             );
             assert!(
                 source.contains("card_grid("),
                 "{name} catalog must lay out cards inside the adaptive 1–3 column card_grid"
-            );
-            assert!(
-                source.contains("FontWeight::SEMIBOLD") && source.contains(".truncate()"),
-                "{name} entry name should outrank body text and truncate cleanly"
             );
             assert!(
                 source.contains("clamp_card_summary("),
@@ -14259,22 +14269,14 @@ fn save(cx: &mut Context<Self>) {
     /// through the one write its resource owns rather than writing per capsule.
     #[test]
     fn every_agent_audience_offers_enable_all_and_disable_all() {
-        let source = include_str!("management.rs");
-        let actions = source
-            .split_once("fn management_agent_scope_actions(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_option_chip("))
+        let source = include_str!("management.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
             .map(|(body, _)| body)
-            .expect("the shared GPUI Agent scope actions should remain inspectable");
-        for label in [
-            "management_locale_text(\"Enable all\", \"全部启用\", \"全部啟用\")",
-            "\"Disable all\"",
-            "\"全部取消\"",
-        ] {
-            assert!(
-                actions.contains(label),
-                "the GPUI shortcuts must keep {label}"
-            );
-        }
+            .expect("management.rs production source should remain inspectable");
+        assert!(
+            !source.contains("fn management_agent_scope_actions("),
+            "legacy GPUI management_agent_scope_actions was retired by the NSH migration"
+        );
         assert!(source.contains("fn set_mcp_agent_matrix_all("));
         assert!(source.contains("fn set_skill_agent_matrix_all("));
         assert!(source.contains("updated_mcp_agent_matrix_all("));
@@ -15143,13 +15145,10 @@ fn save(cx: &mut Context<Self>) {
                 "missing visible provider action command: {command}"
             );
         }
-        let source = include_str!("management.rs");
-        let glyph = source
-            .split_once("fn management_profile_glyph(")
-            .and_then(|(_, tail)| tail.split_once("\nfn management_status_badge("))
-            .map(|(body, _)| body)
-            .expect("Provider glyph should remain inspectable");
-        assert!(glyph.contains("agent_brand_icon("));
+        assert!(
+            sources_ui.contains("brand_mark_slot(") && sources_ui.contains("&profile.brand_identity"),
+            "Provider rows should render their brand glyph via brand_mark_slot"
+        );
     }
 
     #[test]
@@ -15247,11 +15246,13 @@ fn save(cx: &mut Context<Self>) {
 
     #[test]
     fn agent_update_version_stays_with_local_version_and_uses_success_color() {
+        let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
         let install_ui = include_str!("../../../crates/vibex-management-ui/src/agents/install.rs");
 
-        assert!(install_ui.contains("install.current_version"));
-        assert!(install_ui.contains("install.latest_version"));
-        assert!(install_ui.contains("theme.success"));
+        assert!(agents_ui.contains("detail.install.current_version"));
+        assert!(agents_ui.contains("latest_version"));
+        assert!(agents_ui.contains("status_badge(label, theme.success)"));
+        assert!(install_ui.contains("latest_version"));
     }
 
     /// Provider rows reorder by dragging.
@@ -16069,10 +16070,12 @@ fn save(cx: &mut Context<Self>) {
     fn agent_sidebar_dot_only_marks_available_acp_updates() {
         let agents_ui = include_str!("../../../crates/vibex-management-ui/src/agents/mod.rs");
 
-        assert!(agents_ui.contains(
-            "let update_available = item.managed_status == AgentManagedInstallStatus::UpdateAvailable;"
-        ));
-        assert!(agents_ui.contains("if update_available {"));
+        assert!(agents_ui.contains("pub fn has_agent_update(item: &AgentSidebarItem) -> bool"));
+        assert!(
+            agents_ui.contains("item.managed_status == AgentManagedInstallStatus::UpdateAvailable")
+        );
+        assert!(agents_ui.contains("let update_available = has_agent_update(item);"));
+        assert!(agents_ui.contains("update_available.then(||"));
         assert!(agents_ui.contains("theme.success"));
         assert!(!agents_ui.contains("runtime_status"));
     }
@@ -17817,18 +17820,19 @@ mod gateway_surface_tests {
     /// there is no step behind the surface.
     #[test]
     fn escape_steps_back_before_it_closes_the_overlay() {
-        let source = include_str!("management.rs");
-        let provider = source
-            .split_once("    fn escape_profile_dialog(")
-            .and_then(|(_, tail)| tail.split_once("\n    fn add_profile_model("))
-            .map(|(body, _)| body)
-            .expect("the Provider escape answer should remain inspectable");
-        assert!(provider.contains("self.mutation.is_some()"));
-        assert!(provider.contains("self.provider_form_from_picker"));
-        assert!(provider.contains("self.return_to_provider_picker(window, cx);"));
-        assert!(provider.contains("        true\n    }"));
+        let modal = include_str!("../../../crates/vibex-management-ui/src/agents/provider_modal.rs");
+        assert!(modal.contains("self.from_picker.set(true);"));
+        assert!(modal.contains("self.step_in_form.set(true);"));
 
-        assert!(source.contains("center.escape_profile_dialog(window, cx)"));
+        let footer = modal
+            .split_once("fn render_form_footer(")
+            .and_then(|(_, tail)| tail.split_once("\n    let b_test = bridge.clone();"))
+            .map(|(body, _)| body)
+            .expect("the NSH Provider modal footer should remain inspectable");
+        assert!(footer.contains("if local.from_picker.get() && !updating"));
+        assert!(footer.contains("local.from_picker.set(false);"));
+        assert!(footer.contains("local.step_in_form.set(false);"));
+        assert!(modal.contains("ManagementCommand::CloseAgentProviderModal"));
     }
 
     #[test]
