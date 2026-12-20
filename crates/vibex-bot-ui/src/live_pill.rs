@@ -133,12 +133,16 @@ pub enum BotLivePillCommand {
     SetExpanded(bool),
     ToggleMute(bool),
     SetMode(BotLiveCoPilotMode),
+    SetCaptureScope(BotLiveCaptureScope),
     Pause,
     Resume,
     HardStop,
     EndCoPilot,
     SendText(String),
     ResolveConfirm { request_id: String, approved: bool },
+    ReplayDemo,
+    SaveDemoToMemory,
+    ClearDemo,
     OpenWorkerSession(VibexSessionId),
     CloseWindow,
 }
@@ -744,6 +748,188 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 );
             }
 
+            // 2c-bis. Demonstrate ("Show me") semantic recording panel
+            if let Some(demo) = live.and_then(|l| l.demo_recording.as_ref())
+                && (mode == BotLiveCoPilotMode::Demonstrate || !demo.steps.is_empty())
+            {
+                let step_count = demo.steps.len();
+                let replay_running = demo.replay_running;
+                let has_steps = step_count > 0;
+                let b_clear = bridge.clone();
+                let b_replay = bridge.clone();
+                let b_save = bridge.clone();
+
+                let mut demo_box = view()
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_subtle)
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(view().size(px(7.0)).rounded_full().bg(
+                                        if replay_running {
+                                            pal.accent
+                                        } else {
+                                            theme.warning
+                                        },
+                                    ))
+                                    .child(
+                                        text(demo_status_label(step_count, replay_running, locale))
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg),
+                                    ),
+                            )
+                            .child(when(
+                                move || has_steps && !replay_running,
+                                move || {
+                                    let bc = b_clear.clone();
+                                    button()
+                                        .on_press(move || bc.send(BotLivePillCommand::ClearDemo))
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .rounded(px(6.0))
+                                        .hover(move |s| s.bg(theme.surface_hover))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            text(locale.tr("Clear", "清空", "清空"))
+                                                .text_size(px(10.5))
+                                                .text_color(theme.fg_muted),
+                                        )
+                                },
+                            )),
+                    );
+
+                if demo.steps.is_empty() {
+                    demo_box = demo_box.child(
+                        text(locale.tr(
+                            "Click or Alt+drag on screen to demonstrate steps.",
+                            "在屏幕上点击或按住 Alt 圈选即可录制示范步骤。",
+                            "在螢幕上點擊或按住 Alt 圈選即可錄製示範步驟。",
+                        ))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                    );
+                } else {
+                    for step in demo.steps.iter().rev().take(4).rev() {
+                        demo_box = demo_box.child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    text(format!("{}.", step.index))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                )
+                                .child(
+                                    text(step.summary.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(11.0))
+                                        .text_color(if step.redacted {
+                                            theme.fg_muted
+                                        } else {
+                                            theme.fg
+                                        })
+                                        .truncate(),
+                                ),
+                        );
+                    }
+
+                    if let Some(note) = demo.last_replay_summary.as_deref() {
+                        demo_box = demo_box.child(
+                            text(note.to_string())
+                                .text_size(px(10.5))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        );
+                    } else if demo.saved_memory_journal_id.is_some() {
+                        demo_box = demo_box.child(
+                            text(locale.tr(
+                                "Saved to Bot memory",
+                                "已保存到 Bot 记忆",
+                                "已儲存到 Bot 記憶",
+                            ))
+                            .text_size(px(10.5))
+                            .text_color(theme.success),
+                        );
+                    }
+
+                    demo_box = demo_box.child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        if !replay_running {
+                                            b_save.send(BotLivePillCommand::SaveDemoToMemory);
+                                        }
+                                    })
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.surface_card)
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(locale.tr("Save to memory", "存为记忆", "存為記憶"))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    ),
+                            )
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        if !replay_running {
+                                            b_replay.send(BotLivePillCommand::ReplayDemo);
+                                        }
+                                    })
+                                    .h(px(24.0))
+                                    .px(px(9.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.accent)
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        text(if replay_running {
+                                            locale.tr("Replaying", "回放中", "回放中")
+                                        } else {
+                                            locale.tr("Replay steps", "回放步骤", "回放步驟")
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(contrast_fg(pal.accent)),
+                                    ),
+                            ),
+                    );
+                }
+
+                body = body.child(demo_box);
+            }
+
             // 2d. Bounded Live Transcript Strip
             let mut transcript_col = view().w_full().p(px(8.0)).flex_col().gap(px(6.0));
             if snap.transcript.is_empty() {
@@ -916,8 +1102,10 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 );
             body = body.child(composer);
 
-            // 2g. Footer Band: capture scope + shortcut hint + quiet destructive End co-pilot
+            // 2g. Footer Band: capture scope toggle + shortcut hint + quiet destructive End co-pilot
             let bridge_end = bridge.clone();
+            let bridge_scope = bridge.clone();
+            let next_scope = next_capture_scope(capture_scope);
             let footer = view()
                 .w_full()
                 .pt(px(2.0))
@@ -931,11 +1119,16 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .items_center()
                         .gap(px(6.0))
                         .child(
-                            view()
+                            button()
+                                .on_press(move || {
+                                    bridge_scope
+                                        .send(BotLivePillCommand::SetCaptureScope(next_scope));
+                                })
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(6.0))
                                 .bg(theme.surface_subtle)
+                                .hover(move |s| s.bg(theme.surface_hover))
                                 .child(
                                     text(capture_scope_label(capture_scope, locale))
                                         .text_size(px(10.5))
@@ -971,6 +1164,40 @@ pub fn BotLivePillRoot() -> impl IntoElement {
 
             container.child(body).into_element()
         }))
+}
+
+/// Cycles the live screen capture scope cleanly in footer quick-switch order.
+pub fn next_capture_scope(scope: BotLiveCaptureScope) -> BotLiveCaptureScope {
+    match scope {
+        BotLiveCaptureScope::ActiveWindow => BotLiveCaptureScope::Display,
+        BotLiveCaptureScope::Display => BotLiveCaptureScope::VirtualDesktop,
+        BotLiveCaptureScope::VirtualDesktop => BotLiveCaptureScope::ActiveWindow,
+    }
+}
+
+/// Concise localized header label for the `Demonstrate` ("Show me") recording panel.
+pub fn demo_status_label(
+    step_count: usize,
+    replay_running: bool,
+    locale: BotSpaceLocale,
+) -> String {
+    if replay_running {
+        return locale
+            .tr("Replaying workflow", "正在回放步骤", "正在回放步驟")
+            .to_string();
+    }
+    if step_count == 0 {
+        locale
+            .tr("Show me · Ready", "看我示范 · 待录制", "看我示範 · 待錄製")
+            .to_string()
+    } else {
+        locale.tr_fmt(
+            "Show me · {count} steps",
+            "看我示范 · 已录 {count} 步",
+            "看我示範 · 已錄 {count} 步",
+            &[("count", step_count.to_string())],
+        )
+    }
 }
 
 /// Default Target-Anchored Confirm Pill width (logical px).
@@ -1169,5 +1396,33 @@ mod tests {
         }
         assert_eq!(snap.transcript.len(), PILL_MAX_TRANSCRIPT_LINES);
         assert_eq!(snap.transcript.last().unwrap().text, "line 39");
+    }
+
+    #[test]
+    fn capture_scope_cycles_and_demo_status_copy_has_no_trailing_ellipses() {
+        assert_eq!(
+            next_capture_scope(BotLiveCaptureScope::ActiveWindow),
+            BotLiveCaptureScope::Display
+        );
+        assert_eq!(
+            next_capture_scope(BotLiveCaptureScope::Display),
+            BotLiveCaptureScope::VirtualDesktop
+        );
+        assert_eq!(
+            next_capture_scope(BotLiveCaptureScope::VirtualDesktop),
+            BotLiveCaptureScope::ActiveWindow
+        );
+
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for (count, running) in [(0, false), (3, false), (3, true)] {
+                let lbl = demo_status_label(count, running, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+        }
     }
 }

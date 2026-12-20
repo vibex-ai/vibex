@@ -330,7 +330,9 @@ impl BotLiveOverlaySurface {
             }
             BotLiveCoPilotEventKind::TranscriptDelta { .. }
             | BotLiveCoPilotEventKind::WorkerStatusLinked { .. }
-            | BotLiveCoPilotEventKind::CapabilitiesDegraded { .. } => {}
+            | BotLiveCoPilotEventKind::CapabilitiesDegraded { .. }
+            | BotLiveCoPilotEventKind::CaptureScopeChanged { .. }
+            | BotLiveCoPilotEventKind::DemoRecordingUpdated { .. } => {}
         }
         self.sync_click_through(window);
         cx.notify();

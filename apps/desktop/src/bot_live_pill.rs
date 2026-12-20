@@ -286,6 +286,21 @@ impl BotLivePillSurface {
                 self.snapshot
                     .push_transcript(BotLiveTranscriptRole::System, reason, true);
             }
+            BotLiveCoPilotEventKind::CaptureScopeChanged { capture_scope } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.capture_scope = capture_scope;
+                }
+            }
+            BotLiveCoPilotEventKind::DemoRecordingUpdated { recording } => {
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    live.seq = event.seq;
+                    live.demo_recording = recording;
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live.clone(),
+                    ))));
+                }
+            }
             BotLiveCoPilotEventKind::SessionEnded { .. } => {
                 self.snapshot.live = None;
                 cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(None));
@@ -325,6 +340,40 @@ impl BotLivePillSurface {
                 self.run_snapshot_command(
                     cx,
                     tokio.spawn(async move { backend.bot().set_bot_live_mode(mode).await }),
+                );
+            }
+            BotLivePillCommand::SetCaptureScope(scope) => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(
+                        async move { backend.bot().set_bot_live_capture_scope(scope).await },
+                    ),
+                );
+            }
+            BotLivePillCommand::ReplayDemo => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().replay_bot_live_demo().await }),
+                );
+            }
+            BotLivePillCommand::SaveDemoToMemory => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().save_bot_live_demo(None).await }),
+                );
+            }
+            BotLivePillCommand::ClearDemo => {
+                let backend = self.backend.clone();
+                let tokio = self.tokio.clone();
+                self.run_snapshot_command(
+                    cx,
+                    tokio.spawn(async move { backend.bot().clear_bot_live_demo().await }),
                 );
             }
             BotLivePillCommand::Pause => {

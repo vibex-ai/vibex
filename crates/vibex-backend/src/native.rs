@@ -7623,6 +7623,60 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn set_bot_live_capture_scope(
+        &self,
+        scope: vibex_core::BotLiveCaptureScope,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .set_capture_scope(scope)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn replay_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .replay_demo_recording()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn save_bot_live_demo(
+        &self,
+        topic: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .save_demo_recording_to_memory(topic)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn clear_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .clear_demo_recording()
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 impl crate::ForgeBackend for NativeBackend {
@@ -8524,6 +8578,49 @@ mod tests {
             vibex_core::BotLivePointerGesture::CircleRegion
         );
         assert!(circled.bounds.is_some());
+
+        let scoped = backend
+            .set_bot_live_capture_scope(vibex_core::BotLiveCaptureScope::Display)
+            .await
+            .expect("set capture scope");
+        assert_eq!(
+            scoped.capture_scope,
+            vibex_core::BotLiveCaptureScope::Display
+        );
+
+        let demo_mode = backend
+            .set_bot_live_mode(vibex_core::BotLiveCoPilotMode::Demonstrate)
+            .await
+            .expect("enter demonstrate mode");
+        assert!(demo_mode.demo_recording.is_some());
+
+        let _ = backend
+            .ingest_bot_live_circle_region(vibex_core::ComputerRect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 40.0,
+            })
+            .await
+            .expect("record demo circle step");
+        let saved_demo = backend
+            .save_bot_live_demo(Some("live-demo".to_string()))
+            .await
+            .expect("save demo to memory");
+        assert!(
+            saved_demo
+                .demo_recording
+                .as_ref()
+                .and_then(|r| r.saved_memory_journal_id.as_ref())
+                .is_some()
+        );
+        let cleared_demo = backend.clear_bot_live_demo().await.expect("clear demo");
+        assert!(
+            cleared_demo
+                .demo_recording
+                .as_ref()
+                .is_some_and(|r| r.steps.is_empty())
+        );
 
         backend
             .send_bot_live_text("Hello pilot".to_string())

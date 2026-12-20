@@ -1504,6 +1504,52 @@ impl ComputerService {
         engine.zoom_region(request).await
     }
 
+    /// Captures a raw desktop or window screenshot for live visual streaming,
+    /// yielding quietly when an active tool call holds the engine and refusing
+    /// credential applications.
+    pub async fn capture_raw_screenshot(
+        &self,
+        app_id: Option<&str>,
+        window_id: Option<&str>,
+    ) -> ComputerResult<Option<vibex_core::ComputerScreenshot>> {
+        if self.inner.active_tool_calls.load(Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        if let Some(app) = app_id.filter(|s| !s.trim().is_empty())
+            && vibex_core::is_credential_application(app)
+        {
+            return Ok(None);
+        }
+        let engine = self.engine()?;
+        engine.screenshot(app_id, window_id).await
+    }
+
+    /// Resolves a fresh generation-scoped element reference from the session's
+    /// most recent `get_app_state` observation matching optional `(role, name)`.
+    pub async fn find_cached_element_reference(
+        &self,
+        session_id: &ComputerSessionId,
+        role: Option<&str>,
+        name: Option<&str>,
+    ) -> Option<String> {
+        let sessions = self.inner.sessions.lock().await;
+        let snapshot = sessions.get(session_id)?.snapshot.as_ref()?;
+        let role = role.map(str::trim).filter(|s| !s.is_empty());
+        let name = name.map(str::trim).filter(|s| !s.is_empty());
+        if role.is_none() && name.is_none() {
+            return None;
+        }
+        snapshot
+            .elements
+            .iter()
+            .find(|el| {
+                !el.disabled
+                    && role.is_none_or(|r| el.role.eq_ignore_ascii_case(r))
+                    && name.is_none_or(|n| el.name.eq_ignore_ascii_case(n))
+            })
+            .map(|el| el.reference.clone())
+    }
+
     /// Deterministically checks an expected post-action UI state.
     pub async fn verify_state(
         &self,

@@ -17,6 +17,7 @@ pub mod audio;
 pub mod audio_system;
 pub mod backend;
 pub mod composed;
+pub mod demo;
 pub mod error;
 pub mod floor;
 pub mod input_monitor;
@@ -41,6 +42,7 @@ pub use composed::{
     ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
     ComposedTtsEndpoint, LocalVadConfig, validate_loopback_base_url,
 };
+pub use demo::{DemoRecorder, DemoReplayStep};
 pub use error::{RealtimeError, RealtimeResult};
 pub use floor::{
     DeicticPointerTracker, FLOOR_POINTER_DEADBAND_PX, FloorController, FloorReaction,
@@ -63,7 +65,8 @@ pub use tools::{
 pub use vision::{
     ACTIVE_CADENCE_MS, CLICK_RIPPLE_WINDOW_MS, DEFAULT_DIFF_THRESHOLD, DEFAULT_JPEG_QUALITY,
     DEFAULT_MAX_FRAME_EDGE_PX, FrameScheduler, FrameSchedulerConfig, IDLE_CADENCE_MS,
-    POINTER_TRAIL_WINDOW_MS, PointerCompositor, PointerOverlayState, RawRgbFrame,
+    NullScreenFrameSource, POINTER_TRAIL_WINDOW_MS, PointerCompositor, PointerOverlayState,
+    RawRgbFrame, ScreenFrameSource, SimulatedScreenFrameSource, decode_computer_screenshot,
 };
 pub use wire::{
     GeminiLiveWire, MockLiveCortexBackend, MockScriptedStep, MockWire, OpenAiCompatRealtimeWire,

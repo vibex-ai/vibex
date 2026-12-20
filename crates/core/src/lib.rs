@@ -179,13 +179,14 @@ pub use browser::{
 };
 
 pub use bot_live::{
-    BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_IDLE_TIMEOUT_SECS,
-    BOT_LIVE_MAX_OVERLAY_SHAPES, BOT_LIVE_MAX_SELECTION_EXCERPT_CHARS,
-    BOT_LIVE_MAX_SUMMARY_BULLETS, BOT_LIVE_MIN_IDLE_TIMEOUT_SECS,
-    BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveBackendSelection, BotLiveBrainSource,
-    BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotEvent,
-    BotLiveCoPilotEventKind, BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot,
-    BotLiveConfirmRequest, BotLiveConfirmResolution, BotLiveConfirmSource, BotLiveExpressionHint,
+    BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_GATEWAY_AGENT, BOT_LIVE_MAX_DEMO_STEPS,
+    BOT_LIVE_MAX_IDLE_TIMEOUT_SECS, BOT_LIVE_MAX_OVERLAY_SHAPES,
+    BOT_LIVE_MAX_SELECTION_EXCERPT_CHARS, BOT_LIVE_MAX_SUMMARY_BULLETS,
+    BOT_LIVE_MIN_IDLE_TIMEOUT_SECS, BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveBackendSelection,
+    BotLiveBrainSource, BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig,
+    BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotMode, BotLiveCoPilotPhase,
+    BotLiveCoPilotSnapshot, BotLiveConfirmRequest, BotLiveConfirmResolution, BotLiveConfirmSource,
+    BotLiveDemoRecording, BotLiveDemoStep, BotLiveDemoStepKind, BotLiveExpressionHint,
     BotLiveOverlayShape, BotLivePlatformCapabilities, BotLivePointerGesture, BotLiveSttConfig,
     BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, DeicticPointerContext,
     StartBotLiveCoPilotRequest, bot_live_codes,
