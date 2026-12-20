@@ -830,7 +830,7 @@ impl CuaDriverCli {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn invoke_with_timeout(
         &self,
         tool: &str,
@@ -847,7 +847,7 @@ impl CuaDriverCli {
     /// `get_window_state` whose pixels could not be attributed to the window
     /// comes back with `screenshot_error` and exit 1 — and turning that into a
     /// hard error would fail an observation the caller can still use.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn invoke_allowing_partial(
         &self,
         tool: &str,

@@ -34433,6 +34433,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-realtime@0.1.17:e680f73b41889ebc",
+      "name": "vibex-realtime",
+      "version": "0.1.17",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-realtime@0.1.17",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/realtime"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-relay@0.1.17:0c0a0267098c7864",
       "name": "vibex-relay",
       "version": "0.1.17",
@@ -49816,6 +49852,7 @@
         "cargo:vibex-model-gateway@0.1.17:5811db0c4b687e85",
         "cargo:vibex-operator@0.1.17:00a27b49ec568a47",
         "cargo:vibex-phone@0.1.17:450e50912b64b981",
+        "cargo:vibex-realtime@0.1.17:e680f73b41889ebc",
         "cargo:vibex-relay@0.1.17:0c0a0267098c7864",
         "cargo:vibex-remote@0.1.17:b2402acf3d0333d8",
         "cargo:vibex-terminal-ui@0.1.17:81e25774d4aead5f",
@@ -50098,6 +50135,25 @@
         "cargo:thiserror@2.0.18:c19b7c6f923b580a",
         "cargo:tokio@1.54.2:c19b7c6f923b580a",
         "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:uuid@1.23.3:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.17:a1f32ad3e304847a"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-realtime@0.1.17:e680f73b41889ebc",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:reqwest@0.13.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:tokio-tungstenite@0.28.0:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:url@2.5.8:c19b7c6f923b580a",
         "cargo:uuid@1.23.3:c19b7c6f923b580a",
         "cargo:vibex-core@0.1.17:a1f32ad3e304847a"
       ]

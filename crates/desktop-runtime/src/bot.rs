@@ -21329,6 +21329,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create regular session");
@@ -21344,6 +21345,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create worker session");
