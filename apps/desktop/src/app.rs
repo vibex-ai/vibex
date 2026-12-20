@@ -4963,7 +4963,7 @@ fn timeline_reasoning_summary_cached_at(
         return snapshot.summary.clone();
     }
 
-    let (plain, _) = agent_markdown_summary(source);
+    let plain = markdown_plain_text(utf8_prefix(source, AGENT_TURN_PREVIEW_MARKDOWN_MAX_BYTES));
     let preview: Arc<str> = Arc::from(reasoning_preview_text(&plain));
     let summary = AgentReasoningSummary {
         has_more: plain.chars().count() > AGENT_THINKING_LABEL_MAX_CHARS,
@@ -4991,6 +4991,67 @@ fn timeline_reasoning_summary_cached_at(
         },
     );
     summary
+}
+
+/// Returns `true` when `key` has already been summarized on screen and the
+/// updated reasoning text produces the exact same collapsed preview label and
+/// `has_more` flag — allowing `TimelineSurfaceView` to skip a no-op repaint.
+fn timeline_reasoning_summary_preview_unchanged(
+    cache: &mut BTreeMap<String, (i64, TimelineReasoningSummarySnapshot)>,
+    key: &str,
+    sequence: i64,
+    source: &str,
+    append_only: bool,
+    now: Instant,
+) -> bool {
+    let source_ptr = source.as_ptr() as usize;
+    let Some((cached_sequence, snapshot)) = cache.get_mut(key) else {
+        return false;
+    };
+    if append_only
+        && snapshot.source_len >= AGENT_TURN_PREVIEW_MARKDOWN_MAX_BYTES
+        && source.len() >= snapshot.source_len
+    {
+        // Only the first `AGENT_TURN_PREVIEW_MARKDOWN_MAX_BYTES` UTF-8 bytes
+        // feed `preview` and `has_more`, so an append-only delta past that
+        // prefix cannot alter what a collapsed live reasoning row draws.
+        *cached_sequence = sequence;
+        snapshot.source_len = source.len();
+        snapshot.source_ptr = source_ptr;
+        return true;
+    }
+    let before_preview = snapshot.summary.preview.clone();
+    let before_has_more = snapshot.summary.has_more;
+    let plain = markdown_plain_text(utf8_prefix(source, AGENT_TURN_PREVIEW_MARKDOWN_MAX_BYTES));
+    let preview: Arc<str> = Arc::from(reasoning_preview_text(&plain));
+    let has_more = plain.chars().count() > AGENT_THINKING_LABEL_MAX_CHARS;
+    let unchanged = preview == before_preview && has_more == before_has_more;
+    let summary = AgentReasoningSummary {
+        has_more,
+        plain: Arc::from(plain),
+        preview,
+    };
+    insert_bounded_timeline_projection(
+        cache,
+        key.to_string(),
+        sequence,
+        TimelineReasoningSummarySnapshot {
+            source_len: source.len(),
+            source_ptr,
+            refreshed_at: now,
+            summary,
+        },
+        TIMELINE_REASONING_SUMMARY_CACHE_LIMIT,
+        TIMELINE_REASONING_SUMMARY_CACHE_BYTES,
+        |snapshot| {
+            snapshot
+                .summary
+                .plain
+                .len()
+                .saturating_add(snapshot.summary.preview.len())
+        },
+    );
+    unchanged
 }
 
 #[cfg(test)]
@@ -9147,11 +9208,25 @@ impl SessionView {
             let content: Pixels = self.timeline_row_sizes.iter().map(|row| row.height).sum();
             let viewport = self.timeline_scroll.viewport_bounds().size.height;
             if content <= viewport {
-                self.timeline_scroll.scroll_to(gpui::ListOffset::default());
-            } else {
+                // Skip bumping `ListState.version` when the list cannot scroll
+                // at all (`max_offset <= 0`): re-calling `scroll_to` on every
+                // streaming growth frame spuriously promotes an unscrollable
+                // list into a scroll layer (`inside_layer == true`) and
+                // disables `.cached()` retention on settled `TimelineTurnView`s.
+                if viewport <= px(0.0)
+                    || self.timeline_scroll.max_offset_for_scrollbar().y > px(0.0)
+                {
+                    self.timeline_scroll.scroll_to(gpui::ListOffset::default());
+                }
+            } else if !self.timeline_scroll.is_following_tail() {
                 // The list follows its own tail while the reader is on it: that is
                 // the only state in which it paints from the end anchor instead of
                 // re-deriving a row anchor one padding band lower every frame.
+                // Once actively following tail, `gpui::list`'s layout pass
+                // already pins `(item_count, 0px)` automatically; re-calling
+                // `set_follow_mode(Tail)` or `scroll_to_end()` unconditionally
+                // bumps `ListState.version` and spuriously promotes the scroll
+                // layer during streaming.
                 self.timeline_scroll.set_follow_mode(gpui::FollowMode::Tail);
                 self.timeline_scroll.scroll_to_end();
             }
@@ -9172,6 +9247,18 @@ impl SessionView {
         if !self.timeline_follow.following_bottom
             || self.timeline_scrollbar_interaction_active
             || self.pending_timeline_reveal_delta != px(0.0)
+            || self.timeline_scroll.is_following_tail()
+        {
+            return;
+        }
+        // A transcript that fits inside its viewport cannot scroll. Calling
+        // `scroll_to_end()` anyway bumps `ListState.version` on every frame
+        // (`scrolled_to_end` returns `None` when `scroll_max <= 0`), which
+        // spuriously promotes an unscrollable `gpui::list` into a scroll layer
+        // (`inside_layer == true`) and disables `.cached()` retention on every
+        // settled `TimelineTurnView`.
+        if self.timeline_scroll.viewport_bounds().size.height > px(0.0)
+            && self.timeline_scroll.max_offset_for_scrollbar().y <= px(0.0)
         {
             return;
         }
@@ -51553,6 +51640,15 @@ impl VibexWorkbench {
                 TimelinePayload::SystemNotice(notice) if notice.is_context_compaction()
             )
         });
+        let updated_ui_surface_ids: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.item.payload {
+                TimelinePayload::UiSurface(surface) => Some(surface.surface_id.to_string()),
+                TimelinePayload::UiSurfaceAction(action) => Some(action.surface_id.to_string()),
+                _ => None,
+            })
+            .collect();
+        let ui_surface_changed = !updated_ui_surface_ids.is_empty();
 
         let previous_end_sequence = self.timeline.authoritative_end_sequence;
         let updates_existing_item = previous_end_sequence
@@ -51616,7 +51712,22 @@ impl VibexWorkbench {
         let optimistic_reconciled = changed > 0 && self.reconcile_optimistic_user_message();
         let pending_edit_reconciled = changed > 0 && self.reconcile_pending_user_message_edit();
         let timeline_truncated = self.timeline.items.len() < previous_item_count;
+        if changed > 0
+            && !ui_surface_changed
+            && (!updates_existing_item || reasoning_revision)
+            && !timeline_truncated
+            && !self.timeline.needs_authoritative_refetch
+            && let Some(entry) = self
+                .timeline_resolved_ui_surfaces_cache
+                .borrow_mut()
+                .as_mut()
+            && entry.session_id == self.timeline.session_id
+        {
+            entry.revision = self.timeline.revision;
+            entry.item_count = self.timeline.items.len();
+        }
         let mut surface_only = false;
+        let mut repaint_needed = changed > 0;
         if changed > 0 {
             // A view that still owes an authoritative refetch is not the
             // session's tail — it fell behind the live stream — so its last
@@ -51728,13 +51839,19 @@ impl VibexWorkbench {
             } else {
                 self.refresh_last_timeline_size()
             };
-            if timeline_should_auto_follow_content(
+            let should_auto_follow = timeline_should_auto_follow_content(
                 self.timeline_follow.following_bottom,
                 self.timeline_scroll_wheel_idle_task.is_some(),
                 self.timeline_scrollbar_interaction_active,
                 content_extent_changed,
-            ) {
+            );
+            if should_auto_follow {
                 self.request_timeline_scroll_to_latest();
+            }
+            if !updated_ui_surface_ids.is_empty() && !self.timeline_turn_views.is_empty() {
+                for surface_id in &updated_ui_surface_ids {
+                    self.invalidate_ui_surface_turn_measurement(surface_id);
+                }
             }
             let after_turns_len = self.conversation_turns_cache.len();
             let after_summary = self.conversation_turns_summary;
@@ -51768,9 +51885,36 @@ impl VibexWorkbench {
                 && after_max_offset_positive == before_max_offset_positive
                 && (self.timeline_follow.following_bottom
                     || (after_max_offset_positive == before_bottom_visible));
+            if surface_only
+                && reasoning_updates.is_some()
+                && reasoning_display_mode == ReasoningDisplayMode::LatestAtBottom
+                && !self.bot_shell.bot_mode
+                && !content_extent_changed
+                && !should_auto_follow
+                && let Some(turn) = self.conversation_turns_cache.last().cloned()
+                && turn.conclusion_row.is_none()
+                && !timeline_turn_finished(&turn)
+            {
+                let row_id = format!("reasoning-live:{}", turn.id);
+                if !self.reasoning_row_open(&row_id)
+                    && let Some(body) = turn.live_status.as_deref()
+                {
+                    let sequence = i64::try_from(self.timeline.revision).unwrap_or(i64::MAX);
+                    if timeline_reasoning_summary_preview_unchanged(
+                        &mut self.timeline_reasoning_summaries,
+                        &row_id,
+                        sequence,
+                        body,
+                        !reasoning_revision,
+                        Instant::now(),
+                    ) {
+                        repaint_needed = false;
+                    }
+                }
+            }
         }
         (
-            changed > 0,
+            repaint_needed,
             self.timeline.needs_authoritative_refetch,
             surface_only,
         )
@@ -52997,6 +53141,7 @@ impl VibexWorkbench {
         }
         self.timeline_measured_turn_heights.remove(turn_id);
         self.timeline_estimated_turn_heights.remove(turn_id);
+        self.timeline_turn_views.remove(turn_id);
         self.clear_timeline_turn_layout(turn_id);
     }
 
@@ -115016,12 +115161,28 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
+    fn timeline_ui_surface_row_is_retainable(
+        &self,
+        resolved_surfaces: &BTreeMap<vibex_core::UiSurfaceId, vibex_ui::ResolvedUiSurface>,
+        row: &TimelineRow,
+    ) -> bool {
+        let Some(resolved) = self.ui_surface_in_resolved(resolved_surfaces, row) else {
+            return false;
+        };
+        resolved.payload.mode == vibex_core::UiSurfaceMode::Spec
+            && !resolved.is_waiting()
+            && resolved.effective_status != vibex_core::UiSurfaceStatus::Streaming
+    }
+
     fn settled_timeline_turn_fingerprint(
         &mut self,
         turn: &TimelineConversationTurn,
         turn_index: usize,
         turn_count: usize,
         row_height: Pixels,
+        resolved_ui_surfaces: Option<
+            &BTreeMap<vibex_core::UiSurfaceId, vibex_ui::ResolvedUiSurface>,
+        >,
         cx: &App,
     ) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
@@ -115055,6 +115216,49 @@ impl VibexWorkbench {
         }
         if let Some(last_proc) = turn.process_rows.last() {
             last_proc.last_sequence.hash(&mut hasher);
+        }
+        if let Some(resolved_surfaces) = resolved_ui_surfaces {
+            for row in turn
+                .process_rows
+                .iter()
+                .filter(|row| row.kind == TimelineRowKind::UiSurface)
+            {
+                row.id.hash(&mut hasher);
+                row.last_sequence.hash(&mut hasher);
+                if let Some(resolved) = self.ui_surface_in_resolved(resolved_surfaces, row) {
+                    let surface_id = resolved.payload.surface_id.as_str();
+                    surface_id.hash(&mut hasher);
+                    resolved.payload.revision.hash(&mut hasher);
+                    resolved.latest_sequence.hash(&mut hasher);
+                    std::mem::discriminant(&resolved.effective_status).hash(&mut hasher);
+                    resolved.payload.pinned.hash(&mut hasher);
+                    resolved.payload.title.hash(&mut hasher);
+                    resolved.payload.subtitle.hash(&mut hasher);
+                    resolved.payload.origin_label.hash(&mut hasher);
+                    resolved.payload.fallback_markdown.len().hash(&mut hasher);
+                    if let Some(action) = resolved.action.as_ref() {
+                        action.action_id.hash(&mut hasher);
+                        action.label.hash(&mut hasher);
+                        action.values.len().hash(&mut hasher);
+                    }
+                    if let Some(form) = self.ui_surface_forms.get(surface_id) {
+                        form.expanded_after_settled.hash(&mut hasher);
+                        form.show_raw_json.hash(&mut hasher);
+                        form.submit_error.hash(&mut hasher);
+                        form.submitting.hash(&mut hasher);
+                        form.active_tabs.len().hash(&mut hasher);
+                        for (node_id, tab_id) in &form.active_tabs {
+                            node_id.hash(&mut hasher);
+                            tab_id.hash(&mut hasher);
+                        }
+                        form.selected_table_rows.len().hash(&mut hasher);
+                        for (node_id, row_index) in &form.selected_table_rows {
+                            node_id.hash(&mut hasher);
+                            row_index.hash(&mut hasher);
+                        }
+                    }
+                }
+            }
         }
         if let Some(conclusion) = turn.conclusion_row.as_ref() {
             conclusion.id.hash(&mut hasher);
@@ -115117,10 +115321,20 @@ impl VibexWorkbench {
                 .conclusion_row
                 .as_ref()
                 .is_some_and(|row| row.streaming)
-            || turn
-                .process_rows
-                .iter()
-                .any(|row| row.kind == TimelineRowKind::UiSurface || row.streaming)
+            || turn.process_rows.iter().any(|row| row.streaming)
+        {
+            return None;
+        }
+        let has_ui_surface = turn
+            .process_rows
+            .iter()
+            .any(|row| row.kind == TimelineRowKind::UiSurface);
+        let resolved_ui_surfaces = has_ui_surface.then(|| self.resolved_ui_surfaces_cached());
+        if let Some(resolved_surfaces) = resolved_ui_surfaces.as_deref()
+            && turn.process_rows.iter().any(|row| {
+                row.kind == TimelineRowKind::UiSurface
+                    && !self.timeline_ui_surface_row_is_retainable(resolved_surfaces, row)
+            })
         {
             return None;
         }
@@ -115131,6 +115345,17 @@ impl VibexWorkbench {
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
         if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return None;
+        }
+        // Keep turns with viewport-windowed long bodies uncached so scrolling
+        // through a multi-chunk turn mounts newly visible chunks on demand.
+        if turn.conclusion_row.as_ref().is_some_and(|row| {
+            self.timeline_body_windows.contains_key(&row.id)
+                || self.timeline_body_windowed(&row.body)
+        }) || turn.process_rows.iter().any(|row| {
+            self.timeline_body_windows.contains_key(&row.id)
+                || self.timeline_body_windowed(&row.body)
+        }) {
             return None;
         }
         // Inline user-message editing mounts live text inputs inside the turn.
@@ -115163,8 +115388,14 @@ impl VibexWorkbench {
             return None;
         }
 
-        let fingerprint =
-            self.settled_timeline_turn_fingerprint(turn, turn_index, turn_count, row_height, cx);
+        let fingerprint = self.settled_timeline_turn_fingerprint(
+            turn,
+            turn_index,
+            turn_count,
+            row_height,
+            resolved_ui_surfaces.as_deref(),
+            cx,
+        );
         let next_params = TimelineTurnRenderParams {
             turn: turn.clone(),
             turn_index,
