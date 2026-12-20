@@ -239,6 +239,13 @@ impl VibexWorkbench {
         {
             self.ensure_session_view(&existing_id);
             self.ensure_session_group_view_loaded(&existing_id, cx);
+            let needs_runtime_state = self
+                .session_views
+                .get(&existing_id_str)
+                .is_none_or(|view| view.runtime_selection.is_none());
+            if needs_runtime_state {
+                self.fetch_side_chat_runtime_selection(&existing_id, cx);
+            }
             if self.registered_session(&existing_id_str).is_none() {
                 self.fetch_side_chat_session_metadata(
                     parent_session_id.clone(),
@@ -330,16 +337,25 @@ impl VibexWorkbench {
             .insert(side_chat_id_str.clone(), optimistic_session);
         self.queue_ui_state();
 
-        // Pre-seed the Side Chat's SessionView with the parent's runtime
-        // selection so the composer is immediately ready for input.
-        let seeded_runtime_state = self.runtime_selection.clone();
+        // Pre-seed the Side Chat's SessionView with a clean initial runtime
+        // state (zeroed revisions so it never borrows the main chat's revision
+        // numbers) so the composer is immediately ready for input and tuning.
+        let seeded_runtime_state = vibex_core::AgentSessionRuntimeSelectionState {
+            desired: runtime_selection.clone(),
+            effective: runtime_selection.clone(),
+            status: vibex_core::SessionRuntimeSelectionStatus::Ready,
+            session_revision: 0,
+            selection_revision: 0,
+            current_binding_id: None,
+            activation_generation: 0,
+            pending_switch_id: None,
+            actionable_error: None,
+        };
         self.ensure_session_view(&side_chat_id);
         self.with_session_view(&side_chat_id, |this| {
             this.timeline.session_id = Some(side_chat_id.clone());
             this.agent_loading = false;
-            if let Some(state) = seeded_runtime_state {
-                this.runtime_selection = Some(state);
-            }
+            this.runtime_selection = Some(seeded_runtime_state);
             if let Some(text) = quote_text.as_deref() {
                 this.quote_in_composer(text, window, cx);
             }
@@ -397,6 +413,7 @@ impl VibexWorkbench {
                         this.side_chat_sessions_by_id
                             .insert(sid_str.clone(), session.clone());
                         this.load_session_group_view(&session.id, true, cx);
+                        this.fetch_side_chat_runtime_selection(&session.id, cx);
                         cx.notify();
                     }
                     Ok(Err(error)) => {
@@ -490,6 +507,40 @@ impl VibexWorkbench {
         self.queue_ui_state();
     }
 
+    pub(super) fn fetch_side_chat_runtime_selection(
+        &mut self,
+        side_chat_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let authority_generation = self.authority_generation;
+        let sid = side_chat_id.clone();
+        let request_sid = sid.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.agent().runtime_selection(request_sid).await
+        });
+        cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
+                if !this.is_side_chat_session_id(sid.as_str()) {
+                    return;
+                }
+                if let Ok(Ok(state)) = outcome {
+                    this.ensure_session_view(&sid);
+                    this.apply_runtime_selection_state(&sid, state, cx);
+                    this.notify_composer_view(Some(&sid), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn fetch_side_chat_session_metadata(
         &mut self,
         parent_session_id: VibexSessionId,
@@ -520,6 +571,7 @@ impl VibexWorkbench {
                         this.side_chat_sessions_by_id
                             .insert(session.id.as_str().to_string(), session.clone());
                         this.load_session_group_view(&session.id, true, cx);
+                        this.fetch_side_chat_runtime_selection(&session.id, cx);
                         cx.notify();
                     }
                     Ok(Ok(_)) | Ok(Err(_)) => {
@@ -644,6 +696,14 @@ impl VibexWorkbench {
             .retain(|_, side_id| side_id != &sid_owned);
         self.side_chat_sessions_by_id.remove(&sid_owned);
         self.side_chat_pane_views.remove(&sid_owned);
+        if self
+            .composer_runtime_menu_session_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == sid_owned)
+        {
+            self.composer_runtime_menu_open = false;
+            self.composer_runtime_menu_session_id = None;
+        }
         self.deleted_session_ids.insert(sid_owned.clone());
         self.translation_state.clear_session(&sid_owned, reduced);
         self.notify_selection_translation_overlay(cx);
@@ -700,6 +760,63 @@ impl VibexWorkbench {
         for side_id in linked_side_chat_ids {
             self.delete_side_chat_by_session_id(&side_id, cx);
         }
+    }
+
+    /// Empty-state canvas shown inside a new Side Chat before its first turn.
+    pub(super) fn render_side_chat_empty_state(&self, cx: &App) -> AnyElement {
+        let agent_id = self
+            .view_runtime_selection()
+            .map(|selection| selection.agent_id)
+            .or_else(|| self.view_session().map(|session| session.agent_id.clone()));
+        let (agent_identity, agent_label) = match agent_id.as_ref() {
+            Some(agent_id) => {
+                let label = runtime_agent_label(&self.agent_snapshots, agent_id);
+                let identity = self
+                    .agent_snapshots
+                    .iter()
+                    .find(|agent| &agent.id == agent_id)
+                    .map(agent_brand_identity)
+                    .unwrap_or_else(|| agent_id.to_string());
+                (Some(identity), label)
+            }
+            None => (None, "Agent".to_string()),
+        };
+
+        let title = h_flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .child(locale::text("Ask", "问问", "問問"))
+            .when_some(agent_identity, |this, identity| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(agent_brand_icon(
+                            &identity,
+                            px(20.0),
+                            Some(cx.theme().foreground),
+                        )),
+                )
+            })
+            .child(agent_label);
+
+        EmptyState::new()
+            .size_full()
+            .gap_2()
+            .header(
+                EmptyHeader::new()
+                    .max_w(px(460.0))
+                    .title(EmptyTitle::new().text_lg().font_semibold().child(title))
+                    .description(EmptyDescription::new().child(locale::text(
+                        "Ask about the main chat without interrupting it.",
+                        "可以询问主聊天的内容，不打断当前的主聊天",
+                        "可以詢問主聊天的內容，不打斷目前的主聊天",
+                    ))),
+            )
+            .into_any_element()
     }
 
     /// Renders a Side Chat tab body: compact header bar + full live session
@@ -793,6 +910,7 @@ impl VibexWorkbench {
         // timeline, streaming, scroll state, and composer render identically to
         // a normal project session while leaving the main chat untouched.
         let had_view = self.borrow_session_view_unweighed(session_id);
+        let needs_runtime_fetch = !had_view || self.runtime_selection.is_none();
         if !had_view && self.timeline.session_id.as_ref() != Some(session_id) {
             self.timeline.session_id = Some(session_id.clone());
             self.agent_loading = true;
@@ -808,6 +926,9 @@ impl VibexWorkbench {
             .into_any_element();
         let body = self.session_group_pane_with_composer(conversation, None, composer, window, cx);
         self.release_session_view_unweighed();
+        if !had_view && needs_runtime_fetch {
+            self.fetch_side_chat_runtime_selection(session_id, cx);
+        }
 
         v_flex()
             .id(format!("side-chat-pane:{sid_str}"))

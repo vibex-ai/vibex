@@ -15560,6 +15560,7 @@ pub struct VibexWorkbench {
     /// thread; this set keeps a burst of attachments from queueing duplicates.
     token_usage_reads_in_flight: BTreeSet<VibexSessionId>,
     composer_runtime_menu_open: bool,
+    composer_runtime_menu_session_id: Option<VibexSessionId>,
     composer_runtime_menu_view: ComposerRuntimeMenuView,
     composer_runtime_menu_agent_id: Option<AgentId>,
     composer_runtime_menu_auth_source: Option<RuntimeAuthSource>,
@@ -17760,6 +17761,7 @@ impl VibexWorkbench {
             token_usage_reads_in_flight: BTreeSet::new(),
             remote_token_usage_task: None,
             composer_runtime_menu_open: false,
+            composer_runtime_menu_session_id: None,
             composer_runtime_menu_view: ComposerRuntimeMenuView::AuthSource,
             composer_runtime_menu_agent_id: None,
             composer_runtime_menu_auth_source: None,
@@ -30154,6 +30156,8 @@ impl VibexWorkbench {
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
         self.side_chat_pane_views.clear();
+        self.composer_runtime_menu_open = false;
+        self.composer_runtime_menu_session_id = None;
         self.selection_menu.close(true);
         self.selection_menu_settle_task = None;
         self.translation_state = crate::translation::ConversationTranslationState::default();
@@ -47471,10 +47475,13 @@ impl VibexWorkbench {
     }
 
     fn selected_session_runtime_uninitialized(&self) -> bool {
-        self.selected_session_id.as_ref().is_some_and(|session_id| {
-            self.runtime_selection_uninitialized_sessions
-                .contains(session_id.as_str())
-        })
+        self.view_session_id
+            .as_ref()
+            .or(self.selected_session_id.as_ref())
+            .is_some_and(|session_id| {
+                self.runtime_selection_uninitialized_sessions
+                    .contains(session_id.as_str())
+            })
     }
 
     fn fallback_runtime_selection_for(
@@ -47516,7 +47523,9 @@ impl VibexWorkbench {
 
     fn active_runtime_controls_pending(&self) -> bool {
         runtime_selection_cancellation_is_pending(
-            self.selected_session_id.as_ref(),
+            self.view_session_id
+                .as_ref()
+                .or(self.selected_session_id.as_ref()),
             &self.runtime_selection_cancellations_in_flight,
         )
     }
@@ -48078,11 +48087,15 @@ impl VibexWorkbench {
                 true
             }
         } else if self.session_view_exists(session_id) {
-            self.with_session_view(session_id, |this| {
+            let changed = self.with_session_view(session_id, |this| {
                 let changed = this.runtime_selection.as_ref() != Some(&state);
                 this.runtime_selection = Some(state.clone());
                 changed
-            })
+            });
+            if changed {
+                self.notify_composer_view(Some(session_id), cx);
+            }
+            changed
         } else {
             false
         };
@@ -48326,6 +48339,18 @@ impl VibexWorkbench {
                                     .get(requested_session_id.as_str())
                                     == Some(&requested_desired);
                                 if target_is_still_current
+                                    && matches!(
+                                        error.code.as_str(),
+                                        "runtime_switch_revision_conflict"
+                                            | "desired_selection_revision_conflict"
+                                    )
+                                    && this.is_side_chat_session_id(requested_session_id.as_str())
+                                {
+                                    this.fetch_side_chat_runtime_selection(
+                                        &requested_session_id,
+                                        cx,
+                                    );
+                                } else if target_is_still_current
                                     && !matches!(
                                         error.code.as_str(),
                                         "runtime_switch_revision_conflict"
@@ -48334,15 +48359,20 @@ impl VibexWorkbench {
                                 {
                                     this.optimistic_runtime_selections
                                         .remove(requested_session_id.as_str());
+                                    let message = format!("{}: {}", error.code, error.message);
                                     if this.selected_session_id.as_ref()
                                         == Some(&requested_session_id)
                                     {
-                                        this.agent_error =
-                                            Some(format!("{}: {}", error.code, error.message));
+                                        this.agent_error = Some(message);
                                         this.refresh_active_suggestions(
                                             ComposerTarget::Session,
                                             cx,
                                         );
+                                    } else if this.session_view_exists(&requested_session_id) {
+                                        this.with_session_view(&requested_session_id, |this| {
+                                            this.agent_error = Some(message);
+                                        });
+                                        this.notify_composer_view(Some(&requested_session_id), cx);
                                     }
                                 }
                             }
@@ -48355,11 +48385,16 @@ impl VibexWorkbench {
                             {
                                 this.optimistic_runtime_selections
                                     .remove(requested_session_id.as_str());
+                                let message = format!("runtime switch failed: {error}");
                                 if this.selected_session_id.as_ref() == Some(&requested_session_id)
                                 {
-                                    this.agent_error =
-                                        Some(format!("runtime switch failed: {error}"));
+                                    this.agent_error = Some(message);
                                     this.refresh_active_suggestions(ComposerTarget::Session, cx);
+                                } else if this.session_view_exists(&requested_session_id) {
+                                    this.with_session_view(&requested_session_id, |this| {
+                                        this.agent_error = Some(message);
+                                    });
+                                    this.notify_composer_view(Some(&requested_session_id), cx);
                                 }
                             }
                         }
@@ -57813,10 +57848,19 @@ impl VibexWorkbench {
     }
 
     fn choose_composer_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_composer_attachments_for(None, window, cx);
+    }
+
+    fn choose_composer_attachments_for(
+        &mut self,
+        target_session_id: Option<VibexSessionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.composer_attachment_task.is_some() {
             return;
         }
-        let new_session = self.new_session_open;
+        let new_session = target_session_id.is_none() && self.new_session_open;
         let picker = gpui_tokio::Tokio::spawn(cx, async move {
             rfd::AsyncFileDialog::new()
                 .set_title(locale::text("Attach files", "添加附件", "新增附件"))
@@ -57828,8 +57872,17 @@ impl VibexWorkbench {
             let _ = entity.update_in(cx, |this, window, cx| {
                 this.composer_attachment_task = None;
                 if let Some(paths) = paths {
-                    for path in paths {
-                        this.add_composer_path_to(path.path(), None, new_session, window, cx);
+                    if new_session {
+                        for path in paths {
+                            this.add_composer_path_to(path.path(), None, true, window, cx);
+                        }
+                    } else {
+                        this.with_session_view_for_render(target_session_id.as_ref(), |this| {
+                            for path in paths {
+                                this.add_composer_path_to(path.path(), None, false, window, cx);
+                            }
+                        });
+                        this.notify_composer_view(target_session_id.as_ref(), cx);
                     }
                 }
                 cx.notify();
@@ -63426,53 +63479,66 @@ impl VibexWorkbench {
         value: String,
         cx: &mut Context<Self>,
     ) {
-        let blocked = match target {
-            RuntimeFeatureTarget::NewSession => self.agent_action_pending,
-            RuntimeFeatureTarget::ActiveSession => self.active_runtime_controls_pending(),
-        };
-        if blocked {
-            return;
-        }
-        let selection = match target {
-            RuntimeFeatureTarget::NewSession => self.new_session_runtime_selection.clone(),
-            RuntimeFeatureTarget::ActiveSession => self.selected_runtime_selection(),
-        };
-        let (Some(catalog), Some(selection)) = (self.runtime_catalog.as_ref(), selection) else {
-            return;
-        };
-        let Some(feature) = runtime_feature_for_selection(catalog, &selection, feature_id) else {
-            return;
-        };
-        if !feature.accepts_value(&value) {
-            return;
-        }
-        self.runtime_choice_menu_open = None;
-        let mut next = selection;
-        next.config_values.insert(feature.id.clone(), value);
-        match target {
-            RuntimeFeatureTarget::NewSession => {
-                // A draft that names a collaborator tunes that collaborator, so
-                // the value belongs on its chip rather than on the page. The
-                // write needs a window this callback does not own, so it is
-                // recorded and applied by the next frame.
-                if let Some(agent_id) = self
-                    .delegation_subject_for(ComposerTarget::NewSession, cx)
-                    .and_then(|mention| mention.agent_id)
-                {
-                    self.pending_new_session_chip_selection = Some((agent_id, next.clone()));
-                    self.new_session_error = None;
+        let target_session_id = matches!(target, RuntimeFeatureTarget::ActiveSession).then(|| {
+            self.composer_runtime_menu_session_id
+                .clone()
+                .or_else(|| self.view_session_id.clone())
+                .or_else(|| self.selected_session_id.clone())
+        }).flatten();
+        let apply = |this: &mut Self, cx: &mut Context<Self>| {
+            let blocked = match target {
+                RuntimeFeatureTarget::NewSession => this.agent_action_pending,
+                RuntimeFeatureTarget::ActiveSession => this.active_runtime_controls_pending(),
+            };
+            if blocked {
+                return;
+            }
+            let selection = match target {
+                RuntimeFeatureTarget::NewSession => this.new_session_runtime_selection.clone(),
+                RuntimeFeatureTarget::ActiveSession => this.view_runtime_selection(),
+            };
+            let (Some(catalog), Some(selection)) = (this.runtime_catalog.as_ref(), selection) else {
+                return;
+            };
+            let Some(feature) = runtime_feature_for_selection(catalog, &selection, feature_id) else {
+                return;
+            };
+            if !feature.accepts_value(&value) {
+                return;
+            }
+            this.runtime_choice_menu_open = None;
+            let mut next = selection;
+            next.config_values.insert(feature.id.clone(), value);
+            match target {
+                RuntimeFeatureTarget::NewSession => {
+                    // A draft that names a collaborator tunes that collaborator, so
+                    // the value belongs on its chip rather than on the page. The
+                    // write needs a window this callback does not own, so it is
+                    // recorded and applied by the next frame.
+                    if let Some(agent_id) = this
+                        .delegation_subject_for(ComposerTarget::NewSession, cx)
+                        .and_then(|mention| mention.agent_id)
+                    {
+                        this.pending_new_session_chip_selection = Some((agent_id, next.clone()));
+                        this.new_session_error = None;
+                        cx.notify();
+                        return;
+                    }
+                    this.set_new_session_runtime_selection(Some(next.clone()));
+                    this.remember_runtime_selection(&next);
+                    this.new_session_error = None;
+                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
                     cx.notify();
-                    return;
                 }
-                self.set_new_session_runtime_selection(Some(next.clone()));
-                self.remember_runtime_selection(&next);
-                self.new_session_error = None;
-                self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
-                cx.notify();
+                RuntimeFeatureTarget::ActiveSession => {
+                    this.request_runtime_selection(next, false, cx);
+                }
             }
-            RuntimeFeatureTarget::ActiveSession => {
-                self.request_runtime_selection(next, false, cx);
-            }
+        };
+        if matches!(target, RuntimeFeatureTarget::ActiveSession) {
+            self.with_session_view_for_render(target_session_id.as_ref(), |this| apply(this, cx));
+        } else {
+            apply(self, cx);
         }
     }
 
@@ -63483,9 +63549,20 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target_session_id = matches!(target, RuntimeFeatureTarget::ActiveSession)
+            .then(|| {
+                self.composer_runtime_menu_session_id
+                    .clone()
+                    .or_else(|| self.view_session_id.clone())
+                    .or_else(|| self.selected_session_id.clone())
+            })
+            .flatten();
         let blocked = match target {
             RuntimeFeatureTarget::NewSession => self.agent_action_pending,
-            RuntimeFeatureTarget::ActiveSession => self.active_runtime_controls_pending(),
+            RuntimeFeatureTarget::ActiveSession => self
+                .with_session_view_for_render(target_session_id.as_ref(), |this| {
+                    this.active_runtime_controls_pending()
+                }),
         };
         if window.has_active_dialog(cx) || blocked {
             return;
@@ -63516,6 +63593,7 @@ impl VibexWorkbench {
             let feature_input = input.clone();
             let feature_id = feature_id.clone();
             let entity = entity.clone();
+            let target_session_id = target_session_id.clone();
             dialog
                 .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
                 .title(title.clone())
@@ -63558,7 +63636,18 @@ impl VibexWorkbench {
                         return false;
                     }
                     let _ = entity.update(cx, |this, cx| {
-                        this.set_runtime_feature_value(target, &feature_id, value.clone(), cx)
+                        if matches!(target, RuntimeFeatureTarget::ActiveSession) {
+                            this.with_session_view_for_render(target_session_id.as_ref(), |this| {
+                                this.set_runtime_feature_value(
+                                    target,
+                                    &feature_id,
+                                    value.clone(),
+                                    cx,
+                                );
+                            });
+                        } else {
+                            this.set_runtime_feature_value(target, &feature_id, value.clone(), cx);
+                        }
                     });
                     true
                 })
@@ -65018,14 +65107,21 @@ impl VibexWorkbench {
     /// without choosing a successor — without this the next keystroke goes
     /// nowhere.
     fn return_composer_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.new_session_open {
-            ComposerTarget::NewSession
-        } else {
-            ComposerTarget::Session
-        };
-        if let Some(input) = self.input_for_composer_target(target) {
-            input.update(cx, |input, cx| input.focus(window, cx));
+        if self.new_session_open {
+            if let Some(input) = self.input_for_composer_target(ComposerTarget::NewSession) {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+            return;
         }
+        let target_session_id = self
+            .composer_runtime_menu_session_id
+            .clone()
+            .or_else(|| self.view_session_id.clone());
+        self.with_session_view_for_render(target_session_id.as_ref(), |this| {
+            if let Some(input) = this.input_for_composer_target(ComposerTarget::Session) {
+                input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        });
     }
 
     /// Start the popover's exit animation.
@@ -65083,6 +65179,7 @@ impl VibexWorkbench {
         if was_mounted {
             self.return_composer_focus(window, cx);
         }
+        self.composer_runtime_menu_session_id = None;
         cx.notify();
     }
 
@@ -65099,41 +65196,56 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_runtime_controls_pending() {
-            return;
-        }
-        self.clear_runtime_provider_keyboard_selection();
-        self.runtime_choice_menu_open = None;
-        self.composer_runtime_menu_agent_id = None;
-        self.composer_runtime_menu_auth_source = None;
-        self.begin_runtime_menu_close(window, cx);
-        self.record_runtime_selection_use(&selection);
-        // A draft that is tuning a collaborator owns this choice: it rewrites
-        // the chip the caret is on, and the composer's own runtime keeps what it
-        // had. Switching the session instead would silently move the reader's
-        // conversation while they were configuring somebody else's work.
-        if let Some(agent_id) = self
-            .delegation_subject_for(target, cx)
-            .and_then(|mention| mention.agent_id)
-        {
-            self.apply_delegation_chip_selection_for(target, &agent_id, &selection, window, cx);
-            return;
-        }
-        match target {
-            ComposerTarget::Session => {
-                if self.selected_session_runtime_uninitialized() {
-                    self.initialize_uninitialized_session_runtime(selection, cx);
-                    return;
+        let target_session_id = (target == ComposerTarget::Session).then(|| {
+            self.composer_runtime_menu_session_id
+                .clone()
+                .or_else(|| self.view_session_id.clone())
+                .or_else(|| self.selected_session_id.clone())
+        }).flatten();
+        let commit = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            if this.active_runtime_controls_pending() {
+                return;
+            }
+            this.clear_runtime_provider_keyboard_selection();
+            this.runtime_choice_menu_open = None;
+            this.composer_runtime_menu_agent_id = None;
+            this.composer_runtime_menu_auth_source = None;
+            this.begin_runtime_menu_close(window, cx);
+            this.record_runtime_selection_use(&selection);
+            // A draft that is tuning a collaborator owns this choice: it rewrites
+            // the chip the caret is on, and the composer's own runtime keeps what it
+            // had. Switching the session instead would silently move the reader's
+            // conversation while they were configuring somebody else's work.
+            if let Some(agent_id) = this
+                .delegation_subject_for(target, cx)
+                .and_then(|mention| mention.agent_id)
+            {
+                this.apply_delegation_chip_selection_for(target, &agent_id, &selection, window, cx);
+                return;
+            }
+            match target {
+                ComposerTarget::Session => {
+                    if this.selected_session_runtime_uninitialized() {
+                        this.initialize_uninitialized_session_runtime(selection, cx);
+                        return;
+                    }
+                    this.request_runtime_selection(selection, false, cx);
                 }
-                self.request_runtime_selection(selection, false, cx);
+                ComposerTarget::NewSession => {
+                    this.set_new_session_runtime_selection(Some(selection.clone()));
+                    this.remember_runtime_selection(&selection);
+                    this.new_session_error = None;
+                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                    cx.notify();
+                }
             }
-            ComposerTarget::NewSession => {
-                self.set_new_session_runtime_selection(Some(selection.clone()));
-                self.remember_runtime_selection(&selection);
-                self.new_session_error = None;
-                self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
-                cx.notify();
-            }
+        };
+        if target == ComposerTarget::Session {
+            self.with_session_view_for_render(target_session_id.as_ref(), |this| {
+                commit(this, window, cx);
+            });
+        } else {
+            commit(self, window, cx);
         }
     }
 
@@ -65245,7 +65357,11 @@ impl VibexWorkbench {
         // Importing a history is a local-only action, so this stays on the
         // embedded runtime: a parked one must not be asked about a session that
         // only the paired authority owns.
-        let Some(session_id) = self.selected_session_id.clone() else {
+        let Some(session_id) = self
+            .view_session_id
+            .clone()
+            .or_else(|| self.selected_session_id.clone())
+        else {
             return;
         };
         let Some(runtime) = self.local_authority() else {
@@ -65396,6 +65512,36 @@ impl VibexWorkbench {
             },
         )
         .detach();
+    }
+
+    fn set_composer_runtime_menu_open_for(
+        &mut self,
+        session_id: Option<VibexSessionId>,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            let target = session_id.or_else(|| self.selected_session_id.clone());
+            self.composer_runtime_menu_session_id = target.clone();
+            self.with_session_view_for_render(target.as_ref(), |this| {
+                this.set_composer_runtime_menu_open(true, window, cx);
+            });
+            return;
+        }
+        if session_id.is_some()
+            && self.composer_runtime_menu_session_id.is_some()
+            && self.composer_runtime_menu_session_id != session_id
+        {
+            return;
+        }
+        let target = self
+            .composer_runtime_menu_session_id
+            .clone()
+            .or(session_id);
+        self.with_session_view_for_render(target.as_ref(), |this| {
+            this.set_composer_runtime_menu_open(false, window, cx);
+        });
     }
 
     fn set_composer_runtime_menu_open(
@@ -65983,6 +66129,7 @@ impl VibexWorkbench {
     fn open_agent_auth_management(&mut self, agent_id: AgentId, cx: &mut Context<Self>) {
         self.new_session_runtime_menu_open = false;
         self.composer_runtime_menu_open = false;
+        self.composer_runtime_menu_session_id = None;
         self.open_management(cx);
         self.management_view.update(cx, |management, cx| {
             management.show_agent_authentication(agent_id, cx)
@@ -66018,7 +66165,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let (Some(session_id), Some(state)) = (
-            self.selected_session_id.clone(),
+            self.view_session_id
+                .clone()
+                .or_else(|| self.selected_session_id.clone()),
             self.runtime_selection.clone(),
         ) else {
             return;
@@ -66034,6 +66183,7 @@ impl VibexWorkbench {
             .insert(session_id.as_str().to_string(), desired);
         self.refresh_active_suggestions(ComposerTarget::Session, cx);
         self.request_pending_runtime_selection(&session_id, &state, retry_same_desired, cx);
+        self.notify_composer_view(Some(&session_id), cx);
         cx.notify();
     }
 
@@ -66125,7 +66275,9 @@ impl VibexWorkbench {
     fn cancel_runtime_switch(&mut self, cx: &mut Context<Self>) {
         let (Some(backend), Some(session_id), Some(switch_id)) = (
             self.backend.clone(),
-            self.selected_session_id.clone(),
+            self.view_session_id
+                .clone()
+                .or_else(|| self.selected_session_id.clone()),
             self.runtime_selection
                 .as_ref()
                 .and_then(|state| state.pending_switch_id.clone()),
@@ -81805,6 +81957,14 @@ impl VibexWorkbench {
         // The pane's rail spans the pane, composer and all: a pane whose plan
         // panel grows must not move the ticks beside its own conversation.
         let rail = self.render_session_pane_rail(cx);
+        // Mirror single-session workbench expansion: when this pane's own
+        // composer (or terminal) is expanded, collapse its conversation slot so
+        // the expanded composer fills only this pane.
+        let composer_fullscreen = if self.composer_terminal_mode {
+            self.composer_terminal_expanded
+        } else {
+            self.composer_expanded
+        };
         v_flex()
             .size_full()
             .min_w_0()
@@ -81812,7 +81972,8 @@ impl VibexWorkbench {
             .overflow_hidden()
             .child(
                 div()
-                    .flex_1()
+                    .when(!composer_fullscreen, |this| this.flex_1())
+                    .when(composer_fullscreen, |this| this.h_0().flex_none())
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
@@ -93010,6 +93171,11 @@ impl VibexWorkbench {
                     self.render_scheduled_empty_timeline(at_ms, cx)
                 } else if self.agent_loading {
                     skeleton_conversation(content_max_width, strings, cx)
+                } else if live_session_id
+                    .as_ref()
+                    .is_some_and(|id| self.is_side_chat_session_id(id.as_str()))
+                {
+                    self.render_side_chat_empty_state(cx)
                 } else {
                     EmptyState::new()
                         .size_full()
@@ -93554,11 +93720,19 @@ impl VibexWorkbench {
                         // The button now sits above timeline content, so it
                         // carries the elevation that explains the stacking.
                         .when(cx.theme().shadow, |this| this.shadow_sm())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.timeline_scroll_wheel_idle_task = None;
-                            this.timeline_follow.set_following_bottom(true);
-                            this.request_timeline_scroll_to_latest();
-                            cx.notify();
+                        .on_click(cx.listener({
+                            let follow_session_id = live_session_id.clone();
+                            move |this, _, _, cx| {
+                                this.with_session_view_for_render(
+                                    follow_session_id.as_ref(),
+                                    |this| {
+                                        this.timeline_scroll_wheel_idle_task = None;
+                                        this.timeline_follow.set_following_bottom(true);
+                                        this.request_timeline_scroll_to_latest();
+                                    },
+                                );
+                                cx.notify();
+                            }
                         })),
                 );
             Some(if self.ui_state.appearance.reduced_motion {
@@ -93632,8 +93806,14 @@ impl VibexWorkbench {
                                         .hover(|style| {
                                             style.bg(cx.theme().warning.opacity(0.14))
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reveal_pending_permission_card(cx)
+                                        .on_click(cx.listener({
+                                            let alert_session_id = live_session_id.clone();
+                                            move |this, _, _, cx| {
+                                                this.with_session_view_for_render(
+                                                    alert_session_id.as_ref(),
+                                                    |this| this.reveal_pending_permission_card(cx),
+                                                );
+                                            }
                                         }))
                                         .child(
                                             Icon::default()
@@ -93682,9 +93862,20 @@ impl VibexWorkbench {
                                                     "关闭",
                                                     "關閉",
                                                 ))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.dismiss_pending_permission_alert(cx);
+                                                .on_click(cx.listener({
+                                                    let dismiss_session_id =
+                                                        live_session_id.clone();
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.with_session_view_for_render(
+                                                            dismiss_session_id.as_ref(),
+                                                            |this| {
+                                                                this.dismiss_pending_permission_alert(
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        );
+                                                    }
                                                 })),
                                         ),
                                 ),
@@ -94297,27 +94488,36 @@ impl VibexWorkbench {
                             }),
                     )
                     .when(show_cancel, |this| {
+                        let cancel_session_id = session_id.cloned();
                         this.child(
                             Button::new("cancel-runtime-switch")
                                 .xsmall()
                                 .ghost()
                                 .label(strings.sidebar_cancel)
                                 .disabled(self.active_runtime_controls_pending())
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.cancel_runtime_switch(cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.with_session_view_for_render(
+                                        cancel_session_id.as_ref(),
+                                        |this| this.cancel_runtime_switch(cx),
+                                    )
+                                })),
                         )
                     })
                     .when(show_retry, |this| {
+                        let retry_session_id = session_id.cloned();
+                        let reset_session_id = session_id.cloned();
                         this.child(
                             Button::new("retry-runtime-selection")
                                 .xsmall()
                                 .secondary()
                                 .label(strings.retry)
                                 .disabled(self.active_runtime_controls_pending())
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.retry_runtime_selection(cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.with_session_view_for_render(
+                                        retry_session_id.as_ref(),
+                                        |this| this.retry_runtime_selection(cx),
+                                    )
+                                })),
                         )
                         .child(
                             Button::new("reset-runtime-selection")
@@ -94325,9 +94525,12 @@ impl VibexWorkbench {
                                 .ghost()
                                 .label(strings.runtime_use_current)
                                 .disabled(self.active_runtime_controls_pending() || !can_reset)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.reset_runtime_selection(cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.with_session_view_for_render(
+                                        reset_session_id.as_ref(),
+                                        |this| this.reset_runtime_selection(cx),
+                                    )
+                                })),
                         )
                     }),
             )
@@ -94354,7 +94557,11 @@ impl VibexWorkbench {
     /// Only the pane whose borrowed view is the selected session — the one that
     /// owns the keyboard — honours them.
     fn composer_menu_scope_focused(&self) -> bool {
-        self.view_session_id.is_some() && self.view_session_id == self.selected_session_id
+        let target = self
+            .composer_runtime_menu_session_id
+            .as_ref()
+            .or(self.selected_session_id.as_ref());
+        self.view_session_id.is_some() && self.view_session_id.as_ref() == target
     }
 
     fn render_composer_runtime_cascade(
@@ -94470,6 +94677,8 @@ impl VibexWorkbench {
                 });
             })
             .child(content);
+        let cascade_session_id = self.view_session_id.clone();
+        let trigger_press_session_id = cascade_session_id.clone();
         let trigger = Button::new("composer-runtime-model")
             .xsmall()
             .ghost()
@@ -94480,9 +94689,12 @@ impl VibexWorkbench {
             .child(tracked_content)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
+                cx.listener(move |this, _, _, _| {
                     this.runtime_menu_trigger_press_was_open =
-                        this.runtime_menu_closing_since.is_some();
+                        this.runtime_menu_closing_since.is_some()
+                            && (this.composer_runtime_menu_session_id.is_none()
+                                || this.composer_runtime_menu_session_id
+                                    == trigger_press_session_id);
                 }),
             )
             .disabled(self.active_runtime_controls_pending());
@@ -94781,13 +94993,14 @@ impl VibexWorkbench {
                         .child(self.render_composer_runtime_options(&desired, &projection, cx))
                     }),
             );
+        let open_session_id = cascade_session_id.clone();
         let popover = Popover::new(format!("composer-runtime-cascade{scope}"))
             .anchor(menu_placement.anchor)
             .appearance(false)
             // See the new-session twin: the exit timeline keeps the panel up.
             .open(menu_open || closing.is_some())
-            .on_open_change(cx.listener(|this, open, window, cx| {
-                this.set_composer_runtime_menu_open(*open, window, cx)
+            .on_open_change(cx.listener(move |this, open, window, cx| {
+                this.set_composer_runtime_menu_open_for(open_session_id.clone(), *open, window, cx)
             }))
             .trigger(trigger)
             .child(runtime_menu_motion(
@@ -94820,6 +95033,7 @@ impl VibexWorkbench {
         let selected_background = runtime_menu_selected_background(cx);
         let controls_pending = self.active_runtime_controls_pending();
         let scope = self.composer_menu_scope();
+        let options_session_id = self.view_session_id.clone();
         // Each section wears the icon its chip carried on the composer, in
         // the same chart hue, so the run configuration reads the same here as
         // it did on the bar: thinking depth, conversation mode, then features.
@@ -94899,19 +95113,26 @@ impl VibexWorkbench {
                             hover_blend(&row_id, rest_background, highlight_background)
                         })
                         .on_hover(hover_listener(cx.entity_id(), row_id.clone()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_runtime_selection(
-                                ComposerTarget::Session,
-                                selection.clone(),
-                                window,
-                                cx,
-                            );
-                            // Tuning keeps the panel up: the reader came to
-                            // configure the run, not to pick one level and
-                            // start over.
-                            this.runtime_menu_closing_since = None;
-                            this.composer_runtime_menu_open = true;
-                            cx.notify();
+                        .on_click(cx.listener({
+                            let options_session_id = options_session_id.clone();
+                            move |this, _, window, cx| {
+                                this.composer_runtime_menu_session_id =
+                                    options_session_id.clone();
+                                this.choose_runtime_selection(
+                                    ComposerTarget::Session,
+                                    selection.clone(),
+                                    window,
+                                    cx,
+                                );
+                                // Tuning keeps the panel up: the reader came to
+                                // configure the run, not to pick one level and
+                                // start over.
+                                this.runtime_menu_closing_since = None;
+                                this.composer_runtime_menu_open = true;
+                                this.composer_runtime_menu_session_id =
+                                    options_session_id.clone();
+                                cx.notify();
+                            }
                         }))
                         .child(div().min_w_0().flex_1().truncate().child(choice.label))
                         .when(is_default, |this| {
@@ -94952,16 +95173,23 @@ impl VibexWorkbench {
                             hover_blend(&row_id, rest_background, highlight_background)
                         })
                         .on_hover(hover_listener(cx.entity_id(), row_id.clone()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_runtime_selection(
-                                ComposerTarget::Session,
-                                selection.clone(),
-                                window,
-                                cx,
-                            );
-                            this.runtime_menu_closing_since = None;
-                            this.composer_runtime_menu_open = true;
-                            cx.notify();
+                        .on_click(cx.listener({
+                            let options_session_id = options_session_id.clone();
+                            move |this, _, window, cx| {
+                                this.composer_runtime_menu_session_id =
+                                    options_session_id.clone();
+                                this.choose_runtime_selection(
+                                    ComposerTarget::Session,
+                                    selection.clone(),
+                                    window,
+                                    cx,
+                                );
+                                this.runtime_menu_closing_since = None;
+                                this.composer_runtime_menu_open = true;
+                                this.composer_runtime_menu_session_id =
+                                    options_session_id.clone();
+                                cx.notify();
+                            }
                         }))
                         .child(div().min_w_0().flex_1().truncate().child(choice.label))
                         .when(selected, |this| {
@@ -95186,8 +95414,13 @@ impl VibexWorkbench {
                 ))
                 .tooltip(self.composer_terminal_action_label())
                 .disabled(self.agent_action_pending || self.view_session_id.is_none())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.toggle_composer_terminal(window.window_handle(), window, cx)
+                .on_click(cx.listener({
+                    let terminal_session_id = self.view_session_id.clone();
+                    move |this, _, window, cx| {
+                        this.with_session_view_for_render(terminal_session_id.as_ref(), |this| {
+                            this.toggle_composer_terminal(window.window_handle(), window, cx)
+                        })
+                    }
                 })),
         )
     }
@@ -95943,40 +96176,94 @@ impl VibexWorkbench {
         ) {
             return Vec::new();
         }
-        let (input, attachments, input_bounds) = if self.composer_queue_editing_id.is_some() {
-            (
+        let mut rendered = Vec::new();
+        let primary = if self.composer_queue_editing_id.is_some() {
+            Some((
                 self.composer_queue_edit_input.clone(),
                 self.composer_queue_edit_attachments.clone(),
                 self.composer_queue_edit_geometry.input_bounds,
-            )
+                "primary".to_string(),
+            ))
         } else if let Some(edit) = self.inline_user_message_edit.as_ref() {
-            (
+            Some((
                 self.user_message_edit_input.clone(),
                 edit.attachments.clone(),
                 edit.geometry.input_bounds,
-            )
+                "primary".to_string(),
+            ))
         } else if self.new_session_open {
-            (
+            Some((
                 self.new_session_input.clone(),
                 self.new_session_attachments.clone(),
                 self.new_session_composer_geometry.input_bounds,
-            )
+                "new-session".to_string(),
+            ))
         } else if self.ui_state.workbench.active_tab == "agent"
             && !self.composer_terminal_mode
             && self.selected_session_id.is_some()
         {
-            (
+            Some((
                 self.composer_input_entity()
                     .unwrap_or_else(|| self.new_session_input.clone()),
                 self.composer_attachments.clone(),
                 self.composer_geometry.input_bounds,
-            )
+                "primary".to_string(),
+            ))
         } else {
-            return Vec::new();
+            None
         };
-        let Some(input_bounds) = input_bounds else {
-            return Vec::new();
-        };
+        if let Some((input, attachments, Some(input_bounds), scope)) = primary {
+            rendered.extend(self.render_inline_composer_attachments_for(
+                input,
+                attachments,
+                input_bounds,
+                &scope,
+                cx,
+            ));
+        }
+        if self.ui_state.workbench.active_tab == "agent"
+            && !self.new_session_open
+            && self.preview_panel_open()
+        {
+            let side_chat_targets: Vec<_> = self
+                .pinned_side_chat_session_ids()
+                .into_iter()
+                .filter_map(|sid| {
+                    let view = self.session_views.get(&sid)?;
+                    if view.composer_terminal_mode || view.composer_attachments.is_empty() {
+                        return None;
+                    }
+                    let input = view.composer_input.clone()?;
+                    let bounds = view.composer_geometry.input_bounds?;
+                    Some((
+                        input,
+                        view.composer_attachments.clone(),
+                        bounds,
+                        format!("side-chat-{sid}"),
+                    ))
+                })
+                .collect();
+            for (input, attachments, input_bounds, scope) in side_chat_targets {
+                rendered.extend(self.render_inline_composer_attachments_for(
+                    input,
+                    attachments,
+                    input_bounds,
+                    &scope,
+                    cx,
+                ));
+            }
+        }
+        rendered
+    }
+
+    fn render_inline_composer_attachments_for(
+        &self,
+        input: Entity<TextareaState>,
+        attachments: Vec<InlineComposerAttachment>,
+        input_bounds: gpui::Bounds<Pixels>,
+        scope: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         if attachments.is_empty() {
             return Vec::new();
         }
@@ -96054,7 +96341,7 @@ impl VibexWorkbench {
                 Some(
                     h_flex()
                         .id(format!(
-                            "inline-composer-attachment-{index}-{attachment_id}"
+                            "inline-composer-attachment-{scope}-{index}-{attachment_id}"
                         ))
                         .absolute()
                         .left(bounds.origin.x - px(1.0))
@@ -97794,6 +98081,11 @@ impl VibexWorkbench {
         } else {
             cx.theme().border.opacity(0.6)
         };
+        let suggestion_session_id = (target == ComposerTarget::Session)
+            .then(|| self.view_session_id.clone())
+            .flatten();
+        let reference_session_id = suggestion_session_id.clone();
+        let delegate_session_id = suggestion_session_id;
         let reference_entry = entry.clone();
         let delegate_entry = entry.clone();
         let reference = div()
@@ -97824,13 +98116,25 @@ impl VibexWorkbench {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.apply_suggestion(
-                    target,
-                    reference_entry.clone(),
-                    ComposerDelegationAction::Reference,
-                    window,
-                    cx,
-                );
+                if target == ComposerTarget::Session {
+                    this.with_session_view_for_render(reference_session_id.as_ref(), |this| {
+                        this.apply_suggestion(
+                            target,
+                            reference_entry.clone(),
+                            ComposerDelegationAction::Reference,
+                            window,
+                            cx,
+                        );
+                    });
+                } else {
+                    this.apply_suggestion(
+                        target,
+                        reference_entry.clone(),
+                        ComposerDelegationAction::Reference,
+                        window,
+                        cx,
+                    );
+                }
                 cx.stop_propagation();
             }))
             .child(locale::text("Mention", "引用", "引用"));
@@ -97860,13 +98164,25 @@ impl VibexWorkbench {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.apply_suggestion(
-                    target,
-                    delegate_entry.clone(),
-                    ComposerDelegationAction::Delegate,
-                    window,
-                    cx,
-                );
+                if target == ComposerTarget::Session {
+                    this.with_session_view_for_render(delegate_session_id.as_ref(), |this| {
+                        this.apply_suggestion(
+                            target,
+                            delegate_entry.clone(),
+                            ComposerDelegationAction::Delegate,
+                            window,
+                            cx,
+                        );
+                    });
+                } else {
+                    this.apply_suggestion(
+                        target,
+                        delegate_entry.clone(),
+                        ComposerDelegationAction::Delegate,
+                        window,
+                        cx,
+                    );
+                }
                 cx.stop_propagation();
             }))
             .child(locale::text("Delegate", "委派", "委派"));
@@ -107438,6 +107754,9 @@ impl VibexWorkbench {
             ),
         };
 
+        let suggestion_session_id = (target == ComposerTarget::Session)
+            .then(|| self.view_session_id.clone())
+            .flatten();
         let rows = visible_entries
             .iter()
             .take(COMPOSER_SUGGESTION_MAX_ROWS)
@@ -107446,6 +107765,8 @@ impl VibexWorkbench {
             .map(|(index, entry)| {
                 let selected = self.suggestion_selection.selected_index == Some(index);
                 let selected_entry = entry.clone();
+                let hover_session_id = suggestion_session_id.clone();
+                let click_session_id = suggestion_session_id.clone();
                 let agent_identity = self.composer_suggestion_agent_identity(&entry);
                 let agent_row = target == ComposerTarget::Session
                     && active_tab == ComposerSuggestionTab::Delegation
@@ -107488,10 +107809,34 @@ impl VibexWorkbench {
                     cx.stop_propagation();
                 })
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    this.hover_composer_suggestion(target, index, cx)
+                    if target == ComposerTarget::Session {
+                        this.with_session_view_for_render(hover_session_id.as_ref(), |this| {
+                            this.hover_composer_suggestion(target, index, cx)
+                        });
+                    } else {
+                        this.hover_composer_suggestion(target, index, cx)
+                    }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.apply_suggestion(target, selected_entry.clone(), body_choice, window, cx)
+                    if target == ComposerTarget::Session {
+                        this.with_session_view_for_render(click_session_id.as_ref(), |this| {
+                            this.apply_suggestion(
+                                target,
+                                selected_entry.clone(),
+                                body_choice,
+                                window,
+                                cx,
+                            )
+                        });
+                    } else {
+                        this.apply_suggestion(
+                            target,
+                            selected_entry.clone(),
+                            body_choice,
+                            window,
+                            cx,
+                        )
+                    }
                 }))
                 .into_any_element()
             })
@@ -107673,6 +108018,9 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected_index = tabs.iter().position(|tab| *tab == active_tab).unwrap_or(0);
+        let tab_session_id = (target == ComposerTarget::Session)
+            .then(|| self.view_session_id.clone())
+            .flatten();
 
         TabBar::new(format!("composer-suggestion-tabs:{}", target.id()))
             .segmented()
@@ -107680,7 +108028,13 @@ impl VibexWorkbench {
             .selected_index(selected_index)
             .on_click(cx.listener(move |this, index: &usize, _, cx| {
                 if let Some(&tab) = tabs.get(*index) {
-                    this.select_composer_suggestion_tab(target, tab, cx);
+                    if target == ComposerTarget::Session {
+                        this.with_session_view_for_render(tab_session_id.as_ref(), |this| {
+                            this.select_composer_suggestion_tab(target, tab, cx);
+                        });
+                    } else {
+                        this.select_composer_suggestion_tab(target, tab, cx);
+                    }
                 }
             }))
             .children(tabs.iter().map(|&tab| {
@@ -108242,13 +108596,18 @@ impl VibexWorkbench {
                 this.border_t_1()
                     .border_color(cx.theme().border.opacity(0.72))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.composer_plan_expanded.as_ref() == Some(&toggle_identity) {
-                    this.composer_plan_expanded = None;
-                } else {
-                    this.composer_plan_expanded = Some(toggle_identity.clone());
+            .on_click(cx.listener({
+                let plan_session_id = Some(session_id.clone());
+                move |this, _, _, cx| {
+                    this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
+                        if this.composer_plan_expanded.as_ref() == Some(&toggle_identity) {
+                            this.composer_plan_expanded = None;
+                        } else {
+                            this.composer_plan_expanded = Some(toggle_identity.clone());
+                        }
+                    });
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .child(if complete {
                 Icon::new(IconName::CircleCheck)
@@ -108301,14 +108660,19 @@ impl VibexWorkbench {
                     } else {
                         locale::text("Expand plan", "展开计划", "展開計劃")
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if this.composer_plan_expanded.as_ref() == Some(&button_identity) {
-                            this.composer_plan_expanded = None;
-                        } else {
-                            this.composer_plan_expanded = Some(button_identity.clone());
+                    .on_click(cx.listener({
+                        let plan_session_id = Some(session_id.clone());
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
+                                if this.composer_plan_expanded.as_ref() == Some(&button_identity) {
+                                    this.composer_plan_expanded = None;
+                                } else {
+                                    this.composer_plan_expanded = Some(button_identity.clone());
+                                }
+                            });
+                            cx.notify();
                         }
-                        cx.notify();
                     })),
             )
             .child(
@@ -108319,14 +108683,19 @@ impl VibexWorkbench {
                     .size(px(28.0))
                     .icon(IconName::Close)
                     .tooltip(locale::text("Close plan", "关闭计划", "關閉計劃"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.dismissed_composer_plans
-                            .insert(dismiss_identity.clone());
-                        if this.composer_plan_expanded.as_ref() == Some(&dismiss_identity) {
-                            this.composer_plan_expanded = None;
+                    .on_click(cx.listener({
+                        let plan_session_id = Some(session_id.clone());
+                        move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.with_session_view_for_render(plan_session_id.as_ref(), |this| {
+                                this.dismissed_composer_plans
+                                    .insert(dismiss_identity.clone());
+                                if this.composer_plan_expanded.as_ref() == Some(&dismiss_identity) {
+                                    this.composer_plan_expanded = None;
+                                }
+                            });
+                            cx.notify();
                         }
-                        cx.notify();
                     })),
             )
             .when(!expanded, |this| {
@@ -109004,6 +109373,10 @@ impl VibexWorkbench {
             .items_center()
             .gap(px(COMPOSER_FOOTER_GAP));
         if let Some(session_id) = session_id {
+            let usage_session_id = session_id.clone();
+            let hover_context_session_id = session_id.clone();
+            let open_stats_session_id = session_id.clone();
+            let hover_card_id = format!("composer-usage-hover-card:{}", session_id.as_str());
             trailing = trailing
                 .child(self.render_message_schedule_button_sized(
                     MessageScheduleTarget::Session(session_id),
@@ -109030,9 +109403,8 @@ impl VibexWorkbench {
                     // would clip the readout on all four sides of a 22px
                     // square. Same rule as the terminal control above.
                     .p(px(0.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let session_filter = this.selected_session_id.clone();
-                        this.open_usage(session_filter, cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_usage(Some(usage_session_id.clone()), cx);
                     }))
                     .child(render_cache_token_ring(
                         self.token_usage.as_ref(),
@@ -109041,7 +109413,7 @@ impl VibexWorkbench {
                     )),
                 locale::text("Open usage statistics", "打开用量统计", "開啟用量統計"),
             );
-            let usage_hover_card = HoverCard::new("composer-usage-hover-card")
+            let usage_hover_card = HoverCard::new(hover_card_id)
                 .anchor(Anchor::BottomRight)
                 .open_delay(Duration::from_millis(160))
                 .close_delay(Duration::from_millis(260))
@@ -109067,8 +109439,19 @@ impl VibexWorkbench {
                             let loading = hover_agent_id
                                 .as_deref()
                                 .is_some_and(|id| state.agent_quota_loading.contains(id));
+                            let timeline_items = if state.view_session_id.as_ref()
+                                == Some(&hover_context_session_id)
+                            {
+                                &state.timeline.items
+                            } else if let Some(view) =
+                                state.session_views.get(hover_context_session_id.as_str())
+                            {
+                                &view.timeline.items
+                            } else {
+                                &state.timeline.items
+                            };
                             let context_map = Some(crate::context_map::build_session_context_map(
-                                &state.timeline.items,
+                                timeline_items,
                                 hover_token_usage.as_ref(),
                             ));
                             (state.composer_usage_hover_tab, quota, loading, context_map)
@@ -109081,6 +109464,7 @@ impl VibexWorkbench {
                     let refresh_hover = hover_entity.clone();
                     let refresh_agent = hover_agent_id.clone();
                     let open_stats_app = app_weak.clone();
+                    let open_stats_sid = open_stats_session_id.clone();
                     let redraw_hover = hover_entity.clone();
 
                     render_composer_usage_hover_card(
@@ -109112,9 +109496,9 @@ impl VibexWorkbench {
                                 }
                             }),
                             on_open_usage: Box::new(move |_, cx| {
+                                let sid = open_stats_sid.clone();
                                 let _ = open_stats_app.update(cx, |this, cx| {
-                                    let session_filter = this.selected_session_id.clone();
-                                    this.open_usage(session_filter, cx);
+                                    this.open_usage(Some(sid), cx);
                                 });
                             }),
                             on_redraw: Box::new(move |_, cx| {
@@ -109615,18 +109999,25 @@ impl VibexWorkbench {
                                         .child(enable_label),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(selection) = this.selected_runtime_selection() {
-                                this.initialize_uninitialized_session_runtime(selection, cx);
+                        .on_click(cx.listener({
+                            let init_session_id = self.view_session_id.clone();
+                            move |this, _, _, cx| {
+                                this.with_session_view_for_render(init_session_id.as_ref(), |this| {
+                                    if let Some(selection) = this.view_runtime_selection() {
+                                        this.initialize_uninitialized_session_runtime(
+                                            selection, cx,
+                                        );
+                                    }
+                                    if let Some(agent_id) = init_session_id
+                                        .as_ref()
+                                        .or(this.selected_session_id.as_ref())
+                                        .and_then(|session_id| this.session_agent_id(session_id))
+                                    {
+                                        this.open_agent_auth_management(agent_id, cx);
+                                    }
+                                });
+                                cx.notify();
                             }
-                            if let Some(agent_id) = this
-                                .selected_session_id
-                                .as_ref()
-                                .and_then(|session_id| this.session_agent_id(session_id))
-                            {
-                                this.open_agent_auth_management(agent_id, cx);
-                            }
-                            cx.notify();
                         }))
                         .into_any_element();
                 (cascade, Vec::new())
@@ -109773,29 +110164,41 @@ impl VibexWorkbench {
             .px(px(content_insets.horizontal))
             .py_2()
             .when(self.composer_expanded, |this| this.pt_4())
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.add_composer_paths(paths, window, cx)
+            .on_drop(cx.listener({
+                let drop_session_id = action_session_id.clone();
+                move |this, paths: &ExternalPaths, window, cx| {
+                    this.with_session_view_for_render(drop_session_id.as_ref(), |this| {
+                        this.add_composer_paths(paths, window, cx)
+                    });
+                    this.notify_composer_view(drop_session_id.as_ref(), cx);
+                }
             }))
-            .on_drop(cx.listener(|this, drag: &FileRowDrag, window, cx| {
-                let paths: Vec<&str> = if drag.paths.is_empty() {
-                    vec![drag.path.as_str()]
-                } else {
-                    drag.paths.iter().map(String::as_str).collect()
-                };
-                let mentions = paths
-                    .into_iter()
-                    .filter(|p| !p.is_empty())
-                    .map(|p| {
-                        if p.contains(' ') {
-                            format!("@\"{p}\"")
-                        } else {
-                            format!("@{p}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !mentions.is_empty() {
-                    this.insert_composer_text_reference(mentions, true, window, cx);
+            .on_drop(cx.listener({
+                let drop_session_id = action_session_id.clone();
+                move |this, drag: &FileRowDrag, window, cx| {
+                    let paths: Vec<&str> = if drag.paths.is_empty() {
+                        vec![drag.path.as_str()]
+                    } else {
+                        drag.paths.iter().map(String::as_str).collect()
+                    };
+                    let mentions = paths
+                        .into_iter()
+                        .filter(|p| !p.is_empty())
+                        .map(|p| {
+                            if p.contains(' ') {
+                                format!("@\"{p}\"")
+                            } else {
+                                format!("@{p}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !mentions.is_empty() {
+                        this.with_session_view_for_render(drop_session_id.as_ref(), |this| {
+                            this.insert_composer_text_reference(mentions, true, window, cx);
+                        });
+                        this.notify_composer_view(drop_session_id.as_ref(), cx);
+                    }
                 }
             }))
             .when_some(composer_companion, |this, companion| {
@@ -110076,10 +110479,22 @@ impl VibexWorkbench {
                                         } else {
                                             IconName::ChevronDown
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.composer_run_tray_collapsed =
-                                                !this.composer_run_tray_collapsed;
-                                            cx.notify();
+                                        .on_click(cx.listener({
+                                            let tray_session_id = action_session_id.clone();
+                                            move |this, _, _, cx| {
+                                                this.with_session_view_for_render(
+                                                    tray_session_id.as_ref(),
+                                                    |this| {
+                                                        this.composer_run_tray_collapsed =
+                                                            !this.composer_run_tray_collapsed;
+                                                    },
+                                                );
+                                                this.notify_composer_view(
+                                                    tray_session_id.as_ref(),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
                                         })),
                                 ),
                         )
@@ -110367,141 +110782,248 @@ impl VibexWorkbench {
                                                     );
                                                 }
                                             })
-                                            .on_key_up(cx.listener(|this, _, _window, cx| {
-                                                // Moving the caret into a token only
-                                                // keeps an open popup in step; opening
-                                                // one is reserved for typing.
-                                                this.refresh_active_suggestions(
-                                                    ComposerTarget::Session,
-                                                    cx,
-                                                )
+                                            .on_key_up(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _, _window, cx| {
+                                                    // Moving the caret into a token only
+                                                    // keeps an open popup in step; opening
+                                                    // one is reserved for typing.
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.refresh_active_suggestions(
+                                                                ComposerTarget::Session,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )
+                                                }
                                             }))
                                             .on_mouse_up(
                                                 MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.refresh_active_suggestions(
-                                                        ComposerTarget::Session,
-                                                        cx,
-                                                    )
+                                                cx.listener({
+                                                    let textarea_session_id =
+                                                        action_session_id.clone();
+                                                    move |this, _, _, cx| {
+                                                        this.with_session_view_for_render(
+                                                            textarea_session_id.as_ref(),
+                                                            |this| {
+                                                                this.refresh_active_suggestions(
+                                                                    ComposerTarget::Session,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )
+                                                    }
                                                 }),
                                             )
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputBackspace, window, cx| {
-                                                    this.capture_composer_backspace_action(
-                                                        window, cx,
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputBackspace, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_backspace_action(
+                                                                window, cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputDelete, window, cx| {
-                                                    this.capture_inline_attachment_edit(
-                                                        InlineAttachmentEdit::Delete,
-                                                        false,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputDelete, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_inline_attachment_edit(
+                                                                InlineAttachmentEdit::Delete,
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputMoveLeft, window, cx| {
-                                                    if this.capture_composer_delegation_action(
-                                                        ComposerTarget::Session,
-                                                        false,
-                                                        cx,
-                                                    ) {
-                                                        cx.stop_propagation();
-                                                        return;
-                                                    }
-                                                    if this.capture_composer_suggestion_tab(
-                                                        ComposerTarget::Session,
-                                                        false,
-                                                        cx,
-                                                    ) {
-                                                        cx.stop_propagation();
-                                                        return;
-                                                    }
-                                                    this.capture_inline_attachment_edit(
-                                                        InlineAttachmentEdit::Left,
-                                                        false,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputMoveLeft, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            if this
+                                                                .capture_composer_delegation_action(
+                                                                    ComposerTarget::Session,
+                                                                    false,
+                                                                    cx,
+                                                                )
+                                                            {
+                                                                cx.stop_propagation();
+                                                                return;
+                                                            }
+                                                            if this.capture_composer_suggestion_tab(
+                                                                ComposerTarget::Session,
+                                                                false,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                                return;
+                                                            }
+                                                            this.capture_inline_attachment_edit(
+                                                                InlineAttachmentEdit::Left,
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputMoveRight, window, cx| {
-                                                    if this.capture_composer_delegation_action(
-                                                        ComposerTarget::Session,
-                                                        true,
-                                                        cx,
-                                                    ) {
-                                                        cx.stop_propagation();
-                                                        return;
-                                                    }
-                                                    if this.capture_composer_suggestion_tab(
-                                                        ComposerTarget::Session,
-                                                        true,
-                                                        cx,
-                                                    ) {
-                                                        cx.stop_propagation();
-                                                        return;
-                                                    }
-                                                    this.capture_inline_attachment_edit(
-                                                        InlineAttachmentEdit::Right,
-                                                        false,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputMoveRight, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            if this
+                                                                .capture_composer_delegation_action(
+                                                                    ComposerTarget::Session,
+                                                                    true,
+                                                                    cx,
+                                                                )
+                                                            {
+                                                                cx.stop_propagation();
+                                                                return;
+                                                            }
+                                                            if this.capture_composer_suggestion_tab(
+                                                                ComposerTarget::Session,
+                                                                true,
+                                                                cx,
+                                                            ) {
+                                                                cx.stop_propagation();
+                                                                return;
+                                                            }
+                                                            this.capture_inline_attachment_edit(
+                                                                InlineAttachmentEdit::Right,
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputCopy, window, cx| {
-                                                    this.capture_composer_copy(false, window, cx)
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputPaste, window, cx| {
-                                                    this.capture_composer_paste(false, window, cx)
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputMoveUp, window, cx| {
-                                                    this.capture_composer_arrow_action(
-                                                        ComposerSuggestionAction::Previous,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputCopy, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_copy(
+                                                                false, window, cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputMoveDown, window, cx| {
-                                                    this.capture_composer_arrow_action(
-                                                        ComposerSuggestionAction::Next,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputPaste, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_paste(
+                                                                false, window, cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputIndentInline, window, cx| {
-                                                    this.capture_composer_tab_action(window, cx)
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputEnter, window, cx| {
-                                                    this.capture_composer_suggestion_action(
-                                                        ComposerTarget::Session,
-                                                        ComposerSuggestionAction::Apply,
-                                                        window,
-                                                        cx,
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputMoveUp, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_arrow_action(
+                                                                ComposerSuggestionAction::Previous,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
                                                     )
-                                                },
-                                            ))
-                                            .capture_action(cx.listener(
-                                                |this, _: &InputEscape, window, cx| {
-                                                    this.capture_composer_escape_action(window, cx)
-                                                },
-                                            ))
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputMoveDown, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_arrow_action(
+                                                                ComposerSuggestionAction::Next,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputIndentInline, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_tab_action(
+                                                                window, cx,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputEnter, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_suggestion_action(
+                                                                ComposerTarget::Session,
+                                                                ComposerSuggestionAction::Apply,
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                            }))
+                                            .capture_action(cx.listener({
+                                                let textarea_session_id =
+                                                    action_session_id.clone();
+                                                move |this, _: &InputEscape, window, cx| {
+                                                    this.with_session_view_for_render(
+                                                        textarea_session_id.as_ref(),
+                                                        |this| {
+                                                            this.capture_composer_escape_action(
+                                                                window, cx,
+                                                            )
+                                                        },
+                                                    )
+                                                }
+                                            }))
                                             .child(
                                                 Textarea::new(&composer_input)
                                                     .token({
@@ -110542,18 +111064,25 @@ impl VibexWorkbench {
                                                     // whole band so a press below the
                                                     // last line still places the caret.
                                                     .when(!composer_is_slim, |this| this.h_full())
-                                                    .on_token_click(cx.listener(
-                                                        |this,
-                                                         event: &InlineTokenClickEvent,
-                                                         window,
-                                                         cx| {
-                                                            this.open_composer_token_reference(
-                                                                event.token().id(),
-                                                                window,
-                                                                cx,
+                                                    .on_token_click(cx.listener({
+                                                        let token_session_id =
+                                                            action_session_id.clone();
+                                                        move |this,
+                                                              event: &InlineTokenClickEvent,
+                                                              window,
+                                                              cx| {
+                                                            this.with_session_view_for_render(
+                                                                token_session_id.as_ref(),
+                                                                |this| {
+                                                                    this.open_composer_token_reference(
+                                                                        event.token().id(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
                                                             );
-                                                        },
-                                                    )),
+                                                        }
+                                                    })),
                                             )
                                             .when_some(
                                                 predicted_tab_hint_pos,
@@ -110619,13 +111148,17 @@ impl VibexWorkbench {
                                                         "新增附件",
                                                     ))
                                                     .disabled(self.agent_action_pending)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.choose_composer_attachments(
-                                                                window, cx,
+                                                    .on_click(cx.listener({
+                                                        let attach_session_id =
+                                                            action_session_id.clone();
+                                                        move |this, _, window, cx| {
+                                                            this.choose_composer_attachments_for(
+                                                                attach_session_id.clone(),
+                                                                window,
+                                                                cx,
                                                             )
-                                                        },
-                                                    )),
+                                                        }
+                                                    })),
                                             ))
                                             .children(rephrase_control.take())
                                             .child(composer_instrument_hover_target(
@@ -110660,10 +111193,23 @@ impl VibexWorkbench {
                                                             "展開輸入框",
                                                         )
                                                     })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.composer_expanded =
-                                                            !this.composer_expanded;
-                                                        cx.notify();
+                                                    .on_click(cx.listener({
+                                                        let expand_session_id =
+                                                            action_session_id.clone();
+                                                        move |this, _, _, cx| {
+                                                            this.with_session_view_for_render(
+                                                                expand_session_id.as_ref(),
+                                                                |this| {
+                                                                    this.composer_expanded =
+                                                                        !this.composer_expanded;
+                                                                },
+                                                            );
+                                                            this.notify_composer_view(
+                                                                expand_session_id.as_ref(),
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        }
                                                     })),
                                             ))
                                             .children(runtime_controls_cascade.take())
@@ -110709,10 +111255,23 @@ impl VibexWorkbench {
                                                             "展開輸入框",
                                                         )
                                                     })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.composer_expanded =
-                                                            !this.composer_expanded;
-                                                        cx.notify();
+                                                    .on_click(cx.listener({
+                                                        let expand_session_id =
+                                                            action_session_id.clone();
+                                                        move |this, _, _, cx| {
+                                                            this.with_session_view_for_render(
+                                                                expand_session_id.as_ref(),
+                                                                |this| {
+                                                                    this.composer_expanded =
+                                                                        !this.composer_expanded;
+                                                                },
+                                                            );
+                                                            this.notify_composer_view(
+                                                                expand_session_id.as_ref(),
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        }
                                                     })),
                                             ))
                                         }
@@ -110766,13 +111325,17 @@ impl VibexWorkbench {
                                                         "新增附件",
                                                     ))
                                                     .disabled(self.agent_action_pending)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.choose_composer_attachments(
-                                                                window, cx,
+                                                    .on_click(cx.listener({
+                                                        let attach_session_id =
+                                                            action_session_id.clone();
+                                                        move |this, _, window, cx| {
+                                                            this.choose_composer_attachments_for(
+                                                                attach_session_id.clone(),
+                                                                window,
+                                                                cx,
                                                             )
-                                                        },
-                                                    )),
+                                                        }
+                                                    })),
                                             ))
                                             .children(rephrase_control.take())
                                             .children(runtime_controls_other)
@@ -131421,11 +131984,30 @@ impl Render for VibexWorkbench {
             .then(|| {
                 self.suggestion_context
                     .as_ref()
-                    .map(|context| context.target)
+                    .map(|context| (None, context.target))
+                    .or_else(|| {
+                        self.preview_panel_open().then(|| {
+                            self.pinned_side_chat_session_ids()
+                                .into_iter()
+                                .find_map(|sid| {
+                                    let context =
+                                        self.session_views.get(&sid)?.suggestion_context.as_ref()?;
+                                    let parsed = VibexSessionId::parse(sid).ok()?;
+                                    Some((Some(parsed), context.target))
+                                })
+                        })?
+                    })
             })
             .flatten();
-        let composer_suggestion_overlay =
-            suggestion_target.map(|target| self.render_composer_suggestions(target, window, cx));
+        let composer_suggestion_overlay = suggestion_target.map(|(session_id, target)| {
+            if let Some(session_id) = session_id {
+                self.with_session_view_for_render(Some(&session_id), |this| {
+                    this.render_composer_suggestions(target, window, cx)
+                })
+            } else {
+                self.render_composer_suggestions(target, window, cx)
+            }
+        });
         let selection_translation_overlay =
             (!opaque_cover_active).then(|| self.ensure_selection_translation_overlay_view(cx));
         let attachment_image_preview = (!opaque_cover_active)
@@ -180050,6 +180632,33 @@ mod route_picker_tests {
         assert!(
             side_chat_slot.contains("this.toggle_side_chat_for_selected(window, cx)"),
             "the right-rail side-chat button must toggle open/closed like the other activity buttons"
+        );
+
+        let cascade_scope = app_source
+            .split_once("    fn composer_menu_scope_focused(&self) -> bool {")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_composer_runtime_cascade("))
+            .map(|(body, _)| body)
+            .expect("composer_menu_scope_focused should remain inspectable");
+        assert!(
+            cascade_scope.contains("composer_runtime_menu_session_id"),
+            "runtime cascade popovers must scope to the active menu session so side chat can adjust its own runtime"
+        );
+
+        let pane_wrapper = app_source
+            .split_once("    fn session_group_pane_with_composer(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Gives every painted pane a complete view")
+            })
+            .map(|(body, _)| body)
+            .expect("session_group_pane_with_composer should remain inspectable");
+        assert!(
+            pane_wrapper.contains("composer_fullscreen"),
+            "expanding a side chat or split pane composer must collapse only that pane's conversation"
+        );
+
+        assert!(
+            features_source.contains("可以询问主聊天的内容，不打断当前的主聊天"),
+            "side chat empty state must display its dedicated prompt copy"
         );
 
         let render_fn = app_source
