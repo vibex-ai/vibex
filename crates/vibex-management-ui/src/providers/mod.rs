@@ -27,8 +27,8 @@ use vibex_core::{
 };
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, agent_capsule, ghost_btn, icons, secondary_btn, section_card,
-    segmented_control, tonal_tooltip, workbench_breadcrumb_bar,
+    NshLocale, NshTheme, SegmentItem, agent_capsule, bind_card_grid_reveal_slot, ghost_btn, icons,
+    secondary_btn, section_card, segmented_control, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -817,15 +817,16 @@ fn render_providers_detail_with_bar(
         .flex_col()
         .min_h(px(0.0))
         .min_w(px(0.0))
-        .child(bar)
-        .child(
+        .child(bind_card_grid_reveal_slot(bar, 0))
+        .child(bind_card_grid_reveal_slot(
             view()
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
                 .overflow_hidden()
                 .child(body),
-        )
+            1,
+        ))
         .into_element()
 }
 

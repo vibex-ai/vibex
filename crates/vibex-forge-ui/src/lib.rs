@@ -68,10 +68,66 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
     let header_motion = motion();
     let body_motion = motion();
-    let last_enter_seq = stored(0_u64);
-    effect(move || {
+    let header_spec = || {
         use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
-        let enter_seq = snapshot.with(|snap| snap.enter_seq);
+        MotionSpec::new(KeyframeTiming::new(200.0).easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)))
+            .values(MotionChannel::Opacity, [0.0, 1.0])
+    };
+    let body_spec = || {
+        use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
+        MotionSpec::new(
+            KeyframeTiming::new(240.0)
+                .delay(18.0)
+                .easing(Easing::Bezier(0.22, 1.0, 0.36, 1.0)),
+        )
+        .values(MotionChannel::Opacity, [0.0, 1.0])
+        .values(MotionChannel::TranslateY, [12.0, 0.0])
+    };
+    let park_pair = move || {
+        if reduce_motion() {
+            header_motion.reset();
+            body_motion.reset();
+            return;
+        }
+        header_motion.stop();
+        for (ch, start) in header_spec().start_values() {
+            header_motion.value(ch).set(start);
+        }
+        body_motion.stop();
+        for (ch, start) in body_spec().start_values() {
+            body_motion.value(ch).set(start);
+        }
+    };
+    let play_pair = move || {
+        if reduce_motion() {
+            header_motion.reset();
+            body_motion.reset();
+            return;
+        }
+        let h = header_spec();
+        header_motion.stop();
+        for (ch, start) in h.start_values() {
+            header_motion.value(ch).set(start);
+        }
+        let _ = header_motion.play(h);
+
+        let b = body_spec();
+        body_motion.stop();
+        for (ch, start) in b.start_values() {
+            body_motion.value(ch).set(start);
+        }
+        let _ = body_motion.play(b);
+    };
+
+    let (initial_enter_seq, initial_visible) =
+        snapshot.with_untracked(|snap| (snap.enter_seq, snap.page_visible));
+    if !initial_visible || initial_enter_seq > 0 {
+        park_pair();
+    }
+    let last_enter_seq = stored(0_u64);
+    let was_visible = stored(initial_visible);
+    effect(move || {
+        let (enter_seq, page_visible) = snapshot.with(|snap| (snap.enter_seq, snap.page_visible));
         let bumped = enter_seq > 0
             && last_enter_seq.with(|slot| {
                 if *slot == enter_seq {
@@ -81,29 +137,18 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                     true
                 }
             });
-        if bumped {
-            if reduce_motion() {
-                header_motion.reset();
-                body_motion.reset();
-            } else {
-                let decel = Easing::Bezier(0.22, 1.0, 0.36, 1.0);
-                let header_spec = MotionSpec::new(KeyframeTiming::new(240.0).easing(decel))
-                    .values(MotionChannel::Opacity, [0.0, 1.0])
-                    .values(MotionChannel::TranslateY, [8.0, 0.0]);
-                for (ch, start) in header_spec.start_values() {
-                    header_motion.value(ch).set(start);
-                }
-                let _ = header_motion.play(header_spec);
-
-                let body_spec =
-                    MotionSpec::new(KeyframeTiming::new(240.0).delay(24.0).easing(decel))
-                        .values(MotionChannel::Opacity, [0.0, 1.0])
-                        .values(MotionChannel::TranslateY, [10.0, 0.0]);
-                for (ch, start) in body_spec.start_values() {
-                    body_motion.value(ch).set(start);
-                }
-                let _ = body_motion.play(body_spec);
-            }
+        let prev_visible = was_visible.with(|slot| {
+            let prev = *slot;
+            *slot = page_visible;
+            prev
+        });
+        if !page_visible {
+            park_pair();
+        } else if bumped {
+            play_pair();
+        } else if !prev_visible {
+            header_motion.reset();
+            body_motion.reset();
         }
     });
 

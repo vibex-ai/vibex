@@ -15920,6 +15920,10 @@ pub struct VibexWorkbench {
     usage_refresh_in_flight: bool,
     forge_hub_view: Entity<crate::forge_hub::ForgeHubView>,
     forge_refresh_in_flight: bool,
+    /// Tracks which retained sidebar NSH pages (`management`, `usage`, `forge`)
+    /// were visible on the previous shell render so leaving a page parks its
+    /// off-screen reveal handles cleanly before the next visit.
+    last_nsh_stage_visibility: (bool, bool, bool),
     agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     agent_quota_loading: BTreeSet<String>,
     agent_auth_contexts: BTreeMap<String, AgentAuthContext>,
@@ -18550,6 +18554,7 @@ impl VibexWorkbench {
             usage_refresh_in_flight: false,
             forge_hub_view,
             forge_refresh_in_flight: false,
+            last_nsh_stage_visibility: (false, false, false),
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
             agent_auth_contexts: BTreeMap::new(),
@@ -71958,6 +71963,8 @@ impl VibexWorkbench {
         let selected_git_path = route.selected_git_path.clone();
         let selected_terminal_id = route.selected_terminal_id.clone();
         let was_management = self.ui_state.workbench.active_tab == "management";
+        let was_usage = self.ui_state.workbench.active_tab == "usage";
+        let was_forge = self.ui_state.workbench.active_tab == "forge";
         self.ui_state.workbench.active_tab = match route.primary_tab.as_str() {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
@@ -72041,20 +72048,32 @@ impl VibexWorkbench {
             }
             self.sync_management_agent_ordering(cx);
             self.sync_management_pairing_context(cx);
+            if !was_management {
+                self.management_view
+                    .update(cx, |management, cx| management.trigger_page_enter(cx));
+            }
         } else if self.ui_state.workbench.active_tab == "usage" {
             let session_filter = self.usage_session_filter.clone();
             self.usage_view.update(cx, |usage, _| {
                 usage.set_session_filter(session_filter.clone())
             });
             self.sync_usage_view_backends(cx);
-            self.usage_view
-                .update(cx, |usage, cx| usage.activate(session_filter, cx));
+            self.usage_view.update(cx, |usage, cx| {
+                if !was_usage {
+                    usage.prepare_page_enter();
+                }
+                usage.activate(session_filter, cx);
+            });
         } else if self.ui_state.developer.repo_hub_beta
             && self.ui_state.workbench.active_tab == "forge"
         {
             let workspace_id = self.resolve_active_forge_workspace_id();
-            self.forge_hub_view
-                .update(cx, |hub, cx| hub.activate(workspace_id, None, false, cx));
+            self.forge_hub_view.update(cx, |hub, cx| {
+                hub.activate(workspace_id, None, false, cx);
+                if !was_forge {
+                    hub.trigger_page_enter(cx);
+                }
+            });
         }
         self.queue_ui_state();
         cx.notify();
@@ -73756,7 +73775,6 @@ impl VibexWorkbench {
         self.queue_ui_state();
         self.management_view.update(cx, |management, cx| {
             management.collapse_dismissed_route_group_recommendations(cx);
-            management.trigger_page_enter(cx);
         });
         self.sync_config_target_views(cx);
         self.sync_management_agent_ordering(cx);
@@ -73764,6 +73782,8 @@ impl VibexWorkbench {
         // The cards carry the persisted per-Agent tool answers, and the local
         // authority may have been replaced since they were last pushed.
         self.sync_agent_tool_state(cx);
+        self.management_view
+            .update(cx, |management, cx| management.trigger_page_enter(cx));
         self.push_current_navigation_entry();
         cx.notify();
     }
@@ -73802,8 +73822,8 @@ impl VibexWorkbench {
         self.queue_ui_state();
         self.sync_usage_view_backends(cx);
         self.usage_view.update(cx, |usage, cx| {
+            usage.prepare_page_enter();
             usage.activate(session_filter, cx);
-            usage.trigger_page_enter(cx);
         });
         self.push_current_navigation_entry();
         cx.notify();
@@ -117325,6 +117345,23 @@ impl VibexWorkbench {
         let forge_open = !bot_mode
             && self.ui_state.developer.repo_hub_beta
             && self.ui_state.workbench.active_tab == "forge";
+        let next_stage_vis = (management_open, usage_open, forge_open);
+        if next_stage_vis != self.last_nsh_stage_visibility {
+            let (prev_mgmt, prev_usage, prev_forge) = self.last_nsh_stage_visibility;
+            self.last_nsh_stage_visibility = next_stage_vis;
+            if prev_mgmt && !management_open {
+                self.management_view
+                    .update(cx, |management, cx| management.set_page_visible(false, cx));
+            }
+            if prev_usage && !usage_open {
+                self.usage_view
+                    .update(cx, |usage, cx| usage.set_page_visible(false, cx));
+            }
+            if prev_forge && !forge_open {
+                self.forge_hub_view
+                    .update(cx, |hub, cx| hub.set_page_visible(false, cx));
+            }
+        }
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;

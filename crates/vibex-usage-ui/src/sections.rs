@@ -601,7 +601,7 @@ pub fn render_summary_grid(
         ),
     ];
 
-    layout_grid_rows(tiles, cols, 12.0)
+    layout_grid_rows_staggered(tiles, cols, 12.0, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1060,7 +1060,7 @@ pub fn render_insights_grid(
         render_token_composition_card(&statistics.totals, signals.donut_hover, snap.locale, theme);
     let ranked = render_ranked_breakdown_card(snap, statistics, signals.ranked_tab, theme, bridge);
 
-    layout_grid_rows(vec![composition, ranked], cols, 12.0)
+    layout_grid_rows_staggered(vec![composition, ranked], cols, 12.0, 5)
 }
 
 fn render_token_composition_card(
@@ -2647,14 +2647,40 @@ fn table_metric_cell(
 // ---------------------------------------------------------------------------
 
 fn layout_grid_rows(items: Vec<View>, columns: usize, gap_px: f32) -> View {
+    layout_grid_rows_inner(items, columns, gap_px, None)
+}
+
+fn layout_grid_rows_staggered(
+    items: Vec<View>,
+    columns: usize,
+    gap_px: f32,
+    start_slot: usize,
+) -> View {
+    layout_grid_rows_inner(items, columns, gap_px, Some(start_slot))
+}
+
+fn layout_grid_rows_inner(
+    items: Vec<View>,
+    columns: usize,
+    gap_px: f32,
+    reveal_start_slot: Option<usize>,
+) -> View {
     let cols = columns.max(1);
     let mut grid = view().flex_col().w_full().gap(px(gap_px));
     let mut iter = items.into_iter().peekable();
+    let mut index = 0_usize;
     while iter.peek().is_some() {
         let mut row = view().flex_row().w_full().gap(px(gap_px));
         let mut placed = 0;
         while placed < cols {
             if let Some(item) = iter.next() {
+                let item = match reveal_start_slot {
+                    Some(start) => {
+                        vibex_nsh_ui::bind_card_grid_reveal_slot(item, start.saturating_add(index))
+                    }
+                    None => item,
+                };
+                index += 1;
                 row = row.child(item);
             } else {
                 // Invisible spacer so partial final rows preserve column alignment

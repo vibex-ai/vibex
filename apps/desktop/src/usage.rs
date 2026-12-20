@@ -113,6 +113,7 @@ pub struct UsageView {
     quota_task: Option<Task<()>>,
     generation: u64,
     enter_seq: u64,
+    page_visible: bool,
     refresh_task: Option<Task<()>>,
     pending_invalidation_refresh: bool,
     invalidation_debounce_task: Option<Task<()>>,
@@ -146,6 +147,7 @@ impl UsageView {
             quota_task: None,
             generation: 0,
             enter_seq: 0,
+            page_visible: true,
             refresh_task: None,
             pending_invalidation_refresh: false,
             invalidation_debounce_task: None,
@@ -242,9 +244,25 @@ impl UsageView {
         cx.notify();
     }
 
-    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+    pub fn set_page_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.page_visible == visible {
+            return;
+        }
+        self.page_visible = visible;
+        if self.nsh_host.is_some() {
+            self.mark_dirty();
+            self.push_snapshot_if_mounted(cx);
+        }
+    }
+
+    pub fn prepare_page_enter(&mut self) {
+        self.page_visible = true;
         self.enter_seq = self.enter_seq.saturating_add(1);
         self.mark_dirty();
+    }
+
+    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.prepare_page_enter();
         self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
@@ -772,6 +790,7 @@ impl UsageView {
         UsageSnapshot {
             revision,
             enter_seq: self.enter_seq,
+            page_visible: self.page_visible,
             locale,
             dark_mode: is_dark,
             theme_palette: Some(build_usage_theme_palette(cx)),
@@ -791,6 +810,7 @@ impl UsageView {
     }
 
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_visible = true;
         // On Linux, loading a new system font updates GPUI's TextSystem.
         // Recreating the embedded NSH host refreshes its cached font table.
         if self

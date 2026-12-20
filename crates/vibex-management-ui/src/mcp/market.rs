@@ -7,10 +7,10 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::{MarketEnvTarget, McpMarketEntry, McpServerTransportKind};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, accent_cta_btn, callout_banner, card_grid, centered_stage,
-    clamp_card_summary, empty_state, ghost_btn, icons, muted_pill, outline_action_btn,
-    pagination_bar, secondary_btn, secret_field, section_card, status_badge, text_field,
-    tonal_tile, tonal_tooltip, workbench_breadcrumb_bar, workbench_card,
+    NshLocale, NshTheme, accent_cta_btn, bind_card_grid_reveal_slot, callout_banner, card_grid,
+    centered_stage, clamp_card_summary, empty_state, ghost_btn, icons, muted_pill,
+    outline_action_btn, pagination_bar, secondary_btn, secret_field, section_card, status_badge,
+    text_field, tonal_tile, tonal_tooltip, workbench_breadcrumb_bar, workbench_card,
 };
 
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
         DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
         agent_enablement_matrix_card, card_footer_meta_text, card_summary_text, catalog_card_frame,
         catalog_card_skeleton, detail_identity_plate, facts_agents_summary,
-        quiet_installed_indicator, resource_mark_slot,
+        quiet_installed_indicator, resource_mark_slot, reveal_block,
     },
 };
 
@@ -69,16 +69,19 @@ pub fn render_mcp_market_content(
                 )
                 .to_string()
         });
-        body_col = body_col.child(empty_state(
-            icons::package(),
-            locale.tr(
-                "No MCP servers found",
-                "未找到匹配的 MCP 服务器",
-                "未找到符合的 MCP 伺服器",
+        body_col = body_col.child(reveal_block(
+            empty_state(
+                icons::package(),
+                locale.tr(
+                    "No MCP servers found",
+                    "未找到匹配的 MCP 服务器",
+                    "未找到符合的 MCP 伺服器",
+                ),
+                Some(detail),
+                clear_cta,
+                theme,
             ),
-            Some(detail),
-            clear_cta,
-            theme,
+            2,
         ));
         return body_col.into_element();
     }
@@ -88,6 +91,7 @@ pub fn render_mcp_market_content(
         .iter()
         .map(|entry| render_mcp_catalog_card(snap, entry, locale, theme, bridge.clone()))
         .collect();
+    let tail_slot = cards.len().saturating_add(2);
     body_col = body_col.child(card_grid(cards, columns, 16.0));
 
     // In-flow pagination directly below the grid
@@ -100,7 +104,7 @@ pub fn render_mcp_market_content(
     };
     if total_pages > 1 || mcp.market_total > 0 {
         let b_page = bridge.clone();
-        body_col = body_col.child(
+        body_col = body_col.child(bind_card_grid_reveal_slot(
             view()
                 .w_full()
                 .pt(px(14.0))
@@ -114,12 +118,13 @@ pub fn render_mcp_market_content(
                     theme,
                     move |page| b_page.send(ManagementCommand::SetMcpMarketPage { page }),
                 )),
-        );
+            tail_slot,
+        ));
     }
 
     // Quiet bottom manual-add row
     let b_manual = bridge;
-    body_col = body_col.child(
+    body_col = body_col.child(bind_card_grid_reveal_slot(
         view()
             .w_full()
             .pt(px(4.0))
@@ -145,7 +150,8 @@ pub fn render_mcp_market_content(
                 theme,
                 move || b_manual.send(ManagementCommand::OpenMcpEditor { server_id: None }),
             )),
-    );
+        tail_slot.saturating_add(1),
+    ));
 
     body_col.into_element()
 }

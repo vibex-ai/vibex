@@ -118,6 +118,9 @@ impl Default for AgentProviderModalHostState {
 pub(super) struct ManagementNshState {
     pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
     pub enter_seq: u64,
+    /// `true` while Config Center is off-screen so the retained NSH surface
+    /// parks its reveal slots and avoids a 1-frame flash when re-opened.
+    pub page_hidden: bool,
     pub agent_detail_open: bool,
     pub custom_agent_editor_nonce: u64,
     pub auth_callback_handoff_nonce: u64,
@@ -274,11 +277,48 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
 }
 
 impl ManagementCenter {
+    /// Updates whether Config Center is currently presented on screen. Pushing
+    /// `false` while off-screen parks the retained NSH reveal slots at their
+    /// hidden start keyframes so the next sidebar visit never flashes stale
+    /// settled content.
+    pub fn set_page_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+        let hidden = !visible;
+        if self.nsh.page_hidden == hidden {
+            return;
+        }
+        self.nsh.page_hidden = hidden;
+        if !cfg!(test)
+            && let Some(host) = self.nsh.host.as_mut()
+        {
+            let mut next = host.last_snapshot.clone();
+            next.page_visible = visible;
+            next.revision = host.env.next_revision();
+            host.push_if_changed(next, true);
+        }
+    }
+
     /// Advances the entrance animation sequence so Config Center replays its
     /// staggered page reveal whenever the user navigates into it from the
-    /// sidebar.
+    /// sidebar, pushing immediately to the mounted NSH bridge so the wave
+    /// starts without waiting for a deferred render frame.
     pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.nsh.page_hidden = false;
         self.nsh.enter_seq = self.nsh.enter_seq.saturating_add(1);
+        if !cfg!(test) && self.nsh.host.is_some() {
+            let reduced_motion = crate::motion::reduced_motion(cx);
+            let current_revision = self
+                .nsh
+                .host
+                .as_ref()
+                .map(|host| host.last_snapshot.revision)
+                .unwrap_or(1);
+            let mut next_snapshot =
+                self.build_management_nsh_snapshot(current_revision, reduced_motion, cx);
+            if let Some(host) = self.nsh.host.as_mut() {
+                next_snapshot.revision = host.env.next_revision();
+                host.push_if_changed(next_snapshot, true);
+            }
+        }
         cx.notify();
     }
     /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
@@ -287,6 +327,7 @@ impl ManagementCenter {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.nsh.page_hidden = false;
         if management_primary_section(self.navigation.active) == ManagementSection::Providers {
             self.ensure_provider_favorites_loaded();
             self.ensure_dismissed_user_presets_loaded();
@@ -610,6 +651,7 @@ impl ManagementCenter {
         ManagementSnapshot {
             revision,
             enter_seq: self.nsh.enter_seq,
+            page_visible: !self.nsh.page_hidden,
             theme,
             appearance,
             locale,

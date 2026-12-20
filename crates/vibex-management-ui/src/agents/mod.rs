@@ -16,11 +16,12 @@ use std::time::Duration;
 use nsh_core::prelude::*;
 use vibex_core::{AgentBuiltinTool, AgentManagedInstallStatus};
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, brand_mark_slot, card_grid,
-    card_grid_columns, centered_stage, clamp_card_summary, danger_btn, empty_state,
-    grouped_list_card, icons, muted_pill, outline_action_btn, pill_filter_bar, search_bar,
-    secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge, status_pill,
-    toggle_switch, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
+    brand_mark_slot, card_grid, card_grid_columns, card_grid_from, centered_stage,
+    clamp_card_summary, danger_btn, empty_state, grouped_list_card, icons, muted_pill,
+    outline_action_btn, pill_filter_bar, search_bar, secondary_btn, section_heading,
+    segmented_control, skeleton_bar, status_badge, status_pill, toggle_switch, tonal_card,
+    tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
     shared::{
         DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
         WORKBENCH_STAGE_MAX_WIDTH, card_footer_meta_text, catalog_card_frame,
-        detail_identity_plate_with_extras, toolbar_divider, workbench_section_header,
+        detail_identity_plate_with_extras, reveal_block, toolbar_divider, workbench_section_header,
         workbench_toolbar_dock,
     },
 };
@@ -557,7 +558,10 @@ fn render_agents_overview(
                 )
             };
 
-            return empty_state(icons::bot(), title, Some(desc.to_string()), action, theme);
+            return reveal_block(
+                empty_state(icons::bot(), title, Some(desc.to_string()), action, theme),
+                2,
+            );
         }
 
         if enabled_only || !query.trim().is_empty() || category != AgentCategoryFilter::All {
@@ -573,13 +577,15 @@ fn render_agents_overview(
                     )
                 })
                 .collect();
-            return card_grid(cards, columns, 16.0).into_element();
+            return card_grid_from(cards, columns, 16.0, 2).into_element();
         }
 
         let (enabled_group, available_group) = partition_agent_groups(&filtered);
         let mut sections = view().w_full().flex_col().gap(px(26.0));
+        let mut next_slot = 2_usize;
 
         if !enabled_group.is_empty() {
+            let enabled_len = enabled_group.len();
             let cards: Vec<AnyElement> = enabled_group
                 .iter()
                 .map(|item| {
@@ -592,23 +598,31 @@ fn render_agents_overview(
                     )
                 })
                 .collect();
+            let heading_slot = next_slot;
+            next_slot = next_slot.saturating_add(1);
+            let grid_start = next_slot;
+            next_slot = next_slot.saturating_add(enabled_len);
             sections = sections.child(
                 view()
                     .w_full()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(section_heading(
-                        locale.tr("Enabled", "已启用", "已啟用"),
-                        Some(enabled_group.len().to_string()),
-                        None,
-                        None,
-                        theme,
+                    .child(reveal_block(
+                        section_heading(
+                            locale.tr("Enabled", "已启用", "已啟用"),
+                            Some(enabled_len.to_string()),
+                            None,
+                            None,
+                            theme,
+                        ),
+                        heading_slot,
                     ))
-                    .child(card_grid(cards, columns, 16.0)),
+                    .child(card_grid_from(cards, columns, 16.0, grid_start)),
             );
         }
 
         if !available_group.is_empty() {
+            let available_len = available_group.len();
             let cards: Vec<AnyElement> = available_group
                 .iter()
                 .map(|item| {
@@ -621,19 +635,24 @@ fn render_agents_overview(
                     )
                 })
                 .collect();
+            let heading_slot = next_slot;
+            let grid_start = next_slot.saturating_add(1);
             sections = sections.child(
                 view()
                     .w_full()
                     .flex_col()
                     .gap(px(12.0))
-                    .child(section_heading(
-                        locale.tr("Available", "可添加", "可新增"),
-                        Some(available_group.len().to_string()),
-                        None,
-                        None,
-                        theme,
+                    .child(reveal_block(
+                        section_heading(
+                            locale.tr("Available", "可添加", "可新增"),
+                            Some(available_len.to_string()),
+                            None,
+                            None,
+                            theme,
+                        ),
+                        heading_slot,
                     ))
-                    .child(card_grid(cards, columns, 16.0)),
+                    .child(card_grid_from(cards, columns, 16.0, grid_start)),
             );
         }
 
@@ -1633,11 +1652,11 @@ fn wrap_detail_with_bar(bar: View, content: View) -> AnyElement {
         .size_full()
         .flex_col()
         .min_h(px(0.0))
-        .child(bar)
+        .child(bind_card_grid_reveal_slot(bar, 0))
         .child(scroll().flex_1().min_h(px(0.0)).child(centered_stage(
             DETAIL_STAGE_MAX_WIDTH,
             STAGE_HORIZONTAL_PADDING,
-            content,
+            bind_card_grid_reveal_slot(content, 1),
         )))
         .into_element()
 }

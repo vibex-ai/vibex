@@ -1470,6 +1470,10 @@ pub struct ManagementSnapshot {
     /// Monotonic sequence incremented each time the user opens Config Center
     /// from the sidebar so the page replays its staggered entrance reveal.
     pub enter_seq: u64,
+    /// Whether Config Center is currently presented on screen. While `false`,
+    /// the retained surface parks its reveal channels at their hidden start
+    /// keyframes so returning from the sidebar never flashes stale content.
+    pub page_visible: bool,
     pub theme: NshThemePalette,
     pub appearance: NshUiAppearance,
     pub locale: NshLocale,
@@ -1496,6 +1500,7 @@ impl Default for ManagementSnapshot {
         Self {
             revision: 0,
             enter_seq: 0,
+            page_visible: true,
             theme: NshThemePalette::default_for_mode(false),
             appearance: NshUiAppearance::default(),
             locale: NshLocale::En,

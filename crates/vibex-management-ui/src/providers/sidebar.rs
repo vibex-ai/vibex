@@ -14,8 +14,8 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::RouteStrategy;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, accent_cta_btn, anchored_menu_overlay, card_grid,
-    card_grid_columns, centered_stage, danger_btn, empty_state, ghost_btn, icon_btn, icons,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, anchored_menu_overlay, card_grid_columns,
+    card_grid_from, centered_stage, danger_btn, empty_state, ghost_btn, icon_btn, icons,
     muted_pill, search_bar, secondary_btn, section_heading, segmented_control, status_badge,
     status_pill, toggle_switch, tonal_card, tonal_tooltip, with_alpha,
 };
@@ -34,8 +34,8 @@ use crate::{
     },
     shared::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_logo_cluster,
-        catalog_card_frame, catalog_card_skeleton, toolbar_divider, workbench_section_header,
-        workbench_toolbar_dock,
+        catalog_card_frame, catalog_card_skeleton, reveal_block, toolbar_divider,
+        workbench_section_header, workbench_toolbar_dock,
     },
 };
 
@@ -309,104 +309,108 @@ pub fn render_sidebar_with_width(
     let gw_hover_bg = theme.card_hover_bg;
     let gw_hover_border = theme.card_hover_border;
     let b_gw = bridge.clone();
-    let gateway_banner = button()
-        .on_press(move || {
-            local.detail_open.set(true);
-            b_gw.send(ManagementCommand::SelectWorkspaceGateway);
-        })
-        .w_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .rounded(px(12.0))
-        .bg(theme.card_surface)
-        .border_1()
-        .border_color(theme.card_border)
-        .cursor_pointer()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .transition_colors()
-        .duration(120.0)
-        .ease_out()
-        .hover(move |s| s.bg(gw_hover_bg).border_color(gw_hover_border))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(240.0))
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .size(px(32.0))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(svg(icons::server()).size(px(24.0)).text_color(gw_tone)),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    text(p.gateway_display_name.clone())
-                                        .flex_shrink(1.0)
-                                        .min_w(px(0.0))
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                )
-                                .child(status_pill(
-                                    p.gateway_state_label.clone(),
-                                    gw_tone,
-                                    true,
-                                    theme,
-                                )),
-                        )
-                        .child(
-                            text(gw_url)
-                                .w_full()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .font_family(SharedString::from("monospace"))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .flex_shrink_0()
-                .child(
-                    text(locale.tr("Gateway console", "网关控制台", "閘道主控台"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_secondary),
-                )
-                .child(
-                    svg(icons::chevron_right())
-                        .size(px(14.0))
-                        .text_color(theme.fg_muted),
-                ),
-        );
+    let gateway_banner = reveal_block(
+        button()
+            .on_press(move || {
+                local.detail_open.set(true);
+                b_gw.send(ManagementCommand::SelectWorkspaceGateway);
+            })
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded(px(12.0))
+            .bg(theme.card_surface)
+            .border_1()
+            .border_color(theme.card_border)
+            .cursor_pointer()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .transition_colors()
+            .duration(120.0)
+            .ease_out()
+            .hover(move |s| s.bg(gw_hover_bg).border_color(gw_hover_border))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(240.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .size(px(32.0))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .child(svg(icons::server()).size(px(24.0)).text_color(gw_tone)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        text(p.gateway_display_name.clone())
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.0))
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    )
+                                    .child(status_pill(
+                                        p.gateway_state_label.clone(),
+                                        gw_tone,
+                                        true,
+                                        theme,
+                                    )),
+                            )
+                            .child(
+                                text(gw_url)
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .text_size(px(11.5))
+                                    .font_family(SharedString::from("monospace"))
+                                    .text_color(theme.fg_muted)
+                                    .truncate(),
+                            ),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        text(locale.tr("Gateway console", "网关控制台", "閘道主控台"))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(
+                        svg(icons::chevron_right())
+                            .size(px(14.0))
+                            .text_color(theme.fg_muted),
+                    ),
+            )
+            .into_element(),
+        1,
+    );
 
     // ── Single-Row Filter, Sort & Search Dock ────────────────────────────
     let view_switcher = segmented_control(
@@ -685,27 +689,36 @@ pub fn render_sidebar_with_width(
     let batch_bar = if selecting {
         let vis_p_ids: Vec<String> = visible_providers.iter().map(|i| i.id.clone()).collect();
         let vis_r_ids: Vec<String> = visible_routes.iter().map(|i| i.id.clone()).collect();
-        Some(render_batch_bar(
-            vis_p_ids,
-            vis_r_ids,
-            local,
-            confirm_modal,
-            locale,
-            theme,
-            bridge.clone(),
+        Some(reveal_block(
+            render_batch_bar(
+                vis_p_ids,
+                vis_r_ids,
+                local,
+                confirm_modal,
+                locale,
+                theme,
+                bridge.clone(),
+            ),
+            1,
         ))
     } else {
         None
     };
 
     // ── Optional Inline Recommended Route Groups Panel ───────────────────
+    let mut next_slot = 2_usize;
     let rec_panel = if drawer_open && has_recs {
-        Some(render_recommendations_panel(
-            &p.recommended_route_groups,
-            local,
-            locale,
-            theme,
-            bridge.clone(),
+        let rec_slot = next_slot;
+        next_slot = next_slot.saturating_add(1);
+        Some(reveal_block(
+            render_recommendations_panel(
+                &p.recommended_route_groups,
+                local,
+                locale,
+                theme,
+                bridge.clone(),
+            ),
+            rec_slot,
         ))
     } else {
         None
@@ -720,83 +733,95 @@ pub fn render_sidebar_with_width(
         } else {
             total_providers.to_string()
         };
+        let heading_slot = next_slot;
+        next_slot = next_slot.saturating_add(1);
+        let body_start_slot = next_slot;
 
         let body: AnyElement = if p.loading && total_providers == 0 {
             let skeletons: Vec<AnyElement> =
                 (0..6).map(|_| catalog_card_skeleton(theme)).collect();
-            card_grid(skeletons, columns, 16.0).into_element()
+            next_slot = next_slot.saturating_add(6);
+            card_grid_from(skeletons, columns, 16.0, body_start_slot).into_element()
         } else if total_providers == 0 {
             let b_add = bridge.clone();
             let b_imp = bridge.clone();
-            empty_state(
-                icons::server(),
-                locale.tr("No Providers yet", "尚未添加供应商", "尚未新增供應商"),
-                Some(
-                    locale
-                        .tr(
-                            "Add a model vendor, relay, or local endpoint to share across Agents and route groups.",
-                            "添加模型厂商、中转聚合或本地推理服务，供所有 Agent 与路由组复用。",
-                            "新增模型廠商、中轉聚合或本機推論服務，供所有 Agent 與路由組重複使用。",
-                        )
-                        .to_string(),
+            next_slot = next_slot.saturating_add(1);
+            reveal_block(
+                empty_state(
+                    icons::server(),
+                    locale.tr("No Providers yet", "尚未添加供应商", "尚未新增供應商"),
+                    Some(
+                        locale
+                            .tr(
+                                "Add a model vendor, relay, or local endpoint to share across Agents and route groups.",
+                                "添加模型厂商、中转聚合或本地推理服务，供所有 Agent 与路由组复用。",
+                                "新增模型廠商、中轉聚合或本機推論服務，供所有 Agent 與路由組重複使用。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(accent_cta_btn(
+                                locale.tr("New Provider", "新建供应商", "新增供應商"),
+                                Some(icons::plus()),
+                                false,
+                                30.0,
+                                theme,
+                                move || {
+                                    local.create_step_two.set(false);
+                                    b_add.send(ManagementCommand::OpenCreateProviderPage {
+                                        preset_id: None,
+                                    });
+                                },
+                            ))
+                            .child(secondary_btn(
+                                locale.tr("Import", "导入配置", "匯入設定"),
+                                Some(icons::import()),
+                                false,
+                                false,
+                                30.0,
+                                theme,
+                                move || b_imp.send(ManagementCommand::ImportSharedProviders),
+                            ))
+                            .into_element(),
+                    ),
+                    theme,
                 ),
-                Some(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(accent_cta_btn(
-                            locale.tr("New Provider", "新建供应商", "新增供應商"),
-                            Some(icons::plus()),
-                            false,
-                            30.0,
-                            theme,
-                            move || {
-                                local.create_step_two.set(false);
-                                b_add.send(ManagementCommand::OpenCreateProviderPage {
-                                    preset_id: None,
-                                });
-                            },
-                        ))
-                        .child(secondary_btn(
-                            locale.tr("Import", "导入配置", "匯入設定"),
-                            Some(icons::import()),
-                            false,
-                            false,
-                            30.0,
-                            theme,
-                            move || b_imp.send(ManagementCommand::ImportSharedProviders),
-                        ))
-                        .into_element(),
-                ),
-                theme,
+                body_start_slot,
             )
         } else if visible_providers.is_empty() {
-            empty_state(
-                icons::server(),
-                locale.tr("No matching Providers", "没有匹配的供应商", "沒有符合的供應商"),
-                Some(
-                    locale
-                        .tr(
-                            "Try clearing the search query or resetting the filter.",
-                            "请尝试清空搜索词或重置筛选条件。",
-                            "請嘗試清空搜尋詞或重設篩選條件。",
-                        )
-                        .to_string(),
-                ),
-                Some(secondary_btn(
-                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
-                    None,
-                    false,
-                    false,
-                    30.0,
+            next_slot = next_slot.saturating_add(1);
+            reveal_block(
+                empty_state(
+                    icons::server(),
+                    locale.tr("No matching Providers", "没有匹配的供应商", "沒有符合的供應商"),
+                    Some(
+                        locale
+                            .tr(
+                                "Try clearing the search query or resetting the filter.",
+                                "请尝试清空搜索词或重置筛选条件。",
+                                "請嘗試清空搜尋詞或重設篩選條件。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(secondary_btn(
+                        locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                        None,
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || {
+                            local.search_query.set(String::new());
+                            local.provider_filter.set(ProviderFilterKind::All);
+                        },
+                    )),
                     theme,
-                    move || {
-                        local.search_query.set(String::new());
-                        local.provider_filter.set(ProviderFilterKind::All);
-                    },
-                )),
-                theme,
+                ),
+                body_start_slot,
             )
         } else {
             let sel_map = local.selected_provider_ids.get();
@@ -816,19 +841,23 @@ pub fn render_sidebar_with_width(
                     )
                 })
                 .collect();
-            card_grid(cards, columns, 16.0).into_element()
+            next_slot = next_slot.saturating_add(cards.len());
+            card_grid_from(cards, columns, 16.0, body_start_slot).into_element()
         };
 
         view()
             .w_full()
             .flex_col()
             .gap(px(12.0))
-            .child(section_heading(
-                locale.tr("Providers", "供应商", "供應商"),
-                Some(count_str),
-                None,
-                None,
-                theme,
+            .child(reveal_block(
+                section_heading(
+                    locale.tr("Providers", "供应商", "供應商"),
+                    Some(count_str),
+                    None,
+                    None,
+                    theme,
+                ),
+                heading_slot,
             ))
             .child(body)
     });
@@ -842,6 +871,8 @@ pub fn render_sidebar_with_width(
         } else {
             total_routes.to_string()
         };
+        let heading_slot = next_slot;
+        let body_start_slot = next_slot.saturating_add(1);
 
         let b_add_route = bridge.clone();
         let trailing_add = (total_routes > 0).then(|| {
@@ -858,40 +889,46 @@ pub fn render_sidebar_with_width(
 
         let body: AnyElement = if total_routes == 0 {
             let b_add = bridge.clone();
-            empty_state(
-                icons::route(),
-                locale.tr("No route groups yet", "尚未创建路由组", "尚未建立路由組"),
-                Some(
-                    locale
-                        .tr(
-                            "Combine multiple Providers into ordered failover, round-robin, or lowest-latency model groups.",
-                            "将多个供应商组合成故障转移、轮询或最低延迟路由组，由本地网关统一调度。",
-                            "將多個供應商組合成容錯移轉、輪詢或最低延遲路由組，由本機閘道統一調度。",
-                        )
-                        .to_string(),
-                ),
-                Some(secondary_btn(
-                    locale.tr("New route group", "新建路由组", "新增路由組"),
-                    Some(icons::plus()),
-                    false,
-                    false,
-                    30.0,
+            reveal_block(
+                empty_state(
+                    icons::route(),
+                    locale.tr("No route groups yet", "尚未创建路由组", "尚未建立路由組"),
+                    Some(
+                        locale
+                            .tr(
+                                "Combine multiple Providers into ordered failover, round-robin, or lowest-latency model groups.",
+                                "将多个供应商组合成故障转移、轮询或最低延迟路由组，由本地网关统一调度。",
+                                "將多個供應商組合成容錯移轉、輪詢或最低延遲路由組，由本機閘道統一調度。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(secondary_btn(
+                        locale.tr("New route group", "新建路由组", "新增路由組"),
+                        Some(icons::plus()),
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || b_add.send(ManagementCommand::OpenCreateRouteGroupPage),
+                    )),
                     theme,
-                    move || b_add.send(ManagementCommand::OpenCreateRouteGroupPage),
-                )),
-                theme,
+                ),
+                body_start_slot,
             )
         } else if visible_routes.is_empty() {
-            empty_state(
-                icons::route(),
-                locale.tr(
-                    "No matching route groups",
-                    "没有匹配的路由组",
-                    "沒有符合的路由組",
+            reveal_block(
+                empty_state(
+                    icons::route(),
+                    locale.tr(
+                        "No matching route groups",
+                        "没有匹配的路由组",
+                        "沒有符合的路由組",
+                    ),
+                    None,
+                    None,
+                    theme,
                 ),
-                None,
-                None,
-                theme,
+                body_start_slot,
             )
         } else {
             let sel_routes = local.selected_route_ids.get();
@@ -911,19 +948,22 @@ pub fn render_sidebar_with_width(
                     )
                 })
                 .collect();
-            card_grid(cards, columns, 16.0).into_element()
+            card_grid_from(cards, columns, 16.0, body_start_slot).into_element()
         };
 
         view()
             .w_full()
             .flex_col()
             .gap(px(12.0))
-            .child(section_heading(
-                locale.tr("Route groups", "路由组", "路由組"),
-                Some(count_str),
-                None,
-                trailing_add,
-                theme,
+            .child(reveal_block(
+                section_heading(
+                    locale.tr("Route groups", "路由组", "路由組"),
+                    Some(count_str),
+                    None,
+                    trailing_add,
+                    theme,
+                ),
+                heading_slot,
             ))
             .child(body)
     });

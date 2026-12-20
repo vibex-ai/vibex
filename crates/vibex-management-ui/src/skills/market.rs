@@ -8,10 +8,11 @@ use nsh_base::button;
 use nsh_core::prelude::*;
 use vibex_core::SkillMarketEntry;
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, accent_cta_btn, callout_banner, card_grid, centered_stage,
-    clamp_card_summary, empty_state, format_bytes, format_compact_number, ghost_btn, icons,
-    markdown_view, outline_action_btn, pagination_bar, secondary_btn, section_card, skeleton_bar,
-    status_badge, tonal_tile, tonal_tooltip, workbench_breadcrumb_bar, workbench_card,
+    NshLocale, NshTheme, accent_cta_btn, bind_card_grid_reveal_slot, callout_banner, card_grid,
+    centered_stage, clamp_card_summary, empty_state, format_bytes, format_compact_number,
+    ghost_btn, icons, markdown_view, outline_action_btn, pagination_bar, secondary_btn,
+    section_card, skeleton_bar, status_badge, tonal_tile, tonal_tooltip, workbench_breadcrumb_bar,
+    workbench_card,
 };
 
 use crate::{
@@ -23,7 +24,7 @@ use crate::{
         DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
         agent_enablement_matrix_card, card_footer_meta_text, card_summary_text, catalog_card_frame,
         catalog_card_skeleton, detail_identity_plate, facts_agents_summary,
-        quiet_installed_indicator, resource_mark_slot,
+        quiet_installed_indicator, resource_mark_slot, reveal_block,
     },
     skills::SkillsLocalState,
 };
@@ -59,16 +60,19 @@ pub fn render_skills_market_content(
                 )
                 .to_string()
         });
-        body_col = body_col.child(empty_state(
-            icons::sparkles(),
-            locale.tr(
-                "No Skills found",
-                "未找到匹配的 Skill",
-                "未找到符合的 Skill",
+        body_col = body_col.child(reveal_block(
+            empty_state(
+                icons::sparkles(),
+                locale.tr(
+                    "No Skills found",
+                    "未找到匹配的 Skill",
+                    "未找到符合的 Skill",
+                ),
+                Some(detail),
+                None,
+                theme,
             ),
-            Some(detail),
-            None,
-            theme,
+            2,
         ));
         return body_col.into_element();
     }
@@ -82,6 +86,7 @@ pub fn render_skills_market_content(
             cards.push(catalog_card_skeleton(theme));
         }
     }
+    let tail_slot = cards.len().saturating_add(2);
     body_col = body_col.child(card_grid(cards, columns, 16.0));
 
     // In-flow pagination directly below the grid
@@ -128,12 +133,12 @@ pub fn render_skills_market_content(
             ));
         }
 
-        body_col = body_col.child(pager_row);
+        body_col = body_col.child(bind_card_grid_reveal_slot(pager_row, tail_slot));
     }
 
     // Quiet bottom manual-create row
     let b_manual = bridge;
-    body_col = body_col.child(
+    body_col = body_col.child(bind_card_grid_reveal_slot(
         view()
             .w_full()
             .pt(px(4.0))
@@ -159,7 +164,8 @@ pub fn render_skills_market_content(
                 theme,
                 move || b_manual.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
             )),
-    );
+        tail_slot.saturating_add(1),
+    ));
 
     body_col.into_element()
 }

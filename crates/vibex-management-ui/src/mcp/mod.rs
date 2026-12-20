@@ -15,10 +15,10 @@ use vibex_core::{
     McpServerTransportKind, ResourceDiscoveryStatus,
 };
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
-    centered_stage, danger_btn, empty_state, icons, kv_row, pill_filter_bar, search_bar,
-    search_bar_submit, secondary_btn, section_card, segmented_control, status_pill, tonal_tooltip,
-    workbench_breadcrumb_bar,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
+    card_grid, card_grid_columns, centered_stage, danger_btn, empty_state, icons, kv_row,
+    pill_filter_bar, search_bar, search_bar_submit, secondary_btn, section_card, segmented_control,
+    status_pill, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -34,7 +34,7 @@ use crate::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card,
         agent_logo_cluster, card_footer_meta_text, catalog_card_frame, catalog_card_skeleton,
         detail_identity_plate, facts_agents_summary, native_import_view, resource_mark_slot,
-        toolbar_divider, workbench_section_header, workbench_toolbar_dock,
+        reveal_block, toolbar_divider, workbench_section_header, workbench_toolbar_dock,
     },
 };
 
@@ -233,20 +233,26 @@ pub fn render_mcp_workbench_live(
         match mode {
             McpRouteMode::Editor | McpRouteMode::Import | McpRouteMode::InstallReview => {
                 let b = bridge.clone();
-                return dynamic(move || {
-                    let snap = snap_sig.get();
-                    let w = root_width.get();
-                    render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
-                })
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(dynamic(move || {
+                        let snap = snap_sig.get();
+                        let w = root_width.get();
+                        render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                    })),
+                    0,
+                )
                 .into_element();
             }
             McpRouteMode::Installed if detail_id.is_some() => {
                 let b = bridge.clone();
-                return dynamic(move || {
-                    let snap = snap_sig.get();
-                    let w = root_width.get();
-                    render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
-                })
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(dynamic(move || {
+                        let snap = snap_sig.get();
+                        let w = root_width.get();
+                        render_mcp_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                    })),
+                    0,
+                )
                 .into_element();
             }
             McpRouteMode::Catalog | McpRouteMode::Installed => {}
@@ -441,33 +447,36 @@ pub fn render_mcp_workbench_live(
 
         let b_manual = bridge.clone();
         let manual_footer = in_catalog.then(|| {
-            view()
-                .w_full()
-                .pt(px(16.0))
-                .border_t_1()
-                .border_color(theme.divider_border)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text(locale.tr(
-                        "Need a private or custom MCP server?",
-                        "需要接入私有或自定义 MCP 服务器？",
-                        "需要接入私有或自訂 MCP 伺服器？",
-                    ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_muted),
-                )
-                .child(secondary_btn(
-                    locale.tr("Add manually", "手动配置", "手動設定"),
-                    Some(icons::plus()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_manual.send(ManagementCommand::OpenMcpEditor { server_id: None }),
-                ))
+            bind_card_grid_reveal_slot(
+                view()
+                    .w_full()
+                    .pt(px(16.0))
+                    .border_t_1()
+                    .border_color(theme.divider_border)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        text(locale.tr(
+                            "Need a private or custom MCP server?",
+                            "需要接入私有或自定义 MCP 服务器？",
+                            "需要接入私有或自訂 MCP 伺服器？",
+                        ))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
+                    )
+                    .child(secondary_btn(
+                        locale.tr("Add manually", "手动配置", "手動設定"),
+                        Some(icons::plus()),
+                        false,
+                        true,
+                        28.0,
+                        theme,
+                        move || b_manual.send(ManagementCommand::OpenMcpEditor { server_id: None }),
+                    )),
+                8,
+            )
         });
 
         let stage_content = view()
@@ -814,20 +823,23 @@ fn render_mcp_installed_list(
                     ))
                     .into_element();
 
-                return empty_state(
-                    icons::plug(),
-                    locale.tr("No MCP servers installed", "尚未安装 MCP 服务器", "尚未安裝 MCP 伺服器"),
-                    Some(
-                        locale
-                            .tr(
-                                "Install from the registry, import from local agents, or add a custom stdio / HTTP server.",
-                                "可从目录一键安装、导入本地 Agent 已有配置，或手动新建自定义 MCP 服务器。",
-                                "可從目錄一鍵安裝、匯入本機 Agent 已有設定，或手動新增自訂 MCP 伺服器。",
-                            )
-                            .to_string(),
+                return reveal_block(
+                    empty_state(
+                        icons::plug(),
+                        locale.tr("No MCP servers installed", "尚未安装 MCP 服务器", "尚未安裝 MCP 伺服器"),
+                        Some(
+                            locale
+                                .tr(
+                                    "Install from the registry, import from local agents, or add a custom stdio / HTTP server.",
+                                    "可从目录一键安装、导入本地 Agent 已有配置，或手动新建自定义 MCP 服务器。",
+                                    "可從目錄一鍵安裝、匯入本機 Agent 已有設定，或手動新增自訂 MCP 伺服器。",
+                                )
+                                .to_string(),
+                        ),
+                        Some(cta),
+                        theme,
                     ),
-                    Some(cta),
-                    theme,
+                    2,
                 );
             }
 
@@ -843,24 +855,27 @@ fn render_mcp_installed_list(
                     local.installed_transport.set(None);
                 },
             );
-            return empty_state(
-                icons::plug(),
-                locale.tr(
-                    "No matching MCP servers",
-                    "未找到匹配的 MCP 服务器",
-                    "未找到符合的 MCP 伺服器",
+            return reveal_block(
+                empty_state(
+                    icons::plug(),
+                    locale.tr(
+                        "No matching MCP servers",
+                        "未找到匹配的 MCP 服务器",
+                        "未找到符合的 MCP 伺服器",
+                    ),
+                    Some(
+                        locale
+                            .tr(
+                                "Try clearing the search query or switching the transport filter.",
+                                "请尝试清空搜索词或切换传输方式筛选。",
+                                "請嘗試清空搜尋詞或切換傳輸方式篩選。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(clear_cta),
+                    theme,
                 ),
-                Some(
-                    locale
-                        .tr(
-                            "Try clearing the search query or switching the transport filter.",
-                            "请尝试清空搜索词或切换传输方式筛选。",
-                            "請嘗試清空搜尋詞或切換傳輸方式篩選。",
-                        )
-                        .to_string(),
-                ),
-                Some(clear_cta),
-                theme,
+                2,
             );
         }
 

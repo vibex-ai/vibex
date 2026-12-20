@@ -25,7 +25,8 @@ use nsh_core::prelude::*;
 use vibex_desktop_model::ManagementSection;
 use vibex_nsh_ui::{
     CardGridReveal, NshTheme, StaggeredReveal, apply_ui_font, begin_page_render,
-    page_reveal_motion_spec, play_motion_from_start, use_bridge_snapshot,
+    page_chrome_fade_motion_spec, park_motion_at_start, play_motion_from_start,
+    use_bridge_snapshot,
 };
 
 pub use bridge::{
@@ -89,14 +90,23 @@ impl Component for ManagementRoot {
 
     fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
         let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let initial_snap = snap_sig.get_untracked();
+        let start_parked = !initial_snap.page_visible || initial_snap.enter_seq > 0;
         let nav_motion = motion();
-        let card_reveal = StaggeredReveal::new();
+        let card_reveal = if start_parked {
+            StaggeredReveal::new_parked()
+        } else {
+            StaggeredReveal::new()
+        };
+        if start_parked {
+            park_motion_at_start(&nav_motion, page_chrome_fade_motion_spec());
+        }
         provide_context(CardGridReveal(card_reveal));
         let last_enter_seq = stored(0_u64);
-        let last_section = stored(snap_sig.get_untracked().active_section);
+        let was_visible = stored(initial_snap.page_visible);
         effect(move || {
-            let (enter_seq, active_section) =
-                snap_sig.with(|snap| (snap.enter_seq, snap.active_section));
+            let (enter_seq, page_visible) =
+                snap_sig.with(|snap| (snap.enter_seq, snap.page_visible));
             let enter_bumped = enter_seq > 0
                 && last_enter_seq.with(|slot| {
                     if *slot == enter_seq {
@@ -106,19 +116,20 @@ impl Component for ManagementRoot {
                         true
                     }
                 });
-            let section_changed = last_section.with(|slot| {
-                if *slot == active_section {
-                    false
-                } else {
-                    *slot = active_section;
-                    true
-                }
+            let prev_visible = was_visible.with(|slot| {
+                let prev = *slot;
+                *slot = page_visible;
+                prev
             });
-            if enter_bumped {
-                play_motion_from_start(&nav_motion, page_reveal_motion_spec());
+            if !page_visible {
+                park_motion_at_start(&nav_motion, page_chrome_fade_motion_spec());
+                card_reveal.park();
+            } else if enter_bumped {
+                play_motion_from_start(&nav_motion, page_chrome_fade_motion_spec());
                 card_reveal.play();
-            } else if section_changed {
-                card_reveal.play();
+            } else if !prev_visible {
+                nav_motion.reset();
+                card_reveal.reset();
             }
         });
         let agents_local = AgentsLocalState::init();
@@ -130,7 +141,6 @@ impl Component for ManagementRoot {
         let agent_provider_modal_local = AgentProviderModalLocalState::init();
         let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
         let root_width: Signal<f32> = signal(1280.0);
-        let initial_snap = snap_sig.get_untracked();
         let shell_key: Signal<(
             ManagementSection,
             vibex_nsh_ui::NshLocale,
@@ -1775,5 +1785,25 @@ mod tests {
         let sidebar_src = include_str!("providers/sidebar.rs");
         assert!(!shared_src.contains("with_alpha(theme.divider_border"));
         assert!(!sidebar_src.contains("with_alpha(theme.tile_border"));
+    }
+
+    #[test]
+    fn sidebar_enter_reveal_parks_offscreen_and_skips_internal_tab_switches() {
+        let root_src = include_str!("lib.rs")
+            .split_once("#[cfg(test)]")
+            .map(|(prod, _)| prod)
+            .expect("lib.rs has tests");
+        assert!(
+            root_src.contains("card_reveal.park()"),
+            "hidden Config Center surfaces must park reveal slots off-screen to avoid re-entry flashes"
+        );
+        assert!(
+            !root_src.contains("section_changed"),
+            "switching tabs inside Config Center must not replay the sidebar entrance reveal"
+        );
+        assert!(
+            root_src.contains("page_chrome_fade_motion_spec()"),
+            "Config Center top navigation bar should use an anchored fade without vertical jump"
+        );
     }
 }

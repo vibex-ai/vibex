@@ -115,7 +115,7 @@ pub fn workbench_section_header(
         right = right.child(act);
     }
 
-    let mut row = view()
+    let row = view()
         .w_full()
         .flex_row()
         .flex_wrap()
@@ -124,12 +124,13 @@ pub fn workbench_section_header(
         .gap(px(12.0))
         .child(left)
         .child(right);
-    if let Some(vibex_nsh_ui::CardGridReveal(reveal)) =
-        use_context::<vibex_nsh_ui::CardGridReveal>()
-    {
-        row = row.bind_motion(&reveal.slot_clamped(0));
-    }
-    row.into_element()
+    vibex_nsh_ui::bind_card_grid_reveal_slot(row, 0).into_element()
+}
+
+/// Wraps an arbitrary full-width block (section heading, hero card, empty
+/// state, or detail stage) in the ambient page entrance wave at `slot`.
+pub fn reveal_block(child: impl IntoElement, slot: usize) -> AnyElement {
+    vibex_nsh_ui::bind_card_grid_reveal_slot(view().w_full().child(child), slot).into_element()
 }
 
 /// Subtle `1px × 16px` vertical separator inside unified horizontal toolbar docks.
@@ -145,7 +146,7 @@ pub fn toolbar_divider(theme: NshTheme) -> AnyElement {
 
 /// Unified single-row filter & search dock shared by all five section overviews.
 pub fn workbench_toolbar_dock(left_controls: AnyElement, search_control: AnyElement) -> AnyElement {
-    let mut row = view()
+    let row = view()
         .w_full()
         .flex_row()
         .flex_wrap()
@@ -162,12 +163,7 @@ pub fn workbench_toolbar_dock(left_controls: AnyElement, search_control: AnyElem
                 .child(left_controls),
         )
         .child(search_control);
-    if let Some(vibex_nsh_ui::CardGridReveal(reveal)) =
-        use_context::<vibex_nsh_ui::CardGridReveal>()
-    {
-        row = row.bind_motion(&reveal.slot_clamped(0));
-    }
-    row.into_element()
+    vibex_nsh_ui::bind_card_grid_reveal_slot(row, 1).into_element()
 }
 
 /// Frameless fixed-size leading mark slot (`box_px × box_px`). Renders a

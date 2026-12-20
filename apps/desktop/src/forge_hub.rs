@@ -263,6 +263,7 @@ pub(crate) struct ForgeHubView {
     nsh_host: Option<ForgeNshHostState>,
 
     enter_seq: u64,
+    page_visible: bool,
     load_seq: u64,
     detail_seq: u64,
     diff_seq: u64,
@@ -373,6 +374,7 @@ impl ForgeHubView {
             active_list_key: None,
             nsh_host: None,
             enter_seq: 0,
+            page_visible: true,
             load_seq: 0,
             detail_seq: 0,
             diff_seq: 0,
@@ -717,8 +719,36 @@ impl ForgeHubView {
         }
     }
 
+    pub(crate) fn set_page_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+        if self.page_visible == visible {
+            return;
+        }
+        self.page_visible = visible;
+        if let Some(host) = self.nsh_host.as_mut()
+            && let Some(mut next) = host.last_snapshot.clone()
+        {
+            next.page_visible = visible;
+            host.last_snapshot = Some(next.clone());
+            host.revision = host.revision.saturating_add(1);
+            next.revision = host.revision;
+            host.bridge.push_snapshot(next);
+        }
+    }
+
     pub(crate) fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.page_visible = true;
         self.enter_seq = self.enter_seq.saturating_add(1);
+        if self.nsh_host.is_some() {
+            let reduced_motion = crate::motion::reduced_motion(cx);
+            let snapshot = self.build_snapshot(reduced_motion, cx);
+            if let Some(host) = self.nsh_host.as_mut() {
+                host.last_snapshot = Some(snapshot.clone());
+                host.revision = host.revision.saturating_add(1);
+                let mut next = snapshot;
+                next.revision = host.revision;
+                host.bridge.push_snapshot(next);
+            }
+        }
         cx.notify();
     }
 
@@ -1384,6 +1414,7 @@ impl ForgeHubView {
     // -----------------------------------------------------------------------
 
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_visible = true;
         // On Linux, loading a new system font updates GPUI's TextSystem.
         // Recreating the embedded NSH host refreshes its cached font table.
         let text_system_font_count = cx.text_system().all_font_names().len();
@@ -1585,6 +1616,7 @@ impl ForgeHubView {
         ForgeHubSnapshot {
             revision: 0,
             enter_seq: self.enter_seq,
+            page_visible: self.page_visible,
             locale: ForgeHubLocale::from_shared(locale::shared_locale()),
             dark_mode: is_dark,
             theme_palette: Some(build_forge_theme_palette(cx)),

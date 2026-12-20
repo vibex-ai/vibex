@@ -41,9 +41,10 @@ pub use overlays::{
     modal_dialog_custom, multi_select_chips, select_dropdown, side_drawer, tonal_tooltip,
 };
 pub use surfaces::{
-    callout_banner, card_block, card_grid, card_grid_columns, centered_stage, clamp_card_summary,
-    empty_state, grouped_list_card, icon_tile, kv_row, section_card, section_heading, see_all_btn,
-    setting_row, skeleton_bar, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
+    bind_card_grid_reveal_slot, callout_banner, card_block, card_grid, card_grid_columns,
+    card_grid_from, centered_stage, clamp_card_summary, empty_state, grouped_list_card, icon_tile,
+    kv_row, section_card, section_heading, see_all_btn, setting_row, skeleton_bar, tonal_card,
+    tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 pub use tabs::{
     SegmentItem, SegmentedSlideState, UnderlineTabItem, breadcrumb_header,

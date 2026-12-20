@@ -12,10 +12,10 @@ use nsh_core::{
 };
 use vibex_core::{Prompt, PromptStatus};
 use vibex_nsh_ui::{
-    NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns, centered_stage,
-    danger_btn, empty_state, icons, keycap, muted_pill, search_bar, secondary_btn,
-    segmented_control, status_badge, status_pill, text_field, toggle_switch,
-    workbench_breadcrumb_bar,
+    NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot, card_grid,
+    card_grid_columns, centered_stage, danger_btn, empty_state, icons, keycap, muted_pill,
+    search_bar, secondary_btn, segmented_control, status_badge, status_pill, text_field,
+    toggle_switch, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
     shared::{
         PROMPT_WRITING_STAGE_MAX_WIDTH, STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH,
         card_footer_meta_text, card_summary_text, catalog_card_frame, catalog_card_skeleton,
-        centered_full_height_stage, resource_mark_slot, workbench_section_header,
+        centered_full_height_stage, resource_mark_slot, reveal_block, workbench_section_header,
         workbench_toolbar_dock,
     },
 };
@@ -278,62 +278,68 @@ fn render_prompts_overview_with_width(
         if filtered.is_empty() {
             if prompts.prompts.is_empty() {
                 let b_create = bridge_for_grid.clone();
-                return empty_state(
-                    icons::file_text(),
-                    locale.tr("No prompts yet", "暂无提示词", "暫無提示詞"),
-                    Some(
-                        locale
-                            .tr(
-                                "Create reusable prompts to insert quickly from the composer's / menu.",
-                                "创建可复用提示词，在输入框输入 / 即可快速插入。",
-                                "建立可重複使用提示詞，在輸入框輸入 / 即可快速插入。",
-                            )
-                            .to_string(),
-                    ),
-                    Some(accent_cta_btn(
-                        locale.tr("New prompt", "新建提示词", "新增提示詞"),
-                        Some(icons::plus()),
-                        busy,
-                        30.0,
+                return reveal_block(
+                    empty_state(
+                        icons::file_text(),
+                        locale.tr("No prompts yet", "暂无提示词", "暫無提示詞"),
+                        Some(
+                            locale
+                                .tr(
+                                    "Create reusable prompts to insert quickly from the composer's / menu.",
+                                    "创建可复用提示词，在输入框输入 / 即可快速插入。",
+                                    "建立可重複使用提示詞，在輸入框輸入 / 即可快速插入。",
+                                )
+                                .to_string(),
+                        ),
+                        Some(accent_cta_btn(
+                            locale.tr("New prompt", "新建提示词", "新增提示詞"),
+                            Some(icons::plus()),
+                            busy,
+                            30.0,
+                            theme,
+                            move || {
+                                local.editor_open.set(true);
+                                b_create.send(ManagementCommand::NewPrompt);
+                            },
+                        )),
                         theme,
-                        move || {
-                            local.editor_open.set(true);
-                            b_create.send(ManagementCommand::NewPrompt);
-                        },
-                    )),
-                    theme,
+                    ),
+                    2,
                 );
             }
 
-            return empty_state(
-                icons::file_text(),
-                locale.tr(
-                    "No matching prompts",
-                    "未找到匹配的提示词",
-                    "找不到符合的提示詞",
-                ),
-                Some(
-                    locale
-                        .tr(
-                            "Try another search query or reset the status filter.",
-                            "请尝试其他搜索词或重置状态筛选。",
-                            "請嘗試其他搜尋詞或重設狀態篩選。",
-                        )
-                        .to_string(),
-                ),
-                Some(secondary_btn(
-                    locale.tr("Reset filters", "重置筛选", "重設篩選"),
-                    None,
-                    false,
-                    false,
-                    30.0,
+            return reveal_block(
+                empty_state(
+                    icons::file_text(),
+                    locale.tr(
+                        "No matching prompts",
+                        "未找到匹配的提示词",
+                        "找不到符合的提示詞",
+                    ),
+                    Some(
+                        locale
+                            .tr(
+                                "Try another search query or reset the status filter.",
+                                "请尝试其他搜索词或重置状态筛选。",
+                                "請嘗試其他搜尋詞或重設狀態篩選。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(secondary_btn(
+                        locale.tr("Reset filters", "重置筛选", "重設篩選"),
+                        None,
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || {
+                            local.sidebar_search.set(String::new());
+                            local.status_filter.set(0);
+                        },
+                    )),
                     theme,
-                    move || {
-                        local.sidebar_search.set(String::new());
-                        local.status_filter.set(0);
-                    },
-                )),
-                theme,
+                ),
+                2,
             );
         }
 
@@ -766,21 +772,24 @@ pub fn render_prompts_detail(
         .min_w(px(0.0))
         .bg(theme.canvas_bg)
         .child(save_keybinding)
-        .child(toolbar)
+        .child(bind_card_grid_reveal_slot(toolbar, 0))
         .child(centered_full_height_stage(
             PROMPT_WRITING_STAGE_MAX_WIDTH,
             STAGE_HORIZONTAL_PADDING,
-            view()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .pt(px(18.0))
-                .pb(px(24.0))
-                .flex_col()
-                .gap(px(14.0))
-                .child(meta_row)
-                .child(name_field)
-                .child(body_editor),
+            bind_card_grid_reveal_slot(
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .pt(px(18.0))
+                    .pb(px(24.0))
+                    .flex_col()
+                    .gap(px(14.0))
+                    .child(meta_row)
+                    .child(name_field)
+                    .child(body_editor),
+                1,
+            ),
         ))
         .into_element()
 }

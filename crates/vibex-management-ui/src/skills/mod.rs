@@ -12,10 +12,10 @@ use std::sync::Arc;
 use nsh_core::prelude::*;
 use vibex_core::{ResourceDiscoveryStatus, Skill, SkillMarketSort, SkillStatus};
 use vibex_nsh_ui::{
-    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, card_grid, card_grid_columns,
-    centered_stage, danger_btn, empty_state, icons, markdown_view, muted_pill, pill_filter_bar,
-    search_bar, search_bar_submit, secondary_btn, section_card, segmented_control, status_pill,
-    tonal_tile, tonal_tooltip, workbench_breadcrumb_bar,
+    FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
+    card_grid, card_grid_columns, centered_stage, danger_btn, empty_state, icons, markdown_view,
+    muted_pill, pill_filter_bar, search_bar, search_bar_submit, secondary_btn, section_card,
+    segmented_control, status_pill, tonal_tile, tonal_tooltip, workbench_breadcrumb_bar,
 };
 
 use crate::{
@@ -31,7 +31,7 @@ use crate::{
         STAGE_HORIZONTAL_PADDING, WORKBENCH_STAGE_MAX_WIDTH, agent_enablement_matrix_card,
         agent_logo_cluster, card_footer_meta_text, catalog_card_frame, catalog_card_skeleton,
         detail_identity_plate, facts_agents_summary, native_import_view, resource_mark_slot,
-        toolbar_divider, workbench_section_header, workbench_toolbar_dock,
+        reveal_block, toolbar_divider, workbench_section_header, workbench_toolbar_dock,
     },
 };
 
@@ -169,20 +169,26 @@ pub fn render_skills_workbench_live(
         match mode {
             SkillsRouteMode::Editor | SkillsRouteMode::Import | SkillsRouteMode::InstallReview => {
                 let b = bridge.clone();
-                return dynamic(move || {
-                    let snap = snap_sig.get();
-                    let w = root_width.get();
-                    render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
-                })
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(dynamic(move || {
+                        let snap = snap_sig.get();
+                        let w = root_width.get();
+                        render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                    })),
+                    0,
+                )
                 .into_element();
             }
             SkillsRouteMode::Installed if detail_id.is_some() => {
                 let b = bridge.clone();
-                return dynamic(move || {
-                    let snap = snap_sig.get();
-                    let w = root_width.get();
-                    render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
-                })
+                return bind_card_grid_reveal_slot(
+                    view().size_full().child(dynamic(move || {
+                        let snap = snap_sig.get();
+                        let w = root_width.get();
+                        render_skills_workbench(snap, local, confirm_modal, w, theme, b.clone())
+                    })),
+                    0,
+                )
                 .into_element();
             }
             SkillsRouteMode::Catalog | SkillsRouteMode::Installed => {}
@@ -414,33 +420,38 @@ pub fn render_skills_workbench_live(
 
         let b_manual = bridge.clone();
         let manual_footer = in_catalog.then(|| {
-            view()
-                .w_full()
-                .pt(px(16.0))
-                .border_t_1()
-                .border_color(theme.divider_border)
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    text(locale.tr(
-                        "Author a custom SKILL.md bundle?",
-                        "想编写自定义 SKILL.md 指令包？",
-                        "想撰寫自訂 SKILL.md 指令包？",
-                    ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_muted),
-                )
-                .child(secondary_btn(
-                    locale.tr("Write Skill", "创建 Skill", "建立 Skill"),
-                    Some(icons::plus()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_manual.send(ManagementCommand::OpenSkillEditor { skill_id: None }),
-                ))
+            bind_card_grid_reveal_slot(
+                view()
+                    .w_full()
+                    .pt(px(16.0))
+                    .border_t_1()
+                    .border_color(theme.divider_border)
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        text(locale.tr(
+                            "Author a custom SKILL.md bundle?",
+                            "想编写自定义 SKILL.md 指令包？",
+                            "想撰寫自訂 SKILL.md 指令包？",
+                        ))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_muted),
+                    )
+                    .child(secondary_btn(
+                        locale.tr("Write Skill", "创建 Skill", "建立 Skill"),
+                        Some(icons::plus()),
+                        false,
+                        true,
+                        28.0,
+                        theme,
+                        move || {
+                            b_manual.send(ManagementCommand::OpenSkillEditor { skill_id: None })
+                        },
+                    )),
+                8,
+            )
         });
 
         let stage_content = view()
@@ -792,20 +803,23 @@ fn render_skills_installed_list(
                     ))
                     .into_element();
 
-                return empty_state(
-                    icons::sparkles(),
-                    locale.tr("No Skills installed", "尚未安装 Skill", "尚未安裝 Skill"),
-                    Some(
-                        locale
-                            .tr(
-                                "Browse the catalog to preview and install published Skills, import from local agents, or author your own.",
-                                "可从目录预览并安装公开 Skill、导入本地 Agent 已有技能，或手动创建自定义 SKILL.md。",
-                                "可從目錄預覽並安裝公開 Skill、匯入本機 Agent 已有技能，或手動建立自訂 SKILL.md。",
-                            )
-                            .to_string(),
+                return reveal_block(
+                    empty_state(
+                        icons::sparkles(),
+                        locale.tr("No Skills installed", "尚未安装 Skill", "尚未安裝 Skill"),
+                        Some(
+                            locale
+                                .tr(
+                                    "Browse the catalog to preview and install published Skills, import from local agents, or author your own.",
+                                    "可从目录预览并安装公开 Skill、导入本地 Agent 已有技能，或手动创建自定义 SKILL.md。",
+                                    "可從目錄預覽並安裝公開 Skill、匯入本機 Agent 已有技能，或手動建立自訂 SKILL.md。",
+                                )
+                                .to_string(),
+                        ),
+                        Some(cta),
+                        theme,
                     ),
-                    Some(cta),
-                    theme,
+                    2,
                 );
             }
 
@@ -818,24 +832,27 @@ fn render_skills_installed_list(
                 theme,
                 move || local.installed_search.set(String::new()),
             );
-            return empty_state(
-                icons::sparkles(),
-                locale.tr(
-                    "No matching Skills",
-                    "未找到匹配的 Skill",
-                    "未找到符合的 Skill",
+            return reveal_block(
+                empty_state(
+                    icons::sparkles(),
+                    locale.tr(
+                        "No matching Skills",
+                        "未找到匹配的 Skill",
+                        "未找到符合的 Skill",
+                    ),
+                    Some(
+                        locale
+                            .tr(
+                                "Try another search query or clear the current filter.",
+                                "请尝试其他搜索词或清除当前筛选。",
+                                "請嘗試其他搜尋詞或清除目前篩選。",
+                            )
+                            .to_string(),
+                    ),
+                    Some(clear_cta),
+                    theme,
                 ),
-                Some(
-                    locale
-                        .tr(
-                            "Try another search query or clear the current filter.",
-                            "请尝试其他搜索词或清除当前筛选。",
-                            "請嘗試其他搜尋詞或清除目前篩選。",
-                        )
-                        .to_string(),
-                ),
-                Some(clear_cta),
-                theme,
+                2,
             );
         }
 

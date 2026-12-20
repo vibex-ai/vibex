@@ -344,11 +344,38 @@ pub fn card_grid_columns(available_width_px: f32) -> usize {
     }
 }
 
+/// Binds `slot` from an ambient [`crate::motion::CardGridReveal`] context onto
+/// `target` so section headings, banners, and empty states participate cleanly
+/// in the same entrance wave as cards.
+pub fn bind_card_grid_reveal_slot(target: View, slot: usize) -> View {
+    if let Some(crate::motion::CardGridReveal(reveal)) =
+        use_context::<crate::motion::CardGridReveal>()
+    {
+        target.bind_motion(&reveal.slot_clamped(slot))
+    } else {
+        target
+    }
+}
+
 /// Strict 1–3 column equal-width card grid built from stretched flex rows.
 ///
 /// Pads partial trailing rows with empty flex spacers so every card retains
-/// identical width and crisp column alignment.
+/// identical width and crisp column alignment. Every card participates in an
+/// ambient [`crate::motion::CardGridReveal`] wave starting at slot `2` (after
+/// header slot `0` and toolbar slot `1`).
 pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
+    card_grid_from(items, columns, gap_px, 2)
+}
+
+/// Like [`card_grid`], starting the ambient [`crate::motion::CardGridReveal`]
+/// sequence at `start_slot` so multi-section pages cascade continuously from
+/// top to bottom without leaving trailing cards unbound.
+pub fn card_grid_from(
+    items: Vec<AnyElement>,
+    columns: usize,
+    gap_px: f32,
+    start_slot: usize,
+) -> View {
     let cols = columns.clamp(1, 3);
     let card_reveal = use_context::<crate::motion::CardGridReveal>().map(|r| r.0);
     let mut grid = view().w_full().flex_col().gap(px(gap_px));
@@ -371,7 +398,9 @@ pub fn card_grid(items: Vec<AnyElement>, columns: usize, gap_px: f32) -> View {
         let mut row = view().w_full().flex_row().items_stretch().gap(px(gap_px));
         for item in row_items {
             let mut cell = view().flex_1().min_w(px(0.0)).child(item);
-            if let Some(slot_motion) = card_reveal.and_then(|r| r.slot(card_index + 1)) {
+            if let Some(slot_motion) =
+                card_reveal.map(|r| r.slot_clamped(start_slot.saturating_add(card_index)))
+            {
                 cell = cell.bind_motion(&slot_motion);
             }
             card_index += 1;
