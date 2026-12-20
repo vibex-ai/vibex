@@ -25,7 +25,7 @@ use vibex_management_ui::{
     ProviderPresetRegionView, ProviderPresetView, ProviderRouteGroupRefView, ProviderSidebarItem,
     ProviderWorkspaceSelection, ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView,
     RouteGroupDetailTab as NshRouteGroupDetailTab, RouteGroupDetailView, RouteGroupFormSeed,
-    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RouteGroupMemberView, RouteGroupSidebarItem, RouteGroupSidebarMember, RoutePaletteProviderView,
     RoutePaletteSuggestionView, TrafficMetricsView, TrafficRangeKind, classify_preset_category,
     nearest_rank_percentile, provider_tls_override_locked,
 };
@@ -109,6 +109,20 @@ impl ManagementCenter {
                 let has_enabled_model = profile.configured_models.iter().any(|m| m.enabled);
                 let bound_agent_ids: Vec<String> =
                     row.agents.iter().map(|a| a.as_str().to_string()).collect();
+                let primary_model = profile
+                    .default_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        profile
+                            .configured_models
+                            .iter()
+                            .find(|m| m.enabled)
+                            .map(|m| m.id.clone())
+                    })
+                    .or_else(|| profile.configured_models.first().map(|m| m.id.clone()));
                 ProviderSidebarItem {
                     brand_identity: provider_brand_identity(profile),
                     favorite: self.provider_favorites.contains(&id),
@@ -122,6 +136,8 @@ impl ManagementCenter {
                     health_tone: map_health_tone(health_status),
                     health_label: health_label.to_string(),
                     endpoint_url: primary_api_endpoint(profile),
+                    wire_api: Some(primary_wire_api(profile)),
+                    primary_model,
                     model_ids: profile
                         .configured_models
                         .iter()
@@ -148,14 +164,32 @@ impl ManagementCenter {
                     .filter(|b| b.model_route_id == route.id && b.deleted_at_ms.is_none())
                     .map(|b| b.agent_id.as_str().to_string())
                     .collect();
+                let members: Vec<RouteGroupSidebarMember> = route
+                    .members
+                    .iter()
+                    .map(|member| RouteGroupSidebarMember {
+                        provider_name: self
+                            .workspace_provider_label(&member.model_provider_profile_id, None),
+                        model_id: member.model_id.clone(),
+                        enabled: member.enabled,
+                    })
+                    .collect();
                 RouteGroupSidebarItem {
                     id: route.id.as_str().to_string(),
                     display_name: route.display_name.clone(),
                     enabled: route.status == RouteStatus::Enabled,
                     hidden: route.unlists,
                     strategy: route.strategy,
+                    agent_model_id: route
+                        .agent_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
                     enabled_member_count: route.members.iter().filter(|m| m.enabled).count(),
                     total_member_count: route.members.len(),
+                    rule_count: route.rules.len(),
+                    members,
                     bound_agent_ids,
                 }
             })

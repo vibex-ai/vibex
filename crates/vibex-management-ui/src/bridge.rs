@@ -712,9 +712,19 @@ pub struct ProviderSidebarItem {
     pub health_tone: ProviderHealthTone,
     pub health_label: String,
     pub endpoint_url: String,
+    pub wire_api: Option<ProviderModelWireApi>,
+    pub primary_model: Option<String>,
     pub model_ids: Vec<String>,
     pub key_names: Vec<String>,
     pub bound_agent_ids: Vec<String>,
+}
+
+/// Compact upstream member preview carried on a Route Group overview card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteGroupSidebarMember {
+    pub provider_name: String,
+    pub model_id: String,
+    pub enabled: bool,
 }
 
 /// Sidebar row for one Route Group.
@@ -725,8 +735,11 @@ pub struct RouteGroupSidebarItem {
     pub enabled: bool,
     pub hidden: bool,
     pub strategy: RouteStrategy,
+    pub agent_model_id: Option<String>,
     pub enabled_member_count: usize,
     pub total_member_count: usize,
+    pub rule_count: usize,
+    pub members: Vec<RouteGroupSidebarMember>,
     pub bound_agent_ids: Vec<String>,
 }
 
@@ -2790,6 +2803,27 @@ pub fn route_group_matches_search(item: &RouteGroupSidebarItem, query: &str) -> 
         return true;
     }
     item.display_name.to_lowercase().contains(&needle)
+        || item
+            .agent_model_id
+            .as_deref()
+            .is_some_and(|m| m.to_lowercase().contains(&needle))
+        || item.members.iter().any(|m| {
+            m.provider_name.to_lowercase().contains(&needle)
+                || m.model_id.to_lowercase().contains(&needle)
+        })
+}
+
+/// Compact wire protocol label suitable for tight overview card subtitles.
+pub fn wire_api_compact_label(wire: ProviderModelWireApi) -> &'static str {
+    match wire {
+        ProviderModelWireApi::OpenaiChatCompletions => "OpenAI",
+        ProviderModelWireApi::OpenaiResponses => "Responses",
+        ProviderModelWireApi::AnthropicMessages => "Anthropic",
+        ProviderModelWireApi::MistralConversations => "Mistral",
+        ProviderModelWireApi::GoogleGenerativeAi => "Gemini",
+        ProviderModelWireApi::GoogleVertex => "Vertex",
+        ProviderModelWireApi::AwsBedrockConverse => "Bedrock",
+    }
 }
 
 /// Format wire API enum into a crisp human-readable badge label.

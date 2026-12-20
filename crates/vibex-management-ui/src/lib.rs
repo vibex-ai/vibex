@@ -47,7 +47,7 @@ pub use bridge::{
     ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
     ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
     RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
-    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RouteGroupMemberView, RouteGroupSidebarItem, RouteGroupSidebarMember, RoutePaletteProviderView,
     RoutePaletteSuggestionView, RouteRequestOutcomeFilter, RouteTemplateKind,
     SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
     SkillsSlice, TrafficMetricsView, TrafficRangeKind, agent_matches_search,
@@ -58,7 +58,7 @@ pub use bridge::{
     provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
     reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
     served_model_safe_label, skill_market_repo_url, skill_market_search_query,
-    sort_provider_sidebar_items, validate_proxy_url, wire_api_short_label,
+    sort_provider_sidebar_items, validate_proxy_url, wire_api_compact_label, wire_api_short_label,
 };
 
 use crate::{
@@ -789,6 +789,8 @@ mod tests {
             health_tone: health,
             health_label: "OK".into(),
             endpoint_url: "https://api.example.com/v1".into(),
+            wire_api: Some(vibex_core::ProviderModelWireApi::OpenaiChatCompletions),
+            primary_model: Some("m1".into()),
             model_ids: vec!["m1".into()],
             key_names: vec!["k1".into()],
             bound_agent_ids: (0..agents).map(|i| format!("a{i}")).collect(),
@@ -1540,5 +1542,121 @@ mod tests {
             Some("https://example.com/repo")
         );
         assert_eq!(skill_installed_repo_url(Some("/local/path")), None);
+    }
+
+    #[test]
+    fn provider_and_route_group_card_metadata_helpers_format_cleanly() {
+        use crate::providers::sidebar::{
+            format_provider_card_subtitle, provider_primary_model_preview,
+            route_member_preview_labels,
+        };
+        use crate::shared::CARD_AGENT_CLUSTER_MAX_VISIBLE;
+        use vibex_core::{ProviderModelWireApi, RouteStrategy};
+
+        assert_eq!(CARD_AGENT_CLUSTER_MAX_VISIBLE, 8);
+
+        let provider = ProviderSidebarItem {
+            id: "p1".into(),
+            display_name: "any".into(),
+            brand_identity: "any".into(),
+            enabled: true,
+            favorite: false,
+            needs_key: false,
+            has_enabled_model: true,
+            route_groups_only: false,
+            updated_at_ms: 0,
+            health_tone: ProviderHealthTone::Unknown,
+            health_label: String::new(),
+            endpoint_url: "https://anyrouter.top/v1".into(),
+            wire_api: Some(ProviderModelWireApi::AnthropicMessages),
+            primary_model: Some("claude-sonnet-4-5".into()),
+            model_ids: vec![
+                "claude-sonnet-4-5".into(),
+                "claude-opus-4-6".into(),
+                "claude-haiku-4-5".into(),
+            ],
+            key_names: vec!["Primary".into()],
+            bound_agent_ids: vec!["claude".into()],
+        };
+        assert_eq!(
+            format_provider_card_subtitle(&provider),
+            "anyrouter.top · Anthropic"
+        );
+        assert_eq!(
+            provider_primary_model_preview(&provider),
+            Some(("claude-sonnet-4-5", 2))
+        );
+
+        // Distinct providers collapse to crisp provider chain names.
+        let distinct = vec![
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "free".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "backup".into(),
+                model_id: "deepseek-reasoner".into(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            route_member_preview_labels(&distinct),
+            (vec![("any".into(), true), ("free".into(), true)], 1)
+        );
+
+        // Same provider keeps provider/model to distinguish members.
+        let same_provider = vec![
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-chat".into(),
+                enabled: true,
+            },
+            RouteGroupSidebarMember {
+                provider_name: "any".into(),
+                model_id: "deepseek-reasoner".into(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            route_member_preview_labels(&same_provider),
+            (
+                vec![
+                    ("any / deepseek-chat".into(), true),
+                    ("any / deepseek-reasoner".into(), false),
+                ],
+                0
+            )
+        );
+
+        // Single member shows provider / model directly.
+        assert_eq!(
+            route_member_preview_labels(&distinct[..1]),
+            (vec![("any / deepseek-chat".into(), true)], 0)
+        );
+
+        // Route group search also matches virtual model ID and member names.
+        let route = RouteGroupSidebarItem {
+            id: "rg-1".into(),
+            display_name: "deepseek".into(),
+            enabled: true,
+            hidden: false,
+            strategy: RouteStrategy::Ordered,
+            agent_model_id: Some("deepseek-v3".into()),
+            enabled_member_count: 2,
+            total_member_count: 3,
+            rule_count: 1,
+            members: distinct,
+            bound_agent_ids: vec![],
+        };
+        assert!(route_group_matches_search(&route, "deepseek-v3"));
+        assert!(route_group_matches_search(&route, "backup"));
+        assert!(route_group_matches_search(&route, "reasoner"));
+        assert!(!route_group_matches_search(&route, "gpt-5"));
     }
 }

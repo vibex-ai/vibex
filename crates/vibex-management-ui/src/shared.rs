@@ -198,55 +198,75 @@ pub fn resource_mark_slot(
     slot
 }
 
-/// Compact row of enabled Agent brand marks shown on Provider, MCP, and Skill cards.
+/// Maximum number of Agent brand logos shown inline inside overview card
+/// footers before collapsing the remainder into `{n}+`.
+pub const CARD_AGENT_CLUSTER_MAX_VISIBLE: usize = 8;
+
+/// Compact single-line row of enabled Agent brand marks shown on Provider,
+/// Route Group, MCP, and Skill cards.
 pub fn agent_logo_cluster(
     enabled_agent_ids: &[String],
     agents: &[AgentTargetInfo],
     theme: NshTheme,
 ) -> AnyElement {
-    if enabled_agent_ids.is_empty() {
+    let ordered = ordered_fact_agents(enabled_agent_ids, agents);
+    if ordered.is_empty() {
         return view().size(px(0.0)).into_element();
     }
-
-    let max_visible = 5usize;
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .pt(px(2.0));
 
     let agent_map: BTreeMap<&str, &AgentTargetInfo> =
         agents.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    for id in enabled_agent_ids.iter().take(max_visible) {
+    let visible_count = ordered.len().min(CARD_AGENT_CLUSTER_MAX_VISIBLE);
+    let visible = &ordered[..visible_count];
+    let overflow = &ordered[visible_count..];
+
+    let mut row = view().flex_row().items_center().gap(px(4.5)).min_w(px(0.0));
+
+    for id in visible {
         let identity = agent_map
-            .get(id.as_str())
+            .get(*id)
             .map(|a| a.brand_identity.as_str())
-            .unwrap_or(id.as_str());
+            .unwrap_or(*id);
         let label = agent_map
-            .get(id.as_str())
+            .get(*id)
             .map(|a| a.display_name.as_str())
-            .unwrap_or(id.as_str());
-        let logo = icons::agent_brand_logo(identity, false, 15.0, theme.fg, theme.fg_muted);
+            .unwrap_or(*id);
+        let logo = icons::agent_brand_logo(identity, false, 14.5, theme.fg, theme.fg_muted);
         row = row.child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_center()
+                .flex_shrink_0()
                 .tooltip(tonal_tooltip(label, theme))
                 .child(logo),
         );
     }
 
-    if enabled_agent_ids.len() > max_visible {
-        let extra = enabled_agent_ids.len() - max_visible;
+    if !overflow.is_empty() {
+        let extra = overflow.len();
+        let overflow_names: Vec<&str> = overflow
+            .iter()
+            .map(|id| {
+                agent_map
+                    .get(*id)
+                    .map(|a| a.display_name.as_str())
+                    .unwrap_or(*id)
+            })
+            .collect();
         row = row.child(
-            text(format!("+{extra}"))
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .tabular_nums()
-                .text_color(theme.fg_muted),
+            view()
+                .flex_shrink_0()
+                .pl(px(1.5))
+                .tooltip(tonal_tooltip(overflow_names.join(", "), theme))
+                .child(
+                    text(format!("{extra}+"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                ),
         );
     }
 
@@ -556,7 +576,9 @@ pub fn catalog_card_frame(
     let footer_rail = view()
         .w_full()
         .min_w(px(0.0))
-        .pt(px(4.0))
+        .pt(px(10.0))
+        .border_t_1()
+        .border_color(with_alpha(theme.divider_border, 0.72))
         .flex_row()
         .items_center()
         .justify_between()
