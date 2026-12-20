@@ -7808,9 +7808,17 @@ impl ReleaseChannel {
 }
 
 /// Bridges a backend failure into the runtime-error type the workbench's
-/// optimistic-completion helpers consume. Code and message survive verbatim.
+/// optimistic-completion helpers consume. Code, message, hints, and redacted
+/// diagnostics survive verbatim.
 pub(crate) fn remote_error_into_vibex(error: BackendError) -> vibex_core::VibexError {
-    vibex_core::VibexError::new(vibex_core::ErrorCategory::Remote, error.code, error.message)
+    vibex_core::VibexError {
+        category: vibex_core::ErrorCategory::Remote,
+        code: error.code,
+        message: error.message,
+        recovery_hint: error.recovery_hint,
+        correlation_id: error.correlation_id,
+        diagnostics: error.diagnostics,
+    }
 }
 
 /// Whether a backend event is the sidebar invalidation only a remote client

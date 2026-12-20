@@ -2715,7 +2715,7 @@ fn rpc_failure_message(error: &Value) -> String {
         .map(str::trim)
         .filter(|details| !details.is_empty() && *details != message);
     if let Some(details) = details {
-        return bounded_session_content(&format!("{message}: {details}"));
+        return bounded_rpc_error_message(&format!("{message}: {details}"));
     }
     // A schema-refusing Agent puts the fields it objected to in `data`, not in
     // a `details` string: Antigravity answers a refused `session/new` with
@@ -2724,9 +2724,9 @@ fn rpc_failure_message(error: &Value) -> String {
     // the reader is back to guessing which argument was wrong.
     let fields = data.map(rpc_validation_fields).unwrap_or_default();
     if fields.is_empty() {
-        return bounded_session_content(message);
+        return bounded_rpc_error_message(message);
     }
-    bounded_session_content(&format!("{message}: {}", fields.join(", ")))
+    bounded_rpc_error_message(&format!("{message}: {}", fields.join(", ")))
 }
 
 /// The field-level complaints in a JSON-RPC `error.data` payload.
@@ -3633,19 +3633,42 @@ fn acp_authentication_required_text(text: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+const ACP_RPC_ERROR_MESSAGE_LIMIT: usize = 1000;
+
+fn bounded_rpc_error_message(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.chars().count() > ACP_RPC_ERROR_MESSAGE_LIMIT {
+        let prefix: String = value.chars().take(ACP_RPC_ERROR_MESSAGE_LIMIT).collect();
+        format!("{prefix}...(truncated)")
+    } else {
+        value.to_string()
+    }
+}
+
 fn provider_authentication_required_error(
     method: &str,
     rpc_message: &str,
     stderr_summary: &str,
 ) -> VibexError {
-    VibexError::provider(
-        "provider_authentication_required",
-        "Agent authentication is required",
-    )
-    .with_recovery_hint("Sign in from the Agent authentication settings, then retry.")
-    .with_diagnostic("method", method)
-    .with_diagnostic("rpcMessage", bounded_text(rpc_message))
-    .with_diagnostic("stderrSummary", bounded_text(stderr_summary))
+    let is_authenticate = method == AcpOperation::Authenticate.method();
+    let detail = if is_authenticate {
+        bounded_rpc_error_message(rpc_message)
+    } else {
+        bounded_text(rpc_message)
+    };
+    let message = if is_authenticate && !detail.is_empty() {
+        format!("Agent authentication is required\n\n{detail}")
+    } else {
+        "Agent authentication is required".to_string()
+    };
+    VibexError::provider("provider_authentication_required", message)
+        .with_recovery_hint("Sign in from the Agent authentication settings, then retry.")
+        .with_diagnostic("method", method)
+        .with_diagnostic("rpcMessage", detail)
+        .with_diagnostic("stderrSummary", bounded_text(stderr_summary))
 }
 
 fn append_bounded_assistant_text(buffer: &mut String, truncated: &mut bool, text: &str) {
@@ -8537,11 +8560,14 @@ impl AcpProcess {
                 if failure.code == "acp_process_exited" && latest_stream_error.is_none() {
                     return Err(self.process_exited_error(method).await);
                 }
-                let rpc_message = bounded_session_content(
-                    latest_stream_error
-                        .as_deref()
-                        .unwrap_or(failure.message.as_str()),
-                );
+                let raw_rpc_message = latest_stream_error
+                    .as_deref()
+                    .unwrap_or(failure.message.as_str());
+                let rpc_message = if method == AcpOperation::Authenticate.method() {
+                    bounded_rpc_error_message(raw_rpc_message)
+                } else {
+                    bounded_session_content(raw_rpc_message)
+                };
                 let mut stderr_summary = self
                     .stderr_summary_since(stderr_sequence)
                     .unwrap_or_default();
@@ -8660,15 +8686,19 @@ impl AcpProcess {
                         &rpc_message,
                         failure.data_kind,
                     );
-                    Err(VibexError::provider(
-                        "acp_rpc_error",
-                        "ACP agent returned a JSON-RPC error",
-                    )
-                    .with_diagnostic("method", method)
-                    .with_diagnostic("protocolErrorKind", classified.kind())
-                    .with_diagnostic("rpcCode", failure.code)
-                    .with_diagnostic("rpcMessage", rpc_message)
-                    .with_diagnostic("stderrSummary", stderr_summary))
+                    let message = if method == AcpOperation::Authenticate.method()
+                        && !rpc_message.is_empty()
+                    {
+                        format!("ACP agent returned a JSON-RPC error\n\n{rpc_message}")
+                    } else {
+                        "ACP agent returned a JSON-RPC error".to_string()
+                    };
+                    Err(VibexError::provider("acp_rpc_error", message)
+                        .with_diagnostic("method", method)
+                        .with_diagnostic("protocolErrorKind", classified.kind())
+                        .with_diagnostic("rpcCode", failure.code)
+                        .with_diagnostic("rpcMessage", rpc_message)
+                        .with_diagnostic("stderrSummary", stderr_summary))
                 }
             }
             RequestOutcome::Answered(Err(_)) => Err(self.process_exited_error(method).await),
@@ -33777,6 +33807,7 @@ advertise_steering = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_STEERING") == "tru
 advertise_goal = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_GOAL") == "true"
 advertise_auth = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_LOGIN") == "true"
 authenticate_hangs = os.environ.get("VIBEX_MOCK_ACP_LOGIN_HANG") == "true"
+authenticate_error = os.environ.get("VIBEX_MOCK_ACP_LOGIN_ERROR", "").replace("\\n", "\n")
 # OpenCode advertises one bare `Agent` method and only attaches the
 # `_meta.terminal-auth` login command when the client advertises the reserved
 # `_meta` capability. Without it the method stays an `Agent` method whose
@@ -33972,6 +34003,8 @@ for line in sys.stdin:
         })
     elif method == "authenticate" and authenticate_hangs:
         continue
+    elif method == "authenticate" and authenticate_error:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": authenticate_error}})
     elif method == "authenticate" or method == "logout":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "model/list":
@@ -35886,6 +35919,29 @@ for line in sys.stdin:
                 .unwrap();
         }
 
+        fn set_authentication_error(&self, message: &str) {
+            let service = self.service();
+            let mut config = service
+                .get_acp_profile_config_for_launch(self.profile_id.clone())
+                .unwrap();
+            config
+                .env
+                .retain(|entry| entry.key != "VIBEX_MOCK_ACP_LOGIN_ERROR");
+            config.env.push(vibex_core::AcpProviderEnvReference {
+                key: "VIBEX_MOCK_ACP_LOGIN_ERROR".to_string(),
+                source: AcpProviderEnvSource::Literal,
+                value: Some(message.replace('\n', "\\n")),
+                secret_lookup_key: None,
+                redacted_hint: "mock authentication rpc error".to_string(),
+            });
+            service
+                .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
+                    provider_profile_id: self.profile_id.clone(),
+                    config,
+                })
+                .unwrap();
+        }
+
         fn configure_known_auth_fallback(&self, acp_mode: &str, initialize_mode: &str) {
             let service = self.service();
             let mut config = service
@@ -36129,6 +36185,68 @@ for line in sys.stdin:
         assert_eq!(
             find_logged_request(&log, "authenticate")["params"]["methodId"],
             "browser-login"
+        );
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_authentication_rpc_error_surfaces_rpc_message_in_error_body() {
+        let agent_id = AgentId::parse("codex").unwrap();
+        let Some(fixture) =
+            MockAcpFixture::create_for_agent("agent-auth-rpc-error", Some(agent_id.clone()))
+        else {
+            return;
+        };
+        fixture.enable_auth_methods();
+        let rpc_detail = "This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products: https://antigravity.google\n\nIf you are using a Google Cloud or Enterprise account, ensure the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID environment variable is set to your Google Cloud Project ID. See https://geminicli.com/docs/get-started/authentication/#set-gcp";
+        fixture.set_authentication_error(rpc_detail);
+        let client = AcpRuntimeClient::new(fixture.service());
+
+        let err = client
+            .authenticate_agent(AgentAuthenticateRequest {
+                operation_id: AgentAuthenticationOperationId::new(),
+                agent_id: agent_id.clone(),
+                provider_profile_id: Some(fixture.profile_id.clone()),
+                method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "acp_rpc_error");
+        assert_eq!(
+            err.message,
+            format!("ACP agent returned a JSON-RPC error\n\n{rpc_detail}")
+        );
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|entry| entry.key == "rpcMessage" && entry.value == rpc_detail)
+        );
+
+        let auth_detail = "Account unauthorized: enterprise license required";
+        fixture.set_authentication_error(auth_detail);
+        let auth_err = client
+            .authenticate_agent(AgentAuthenticateRequest {
+                operation_id: AgentAuthenticationOperationId::new(),
+                agent_id,
+                provider_profile_id: Some(fixture.profile_id.clone()),
+                method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(auth_err.code, "provider_authentication_required");
+        assert_eq!(
+            auth_err.message,
+            format!("Agent authentication is required\n\n{auth_detail}")
+        );
+        assert!(
+            auth_err
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "rpcMessage" && entry.value == auth_detail)
         );
         fixture.cleanup();
     }

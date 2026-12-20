@@ -356,14 +356,8 @@ pub fn timeline_error_message(locale: Locale, code: &str, message: &str) -> Stri
     // The timeline keeps the runtime's sentence and the Agent's explanation in
     // one body, separated by a blank line. Translate the sentence and leave the
     // explanation as it was relayed: it is evidence, not copy.
-    if let Some(copy) = RUNTIME_ERRORS.iter().find(|copy| copy.code == code)
-        && let Some(detail) = message
-            .strip_prefix(copy.en)
-            .and_then(|rest| rest.strip_prefix("\n\n"))
-            .map(str::trim)
-        && !detail.is_empty()
-    {
-        return format!("{}\n\n{detail}", copy.text(locale));
+    if let Some(text) = known_sentence_with_detail(locale, code, message) {
+        return text;
     }
     if let Some(copy) = RUNTIME_ERRORS
         .iter()
@@ -399,6 +393,9 @@ pub fn known_error_message(locale: Locale, code: &str, message: &str) -> Option<
     if let Some(text) = formatted_error(locale, code, message) {
         return Some(text);
     }
+    if let Some(text) = known_sentence_with_detail(locale, code, message) {
+        return Some(text);
+    }
     if let Some(copy) = RUNTIME_ERRORS
         .iter()
         .find(|copy| copy.code == code && copy.en == message)
@@ -406,6 +403,20 @@ pub fn known_error_message(locale: Locale, code: &str, message: &str) -> Option<
         return Some(copy.text(locale).to_string());
     }
     known_message(locale, message).map(str::to_string)
+}
+
+fn known_sentence_with_detail(locale: Locale, code: &str, message: &str) -> Option<String> {
+    for copy in RUNTIME_ERRORS.iter().filter(|copy| copy.code == code) {
+        if let Some(detail) = message
+            .strip_prefix(copy.en)
+            .and_then(|rest| rest.strip_prefix("\n\n"))
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty())
+        {
+            return Some(format!("{}\n\n{detail}", copy.text(locale)));
+        }
+    }
+    None
 }
 
 fn formatted_error(locale: Locale, code: &str, message: &str) -> Option<String> {
@@ -870,6 +881,31 @@ mod tests {
             )
             .as_deref(),
             Some("该会话未记录可重启的终端")
+        );
+    }
+
+    #[test]
+    fn known_error_message_translates_sentence_and_preserves_relayed_rpc_detail() {
+        let rpc_detail = "This client is no longer supported for Gemini Code Assist for individuals.\n\nSet GOOGLE_CLOUD_PROJECT.";
+        let body = format!("ACP agent returned a JSON-RPC error\n\n{rpc_detail}");
+        assert_eq!(
+            super::known_error_message(Locale::ZhCn, "acp_rpc_error", &body).as_deref(),
+            Some(format!("ACP Agent 返回了 JSON-RPC 错误\n\n{rpc_detail}").as_str())
+        );
+        assert_eq!(
+            super::known_error_message(Locale::ZhTw, "acp_rpc_error", &body).as_deref(),
+            Some(format!("ACP Agent 傳回了 JSON-RPC 錯誤\n\n{rpc_detail}").as_str())
+        );
+        assert_eq!(
+            super::known_error_message(Locale::En, "acp_rpc_error", &body).as_deref(),
+            Some(body.as_str())
+        );
+
+        let auth_body = "Agent authentication is required\n\nAccount unauthorized";
+        assert_eq!(
+            super::known_error_message(Locale::ZhCn, "provider_authentication_required", auth_body)
+                .as_deref(),
+            Some("需要先完成 Agent 身份验证\n\nAccount unauthorized")
         );
     }
 }

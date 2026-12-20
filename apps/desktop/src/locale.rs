@@ -3503,12 +3503,31 @@ pub fn localize_error_message_for(locale: ResolvedLocale, message: &str) -> Stri
         let translated_detail = translated_message(locale, detail)
             .map(|value| value.into_owned())
             .or_else(|| vibex_ui::error_copy::known_error_message(locale.shared(), code, detail));
-        let detail = translated_detail.unwrap_or_else(|| match locale {
-            ResolvedLocale::En if !contains_han(detail) => detail.to_string(),
-            ResolvedLocale::ZhCn | ResolvedLocale::ZhTw if contains_han(detail) => {
-                detail.to_string()
+        let detail = translated_detail.unwrap_or_else(|| {
+            if let Some((head, tail)) = detail.split_once("\n\n")
+                && !tail.trim().is_empty()
+            {
+                let translated_head = translated_message(locale, head)
+                    .map(|value| value.into_owned())
+                    .or_else(|| {
+                        vibex_ui::error_copy::known_error_message(locale.shared(), code, head)
+                    })
+                    .unwrap_or_else(|| match locale {
+                        ResolvedLocale::En if !contains_han(head) => head.to_string(),
+                        ResolvedLocale::ZhCn | ResolvedLocale::ZhTw if contains_han(head) => {
+                            head.to_string()
+                        }
+                        _ => error_code_summary(locale, code).to_string(),
+                    });
+                return format!("{translated_head}\n\n{}", tail.trim());
             }
-            _ => error_code_summary(locale, code).to_string(),
+            match locale {
+                ResolvedLocale::En if !contains_han(detail) => detail.to_string(),
+                ResolvedLocale::ZhCn | ResolvedLocale::ZhTw if contains_han(detail) => {
+                    detail.to_string()
+                }
+                _ => error_code_summary(locale, code).to_string(),
+            }
         });
         return format!("{code}: {detail}");
     }
@@ -3983,6 +4002,34 @@ mod tests {
                 "acp_restore_fatal_failure: unexpected provider failure",
             ),
             "acp_restore_fatal_failure: 恢复会话失败"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "acp_rpc_error: ACP agent returned a JSON-RPC error\n\nThis client is no longer supported for Gemini Code Assist for individuals.",
+            ),
+            "acp_rpc_error: ACP Agent 返回了 JSON-RPC 错误\n\nThis client is no longer supported for Gemini Code Assist for individuals."
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhTw,
+                "acp_rpc_error: ACP agent returned a JSON-RPC error\n\nThis client is no longer supported for Gemini Code Assist for individuals.",
+            ),
+            "acp_rpc_error: ACP Agent 傳回了 JSON-RPC 錯誤\n\nThis client is no longer supported for Gemini Code Assist for individuals."
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::En,
+                "acp_rpc_error: ACP agent returned a JSON-RPC error\n\nThis client is no longer supported for Gemini Code Assist for individuals.",
+            ),
+            "acp_rpc_error: ACP agent returned a JSON-RPC error\n\nThis client is no longer supported for Gemini Code Assist for individuals."
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "custom_agent_auth_error: upstream auth failed\n\nProject ID is required",
+            ),
+            "custom_agent_auth_error: 操作失败\n\nProject ID is required"
         );
     }
 
