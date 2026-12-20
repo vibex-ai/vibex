@@ -348,19 +348,25 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
     </tr>
     <tr>
       <td align="center" valign="middle" width="135" height="84">
-        <a href="https://factory.ai">
+        <a href="https://docs.qoder.cn/cli/installation">
+          <img src="docs/assets/agents/qoder.svg" alt="Qoder CN logo" width="28" /><br />
+          <sub><b>Qoder CN</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://factory.ai/product/cli">
           <img src="docs/assets/agents/factory-droid.svg" alt="Factory Droid logo" width="28" /><br />
           <sub><b>Factory Droid</b></sub>
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
-        <a href="https://about.gitlab.com/gitlab-duo/">
+        <a href="https://docs.gitlab.com/user/gitlab_duo_cli/use/#use-the-gitlab-duo-cli-in-an-acp-client">
           <img src="docs/assets/agents/gitlab-duo.svg" alt="GitLab Duo logo" width="28" /><br />
           <sub><b>GitLab Duo</b></sub>
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
-        <a href="https://www.jetbrains.com/junie/">
+        <a href="https://junie.jetbrains.com/docs/junie-cli-acp.html">
           <img src="docs/assets/agents/junie.svg" alt="Junie logo" width="28" /><br />
           <sub><b>Junie</b></sub>
         </a>
@@ -372,9 +378,193 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
-        <a href="https://www.all-hands.dev">
+        <a href="https://docs.openhands.dev/openhands/usage/run-openhands/acp">
           <img src="docs/assets/agents/openhands.svg" alt="OpenHands logo" width="28" /><br />
           <sub><b>OpenHands</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://agent.minimax.io">
+          <img src="docs/assets/agents/minimax-code.svg" alt="MiniMax Code logo" width="28" /><br />
+          <sub><b>MiniMax Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://dev.meta.ai/docs/muse-code">
+          <img src="docs/assets/agents/muse-code.svg" alt="Muse Code logo" width="28" /><br />
+          <sub><b>Muse Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://bob.ibm.com/docs/shell/getting-started/install-and-setup">
+          <img src="docs/assets/agents/bob.svg" alt="IBM Bob logo" width="28" /><br />
+          <sub><b>IBM Bob</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://docs.snowflake.com/en/user-guide/cortex-code/cortex-code-cli">
+          <img src="docs/assets/agents/cortex-code.svg" alt="Cortex Code logo" width="28" /><br />
+          <sub><b>Cortex Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/tao12345666333/amp-acp">
+          <img src="docs/assets/agents/amp-acp.svg" alt="Amp logo" width="28" /><br />
+          <sub><b>Amp</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.augmentcode.com/">
+          <img src="docs/assets/agents/auggie.svg" alt="Augment CLI logo" width="28" /><br />
+          <sub><b>Augment CLI</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://docs.openclaw.ai/cli/acp">
+          <img src="docs/assets/agents/openclaw.svg" alt="OpenClaw logo" width="28" /><br />
+          <sub><b>OpenClaw</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://kimchi.dev">
+          <img src="docs/assets/agents/kimchi.svg" alt="Kimchi logo" width="28" /><br />
+          <sub><b>Kimchi</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://docs.blackbox.ai/features/blackbox-cli/acp-integration">
+          <img src="docs/assets/agents/blackbox.svg" alt="Blackbox AI logo" width="28" /><br />
+          <sub><b>Blackbox AI</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://commandcode.ai/docs/acp">
+          <img src="docs/assets/agents/command-code.svg" alt="Command Code logo" width="28" /><br />
+          <sub><b>Command Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/phodal/auto-dev">
+          <img src="docs/assets/agents/autodev.svg" alt="AutoDev logo" width="28" /><br />
+          <sub><b>AutoDev</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md">
+          <img src="docs/assets/agents/autohand.svg" alt="Autohand Code logo" width="28" /><br />
+          <sub><b>Autohand Code</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/vinhnx/VTCode/blob/main/docs/guides/zed-acp.md">
+          <img src="docs/assets/agents/vtcode.svg" alt="VT Code logo" width="28" /><br />
+          <sub><b>VT Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://fast-agent.ai/acp/">
+          <img src="docs/assets/agents/fast-agent.svg" alt="fast-agent logo" width="28" /><br />
+          <sub><b>fast-agent</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://docs.langchain.com/oss/javascript/deepagents/overview">
+          <img src="docs/assets/agents/deepagents.svg" alt="DeepAgents logo" width="28" /><br />
+          <sub><b>DeepAgents</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://docs.poolside.ai/cli/pool">
+          <img src="docs/assets/agents/poolside.svg" alt="Poolside logo" width="28" /><br />
+          <sub><b>Poolside</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://stakpak.dev/">
+          <img src="docs/assets/agents/stakpak.svg" alt="Stakpak logo" width="28" /><br />
+          <sub><b>Stakpak</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/stefandevo/glm-acp-agent">
+          <img src="docs/assets/agents/glm-acp-agent.svg" alt="GLM Agent logo" width="28" /><br />
+          <sub><b>GLM Agent</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://codewhale.net/">
+          <img src="docs/assets/agents/codewhale.svg" alt="CodeWhale logo" width="28" /><br />
+          <sub><b>CodeWhale</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://www.compassap.ai/portfolio/nova.html">
+          <img src="docs/assets/agents/nova.svg" alt="Nova logo" width="28" /><br />
+          <sub><b>Nova</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/getsigit/sigit">
+          <img src="docs/assets/agents/sigit.svg" alt="siGit Code logo" width="28" /><br />
+          <sub><b>siGit Code</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/jorgejhms/aider-acp">
+          <img src="docs/assets/agents/aider.svg" alt="Aider logo" width="28" /><br />
+          <sub><b>Aider</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/charmbracelet/crush">
+          <img src="docs/assets/agents/crush.svg" alt="Crush logo" width="28" /><br />
+          <sub><b>Crush</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://corust.ai/">
+          <img src="docs/assets/agents/corust-agent.svg" alt="Corust Agent logo" width="28" /><br />
+          <sub><b>Corust Agent</b></sub>
+        </a>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://crow-ai.dev/">
+          <img src="docs/assets/agents/crow-cli.svg" alt="crow-cli logo" width="28" /><br />
+          <sub><b>crow-cli</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://dimcode.dev/docs/acp.html">
+          <img src="docs/assets/agents/dimcode.svg" alt="DimCode logo" width="28" /><br />
+          <sub><b>DimCode</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://dirac.run">
+          <img src="docs/assets/agents/dirac.svg" alt="Dirac logo" width="28" /><br />
+          <sub><b>Dirac</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://harnlang.com">
+          <img src="docs/assets/agents/harn.svg" alt="Harn logo" width="28" /><br />
+          <sub><b>Harn</b></sub>
+        </a>
+      </td>
+      <td align="center" valign="middle" width="135" height="84">
+        <a href="https://github.com/femto/minion-code">
+          <img src="docs/assets/agents/minion-code.svg" alt="Minion Code logo" width="28" /><br />
+          <sub><b>Minion Code</b></sub>
         </a>
       </td>
       <td align="center" valign="middle" width="135" height="84">
@@ -388,19 +578,6 @@ Vibex uses the [Agent Client Protocol](https://agentclientprotocol.com/) (ACP) a
 </div>
 
 Built-in presets include **Claude Code**, **Codex**, **ZCode**, and **OpenCode**. The catalog adds **55 ACP Agents** across major vendors, open-source coding agents, and community adapters — with local-first runtime detection, managed install/update/uninstall, Provider Profile & Model Gateway projection, native terminal CLI mode, and deep L3 adaptation (offline local history import, account/quota telemetry, dialect/event normalization, and steering) on high-frequency Agents. Availability is checked against the installed runtime, provider configuration, and live capability probes.
-
-<details>
-<summary><b>View all 59 built-in &amp; catalog Agents</b></summary>
-
-| Category | Agents |
-| --- | --- |
-| **Built-in Presets (4)** | Claude Code (`claude`), Codex (`codex`), ZCode (`zcode`), OpenCode (`opencode`) |
-| **Flagship & Vendor CLIs (20)** | Antigravity (`antigravity`), Gemini CLI (`gemini`), GitHub Copilot (`copilot`), Cursor (`cursor`), Grok Build (`grok`), Devin (`devin`), Cline (`cline`), Codebuddy (`codebuddy-code`), Kimi Code (`kimi`), DeepSeek Harness (`deepseek-harness`), Qwen Code (`qwen-code`), TRAE CLI (`trae`), Qoder (`qoder`), Qoder CN (`qoder-cn`), Kiro (`kiro`), Factory Droid (`factory-droid`), Junie (`junie`), Mistral Vibe (`mistral-vibe`), MiniMax Code (`minimax-code`), Muse Code (`muse-code`) |
-| **Open-Source & Multi-Provider Agents (18)** | Hermes (`hermes`), Pi (`pi`), OMP / Oh My Pi (`omp`), Kimchi (`kimchi`), Kilo (`kilo`), goose (`goose`), Docker Agent (`cagent`), OpenHands (`openhands`), OpenClaw (`openclaw`), Amp (`amp-acp`), Auggie (`auggie`), AutoDev (`autodev`), AutoHand (`autohand`), Command Code (`command-code`), VT Code (`vtcode`), fast-agent (`fast-agent`), Deep Agents (`deepagents`), Blackbox AI (`blackbox`) |
-| **Enterprise & Specialized Agents (9)** | GitLab Duo (`gitlab-duo`), IBM Bob (`bob`), Snowflake Cortex Code (`cortex-code`), Poolside (`poolside`), Stakpak (`stakpak`), GLM ACP Agent (`glm-acp-agent`), CodeWhale (`codewhale`), Nova (`nova`), Sigit (`sigit`) |
-| **Community & Bridge Adapters (8)** | Aider (`aider`), Crush (`crush`), Corust Agent (`corust-agent`), Crow CLI (`crow-cli`), Dimcode (`dimcode`), Dirac (`dirac`), Harn (`harn`), Minion Code (`minion-code`) |
-
-</details>
 
 You can also register any ACP-compatible executable with its command, arguments, environment, and display metadata. Adding an Agent does not require a new UI or a second vendor-specific session protocol.
 
