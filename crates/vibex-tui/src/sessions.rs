@@ -1147,6 +1147,7 @@ mod tests {
             paused_queue_session_ids: BTreeSet::new(),
             manual_queue_session_ids: BTreeSet::new(),
             scheduled_sends: Vec::new(),
+            side_chat_session_ids: BTreeSet::new(),
         }
     }
 

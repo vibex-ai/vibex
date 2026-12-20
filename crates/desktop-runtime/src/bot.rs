@@ -2818,6 +2818,7 @@ impl BotService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
         {
@@ -3501,6 +3502,7 @@ impl BotService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         let conn = self.open()?;
@@ -3549,6 +3551,7 @@ impl BotService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         let conn = self.open()?;
@@ -4047,6 +4050,7 @@ impl BotService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         let conn = self.open()?;
@@ -8076,6 +8080,7 @@ impl BotService {
                     session_id: None,
                     defer_runtime_materialization: true,
                     tools: SessionToolSettings::default(),
+                    side_chat_parent_session_id: None,
                 })
                 .await
             {
@@ -14428,6 +14433,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create human session");
@@ -14500,6 +14506,7 @@ mod tests {
                     session_id: None,
                     defer_runtime_materialization: true,
                     tools: SessionToolSettings::default(),
+                    side_chat_parent_session_id: None,
                 })
                 .await
                 .expect("create bot A home session");
@@ -15140,6 +15147,7 @@ mod tests {
                     session_id: None,
                     defer_runtime_materialization: true,
                     tools: SessionToolSettings::default(),
+                    side_chat_parent_session_id: None,
                 })
                 .await
                 .expect("create home session");
@@ -16449,6 +16457,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create worktree session");
@@ -17289,6 +17298,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create mock worker session");
@@ -18187,6 +18197,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create plain session");
@@ -18692,6 +18703,7 @@ mod tests {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("create plain session");

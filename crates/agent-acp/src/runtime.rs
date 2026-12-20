@@ -36849,6 +36849,7 @@ for line in sys.stdin:
                 title: Some("group session".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("a group session must be creatable");
@@ -37328,6 +37329,7 @@ for line in sys.stdin:
                 title: Some("runtime switch fixture".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -52036,6 +52038,7 @@ for line in sys.stdin:
                 title: Some("mock acp".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();

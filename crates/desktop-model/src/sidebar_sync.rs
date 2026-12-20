@@ -73,6 +73,8 @@ pub struct SidebarOrganizationView {
     pub paused_queue_session_ids: BTreeSet<String>,
     /// Sessions whose queue releases messages only when the reader says so.
     pub manual_queue_session_ids: BTreeSet<String>,
+    /// Session ids attached to a parent conversation as side chats.
+    pub side_chat_session_ids: BTreeSet<String>,
 }
 
 /// Moves one entry inside its session's block of `queue`.
@@ -478,6 +480,7 @@ impl SidebarOrganizationView {
                 .collect(),
             vibex_bot_enabled: false,
             repo_hub_enabled: false,
+            side_chat_session_ids: self.side_chat_session_ids.iter().cloned().collect(),
         }
     }
 
@@ -629,6 +632,7 @@ impl SidebarOrganizationView {
                     scheduled_at_ms: send.scheduled_at_ms,
                 })
                 .collect(),
+            side_chat_session_ids: snapshot.side_chat_session_ids.iter().cloned().collect(),
         }
     }
 
@@ -735,6 +739,7 @@ impl SidebarOrganizationView {
                     })
                 })
                 .collect(),
+            side_chat_session_ids: state.session.side_chat_sessions.values().cloned().collect(),
         };
         view.refresh_revision();
         view

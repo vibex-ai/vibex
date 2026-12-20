@@ -422,6 +422,7 @@ impl<'a> AutomationGraphRunner<'a> {
                 title: Some(format!("Automation: {} / {}", graph.title, node.title)),
                 safety: Some(automation_safety),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
         {
@@ -525,6 +526,7 @@ impl<'a> AutomationGraphRunner<'a> {
                 )),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         let step = self.update_step_session(step, Some(session.id.clone()))?;

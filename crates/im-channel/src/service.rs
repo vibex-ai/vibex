@@ -1987,6 +1987,7 @@ impl ImChannelService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         let mut reply_event = event.clone();
@@ -2498,6 +2499,7 @@ impl ImChannelService {
                         session_id: None,
                         defer_runtime_materialization: true,
                         tools: bot.tools.clone(),
+                        side_chat_parent_session_id: None,
                     })
                     .await?;
                 vibex_db::BotSessionRepository::link(
@@ -2594,6 +2596,7 @@ impl ImChannelService {
                 session_id: None,
                 defer_runtime_materialization: true,
                 tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await?;
         vibex_db::BotSessionRepository::link(

@@ -161,6 +161,44 @@ impl VibexWorkbench {
                 .any(|side_id| side_id == session_id)
     }
 
+    /// Returns every known side-chat session id tracked by this workbench.
+    pub(super) fn known_side_chat_session_ids(&self) -> BTreeSet<String> {
+        self.ui_state
+            .session
+            .side_chat_sessions
+            .values()
+            .chain(self.side_chat_sessions_by_id.keys())
+            .cloned()
+            .collect()
+    }
+
+    /// Moves any side-chat sessions that landed in `self.sessions` (or in
+    /// cached sidebar mirrors before UI state hydrated) out of the sidebar and
+    /// into `side_chat_sessions_by_id`.
+    pub(super) fn evict_side_chat_sessions_from_sidebar(&mut self) -> bool {
+        let side_chat_ids = self.known_side_chat_session_ids();
+        if side_chat_ids.is_empty() {
+            return false;
+        }
+        let mut evicted = false;
+        let mut retained = Vec::with_capacity(self.sessions.len());
+        for session in std::mem::take(&mut self.sessions) {
+            if side_chat_ids.contains(session.id.as_str()) {
+                self.side_chat_sessions_by_id
+                    .insert(session.id.as_str().to_string(), session);
+                evicted = true;
+            } else {
+                retained.push(session);
+            }
+        }
+        self.sessions = retained;
+        let mirrors_changed = self.sidebar_mirrors.strip_sessions_all(&side_chat_ids);
+        if evicted || mirrors_changed {
+            self.invalidate_sidebar_projection_cache();
+        }
+        evicted || mirrors_changed
+    }
+
     /// Returns every side-chat session id currently mounted or linked to the
     /// active main session so its [`SessionView`] stays pinned and receives
     /// live timeline events.
@@ -378,6 +416,7 @@ impl VibexWorkbench {
             session_id: Some(side_chat_id.clone()),
             defer_runtime_materialization: true,
             tools: parent_session.tools.clone(),
+            side_chat_parent_session_id: Some(parent_session_id.clone()),
         };
         let authority_generation = self.authority_generation;
         let created_parent_id = parent_session_id.clone();

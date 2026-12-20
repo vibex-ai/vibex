@@ -583,6 +583,30 @@ impl RuntimeSidebarMirror {
         removed
     }
 
+    pub fn strip_sessions(&mut self, excluded_ids: &BTreeSet<String>) -> bool {
+        if excluded_ids.is_empty() {
+            return false;
+        }
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|s| !excluded_ids.contains(s.id.as_str()));
+        let removed = self.sessions.len() != before;
+        if removed {
+            self.attention_session_ids
+                .retain(|id| !excluded_ids.contains(id.as_str()));
+            self.bot_managed_sessions
+                .retain(|id, _| !excluded_ids.contains(id.as_str()));
+            self.bot_created_session_ids
+                .retain(|id| !excluded_ids.contains(id.as_str()));
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+
     pub fn remove_project_optimistic(&mut self, project_id: &ProjectId) -> bool {
         let before_projects = self.projects.len();
         self.projects.retain(|p| &p.id != project_id);
@@ -733,6 +757,17 @@ pub async fn fetch_runtime_sidebar_mirror(
         });
     }
 
+    let side_chat_session_ids: BTreeSet<&str> = org_snapshot
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .side_chat_session_ids
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut attention_session_ids = BTreeSet::new();
     let mut running_session_count = 0usize;
@@ -740,6 +775,7 @@ pub async fn fetch_runtime_sidebar_mirror(
         if bot_session_ids.contains(&session.id)
             || bot_home_workspace_ids.contains(&session.workspace_id)
             || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+            || side_chat_session_ids.contains(session.id.as_str())
             || !project_map.contains_key(session.project_id.as_str())
         {
             continue;
@@ -917,7 +953,11 @@ impl SidebarMirrorRegistry {
                     .collect(),
             })
             .collect();
-        if mirror.organization.as_ref() == Some(&organization)
+        let side_chat_ids: BTreeSet<String> =
+            organization.side_chat_session_ids.iter().cloned().collect();
+        let stripped = mirror.strip_sessions(&side_chat_ids);
+        if !stripped
+            && mirror.organization.as_ref() == Some(&organization)
             && mirror.session_groups == session_groups
         {
             return false;
@@ -927,6 +967,23 @@ impl SidebarMirrorRegistry {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
+    }
+
+    pub fn strip_sessions_all(&mut self, excluded_ids: &BTreeSet<String>) -> bool {
+        if excluded_ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for mirror in self.mirrors.values_mut() {
+            if mirror.strip_sessions(excluded_ids) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            self.dirty = true;
+        }
+        changed
     }
 
     pub fn rename_project(&mut self, runtime_id: &str, project_id: &ProjectId, name: &str) -> bool {

@@ -3475,6 +3475,75 @@ fn team_root_page_never_files_a_navigation_root_as_a_delegated_child(cx: &mut Te
     });
 }
 
+#[gpui::test]
+fn apply_loaded_ui_state_evicts_side_chat_sessions_from_sidebar_and_publishes_ids(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    workbench.update(cx, |workbench, cx| {
+        let main = session(0);
+        let side_chat = session(10);
+        workbench.sessions = vec![main.clone(), side_chat.clone()];
+        workbench
+            .sidebar_mirrors
+            .upsert(crate::sidebar_mirror::RuntimeSidebarMirror {
+                runtime_id: "remote-dev-home".to_string(),
+                display_name: "dev-home".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1),
+                projects: Vec::new(),
+                workspaces: Vec::new(),
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&main),
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&side_chat),
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            });
+
+        let mut persisted = DesktopUiStateV1::default();
+        persisted.session.side_chat_sessions.insert(
+            main.id.as_str().to_string(),
+            side_chat.id.as_str().to_string(),
+        );
+
+        workbench.apply_loaded_ui_state(persisted, cx);
+
+        assert!(
+            workbench
+                .sessions
+                .iter()
+                .all(|item| item.id != side_chat.id),
+            "side chat must be evicted from desktop sidebar sessions when UI state hydrates"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_chat.id.as_str()),
+            Some(&side_chat)
+        );
+        let mirror = workbench
+            .sidebar_mirrors
+            .get("remote-dev-home")
+            .expect("remote mirror should remain registered");
+        assert!(
+            mirror.sessions.iter().all(|item| item.id != side_chat.id),
+            "side chat must be stripped from cached sidebar mirrors"
+        );
+        assert!(
+            workbench
+                .sidebar_organization_view()
+                .side_chat_session_ids
+                .contains(side_chat.id.as_str()),
+            "sidebar organization view should advertise side-chat ids to mirrors and mobile"
+        );
+    });
+}
+
 /// A fanout gap re-reads the list it may have dropped a row from.
 ///
 /// The creation announcement rides the fanout stream, and no later event names

@@ -9322,6 +9322,7 @@ pub mod payloads {
             session_id: None,
             defer_runtime_materialization: false,
             tools: Default::default(),
+            side_chat_parent_session_id: None,
         })
     }
 
@@ -12412,6 +12413,7 @@ mod tests {
             scheduled_sends: Vec::new(),
             vibex_bot_enabled: false,
             repo_hub_enabled: false,
+            side_chat_session_ids: Vec::new(),
         }
     }
 

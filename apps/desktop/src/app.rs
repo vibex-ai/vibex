@@ -18334,8 +18334,15 @@ impl VibexWorkbench {
                     .map(|id| (id, profile.distro.clone()))
             })
             .collect();
-        let sidebar_mirrors =
+        let mut sidebar_mirrors =
             SidebarMirrorRegistry::new(config.as_ref().map(|config| config.home_dir.as_path()));
+        let initial_side_chat_ids: BTreeSet<String> = ui_state
+            .session
+            .side_chat_sessions
+            .values()
+            .cloned()
+            .collect();
+        sidebar_mirrors.strip_sessions_all(&initial_side_chat_ids);
         let mut this = Self {
             focus_handle,
             session_terminal_surfaces: BTreeMap::new(),
@@ -20642,6 +20649,7 @@ impl VibexWorkbench {
             paused_queue_session_ids: self.composer_queue_paused_session_ids.clone(),
             manual_queue_session_ids: self.composer_queue_manual_session_ids.clone(),
             scheduled_sends: self.published_scheduled_sends(),
+            side_chat_session_ids: self.known_side_chat_session_ids(),
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -24839,6 +24847,7 @@ impl VibexWorkbench {
             state.workbench.active_tab = "agent".to_string();
         }
         self.ui_state = state;
+        self.evict_side_chat_sessions_from_sidebar();
         if !self.onboarding.reentry {
             if !self.ui_state.onboarding.should_show_on_launch() {
                 self.onboarding.open = false;
@@ -34435,7 +34444,9 @@ impl VibexWorkbench {
                             return false;
                         }
                         match signal {
-                            MirrorSignal::Snapshot(mirror) => {
+                            MirrorSignal::Snapshot(mut mirror) => {
+                                let known_side_chats = this.known_side_chat_session_ids();
+                                mirror.strip_sessions(&known_side_chats);
                                 let preserve_org =
                                     this.sidebar_store.has_in_flight_mutations(&drain_id);
                                 let mirror_org = (!preserve_org)
@@ -34672,6 +34683,7 @@ impl VibexWorkbench {
         let mut running_session_count = 0usize;
         for session in &self.sessions {
             if !session_belongs_on_sidebar(session)
+                || self.is_side_chat_session_id(session.id.as_str())
                 || self.is_bot_session_record(session)
                 || !project_map.contains_key(session.project_id.as_str())
             {
@@ -35078,7 +35090,9 @@ impl VibexWorkbench {
                             return false;
                         }
                         match signal {
-                            LocalPumpSignal::Mirror(mirror) => {
+                            LocalPumpSignal::Mirror(mut mirror) => {
+                                let known_side_chats = this.known_side_chat_session_ids();
+                                mirror.strip_sessions(&known_side_chats);
                                 let preserve_org =
                                     this.sidebar_store.has_in_flight_mutations(LOCAL_RUNTIME_ID);
                                 let outcome = this
@@ -44747,6 +44761,7 @@ impl VibexWorkbench {
                                     title: Some(title.clone()),
                                     safety: None,
                                     tools: Default::default(),
+                                    side_chat_parent_session_id: None,
                                 })
                                 .with_idempotency_key(format!(
                                     "worktree-assistance-session:{}",
@@ -44775,6 +44790,7 @@ impl VibexWorkbench {
                             title: Some(title),
                             safety: None,
                             tools: Default::default(),
+                            side_chat_parent_session_id: None,
                         })
                         .with_idempotency_key(format!(
                             "worktree-assistance-session:{}",
@@ -65939,6 +65955,7 @@ impl VibexWorkbench {
                 title: None,
                 safety: None,
                 tools: session_tools.clone(),
+                side_chat_parent_session_id: None,
             };
             let recovery_session_id = optimistic_session_id.clone();
             let creation =

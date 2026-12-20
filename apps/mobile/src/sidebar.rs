@@ -371,7 +371,10 @@ pub fn project_rows(
         .collect();
     let visible_sessions: Vec<AgentSession> = sessions
         .iter()
-        .filter(|session| !vibex_core::is_bot_home_root_path(&session.workspace_root, None))
+        .filter(|session| {
+            !vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+                && !view.side_chat_session_ids.contains(session.id.as_str())
+        })
         .cloned()
         .collect();
     let projects = projects(&visible_spaces, &visible_sessions);
@@ -682,11 +685,13 @@ pub fn sidebar_rows_with(
 
     let mut unfiltered_sessions_by_project = BTreeMap::<String, Vec<&AgentSession>>::new();
     let mut sessions_by_project = BTreeMap::<String, Vec<&AgentSession>>::new();
-    for session in input
-        .sessions
-        .iter()
-        .filter(|session| session.deleted_at_ms.is_none())
-    {
+    for session in input.sessions.iter().filter(|session| {
+        session.deleted_at_ms.is_none()
+            && !input
+                .view
+                .side_chat_session_ids
+                .contains(session.id.as_str())
+    }) {
         unfiltered_sessions_by_project
             .entry(session.project_id.as_str().to_string())
             .or_default()
@@ -713,11 +718,13 @@ pub fn sidebar_rows_with(
         .collect::<BTreeSet<_>>();
     let mut unfiltered_sessions_by_workspace = BTreeMap::<String, Vec<&AgentSession>>::new();
     let mut sessions_by_workspace = BTreeMap::<String, Vec<&AgentSession>>::new();
-    for session in input
-        .sessions
-        .iter()
-        .filter(|session| session.deleted_at_ms.is_none())
-    {
+    for session in input.sessions.iter().filter(|session| {
+        session.deleted_at_ms.is_none()
+            && !input
+                .view
+                .side_chat_session_ids
+                .contains(session.id.as_str())
+    }) {
         // The workspace id is authoritative, but older sessions can carry an
         // id from a previous desktop snapshot. Match the same project/root
         // identity fallback used by the desktop projection.
@@ -3426,5 +3433,66 @@ mod tests {
         assert!(rows.iter().all(|row| row.id() != "session_bot"));
         assert!(rows.iter().all(|row| row.id() != bot_project_id.as_str()));
         assert!(rows.iter().any(|row| row.id() == "session_human"));
+    }
+
+    #[test]
+    fn side_chat_sessions_are_hidden_from_mobile_left_screen_rows() {
+        let project_id = vibex_core::ProjectId::new();
+        let ws_id = vibex_core::WorkspaceId::new();
+        let space = WorkspaceSummary {
+            project: vibex_core::ProjectRecord {
+                id: project_id.clone(),
+                name: "vibex".to_owned(),
+                root_path: "/repo/vibex".to_owned(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            workspace: vibex_core::WorkspaceRecord {
+                id: ws_id.clone(),
+                project_id: project_id.clone(),
+                root_path: "/repo/vibex".to_owned(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            },
+            git_branch: Some("main".to_owned()),
+        };
+
+        let mut main = session("main", "main", "Main chat");
+        main.project_id = project_id.clone();
+        main.workspace_id = ws_id.clone();
+        main.workspace_root = "/repo/vibex".to_owned();
+
+        let mut side = session("side", "side", "侧聊");
+        side.project_id = project_id.clone();
+        side.workspace_id = ws_id.clone();
+        side.workspace_root = "/repo/vibex".to_owned();
+
+        let mut view = SidebarOrganizationView::default();
+        view.side_chat_session_ids
+            .insert(side.id.as_str().to_owned());
+
+        let rows = project_rows(
+            &view,
+            &[space],
+            &[main.clone(), side.clone()],
+            None,
+            "",
+            SidebarSessionFilters::default(),
+            SidebarSessionSort::Created,
+        );
+        assert!(
+            rows.iter().any(|row| row.id() == main.id.as_str()),
+            "main conversation should stay visible on mobile left screen"
+        );
+        assert!(
+            rows.iter().all(|row| row.id() != side.id.as_str()),
+            "side chat belongs to its parent chat and must not appear on mobile left screen"
+        );
+        let project_row = rows
+            .iter()
+            .find(|row| row.kind == SidebarRowKind::Project && row.id() == project_id.as_str())
+            .expect("project row should be present");
+        assert_eq!(project_row.child_count, 1);
     }
 }

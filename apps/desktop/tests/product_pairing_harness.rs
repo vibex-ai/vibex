@@ -553,6 +553,7 @@ async fn prepare_workspace_fixture(state: &HarnessState) -> ApiResult<()> {
             title: Some("E2E fixture session".to_string()),
             safety: Some(vibex_core::AgentSessionSafety::workspace_write_ask_on_risk()),
             tools: Default::default(),
+            side_chat_parent_session_id: None,
         })
         .await
         .map_err(|_| ApiError::internal("fixture_session_create_failed"))?;

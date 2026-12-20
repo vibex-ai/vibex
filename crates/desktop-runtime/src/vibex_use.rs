@@ -1576,6 +1576,7 @@ impl VibexUseService {
                         title: Some(title.unwrap_or_else(|| "New Agent session".to_string())),
                         safety: Some(parent_safety),
                         tools: Default::default(),
+                        side_chat_parent_session_id: None,
                     },
                     session_id.clone(),
                 )

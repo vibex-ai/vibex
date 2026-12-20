@@ -3505,6 +3505,10 @@ impl DesktopRuntime {
         // the Agent runtime; it only needs the database path and the runtime
         // options, both of which exist by now.
         let db_path = manager.database_path().to_path_buf();
+        reconcile_legacy_side_chats_from_ui_state(
+            &db_path,
+            &config.home_dir.join(DESKTOP_UI_STATE_FILE),
+        );
         let install_service = Arc::new(AgentInstallService::new_with_runtime_options(
             db_path.clone(),
             config.home_dir.join("acp-agents"),
@@ -7153,6 +7157,61 @@ fn collect_eligible_background_quota_agents(
         })
         .map(|agent| agent.id)
         .collect()
+}
+
+/// Backfills `session_side_chats` from any legacy `parent -> side_chat` links
+/// persisted in `desktop-ui-state.json` before side-chat ownership became
+/// authoritative in SQLite. Best-effort so a corrupt UI state file never blocks
+/// runtime boot.
+fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Path) {
+    if !ui_state_path.exists() {
+        return;
+    }
+    let loaded = match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                %error,
+                "failed to read desktop UI state for legacy side-chat reconciliation"
+            );
+            return;
+        }
+    };
+    let pairs: Vec<(VibexSessionId, VibexSessionId)> = loaded
+        .state
+        .session
+        .side_chat_sessions
+        .iter()
+        .filter_map(|(parent_id, side_chat_id)| {
+            let parent = VibexSessionId::parse(parent_id.clone()).ok()?;
+            let side_chat = VibexSessionId::parse(side_chat_id.clone()).ok()?;
+            (parent != side_chat).then_some((parent, side_chat))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    match open_database(db_path) {
+        Ok(mut conn) => {
+            if let Err(error) = apply_migrations(&mut conn).and_then(|_| {
+                vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)
+            }) {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "failed to reconcile legacy side-chat links into database"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                error_code = %error.code,
+                "failed to open database for legacy side-chat reconciliation"
+            );
+        }
+    }
 }
 
 fn build_agent_manager(

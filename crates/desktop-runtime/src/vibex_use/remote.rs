@@ -657,6 +657,7 @@ impl VibexUseService {
                 session_id: None,
                 defer_runtime_materialization: false,
                 tools: SessionToolSettings::default(),
+                side_chat_parent_session_id: None,
             })
             .await?;
 
@@ -813,6 +814,7 @@ impl VibexUseService {
                     session_id: None,
                     defer_runtime_materialization: false,
                     tools: SessionToolSettings::default(),
+                    side_chat_parent_session_id: None,
                 })
                 .await
             {

@@ -6256,6 +6256,13 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Repo Hub entry points when false.
     #[serde(default)]
     pub repo_hub_enabled: bool,
+    /// Session ids attached to a parent conversation as side chats.
+    ///
+    /// Side chats belong to their parent session rather than the top-level
+    /// sidebar or mobile session list; carrying their ids here also protects
+    /// mirrors and compact clients against stale caches or older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_chat_session_ids: Vec<String>,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6945,6 +6952,7 @@ mod tests {
                         title: Some("Mobile session".to_string()),
                         safety: None,
                         tools: Default::default(),
+                        side_chat_parent_session_id: None,
                     },
                 }),
                 RemoteAgentOperationKind::CreateSession,

@@ -51,9 +51,10 @@ use vibex_db::{
     LocalHistoryImportRepository, LocalHistoryImportWrite, McpServerRepository,
     MessageSubmissionRepository, PermissionRepository, PromptRepository, ProviderProfileRepository,
     RuntimeBindingRepository, RuntimeSwitchRepository, SessionOwnershipRepository,
-    SessionRepository, SessionTerminalRepository, SkillRepository, TimelineAppend,
-    TimelineRepository, UiSurfaceRepository, VibexUseEventRepository, VibexUseExecutionRepository,
-    WorkspaceRepository, apply_migrations, open_database, transition_delegation,
+    SessionRepository, SessionSideChatRepository, SessionTerminalRepository, SkillRepository,
+    TimelineAppend, TimelineRepository, UiSurfaceRepository, VibexUseEventRepository,
+    VibexUseExecutionRepository, WorkspaceRepository, apply_migrations, open_database,
+    transition_delegation,
 };
 
 use crate::adapter::{
@@ -2345,6 +2346,7 @@ impl AgentManager {
                 }
             }
         }
+        let side_chat_parent_session_id = request.side_chat_parent_session_id.clone();
         let now = unix_timestamp_ms();
         let session = AgentSession {
             id: requested_session_id.unwrap_or_default(),
@@ -2367,11 +2369,28 @@ impl AgentManager {
             transport: vibex_core::SessionTransport::Acp,
             terminal: None,
         };
+        if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
+            if parent_session_id == &session.id {
+                return Err(VibexError::validation(
+                    "side_chat_self_parent",
+                    "a side chat session cannot belong to itself",
+                ));
+            }
+            if SessionRepository::get(&conn, parent_session_id)?.is_none() {
+                return Err(VibexError::validation(
+                    "side_chat_parent_not_found",
+                    "side chat parent session was not found",
+                ));
+            }
+        }
         let copied_items = TimelineRepository::insert_session_and_append_many(
             &mut conn,
             &session,
             &initial_timeline,
         )?;
+        if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
+            SessionSideChatRepository::link(&conn, &session.id, parent_session_id)?;
+        }
         if requested_title.is_some() {
             SessionRepository::lock_title(&conn, &session.id)?;
         }
@@ -2584,6 +2603,7 @@ impl AgentManager {
                 // A fork is the same conversation continued, so it keeps the
                 // source's capability answer instead of re-reading the card.
                 tools: source.tools.clone(),
+                side_chat_parent_session_id: None,
             },
             fork_timeline_appends(&source_items),
             on_created,
@@ -7460,6 +7480,20 @@ impl AgentManager {
             let mut session_ids =
                 AgentDelegationRepository::descendant_session_ids(&transaction, session_id)?;
             session_ids.push(session_id.clone());
+            let side_chat_ids =
+                SessionSideChatRepository::side_chat_ids_for_parents(&transaction, &session_ids)?;
+            let mut side_chat_descendants = Vec::new();
+            for side_chat_id in &side_chat_ids {
+                side_chat_descendants.extend(AgentDelegationRepository::descendant_session_ids(
+                    &transaction,
+                    side_chat_id,
+                )?);
+            }
+            for candidate in side_chat_ids.into_iter().chain(side_chat_descendants) {
+                if !session_ids.contains(&candidate) {
+                    session_ids.push(candidate);
+                }
+            }
 
             let mut runtimes = Vec::new();
             let mut terminal_ids = Vec::new();
@@ -14933,6 +14967,7 @@ mod tests {
                 title: Some("Creation broadcast".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -14959,6 +14994,7 @@ mod tests {
                     title: Some("Owned session".to_string()),
                     safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                     tools: Default::default(),
+                    side_chat_parent_session_id: None,
                 },
                 owned_id.clone(),
             )
@@ -15013,6 +15049,7 @@ mod tests {
                 title: Some("Tool answer round trip".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15058,6 +15095,7 @@ mod tests {
                 title: Some("Turn boundary snapshots".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15228,6 +15266,7 @@ mod tests {
                 title: Some("Agent-initiated turn".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15415,6 +15454,7 @@ mod tests {
                 title: Some("Agent-initiated turn takeover".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -16715,6 +16755,63 @@ mod tests {
             Some(&unrelated.id)
         );
         assert_eq!(SessionRepository::list(&conn, false).unwrap().len(), 1);
+        drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn side_chat_session_is_hidden_from_root_lists_and_deleted_with_parent() {
+        let db_path = temp_db_path("side-chat-lifecycle");
+        let workspace_root = temp_workspace_path("side-chat-lifecycle");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+        let conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("claude").unwrap();
+        let parent = insert_session(
+            &conn,
+            "Main chat",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let side_chat = insert_session(
+            &conn,
+            "Side Chat",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id,
+            AgentSessionState::Idle,
+        );
+        SessionSideChatRepository::link(&conn, &side_chat.id, &parent.id).unwrap();
+        drop(conn);
+
+        let roots = manager.list_root_sessions(false).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, parent.id);
+        assert_eq!(
+            manager.get_session(&side_chat.id).await.unwrap().id,
+            side_chat.id
+        );
+
+        manager.archive_session(&side_chat.id).await.unwrap();
+        assert!(manager.list_archived_sessions(10).await.unwrap().is_empty());
+
+        manager.delete_session(&parent.id).await.unwrap();
+        let conn = manager.open_migrated().unwrap();
+        assert!(SessionRepository::get(&conn, &parent.id).unwrap().is_none());
+        assert!(
+            SessionRepository::get(&conn, &side_chat.id)
+                .unwrap()
+                .is_none()
+        );
         drop(conn);
 
         cleanup_db(&db_path);

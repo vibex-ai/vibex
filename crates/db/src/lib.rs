@@ -117,7 +117,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 106;
+pub const CURRENT_SCHEMA_VERSION: i64 = 107;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -3043,6 +3043,11 @@ impl SessionRepository {
                 FROM session_ownership_edges
                 WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
             )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM session_side_chats
+                WHERE session_side_chats.side_chat_session_id = agent_sessions.session_id
+            )
             ",
         );
         let sql = format!(
@@ -3331,6 +3336,11 @@ impl SessionRepository {
                         FROM session_ownership_edges
                         WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
                     )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM session_side_chats
+                        WHERE session_side_chats.side_chat_session_id = agent_sessions.session_id
+                    )
                 ",
                 [],
                 |row| row.get::<_, i64>(0),
@@ -3365,6 +3375,11 @@ impl SessionRepository {
                             SELECT 1
                             FROM session_ownership_edges
                             WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM session_side_chats
+                            WHERE session_side_chats.side_chat_session_id = agent_sessions.session_id
                         )
                     ORDER BY archived_at_ms DESC, session_id DESC
                     LIMIT ?1 OFFSET ?2
@@ -3491,6 +3506,162 @@ impl SessionRepository {
             "failed to delete session",
         ))?;
         Ok(())
+    }
+}
+
+/// Durable ownership links for side-chat sessions attached to a main session.
+///
+/// Side chats stay directly addressable by session id for their tab timeline
+/// and composer, while root session lists and archived session pages exclude
+/// them so they never appear as standalone sidebar or mobile-left-screen rows.
+pub struct SessionSideChatRepository;
+
+impl SessionSideChatRepository {
+    pub fn link(
+        conn: &Connection,
+        side_chat_session_id: &VibexSessionId,
+        parent_session_id: &VibexSessionId,
+    ) -> VibexResult<()> {
+        if side_chat_session_id == parent_session_id {
+            return Err(VibexError::validation(
+                "side_chat_self_parent",
+                "a side chat session cannot belong to itself",
+            ));
+        }
+        conn.execute(
+            "
+            INSERT INTO session_side_chats (
+                side_chat_session_id, parent_session_id, created_at_ms
+            )
+            VALUES (?1, ?2, ?3)
+            ON CONFLICT(side_chat_session_id) DO UPDATE SET
+                parent_session_id = excluded.parent_session_id
+            ",
+            params![
+                side_chat_session_id.as_str(),
+                parent_session_id.as_str(),
+                unix_timestamp_ms()
+            ],
+        )
+        .map_err(storage_err(
+            "session_side_chat_link_failed",
+            "failed to link side-chat session to parent session",
+        ))?;
+        Ok(())
+    }
+
+    pub fn is_side_chat(conn: &Connection, session_id: &VibexSessionId) -> VibexResult<bool> {
+        conn.query_row(
+            "
+            SELECT EXISTS(
+                SELECT 1
+                FROM session_side_chats
+                WHERE side_chat_session_id = ?1
+            )
+            ",
+            params![session_id.as_str()],
+            |row| row.get::<_, i64>(0).map(|value| value != 0),
+        )
+        .map_err(storage_err(
+            "session_side_chat_lookup_failed",
+            "failed to determine whether Agent session is a side chat",
+        ))
+    }
+
+    pub fn parent_of(
+        conn: &Connection,
+        side_chat_session_id: &VibexSessionId,
+    ) -> VibexResult<Option<VibexSessionId>> {
+        let raw = conn
+            .query_row(
+                "
+                SELECT parent_session_id
+                FROM session_side_chats
+                WHERE side_chat_session_id = ?1
+                ",
+                params![side_chat_session_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "session_side_chat_parent_lookup_failed",
+                "failed to look up side-chat parent session",
+            ))?;
+        raw.map(VibexSessionId::parse).transpose()
+    }
+
+    pub fn side_chat_ids_for_parents(
+        conn: &Connection,
+        parent_session_ids: &[VibexSessionId],
+    ) -> VibexResult<Vec<VibexSessionId>> {
+        let mut results = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut stmt = conn
+            .prepare(
+                "
+                SELECT side_chat_session_id
+                FROM session_side_chats
+                WHERE parent_session_id = ?1
+                ",
+            )
+            .map_err(storage_err(
+                "session_side_chat_children_lookup_failed",
+                "failed to prepare side-chat child lookup",
+            ))?;
+        for parent_id in parent_session_ids {
+            let rows = stmt
+                .query_map(params![parent_id.as_str()], |row| row.get::<_, String>(0))
+                .map_err(storage_err(
+                    "session_side_chat_children_lookup_failed",
+                    "failed to query side-chat sessions for parent",
+                ))?;
+            for row in rows {
+                let raw = row.map_err(storage_err(
+                    "session_side_chat_children_decode_failed",
+                    "failed to decode side-chat session id",
+                ))?;
+                let parsed = VibexSessionId::parse(raw)?;
+                if seen.insert(parsed.clone()) {
+                    results.push(parsed);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Reconciles legacy `(parent_session_id, side_chat_session_id)` pairs
+    /// persisted in desktop UI state into `session_side_chats` when the
+    /// side-chat session row exists in this database.
+    pub fn reconcile_from_pairs(
+        conn: &Connection,
+        pairs: &[(VibexSessionId, VibexSessionId)],
+    ) -> VibexResult<usize> {
+        let mut stmt = conn
+            .prepare(
+                "
+                INSERT OR IGNORE INTO session_side_chats (
+                    side_chat_session_id, parent_session_id, created_at_ms
+                )
+                SELECT s.session_id, ?2, s.created_at_ms
+                FROM agent_sessions s
+                WHERE s.session_id = ?1 AND s.session_id != ?2
+                ",
+            )
+            .map_err(storage_err(
+                "session_side_chat_reconcile_prepare_failed",
+                "failed to prepare side-chat reconciliation statement",
+            ))?;
+        let mut inserted = 0usize;
+        for (parent_id, side_chat_id) in pairs {
+            let changed = stmt
+                .execute(params![side_chat_id.as_str(), parent_id.as_str()])
+                .map_err(storage_err(
+                    "session_side_chat_reconcile_failed",
+                    "failed to reconcile legacy side-chat session",
+                ))?;
+            inserted = inserted.saturating_add(changed);
+        }
+        Ok(inserted)
     }
 }
 
@@ -13442,7 +13613,76 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
     compute_jobs::apply_compute_jobs(conn, &mut applied)?;
     apply_bot_cross_instance_orchestration(conn, &mut applied)?;
+    apply_session_side_chats(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Records side-chat ownership in `session_side_chats` so side chats stay
+/// attached to their parent conversation and never appear as top-level
+/// conversations on desktop, remote mirrors, mobile, or TUI. Also backfills
+/// legacy side-chat rows created before this table existed.
+fn apply_session_side_chats(conn: &mut Connection, applied: &mut Vec<String>) -> VibexResult<()> {
+    const VERSION: i64 = 107;
+    const NAME: &str = "session_side_chats";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start session side-chat migration transaction",
+    ))?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS session_side_chats (
+            side_chat_session_id TEXT PRIMARY KEY REFERENCES agent_sessions(session_id) ON DELETE CASCADE,
+            parent_session_id TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_side_chats_parent
+            ON session_side_chats(parent_session_id);
+
+        INSERT OR IGNORE INTO session_side_chats (
+            side_chat_session_id, parent_session_id, created_at_ms
+        )
+        SELECT g.grantee_session_id, g.target_session_id, g.created_at_ms
+        FROM vibex_use_session_grants g
+        JOIN agent_sessions child ON child.session_id = g.grantee_session_id
+        WHERE g.scope = 'side_chat'
+          AND g.grantee_session_id != g.target_session_id
+        ORDER BY g.updated_at_ms DESC, g.rowid DESC;
+
+        INSERT OR IGNORE INTO session_side_chats (
+            side_chat_session_id, parent_session_id, created_at_ms
+        )
+        SELECT g.grantee_session_id, g.target_session_id, g.created_at_ms
+        FROM vibex_use_session_grants g
+        JOIN agent_sessions child ON child.session_id = g.grantee_session_id
+        WHERE g.scope = 'referenced'
+          AND child.title_locked = 1
+          AND child.title IN ('Side Chat', '侧聊', '側聊')
+          AND g.grantee_session_id != g.target_session_id
+        ORDER BY g.updated_at_ms DESC, g.rowid DESC;
+        ",
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to apply session side-chat schema and backfill",
+    ))?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record session side-chat migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit session side-chat migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Adds structured native account metadata columns to `agent_auth_contexts`,
@@ -30229,6 +30469,134 @@ mod migration_regression_tests {
             SessionTerminalRepository::get(&conn, &session.id)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn session_side_chats_are_excluded_from_root_and_archived_lists_and_backfilled() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, "/repo/side-chat", WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("claude").unwrap();
+        let now = unix_timestamp_ms();
+        let make_session = |title: &str| AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: agent_id.clone(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let parent = make_session("Main conversation");
+        let normal_ref = make_session("Regular mentioned session");
+        let legacy_messaged = make_session("Renamed legacy side chat");
+        let legacy_empty = make_session("侧聊");
+        let ui_state_only = make_session("Side Chat");
+        for session in [
+            &parent,
+            &normal_ref,
+            &legacy_messaged,
+            &legacy_empty,
+            &ui_state_only,
+        ] {
+            SessionRepository::insert(&conn, session).unwrap();
+        }
+        SessionRepository::lock_title(&conn, &legacy_empty.id).unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &legacy_messaged.id,
+            &parent.id,
+            "side_chat",
+            "human:local",
+        )
+        .unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &legacy_empty.id,
+            &parent.id,
+            "referenced",
+            "human:local",
+        )
+        .unwrap();
+        SessionGrantRepository::grant(
+            &conn,
+            &normal_ref.id,
+            &parent.id,
+            "referenced",
+            "human:local",
+        )
+        .unwrap();
+
+        // Simulate upgrading a database from schema 106 to 107.
+        conn.execute_batch(
+            "DROP TABLE session_side_chats; DELETE FROM schema_migrations WHERE version = 107;",
+        )
+        .unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        assert!(SessionSideChatRepository::is_side_chat(&conn, &legacy_messaged.id).unwrap());
+        assert!(SessionSideChatRepository::is_side_chat(&conn, &legacy_empty.id).unwrap());
+        assert!(
+            !SessionSideChatRepository::is_side_chat(&conn, &normal_ref.id).unwrap(),
+            "ordinary referenced sessions must not be misclassified as side chats"
+        );
+        assert!(
+            !SessionSideChatRepository::is_side_chat(&conn, &ui_state_only.id).unwrap(),
+            "sessions without grants wait for explicit UI-state reconciliation"
+        );
+
+        let inserted = SessionSideChatRepository::reconcile_from_pairs(
+            &conn,
+            &[
+                (parent.id.clone(), ui_state_only.id.clone()),
+                (parent.id.clone(), VibexSessionId::new()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(inserted, 1);
+        assert!(SessionSideChatRepository::is_side_chat(&conn, &ui_state_only.id).unwrap());
+
+        let root_ids: BTreeSet<VibexSessionId> =
+            SessionRepository::list_root_sessions(&conn, false)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect();
+        assert_eq!(
+            root_ids,
+            BTreeSet::from([parent.id.clone(), normal_ref.id.clone()])
+        );
+        assert!(
+            SessionRepository::get(&conn, &legacy_messaged.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            SessionRepository::get(&conn, &legacy_empty.id)
+                .unwrap()
+                .is_some()
+        );
+
+        SessionRepository::archive(&conn, &legacy_empty.id).unwrap();
+        let archived = SessionRepository::list_archived_page(&conn, 50, 0).unwrap();
+        assert!(
+            archived.sessions.is_empty() && archived.total_count == 0,
+            "archived side chats must stay out of top-level archived lists"
         );
     }
 }

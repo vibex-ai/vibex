@@ -539,6 +539,13 @@ pub struct CreateAgentSessionRequest {
     /// not offer the choice leaves it as.
     #[serde(default, skip_serializing_if = "SessionToolSettings::is_inherit")]
     pub tools: SessionToolSettings,
+    /// Parent main conversation when this session is created as a side chat.
+    ///
+    /// Side chats belong to their parent conversation: the authority links
+    /// them at creation time so they stay addressable by id while never
+    /// appearing in top-level session lists across desktop, mobile, or TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_parent_session_id: Option<VibexSessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

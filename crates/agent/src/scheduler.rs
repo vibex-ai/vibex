@@ -465,6 +465,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                                 title: Some(format!("Routine: {}", task.title)),
                                 safety: Some(session_safety),
                                 tools: bot.tools.clone(),
+                                side_chat_parent_session_id: None,
                             })
                             .await
                         {
@@ -576,6 +577,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         title: Some(format!("Scheduled: {}", task.title)),
                         safety: Some(scheduled_safety),
                         tools: Default::default(),
+                        side_chat_parent_session_id: None,
                     })
                     .await
                 {
@@ -1717,6 +1719,7 @@ mod tests {
                 title: Some("Bot Home".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -1922,6 +1925,7 @@ mod tests {
                 title: Some("Bot Home".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();

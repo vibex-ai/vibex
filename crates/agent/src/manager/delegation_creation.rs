@@ -355,6 +355,7 @@ impl AgentManager {
                     // A delegated child is the same work in another process,
                     // so it runs with the parent session's capability answer.
                     tools: parent.tools.clone(),
+                    side_chat_parent_session_id: None,
                 },
                 child_session_id.clone(),
             )

@@ -12498,6 +12498,7 @@ mod tests {
                 title: Some("Created remotely".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap();
@@ -12516,6 +12517,7 @@ mod tests {
                     title: Some("private create title sentinel".to_string()),
                     safety: None,
                     tools: Default::default(),
+                    side_chat_parent_session_id: None,
                 },
             }),
         )
@@ -12599,6 +12601,7 @@ mod tests {
                 title: Some("Missing root".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12630,6 +12633,7 @@ mod tests {
                 title: Some("Unpublished root".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12657,6 +12661,7 @@ mod tests {
                 title: Some("Mode mismatch".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12750,6 +12755,7 @@ mod tests {
                 title: Some("Temporary session".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap();

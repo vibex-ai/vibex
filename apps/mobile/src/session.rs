@@ -3154,7 +3154,8 @@ impl SessionService {
                 (result, fetched_spaces, true, None)
             };
         match result {
-            Ok(Ok(sessions)) => {
+            Ok(Ok(mut sessions)) => {
+                sessions.retain(|session| !self.is_side_chat_session(session.id.as_str()));
                 let spaces = if let Some(spaces) = fetched_spaces {
                     self.workspaces_stale.set(false);
                     self.workspace_records.set(spaces.clone());
@@ -3387,6 +3388,10 @@ impl SessionService {
         self.workspaces_stale.set(false);
         self.workspace_records.set(persisted.workspaces.clone());
         self.apply_sidebar(persisted.sidebar);
+        let sessions: Vec<AgentSession> = sessions
+            .into_iter()
+            .filter(|session| !self.is_side_chat_session(session.id.as_str()))
+            .collect();
         self.sessions.set(
             sessions
                 .iter()
@@ -3600,6 +3605,11 @@ impl SessionService {
         })
     }
 
+    fn is_side_chat_session(&self, session_id: &str) -> bool {
+        self.sidebar_view
+            .with_untracked(|view| view.side_chat_session_ids.contains(session_id))
+    }
+
     /// Presents a notification and keeps its session for a later tap.
     fn present_notification(&self, intent: vibex_core::AgentNotificationIntent) {
         let kind = match intent.kind {
@@ -3779,6 +3789,9 @@ impl SessionService {
             }
             BackendEvent::SessionUpdated(session) => {
                 self.note_online();
+                if self.is_side_chat_session(session.id.as_str()) {
+                    return;
+                }
                 let previous_state = self
                     .session_states
                     .borrow_mut()
@@ -9956,6 +9969,7 @@ impl SessionService {
                 session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
@@ -10310,7 +10324,16 @@ impl SessionService {
             })
             .collect::<BTreeMap<_, _>>();
         let filing_choices = filing_choices_from_organization(&view.organization);
+        let side_chat_ids = view.side_chat_session_ids.clone();
         self.sidebar_view.set(view);
+        if !side_chat_ids.is_empty() {
+            self.sessions.update(|sessions| {
+                sessions.retain(|session| !side_chat_ids.contains(&session.id));
+            });
+            self.session_records.update(|sessions| {
+                sessions.retain(|session| !side_chat_ids.contains(session.id.as_str()));
+            });
+        }
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
@@ -10583,6 +10606,9 @@ impl SessionService {
                                     .filter(|session| {
                                         session.deleted_at_ms.is_none()
                                             && session.project_id.as_str() == row.id
+                                            && !view
+                                                .side_chat_session_ids
+                                                .contains(session.id.as_str())
                                     })
                                     .map(|session| session.id.as_str().to_owned())
                                     .collect(),
@@ -10651,7 +10677,10 @@ impl SessionService {
                     .collect();
                 let visible_sessions: Vec<AgentSession> = sessions
                     .iter()
-                    .filter(|session| !excluded.is_bot_session(session))
+                    .filter(|session| {
+                        !excluded.is_bot_session(session)
+                            && !view.side_chat_session_ids.contains(session.id.as_str())
+                    })
                     .cloned()
                     .collect();
                 sidebar::project_rows(
@@ -10850,7 +10879,10 @@ impl SessionService {
                     .collect();
                 let visible_sessions: Vec<AgentSession> = sessions
                     .iter()
-                    .filter(|session| !excluded.is_bot_session(session))
+                    .filter(|session| {
+                        !excluded.is_bot_session(session)
+                            && !self.is_side_chat_session(session.id.as_str())
+                    })
                     .cloned()
                     .collect();
                 sidebar::projects(&visible_workspaces, &visible_sessions)
@@ -11586,6 +11618,7 @@ impl SessionService {
                 session_id: Some(request_id),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
@@ -12878,6 +12911,7 @@ impl SessionService {
                 session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
