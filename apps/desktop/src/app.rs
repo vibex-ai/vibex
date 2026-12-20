@@ -182271,7 +182271,6 @@ mod route_picker_tests {
     #[test]
     fn side_chat_activity_and_selection_overlays_stay_isolated_from_root_workbench() {
         let app_source = include_str!("app.rs");
-        let features_source = include_str!("session_features.rs");
         let activity_bar = app_source
             .split_once("    fn render_right_rail_activity_bar(&mut self, cx: &mut Context<Self>)")
             .and_then(|(_, tail)| tail.split_once("\n        let drop_target = cx"))
