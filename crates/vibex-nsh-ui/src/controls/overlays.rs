@@ -588,7 +588,7 @@ pub fn modal_dialog_custom_with_escape(
 
     overlay()
         .inset_0()
-        .on_cancel(move || on_escape())
+        .on_cancel(on_escape)
         .bg(theme.modal_scrim())
         .flex_col()
         .items_center()

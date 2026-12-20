@@ -2434,10 +2434,7 @@ fn agent_keyword_matches(identity: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        let step = identity[index..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
+        let step = identity[index..].chars().next().map_or(1, char::len_utf8);
         start = index + step;
     }
     false

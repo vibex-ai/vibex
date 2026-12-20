@@ -21611,8 +21611,8 @@ mod tests {
             .expect("Topic A should show its active worker pill");
         assert_eq!(pill_a.activity.running_count, 1);
         assert_eq!(pill_a.activity.items.len(), 1);
-        let banners_a = super::direct_banners_memo(&snap, &bot_id, false, theme)
-            .expect("Topic A banners memo");
+        let banners_a =
+            super::direct_banners_memo(&snap, &bot_id, false, theme).expect("Topic A banners memo");
         assert_eq!(
             banners_a.active_worker_links,
             vec![(worker_a_child_sid.clone(), "Topic A Worker".to_string())]
@@ -21684,8 +21684,8 @@ mod tests {
         let pill_b_legacy = super::direct_activity_pill_memo(&snap, &bot_id, theme)
             .expect("legacy worker without parent_session_id should remain visible");
         assert_eq!(pill_b_legacy.activity.running_count, 1);
-        let banners_b_legacy = super::direct_banners_memo(&snap, &bot_id, false, theme)
-            .expect("Topic B banners memo");
+        let banners_b_legacy =
+            super::direct_banners_memo(&snap, &bot_id, false, theme).expect("Topic B banners memo");
         assert_eq!(
             banners_b_legacy.active_worker_links,
             vec![(legacy_worker_child_sid, "Legacy Worker".to_string())]

@@ -328,11 +328,12 @@ impl BotController {
             return false;
         }
         let cache = self.cache.borrow();
-        if cache
-            .statuses
-            .iter()
-            .any(|s| s.bot.home_session_id.as_deref() == Some(session_id))
-        {
+        if cache.statuses.iter().any(|s| {
+            s.bot
+                .home_session_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == session_id)
+        }) {
             return true;
         }
         cache.topics_by_bot.values().any(|topics| {
@@ -349,9 +350,9 @@ impl BotController {
         }
         let cache = self.cache.borrow();
         cache.topics_by_bot.values().any(|topics| {
-            topics
-                .iter()
-                .any(|topic| topic.session_id.as_str() == session_id && topic.archived_at_ms.is_some())
+            topics.iter().any(|topic| {
+                topic.session_id.as_str() == session_id && topic.archived_at_ms.is_some()
+            })
         })
     }
 
@@ -476,13 +477,11 @@ impl BotController {
                 let has_other_unread_topic = {
                     let cache = self.cache.borrow();
                     let local_sessions = self.local_unread_sessions.borrow();
-                    local_sessions
-                        .iter()
-                        .any(|(other_sid, count)| {
-                            *count > 0
-                                && other_sid != sid
-                                && cache.session_to_bot.get(other_sid) == Some(&bot_id)
-                        })
+                    local_sessions.iter().any(|(other_sid, count)| {
+                        *count > 0
+                            && other_sid != sid
+                            && cache.session_to_bot.get(other_sid) == Some(&bot_id)
+                    })
                 };
                 if !has_other_unread_topic {
                     self.local_unread_bots.borrow_mut().remove(bot_id.as_str());
@@ -713,7 +712,7 @@ impl BotController {
                 let patched = {
                     let mut cache = self.cache.borrow_mut();
                     if let Some(status) = cache.statuses.iter_mut().find(|s| &s.bot.id == bot_id) {
-                        status.expression = expression.clone();
+                        status.expression = *expression;
                         true
                     } else {
                         false
@@ -758,12 +757,7 @@ impl BotController {
             if !controller.alive.get()
                 || controller.generation.get() != req_gen
                 || !controller.feature_enabled.get_untracked()
-                || controller
-                    .topics_refresh_seq
-                    .borrow()
-                    .get(&bot_id)
-                    .copied()
-                    != Some(seq)
+                || controller.topics_refresh_seq.borrow().get(&bot_id).copied() != Some(seq)
             {
                 return;
             }
@@ -2681,7 +2675,7 @@ fn is_bot_unsupported(err: &BackendError) -> bool {
 
 /// Older hosts that support Bots (`list_bot_statuses`) but do not yet recognize
 /// newer `RemoteBotAction` variants reject the enum deserialization with
-/// `Validation` + `remote_agent_payload_invalid`.
+/// `BackendErrorKind::Failed` + `remote_agent_payload_invalid`.
 fn is_direct_topics_unsupported(err: &BackendError) -> bool {
     is_bot_unsupported(err) || err.code == "remote_agent_payload_invalid"
 }
@@ -4243,7 +4237,8 @@ mod tests {
 
     #[test]
     fn direct_topics_legacy_remote_payload_invalid_triggers_graceful_degrade() {
-        let err = BackendError::validation(
+        let err = BackendError::new(
+            BackendErrorKind::Failed,
             "remote_agent_payload_invalid",
             "remote Agent operation payload is invalid",
         );

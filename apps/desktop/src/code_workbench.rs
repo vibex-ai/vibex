@@ -247,9 +247,7 @@ fn git_mutation_result_notice(kind: GitMutationKind) -> Option<&'static str> {
         GitMutationKind::StashApply => {
             Some(locale::text("Stash applied", "储藏已应用", "儲藏已套用"))
         }
-        GitMutationKind::StashPop => {
-            Some(locale::text("Stash popped", "储藏已弹出", "儲藏已彈出"))
-        }
+        GitMutationKind::StashPop => Some(locale::text("Stash popped", "储藏已弹出", "儲藏已彈出")),
         GitMutationKind::StashDrop => {
             Some(locale::text("Stash dropped", "储藏已丢弃", "儲藏已丟棄"))
         }
@@ -14793,10 +14791,7 @@ impl CodeWorkbench {
             .and_then(|entry| entry.oid.clone());
         let tab_id = git_stash_tab_id(&oid);
         self.git_preview_errors.remove(&tab_id);
-        let Some(ticket) = self
-            .git
-            .begin_query(GitQueryKind::StashDetail, oid.clone())
-        else {
+        let Some(ticket) = self.git.begin_query(GitQueryKind::StashDetail, oid.clone()) else {
             return;
         };
         let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
@@ -14806,9 +14801,11 @@ impl CodeWorkbench {
             expected_oid,
             include_patch: true,
         };
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend.git().git_stash_detail(request).await
-        });
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.git().git_stash_detail(request).await },
+            );
         let task_oid = oid.clone();
         let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
@@ -14853,8 +14850,7 @@ impl CodeWorkbench {
                     }
                     Err(error) => {
                         let message = format!("Stash detail task failed: {error}");
-                        this.git
-                            .fail_query(&ticket, "git_stash_detail_task_failed");
+                        this.git.fail_query(&ticket, "git_stash_detail_task_failed");
                         this.git_preview_errors.insert(tab_id.clone(), message);
                     }
                 }
@@ -14907,7 +14903,12 @@ impl CodeWorkbench {
             branch_name: None,
         };
         self.run_git_mutation(
-            mutation_scope(RequestId::new().as_str(), GitMutationKind::StashPush, paths, None),
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashPush,
+                paths,
+                None,
+            ),
             GitMutationOperation::Stash {
                 request,
                 status_workspace: workspace.id,
@@ -17892,14 +17893,9 @@ impl CodeWorkbench {
                 focus_path,
                 focus_request_id,
                 ..
-            } => self.render_stash_content(
-                tab_id,
-                oid,
-                stash_ref,
-                focus_path,
-                focus_request_id,
-                cx,
-            ),
+            } => {
+                self.render_stash_content(tab_id, oid, stash_ref, focus_path, focus_request_id, cx)
+            }
             PreviewTarget::SideChat { session_id } => self
                 .parent
                 .as_ref()
@@ -21901,10 +21897,7 @@ impl CodeWorkbench {
         let list_font_family = code_font_family.clone();
         let wrap_lines = view_options.wrap_lines;
         let list = if row_count == 0 {
-            self.render_empty(
-                locale::text("Stash detail", "储藏详情", "儲藏詳細資料"),
-                cx,
-            )
+            self.render_empty(locale::text("Stash detail", "储藏详情", "儲藏詳細資料"), cx)
         } else {
             self.render_patch_list(
                 format!("stash-rows:{oid}"),
@@ -22907,15 +22900,12 @@ impl CodeRightRail {
                 _ => {}
             },
         );
-        let stash_search_subscription = cx.subscribe_in(
-            &stash_search_input,
-            window,
-            |_, _, event, _, cx| {
+        let stash_search_subscription =
+            cx.subscribe_in(&stash_search_input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
-            },
-        );
+            });
         let history_branch_subscription = cx.subscribe(
             &history_branch_select,
             |this, _, event: &SelectEvent<Vec<GitHistoryBranchChoice>>, cx| {
@@ -28122,12 +28112,9 @@ impl CodeRightRail {
                                                 .justify_center()
                                                 .gap_1()
                                                 .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(locale::text(
-                                                            "Stashes", "储藏", "儲藏",
-                                                        )),
+                                                    div().min_w_0().truncate().child(locale::text(
+                                                        "Stashes", "储藏", "儲藏",
+                                                    )),
                                                 )
                                                 .when(stash_count > 0, |this| {
                                                     this.child(
@@ -28175,10 +28162,8 @@ impl CodeRightRail {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.update_workbench(cx, |workbench, cx| {
-                                                workbench.set_git_mode(
-                                                    GitWorkbenchMode::Stashes,
-                                                    cx,
-                                                )
+                                                workbench
+                                                    .set_git_mode(GitWorkbenchMode::Stashes, cx)
                                             })
                                         })),
                                 )
@@ -28233,71 +28218,135 @@ impl CodeRightRail {
             })
             .when(!stashes_active, |this| {
                 this.child(
-                h_flex()
-                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
-                    .flex_none()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .border_b_1()
-                    .border_color(if changes_active {
-                        cx.theme().border.opacity(0.45)
-                    } else {
-                        cx.theme().border.opacity(0.70)
-                    })
-                    .child(
-                        h_flex()
-                            .id("git-pull-action")
-                            .flex_none()
-                            .items_center()
-                            .child(
-                                Button::new("git-pull")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .p_0()
-                                    .icon(Icon::default().path("icons/vibex/download.svg"))
-                                    .text_color(toolbar_icon_color)
-                                    .tooltip(locale::text("Pull", "拉取", "拉取"))
-                                    .loading(pending_kind == Some(GitMutationKind::Pull))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.update_workbench(cx, |workbench, cx| {
-                                            workbench.remote_action(
-                                                GitRemoteActionKind::Pull,
-                                                window,
-                                                cx,
+                    h_flex()
+                        .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                        .flex_none()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .border_b_1()
+                        .border_color(if changes_active {
+                            cx.theme().border.opacity(0.45)
+                        } else {
+                            cx.theme().border.opacity(0.70)
+                        })
+                        .child(
+                            h_flex()
+                                .id("git-pull-action")
+                                .flex_none()
+                                .items_center()
+                                .child(
+                                    Button::new("git-pull")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .p_0()
+                                        .icon(Icon::default().path("icons/vibex/download.svg"))
+                                        .text_color(toolbar_icon_color)
+                                        .tooltip(locale::text("Pull", "拉取", "拉取"))
+                                        .loading(pending_kind == Some(GitMutationKind::Pull))
+                                        .disabled(pending)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.update_workbench(cx, |workbench, cx| {
+                                                workbench.remote_action(
+                                                    GitRemoteActionKind::Pull,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                        })),
+                                )
+                                .child(
+                                    Button::new("git-pull-strategy")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(18.0))
+                                        .h(px(26.0))
+                                        .p_0()
+                                        .icon(Icon::new(IconName::ChevronDown).xsmall())
+                                        .text_color(toolbar_icon_color)
+                                        .tooltip(locale::text(
+                                            "Pull strategy",
+                                            "拉取策略",
+                                            "拉取策略",
+                                        ))
+                                        .disabled(pending)
+                                        .dropdown_menu(move |menu, _, _| {
+                                            let wb_ff = pull_dropdown_workbench.clone();
+                                            let wb_rebase = pull_dropdown_workbench.clone();
+                                            let wb_merge = pull_dropdown_workbench.clone();
+                                            menu.item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Pull (Fast-forward only)",
+                                                    "拉取（仅快进）",
+                                                    "拉取（僅快進）",
+                                                ))
+                                                .disabled(pending)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = wb_ff.update(cx, |workbench, cx| {
+                                                        workbench.pull_with_strategy(
+                                                            GitPullStrategy::FastForwardOnly,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Pull with Rebase",
+                                                    "变基拉取 (Rebase)",
+                                                    "變基拉取 (Rebase)",
+                                                ))
+                                                .disabled(pending)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ =
+                                                        wb_rebase.update(cx, |workbench, cx| {
+                                                            workbench.pull_with_strategy(
+                                                                GitPullStrategy::Rebase,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(locale::text(
+                                                    "Pull with Merge",
+                                                    "合并拉取 (Merge)",
+                                                    "合併拉取 (Merge)",
+                                                ))
+                                                .disabled(pending)
+                                                .on_click(move |_, window, cx| {
+                                                    let _ = wb_merge.update(cx, |workbench, cx| {
+                                                        workbench.pull_with_strategy(
+                                                            GitPullStrategy::Merge,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
                                             )
                                         })
-                                    })),
-                            )
-                            .child(
-                                Button::new("git-pull-strategy")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .w(px(18.0))
-                                    .h(px(26.0))
-                                    .p_0()
-                                    .icon(Icon::new(IconName::ChevronDown).xsmall())
-                                    .text_color(toolbar_icon_color)
-                                    .tooltip(locale::text("Pull strategy", "拉取策略", "拉取策略"))
-                                    .disabled(pending)
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let wb_ff = pull_dropdown_workbench.clone();
-                                        let wb_rebase = pull_dropdown_workbench.clone();
-                                        let wb_merge = pull_dropdown_workbench.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Pull (Fast-forward only)",
-                                                "拉取（仅快进）",
-                                                "拉取（僅快進）",
-                                            ))
-                                            .disabled(pending)
-                                            .on_click(move |_, window, cx| {
+                                        .anchor(gpui::Anchor::TopLeft),
+                                )
+                                .context_menu(move |menu, _, _| {
+                                    let wb_ff = pull_menu_workbench.clone();
+                                    let wb_rebase = pull_menu_workbench.clone();
+                                    let wb_merge = pull_menu_workbench.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Pull (Fast-forward only)",
+                                            "拉取（仅快进）",
+                                            "拉取（僅快進）",
+                                        ))
+                                        .disabled(pending)
+                                        .on_click(
+                                            move |_, window, cx| {
                                                 let _ = wb_ff.update(cx, |workbench, cx| {
                                                     workbench.pull_with_strategy(
                                                         GitPullStrategy::FastForwardOnly,
@@ -28305,16 +28354,18 @@ impl CodeRightRail {
                                                         cx,
                                                     );
                                                 });
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Pull with Rebase",
-                                                "变基拉取 (Rebase)",
-                                                "變基拉取 (Rebase)",
-                                            ))
-                                            .disabled(pending)
-                                            .on_click(move |_, window, cx| {
+                                            },
+                                        ),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Pull with Rebase",
+                                            "变基拉取 (Rebase)",
+                                            "變基拉取 (Rebase)",
+                                        ))
+                                        .disabled(pending)
+                                        .on_click(
+                                            move |_, window, cx| {
                                                 let _ = wb_rebase.update(cx, |workbench, cx| {
                                                     workbench.pull_with_strategy(
                                                         GitPullStrategy::Rebase,
@@ -28322,16 +28373,18 @@ impl CodeRightRail {
                                                         cx,
                                                     );
                                                 });
-                                            }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(locale::text(
-                                                "Pull with Merge",
-                                                "合并拉取 (Merge)",
-                                                "合併拉取 (Merge)",
-                                            ))
-                                            .disabled(pending)
-                                            .on_click(move |_, window, cx| {
+                                            },
+                                        ),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(locale::text(
+                                            "Pull with Merge",
+                                            "合并拉取 (Merge)",
+                                            "合併拉取 (Merge)",
+                                        ))
+                                        .disabled(pending)
+                                        .on_click(
+                                            move |_, window, cx| {
                                                 let _ = wb_merge.update(cx, |workbench, cx| {
                                                     workbench.pull_with_strategy(
                                                         GitPullStrategy::Merge,
@@ -28339,314 +28392,260 @@ impl CodeRightRail {
                                                         cx,
                                                     );
                                                 });
-                                            }),
-                                        )
-                                    })
-                                    .anchor(gpui::Anchor::TopLeft),
-                            )
-                            .context_menu(move |menu, _, _| {
-                                let wb_ff = pull_menu_workbench.clone();
-                                let wb_rebase = pull_menu_workbench.clone();
-                                let wb_merge = pull_menu_workbench.clone();
-                                menu.item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Pull (Fast-forward only)",
-                                        "拉取（仅快进）",
-                                        "拉取（僅快進）",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = wb_ff.update(cx, |workbench, cx| {
-                                                workbench.pull_with_strategy(
-                                                    GitPullStrategy::FastForwardOnly,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Pull with Rebase",
-                                        "变基拉取 (Rebase)",
-                                        "變基拉取 (Rebase)",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = wb_rebase.update(cx, |workbench, cx| {
-                                                workbench.pull_with_strategy(
-                                                    GitPullStrategy::Rebase,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Pull with Merge",
-                                        "合并拉取 (Merge)",
-                                        "合併拉取 (Merge)",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = wb_merge.update(cx, |workbench, cx| {
-                                                workbench.pull_with_strategy(
-                                                    GitPullStrategy::Merge,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ),
-                                )
-                            }),
-                    )
-                    .child(
-                        Button::new("git-push")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .p_0()
-                            .icon(Icon::default().path("icons/vibex/upload.svg"))
-                            .text_color(toolbar_icon_color)
-                            .tooltip(locale::text("Push", "推送", "推送"))
-                            .loading(pending_kind == Some(GitMutationKind::Push))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.update_workbench(cx, |workbench, cx| {
-                                    workbench.remote_action(GitRemoteActionKind::Push, window, cx)
-                                })
-                            })),
-                    )
-                    .child(
-                        Button::new("refresh-git")
-                            .xsmall()
-                            .ghost()
-                            .compact()
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .p_0()
-                            .icon(crate::theme::refresh_icon())
-                            .text_color(toolbar_icon_color)
-                            .tooltip(locale::text("Refresh Git", "刷新 Git", "重新整理 Git"))
-                            .loading(status_loading || pending_kind == Some(GitMutationKind::Fetch))
-                            .disabled(pending)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.update_workbench(cx, |workbench, cx| {
-                                    workbench.fetch_git(window, cx)
-                                })
-                            })),
-                    )
-                    .when(history_active, |this| {
-                        this.child(
-                            Input::new(&history_search_input)
-                                .small()
-                                .h(px(26.0))
-                                .ml_auto()
-                                .flex_1()
-                                .min_w(px(110.0))
-                                .max_w(px(260.0))
-                                .prefix(
-                                    Icon::new(IconName::Search)
-                                        .xsmall()
-                                        .text_color(cx.theme().muted_foreground),
-                                )
-                                .suffix(
-                                    Button::new("clear-git-history-search-toolbar")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .p_0()
-                                        .icon(IconName::Close)
-                                        .tooltip(locale::text(
-                                            "Clear commit search",
-                                            "清除提交搜索",
-                                            "清除提交搜尋",
-                                        ))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.history_search_input.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
-                                            });
-                                            this.start_history_search(cx);
-                                        })),
-                                ),
+                                            },
+                                        ),
+                                    )
+                                }),
                         )
-                    })
-                    .when(changes_active, |this| {
-                        this.child(
-                            Button::new("revert-selected-toolbar")
+                        .child(
+                            Button::new("git-push")
                                 .xsmall()
                                 .ghost()
                                 .compact()
                                 .w(px(26.0))
                                 .h(px(26.0))
                                 .p_0()
-                                .icon(IconName::Undo2)
+                                .icon(Icon::default().path("icons/vibex/upload.svg"))
                                 .text_color(toolbar_icon_color)
-                                .tooltip(locale::text(
-                                    "Rollback selected changes",
-                                    "回滚所选更改",
-                                    "回復所選變更",
-                                ))
-                                .loading(pending_kind == Some(GitMutationKind::Revert))
-                                .disabled(
-                                    pending
-                                        || lifecycle_action_pending
-                                        || lifecycle_fenced
-                                        || selected_count == 0,
-                                )
+                                .tooltip(locale::text("Push", "推送", "推送"))
+                                .loading(pending_kind == Some(GitMutationKind::Push))
+                                .disabled(pending)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_git_action(
-                                        locale::text(
-                                            "Rollback selected changes?",
-                                            "回滚所选更改？",
-                                            "回復所選變更？",
-                                        ),
-                                        locale::text(
-                                            "This discards the selected working tree changes.",
-                                            "这将丢弃所选工作树更改。",
-                                            "這將捨棄所選工作樹變更。",
-                                        ),
-                                        |workbench, window, cx| {
-                                            workbench.revert_selected(window, cx)
-                                        },
-                                        window,
-                                        cx,
-                                    )
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.remote_action(
+                                            GitRemoteActionKind::Push,
+                                            window,
+                                            cx,
+                                        )
+                                    })
                                 })),
                         )
-                        .when(stash_mutate_available, |this| {
-                            let stash_wb = stash_push_workbench.clone();
-                            let tooltip = if change_count == 0 {
-                                locale::text(
-                                    "No changes to stash",
-                                    "没有可储藏的更改",
-                                    "沒有可儲藏的變更",
+                        .child(
+                            Button::new("refresh-git")
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .p_0()
+                                .icon(crate::theme::refresh_icon())
+                                .text_color(toolbar_icon_color)
+                                .tooltip(locale::text("Refresh Git", "刷新 Git", "重新整理 Git"))
+                                .loading(
+                                    status_loading || pending_kind == Some(GitMutationKind::Fetch),
                                 )
-                                .to_string()
-                            } else if selected_count > 0 && selected_count < change_count {
-                                match locale::current_locale() {
-                                    locale::ResolvedLocale::ZhCn => {
-                                        format!("储藏所选更改 ({selected_count})")
-                                    }
-                                    locale::ResolvedLocale::ZhTw => {
-                                        format!("儲藏所選變更 ({selected_count})")
-                                    }
-                                    _ => format!("Stash selected changes ({selected_count})"),
-                                }
-                            } else {
-                                locale::text("Stash changes", "储藏更改", "儲藏變更").to_string()
-                            };
+                                .disabled(pending)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.fetch_git(window, cx)
+                                    })
+                                })),
+                        )
+                        .when(history_active, |this| {
                             this.child(
-                                Button::new("git-stash-push-toolbar")
+                                Input::new(&history_search_input)
+                                    .small()
+                                    .h(px(26.0))
+                                    .ml_auto()
+                                    .flex_1()
+                                    .min_w(px(110.0))
+                                    .max_w(px(260.0))
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .xsmall()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                    .suffix(
+                                        Button::new("clear-git-history-search-toolbar")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .p_0()
+                                            .icon(IconName::Close)
+                                            .tooltip(locale::text(
+                                                "Clear commit search",
+                                                "清除提交搜索",
+                                                "清除提交搜尋",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.history_search_input
+                                                    .update(cx, |input, cx| {
+                                                        input.set_value("", window, cx)
+                                                    });
+                                                this.start_history_search(cx);
+                                            })),
+                                    ),
+                            )
+                        })
+                        .when(changes_active, |this| {
+                            this.child(
+                                Button::new("revert-selected-toolbar")
                                     .xsmall()
                                     .ghost()
                                     .compact()
                                     .w(px(26.0))
                                     .h(px(26.0))
                                     .p_0()
-                                    .icon(Icon::default().path("icons/vibex/archive.svg"))
+                                    .icon(IconName::Undo2)
                                     .text_color(toolbar_icon_color)
-                                    .tooltip(tooltip)
-                                    .loading(pending_kind == Some(GitMutationKind::StashPush))
-                                    .disabled(pending || stash_fenced || change_count == 0)
-                                    .on_click(move |_, window, cx| {
-                                        git_stash::open_stash_push_dialog(
-                                            stash_wb.clone(),
-                                            selected_count,
-                                            change_count,
-                                            has_untracked_selected,
-                                            has_untracked_any,
+                                    .tooltip(locale::text(
+                                        "Rollback selected changes",
+                                        "回滚所选更改",
+                                        "回復所選變更",
+                                    ))
+                                    .loading(pending_kind == Some(GitMutationKind::Revert))
+                                    .disabled(
+                                        pending
+                                            || lifecycle_action_pending
+                                            || lifecycle_fenced
+                                            || selected_count == 0,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_git_action(
+                                            locale::text(
+                                                "Rollback selected changes?",
+                                                "回滚所选更改？",
+                                                "回復所選變更？",
+                                            ),
+                                            locale::text(
+                                                "This discards the selected working tree changes.",
+                                                "这将丢弃所选工作树更改。",
+                                                "這將捨棄所選工作樹變更。",
+                                            ),
+                                            |workbench, window, cx| {
+                                                workbench.revert_selected(window, cx)
+                                            },
                                             window,
                                             cx,
-                                        );
-                                    }),
+                                        )
+                                    })),
                             )
-                        })
-                        .child(div().flex_1())
-                        .when(
-                            self.projection
-                                .branch_forge_status
-                                .as_ref()
-                                .is_some_and(|status| self.is_branch_forge_card_dismissed(status)),
-                            |this| {
+                            .when(stash_mutate_available, |this| {
+                                let stash_wb = stash_push_workbench.clone();
+                                let tooltip = if change_count == 0 {
+                                    locale::text(
+                                        "No changes to stash",
+                                        "没有可储藏的更改",
+                                        "沒有可儲藏的變更",
+                                    )
+                                    .to_string()
+                                } else if selected_count > 0 && selected_count < change_count {
+                                    match locale::current_locale() {
+                                        locale::ResolvedLocale::ZhCn => {
+                                            format!("储藏所选更改 ({selected_count})")
+                                        }
+                                        locale::ResolvedLocale::ZhTw => {
+                                            format!("儲藏所選變更 ({selected_count})")
+                                        }
+                                        _ => format!("Stash selected changes ({selected_count})"),
+                                    }
+                                } else {
+                                    locale::text("Stash changes", "储藏更改", "儲藏變更")
+                                        .to_string()
+                                };
                                 this.child(
-                                    Button::new("git-rail-forge-restore")
+                                    Button::new("git-stash-push-toolbar")
                                         .xsmall()
                                         .ghost()
                                         .compact()
                                         .w(px(26.0))
                                         .h(px(26.0))
                                         .p_0()
-                                        .icon(
-                                            Icon::default()
-                                                .path("icons/vibex/git-branch.svg")
-                                                .size(px(14.0)),
-                                        )
+                                        .icon(Icon::default().path("icons/vibex/archive.svg"))
                                         .text_color(toolbar_icon_color)
-                                        .tooltip(locale::text(
-                                            "Show Repo Hub card",
-                                            "显示仓库中心卡片",
-                                            "顯示倉庫中心卡片",
-                                        ))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.restore_branch_forge_card(cx);
-                                        })),
+                                        .tooltip(tooltip)
+                                        .loading(pending_kind == Some(GitMutationKind::StashPush))
+                                        .disabled(pending || stash_fenced || change_count == 0)
+                                        .on_click(move |_, window, cx| {
+                                            git_stash::open_stash_push_dialog(
+                                                stash_wb.clone(),
+                                                selected_count,
+                                                change_count,
+                                                has_untracked_selected,
+                                                has_untracked_any,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
                                 )
-                            },
-                        )
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h(px(18.0))
-                                .flex_none()
-                                .bg(cx.theme().border.opacity(0.70)),
-                        )
-                        .child(
-                            Button::new("toggle-all-git-directories")
-                                .xsmall()
-                                .ghost()
-                                .compact()
-                                .w(px(26.0))
-                                .h(px(26.0))
-                                .p_0()
-                                .icon(if all_directories_expanded {
-                                    Icon::default().path("icons/vibex/chevrons-down-up.svg")
-                                } else {
-                                    Icon::new(IconName::ChevronsUpDown)
-                                })
-                                .text_color(toolbar_icon_color)
-                                .tooltip(if all_directories_expanded {
-                                    locale::text(
-                                        "Collapse all changes",
-                                        "折叠所有更改",
-                                        "摺疊所有變更",
+                            })
+                            .child(div().flex_1())
+                            .when(
+                                self.projection.branch_forge_status.as_ref().is_some_and(
+                                    |status| self.is_branch_forge_card_dismissed(status),
+                                ),
+                                |this| {
+                                    this.child(
+                                        Button::new("git-rail-forge-restore")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .w(px(26.0))
+                                            .h(px(26.0))
+                                            .p_0()
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/git-branch.svg")
+                                                    .size(px(14.0)),
+                                            )
+                                            .text_color(toolbar_icon_color)
+                                            .tooltip(locale::text(
+                                                "Show Repo Hub card",
+                                                "显示仓库中心卡片",
+                                                "顯示倉庫中心卡片",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_branch_forge_card(cx);
+                                            })),
                                     )
-                                } else {
-                                    locale::text(
-                                        "Expand all changes",
-                                        "展开所有更改",
-                                        "展開所有變更",
-                                    )
-                                })
-                                .disabled(!has_directories)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.git.toggle_all_change_directories();
-                                        cx.notify();
+                                },
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(18.0))
+                                    .flex_none()
+                                    .bg(cx.theme().border.opacity(0.70)),
+                            )
+                            .child(
+                                Button::new("toggle-all-git-directories")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(if all_directories_expanded {
+                                        Icon::default().path("icons/vibex/chevrons-down-up.svg")
+                                    } else {
+                                        Icon::new(IconName::ChevronsUpDown)
                                     })
-                                })),
-                        )
-                    }),
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(if all_directories_expanded {
+                                        locale::text(
+                                            "Collapse all changes",
+                                            "折叠所有更改",
+                                            "摺疊所有變更",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Expand all changes",
+                                            "展开所有更改",
+                                            "展開所有變更",
+                                        )
+                                    })
+                                    .disabled(!has_directories)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.git.toggle_all_change_directories();
+                                            cx.notify();
+                                        })
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(stashes_active, |this| {
@@ -28782,14 +28781,16 @@ impl CodeRightRail {
                                             )
                                             .icon(Icon::default().path("icons/vibex/trash-2.svg"))
                                             .disabled(pending || stash_fenced || stash_count == 0)
-                                            .on_click(move |_, window, cx| {
-                                                git_stash::open_stash_clear_dialog(
-                                                    clear_wb.clone(),
-                                                    stash_count,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    git_stash::open_stash_clear_dialog(
+                                                        clear_wb.clone(),
+                                                        stash_count,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
                                         )
                                     })
                                     .anchor(Anchor::TopRight),
@@ -29640,220 +29641,219 @@ impl CodeRightRail {
         let git_tree_row_id = row.id.clone();
         let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
 
-        let row = h_flex()
-            .id(row.id)
-            .relative()
-            .h(px(GIT_ROW_HEIGHT))
-            .w_full()
-            .flex_none()
-            .min_w_0()
-            .items_center()
-            .px_1()
-            .border_1()
-            .border_color(if selected_path {
-                cx.theme().primary.opacity(0.28)
-            } else {
-                cx.theme().transparent
-            })
-            .bg(if selected_path {
-                cx.theme().primary.opacity(0.07)
-            } else {
-                cx.theme().transparent
-            })
-            .on_hover(crate::motion::hover_track_row_listener(
-                cx.entity_id(),
-                git_hover_track,
-                hover_key.clone(),
-                selected_path,
-            ))
-            .on_prepaint(crate::motion::hover_track_row_prepaint(
-                git_hover_track,
-                hover_key,
-                4.0,
-                selected_path,
-            ))
-            .children(file_tree_guides(row.depth, cx))
-            .child(div().w(px(row.depth as f32 * FILE_TREE_INDENT)).flex_none())
-            .when_some(selection_button, |this, selection| this.child(selection))
-            .when(selection.is_none(), |this| {
-                this.child(div().w(px(14.0)).mr_1p5().flex_none())
-            })
-            .child(
-                h_flex()
-                    .id(format!("open-git-tree-file:{}", row.path))
-                    .min_w_0()
-                    .flex_1()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .focusable()
-                    .tab_stop(true)
-                    .role(Role::Button)
-                    .aria_label(accessible_name)
-                    .focus_visible(|style| style.bg(cx.theme().sidebar_accent.opacity(0.55)))
-                    .child(file_tree_icon(descriptor.kind, false, cx))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_xs()
-                            .text_color(status_color)
-                            .when(deleted, |this| this.line_through())
-                            .child(file_name),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .ml_2()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .font_weight(code_font_weight(cx))
-                            .text_xs()
-                            .child(
-                                div()
-                                    .text_color(if change.additions > 0 {
-                                        cx.theme().success
-                                    } else {
-                                        cx.theme().sidebar_foreground.opacity(0.35)
-                                    })
-                                    .child(format!("+{}", change.additions)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(if change.deletions > 0 {
-                                        cx.theme().danger
-                                    } else {
-                                        cx.theme().sidebar_foreground.opacity(0.35)
-                                    })
-                                    .child(format!("-{}", change.deletions)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(18.0))
-                            .min_w(px(22.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(if change.kind == GitChangeKind::Unmerged {
-                                cx.theme().warning.opacity(0.75)
-                            } else {
-                                cx.theme().border.opacity(0.70)
-                            })
-                            .px_1()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .font_weight(code_font_weight(cx))
-                            .text_xs()
-                            .text_color(if change.kind == GitChangeKind::Unmerged {
-                                cx.theme().warning
-                            } else {
-                                cx.theme().sidebar_foreground.opacity(0.50)
-                            })
-                            .child(git_change_label(change.kind)),
-                    )
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let interaction = open_interaction.clone();
-                        let path = open_path.clone();
-                        this.update_workbench(cx, |workbench, cx| {
-                            workbench.request_preview_panel(cx);
-                            match interaction {
-                                GitTreeInteraction::Changes => workbench.open_diff(
-                                    GitSelectionKey {
-                                        path,
-                                        staged: change.staged,
-                                    },
-                                    cx,
+        let row =
+            h_flex()
+                .id(row.id)
+                .relative()
+                .h(px(GIT_ROW_HEIGHT))
+                .w_full()
+                .flex_none()
+                .min_w_0()
+                .items_center()
+                .px_1()
+                .border_1()
+                .border_color(if selected_path {
+                    cx.theme().primary.opacity(0.28)
+                } else {
+                    cx.theme().transparent
+                })
+                .bg(if selected_path {
+                    cx.theme().primary.opacity(0.07)
+                } else {
+                    cx.theme().transparent
+                })
+                .on_hover(crate::motion::hover_track_row_listener(
+                    cx.entity_id(),
+                    git_hover_track,
+                    hover_key.clone(),
+                    selected_path,
+                ))
+                .on_prepaint(crate::motion::hover_track_row_prepaint(
+                    git_hover_track,
+                    hover_key,
+                    4.0,
+                    selected_path,
+                ))
+                .children(file_tree_guides(row.depth, cx))
+                .child(div().w(px(row.depth as f32 * FILE_TREE_INDENT)).flex_none())
+                .when_some(selection_button, |this, selection| this.child(selection))
+                .when(selection.is_none(), |this| {
+                    this.child(div().w(px(14.0)).mr_1p5().flex_none())
+                })
+                .child(
+                    h_flex()
+                        .id(format!("open-git-tree-file:{}", row.path))
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .role(Role::Button)
+                        .aria_label(accessible_name)
+                        .focus_visible(|style| style.bg(cx.theme().sidebar_accent.opacity(0.55)))
+                        .child(file_tree_icon(descriptor.kind, false, cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(status_color)
+                                .when(deleted, |this| this.line_through())
+                                .child(file_name),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .ml_2()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_weight(code_font_weight(cx))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(if change.additions > 0 {
+                                            cx.theme().success
+                                        } else {
+                                            cx.theme().sidebar_foreground.opacity(0.35)
+                                        })
+                                        .child(format!("+{}", change.additions)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if change.deletions > 0 {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().sidebar_foreground.opacity(0.35)
+                                        })
+                                        .child(format!("-{}", change.deletions)),
                                 ),
-                                GitTreeInteraction::Commit { hash, subject } => {
-                                    workbench.open_commit_at_path(hash, subject, path, cx)
+                        )
+                        .child(
+                            div()
+                                .h(px(18.0))
+                                .min_w(px(22.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if change.kind == GitChangeKind::Unmerged {
+                                    cx.theme().warning.opacity(0.75)
+                                } else {
+                                    cx.theme().border.opacity(0.70)
+                                })
+                                .px_1()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .font_weight(code_font_weight(cx))
+                                .text_xs()
+                                .text_color(if change.kind == GitChangeKind::Unmerged {
+                                    cx.theme().warning
+                                } else {
+                                    cx.theme().sidebar_foreground.opacity(0.50)
+                                })
+                                .child(git_change_label(change.kind)),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let interaction = open_interaction.clone();
+                            let path = open_path.clone();
+                            this.update_workbench(cx, |workbench, cx| {
+                                workbench.request_preview_panel(cx);
+                                match interaction {
+                                    GitTreeInteraction::Changes => workbench.open_diff(
+                                        GitSelectionKey {
+                                            path,
+                                            staged: change.staged,
+                                        },
+                                        cx,
+                                    ),
+                                    GitTreeInteraction::Commit { hash, subject } => {
+                                        workbench.open_commit_at_path(hash, subject, path, cx)
+                                    }
+                                    GitTreeInteraction::Stash {
+                                        oid,
+                                        stash_ref,
+                                        summary,
+                                    } => workbench
+                                        .open_stash_at_path(oid, stash_ref, summary, path, cx),
                                 }
-                                GitTreeInteraction::Stash {
-                                    oid,
-                                    stash_ref,
-                                    summary,
-                                } => {
-                                    workbench.open_stash_at_path(oid, stash_ref, summary, path, cx)
-                                }
+                            });
+                            cx.stop_propagation();
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key != "enter" && event.keystroke.key != "space" {
+                                return;
                             }
-                        });
-                        cx.stop_propagation();
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if event.keystroke.key != "enter" && event.keystroke.key != "space" {
-                            return;
-                        }
-                        let interaction = keyboard_interaction.clone();
-                        let path = keyboard_path.clone();
-                        let change = keyboard_change.clone();
-                        this.update_workbench(cx, |workbench, cx| {
-                            workbench.request_preview_panel(cx);
-                            match interaction {
-                                GitTreeInteraction::Changes => workbench.open_diff(
-                                    GitSelectionKey {
-                                        path,
-                                        staged: change.staged,
-                                    },
-                                    cx,
+                            let interaction = keyboard_interaction.clone();
+                            let path = keyboard_path.clone();
+                            let change = keyboard_change.clone();
+                            this.update_workbench(cx, |workbench, cx| {
+                                workbench.request_preview_panel(cx);
+                                match interaction {
+                                    GitTreeInteraction::Changes => workbench.open_diff(
+                                        GitSelectionKey {
+                                            path,
+                                            staged: change.staged,
+                                        },
+                                        cx,
+                                    ),
+                                    GitTreeInteraction::Commit { hash, subject } => {
+                                        workbench.open_commit_at_path(hash, subject, path, cx)
+                                    }
+                                    GitTreeInteraction::Stash {
+                                        oid,
+                                        stash_ref,
+                                        summary,
+                                    } => workbench
+                                        .open_stash_at_path(oid, stash_ref, summary, path, cx),
+                                }
+                            });
+                            cx.stop_propagation();
+                        })),
+                )
+                .when(
+                    matches!(interaction, GitTreeInteraction::Changes)
+                        && change.kind == GitChangeKind::Unmerged,
+                    |this| {
+                        let stage_path = path.clone();
+                        let pending = self.projection.git.pending;
+                        this.child(
+                            div()
+                                .id(format!("stage-git-conflict-wrapper:{path}"))
+                                .ml_1()
+                                .flex_none()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    Button::new(format!("stage-git-conflict-file:{path}"))
+                                        .small()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .p_0()
+                                        .icon(Icon::new(IconName::Check))
+                                        .text_color(cx.theme().warning)
+                                        .tooltip(locale::text(
+                                            "Mark conflict resolved (git add)",
+                                            "标记冲突已解决 (git add)",
+                                            "標記衝突已解決 (git add)",
+                                        ))
+                                        .disabled(pending)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let stage_path = stage_path.clone();
+                                            this.update_workbench(cx, |workbench, cx| {
+                                                workbench
+                                                    .stage_git_conflict_path(stage_path, window, cx)
+                                            });
+                                            cx.stop_propagation();
+                                        })),
                                 ),
-                                GitTreeInteraction::Commit { hash, subject } => {
-                                    workbench.open_commit_at_path(hash, subject, path, cx)
-                                }
-                                GitTreeInteraction::Stash {
-                                    oid,
-                                    stash_ref,
-                                    summary,
-                                } => {
-                                    workbench.open_stash_at_path(oid, stash_ref, summary, path, cx)
-                                }
-                            }
-                        });
-                        cx.stop_propagation();
-                    })),
-            )
-            .when(
-                matches!(interaction, GitTreeInteraction::Changes)
-                    && change.kind == GitChangeKind::Unmerged,
-                |this| {
-                    let stage_path = path.clone();
-                    let pending = self.projection.git.pending;
-                    this.child(
-                        div()
-                            .id(format!("stage-git-conflict-wrapper:{path}"))
-                            .ml_1()
-                            .flex_none()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                Button::new(format!("stage-git-conflict-file:{path}"))
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .p_0()
-                                    .icon(Icon::new(IconName::Check))
-                                    .text_color(cx.theme().warning)
-                                    .tooltip(locale::text(
-                                        "Mark conflict resolved (git add)",
-                                        "标记冲突已解决 (git add)",
-                                        "標記衝突已解決 (git add)",
-                                    ))
-                                    .disabled(pending)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let stage_path = stage_path.clone();
-                                        this.update_workbench(cx, |workbench, cx| {
-                                            workbench
-                                                .stage_git_conflict_path(stage_path, window, cx)
-                                        });
-                                        cx.stop_propagation();
-                                    })),
-                            ),
-                    )
-                },
-            );
+                        )
+                    },
+                );
 
         if matches!(interaction, GitTreeInteraction::Changes)
             && self.projection.git.stash_mutate_available
@@ -29869,32 +29869,28 @@ impl CodeRightRail {
                 let wb = stash_wb.clone();
                 let target_path = stash_path.clone();
                 menu.item(
-                    PopupMenuItem::new(locale::text(
-                        "Stash this file",
-                        "储藏此文件",
-                        "儲藏此檔案",
-                    ))
-                    .icon(Icon::default().path("icons/vibex/archive.svg"))
-                    .disabled(stash_disabled)
-                    .on_click(move |_, window, cx| {
-                        let selected_count = wb
-                            .update(cx, |workbench, cx| {
-                                workbench.git.select_path_prefix("", false);
-                                workbench.git.select_path(&target_path, true);
-                                cx.notify();
-                                workbench.git.selected_path_count()
-                            })
-                            .unwrap_or(1);
-                        git_stash::open_stash_push_dialog(
-                            wb.clone(),
-                            selected_count,
-                            total_changes.max(selected_count),
-                            stash_is_untracked,
-                            has_untracked_any,
-                            window,
-                            cx,
-                        );
-                    }),
+                    PopupMenuItem::new(locale::text("Stash this file", "储藏此文件", "儲藏此檔案"))
+                        .icon(Icon::default().path("icons/vibex/archive.svg"))
+                        .disabled(stash_disabled)
+                        .on_click(move |_, window, cx| {
+                            let selected_count = wb
+                                .update(cx, |workbench, cx| {
+                                    workbench.git.select_path_prefix("", false);
+                                    workbench.git.select_path(&target_path, true);
+                                    cx.notify();
+                                    workbench.git.selected_path_count()
+                                })
+                                .unwrap_or(1);
+                            git_stash::open_stash_push_dialog(
+                                wb.clone(),
+                                selected_count,
+                                total_changes.max(selected_count),
+                                stash_is_untracked,
+                                has_untracked_any,
+                                window,
+                                cx,
+                            );
+                        }),
                 )
             })
             .into_any_element()
@@ -36150,8 +36146,16 @@ mod tests {
             },
         ));
 
-        let projection =
-            right_rail_git_projection(&git, false, false, UniformListScrollHandle::new());
+        let projection = right_rail_git_projection(
+            &git,
+            false,
+            false,
+            false,
+            false,
+            false,
+            UniformListScrollHandle::new(),
+            UniformListScrollHandle::new(),
+        );
         assert_eq!(projection.selected_count, 1);
         assert_eq!(
             projection.selection_state("b.txt"),
@@ -36208,8 +36212,16 @@ mod tests {
         ));
 
         git.toggle_all_change_directories();
-        let projection =
-            right_rail_git_projection(&git, false, false, UniformListScrollHandle::new());
+        let projection = right_rail_git_projection(
+            &git,
+            false,
+            false,
+            false,
+            false,
+            false,
+            UniformListScrollHandle::new(),
+            UniformListScrollHandle::new(),
+        );
         assert_eq!(projection.change_rows.len(), 1);
         assert_eq!(projection.root_selection, GitPathSelectionState::Checked);
         assert_eq!(
@@ -36263,8 +36275,16 @@ mod tests {
             },
         ));
 
-        let projection =
-            right_rail_git_projection(&git, false, false, UniformListScrollHandle::new());
+        let projection = right_rail_git_projection(
+            &git,
+            false,
+            false,
+            false,
+            false,
+            false,
+            UniformListScrollHandle::new(),
+            UniformListScrollHandle::new(),
+        );
         assert_eq!(projection.active_operation.as_deref(), Some("rebase"));
         assert_eq!(projection.unresolved_conflict_count, 1);
 
@@ -40814,12 +40834,8 @@ mod tests {
         let mut preview_errors = BTreeMap::new();
         preview_errors.insert(failed_stash_tab, "git_stash_not_found".to_string());
 
-        let pending = stashes_pending_hydration(
-            &preview,
-            &git,
-            |oid| oid == "oid-inflight",
-            &preview_errors,
-        );
+        let pending =
+            stashes_pending_hydration(&preview, &git, |oid| oid == "oid-inflight", &preview_errors);
         assert_eq!(
             pending,
             vec![("oid-pending".to_string(), "stash@{1}".to_string())]

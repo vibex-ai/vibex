@@ -7403,7 +7403,8 @@ fn composer(
     let composer_busy_untracked = move || sending.get_untracked() && !running.get_untracked();
     let bot_chat_banner_for_composer = host.bot.chat.banner;
     let bot_topic_archived = computed(move || {
-        bot_chat_banner_for_composer.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
+        bot_chat_banner_for_composer
+            .with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
     });
     let submit: Rc<dyn Fn()> = {
         let send = send.clone();

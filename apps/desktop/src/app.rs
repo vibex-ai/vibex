@@ -234,12 +234,11 @@ use vibex_desktop_model::{
     current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
     has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
     move_strings_relative, ordered_agent_ids, parse_unified_diff,
-    predicted_session_input_from_items, runtime_auth_source_use_count,
-    runtime_selection_use_count, sidebar_project_custom_logo_file_is_valid,
-    sidebar_project_items_for_workspace_with_sort, sidebar_project_items_with_sort,
-    sidebar_project_projections_with_workspace_order_and_sort, sidebar_root_items, split_share,
-    timeline_agent_message_count_after_sequence, timeline_conversation_turns,
-    timeline_conversation_turns_with_leading_turn_start,
+    predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
+    sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
+    sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
+    sidebar_root_items, split_share, timeline_agent_message_count_after_sequence,
+    timeline_conversation_turns, timeline_conversation_turns_with_leading_turn_start,
     timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
 };
 use vibex_desktop_runtime::DriverState;
@@ -18172,10 +18171,8 @@ impl VibexWorkbench {
         // remote seat simply has no authority to tell.
         management_view.update(cx, |management, cx| {
             management.set_agent_tools(ui_state.agent_tools.clone(), false, cx);
-            management.set_agent_update_settings(
-                ui_state.desktop_behavior.agent_updates.clone(),
-                cx,
-            );
+            management
+                .set_agent_update_settings(ui_state.desktop_behavior.agent_updates.clone(), cx);
             management.set_route_group_order(ui_state.composer.route_group_order.clone(), cx);
             management.set_route_group_recommendations_dismissed(
                 ui_state.route_group_recommendations_dismissed,
@@ -115827,7 +115824,11 @@ impl VibexWorkbench {
         let process_expansion = self.timeline_process_expansion.get(&turn.id).copied();
         let process_expanded = timeline_turn_process_expanded(turn, process_expansion);
         let layout_signature = self.timeline_turn_layout_signature(turn, process_expansion);
-        let session_id = self.timeline.session_id.as_ref().map(VibexSessionId::as_str);
+        let session_id = self
+            .timeline
+            .session_id
+            .as_ref()
+            .map(VibexSessionId::as_str);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         turn.id.hash(&mut hasher);
         is_first.hash(&mut hasher);
@@ -115839,7 +115840,8 @@ impl VibexWorkbench {
             user_row.last_sequence.hash(&mut hasher);
             user_row.body.len().hash(&mut hasher);
             user_row.failed.hash(&mut hasher);
-            self.is_user_message_expanded(&user_row.id).hash(&mut hasher);
+            self.is_user_message_expanded(&user_row.id)
+                .hash(&mut hasher);
             self.timeline_body_reveal
                 .get(&user_row.id)
                 .copied()

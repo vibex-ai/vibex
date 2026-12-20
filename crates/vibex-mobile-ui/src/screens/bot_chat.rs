@@ -968,9 +968,7 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                 .gap(px(theme::SPACING_XS))
                 // Archived direct-topic read-only notice with one-tap Restore
                 .child(when(
-                    move || {
-                        banner.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
-                    },
+                    move || banner.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived)),
                     move || {
                         let on_archive_topic = on_archive_topic.clone();
                         view()
@@ -1543,8 +1541,7 @@ pub fn bot_topics_sheet(
         let Some(target_bot_id) = open_bot_id.get() else {
             return;
         };
-        let exists = sidebar_bots
-            .with(|rows| rows.iter().any(|row| row.bot_id == target_bot_id))
+        let exists = sidebar_bots.with(|rows| rows.iter().any(|row| row.bot_id == target_bot_id))
             || banner.with(|view| view.as_ref().is_some_and(|v| v.bot_id == target_bot_id));
         if !exists {
             open_bot_id.set(None);

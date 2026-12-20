@@ -21832,7 +21832,7 @@ mod tests {
             .expect("wait exists");
         assert_eq!(
             after.status,
-            BotWaitStatus::Cancelled,
+            BotWaitStatus::Canceled,
             "late Forge response must not resurrect a cancelled WatchPr wait"
         );
     }

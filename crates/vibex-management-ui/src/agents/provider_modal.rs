@@ -16,9 +16,8 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, SegmentItem, anchored_menu_overlay, callout_banner, ghost_btn, icon_btn,
-    icons, muted_pill, primary_btn, reorder_controls, search_bar,
-    secondary_btn, secret_field, segmented_control, text_field, text_field_interactive,
-    toggle_switch, tonal_tile, with_alpha,
+    icons, muted_pill, primary_btn, reorder_controls, search_bar, secondary_btn, secret_field,
+    segmented_control, text_field, text_field_interactive, toggle_switch, tonal_tile, with_alpha,
 };
 
 use crate::{
