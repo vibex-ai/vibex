@@ -451,12 +451,6 @@ fn selection_menu_shadow(is_dark: bool, strength: f32) -> Vec<BoxShadow> {
     ]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionMenuButtonTone {
-    Ghost,
-    Elevated,
-}
-
 /// Renders the floating selection action toolbar with enter/exit animation.
 ///
 /// The toolbar registers its painted bounds with `TextSelection::register_touch_ui`
@@ -500,9 +494,6 @@ pub fn render_selection_floating_menu(
     let muted_fg = theme.muted_foreground;
     let hover_bg = theme.accent;
     let active_bg = theme.button_active;
-    let elevated_bg = theme.secondary;
-    let elevated_fg = theme.secondary_foreground;
-    let elevated_hover_bg = theme.secondary_hover;
 
     let on_action = std::rc::Rc::new(on_action);
     let interactive = progress >= 0.35;
@@ -513,17 +504,13 @@ pub fn render_selection_floating_menu(
               icon: Icon,
               label: &'static str,
               action: SelectionMenuAction,
-              tone: SelectionMenuButtonTone,
               enabled: bool,
               disabled_tooltip: Option<&'static str>| {
             let on_action = on_action.clone();
-            let (fg, rest_icon_opacity) = if !enabled {
-                (muted_fg.opacity(0.45), 0.72)
+            let fg = if enabled {
+                surface_fg
             } else {
-                match tone {
-                    SelectionMenuButtonTone::Ghost => (surface_fg, 0.72),
-                    SelectionMenuButtonTone::Elevated => (elevated_fg, 0.88),
-                }
+                muted_fg.opacity(0.45)
             };
 
             let mut btn = div()
@@ -542,26 +529,13 @@ pub fn render_selection_floating_menu(
                 .whitespace_nowrap()
                 .cursor_default()
                 .text_color(fg)
-                .when(
-                    enabled && matches!(tone, SelectionMenuButtonTone::Elevated),
-                    |this| {
-                        this.ml(px(2.0))
-                            .bg(elevated_bg)
-                            .border_1()
-                            .border_color(surface_border)
-                    },
-                )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 });
 
             if enabled && interactive {
-                let btn_hover_bg = match tone {
-                    SelectionMenuButtonTone::Ghost => hover_bg,
-                    SelectionMenuButtonTone::Elevated => elevated_hover_bg,
-                };
                 btn = btn
-                    .hover(move |style| style.bg(btn_hover_bg))
+                    .hover(move |style| style.bg(hover_bg))
                     .active(move |style| style.bg(active_bg))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -576,7 +550,7 @@ pub fn render_selection_floating_menu(
                 .flex()
                 .items_center()
                 .justify_center()
-                .opacity(rest_icon_opacity)
+                .opacity(0.72)
                 .when(enabled && interactive, |this| {
                     this.group_hover(id, |style| style.opacity(1.0))
                 })
@@ -638,7 +612,6 @@ pub fn render_selection_floating_menu(
             Icon::new(IconName::Copy),
             copy_label,
             SelectionMenuAction::Copy,
-            SelectionMenuButtonTone::Ghost,
             true,
             None,
         ))
@@ -647,7 +620,6 @@ pub fn render_selection_floating_menu(
             Icon::default().path("icons/vibex/corner-down-right.svg"),
             quote_label,
             SelectionMenuAction::Quote,
-            SelectionMenuButtonTone::Ghost,
             true,
             None,
         ))
@@ -657,7 +629,6 @@ pub fn render_selection_floating_menu(
             Icon::default().path("icons/vibex/globe.svg"),
             translate_label,
             SelectionMenuAction::Translate,
-            SelectionMenuButtonTone::Ghost,
             snapshot.helper_ai_enabled,
             (!snapshot.helper_ai_enabled).then_some(helper_disabled_tip),
         ));
@@ -668,7 +639,6 @@ pub fn render_selection_floating_menu(
             Icon::default().path("icons/vibex/message-square.svg"),
             side_chat_label,
             SelectionMenuAction::SideChat,
-            SelectionMenuButtonTone::Elevated,
             true,
             None,
         ));
