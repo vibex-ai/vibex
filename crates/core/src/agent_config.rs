@@ -1481,14 +1481,14 @@ mod tests {
 
         assert_eq!(
             installed(AgentManagedDistributionKind::Npm, "0.4.32").rollback_version(&agent),
-            Some("0.4.43")
+            Some("0.4.44")
         );
         assert_eq!(
             installed(AgentManagedDistributionKind::Uvx, "0.4.32").rollback_version(&agent),
-            Some("0.4.43")
+            Some("0.4.44")
         );
         assert_eq!(
-            installed(AgentManagedDistributionKind::Npm, "0.4.43").rollback_version(&agent),
+            installed(AgentManagedDistributionKind::Npm, "0.4.44").rollback_version(&agent),
             None,
             "reinstalling the pinned version is not a rollback"
         );

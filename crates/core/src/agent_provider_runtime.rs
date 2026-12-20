@@ -901,7 +901,7 @@ pub fn agent_provider_rollout_manifest() -> VibexResult<Vec<AgentProviderRollout
     let mut entries = Vec::with_capacity(acp_agent_catalog_entries().len() + 4);
     for (id, version) in [
         ("claude", crate::provider_projection::CLAUDE_ADAPTER_VERSION),
-        ("codex", "0.171.0"),
+        ("codex", "0.178.0"),
         ("opencode", OPENCODE_LAST_VERIFIED_VERSION),
         ("zcode", crate::provider_projection::ZCODE_ADAPTER_VERSION),
     ] {

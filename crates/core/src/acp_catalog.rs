@@ -115,11 +115,11 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // provider's catalogue is silently replaced by the provider default
         // from 3.0.49 onward, and the runtime now reads the reported
         // `currentModelId` back instead of trusting `CLINE_MODEL`. 3.0.75 only
-        // fixes the Extension/CLI release line and ships the same ACP entry
-        // point, so the contract is unchanged.
-        "3.0.75",
+        // 3.0.75/3.0.77 keep the same ACP entry point and `CLINE_*` projection
+        // (3.0.77 only adds `cline local` for local Ollama/LM Studio models).
+        "3.0.77",
         "https://cline.bot/cli",
-        &["npx", "-y", "cline@3.0.75", "--acp"],
+        &["npx", "-y", "cline@3.0.77", "--acp"],
     )
     .with_compatible_version("3.0.29"),
     AcpAgentCatalogEntry::new(
@@ -136,7 +136,8 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // structured clarification questions reach ACP editors that advertise
         // form elicitation (which Vibex always does), and ACP approval prompts
         // name the command being authorized — so the projection floor stays.
-        "1.0.115",
+        // 1.0.129 keeps the same `copilot --acp` surface and BYOK env contract.
+        "1.0.129",
         "https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli",
         &["copilot", "--acp"],
     )
@@ -161,13 +162,14 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // same ACP handshake and the
         // `CODEBUDDY_BASE_URL`/`CODEBUDDY_API_KEY`/`CODEBUDDY_MODEL`
         // projection; its new session branches, Agent Home attachments and
-        // branded env prefix are CLI-side surfaces.
-        "2.187.0",
+        // branded env prefix are CLI-side surfaces. 2.191.3 stays additive on
+        // the same ACP and projection contract.
+        "2.191.3",
         "https://www.codebuddy.cn/cli/",
         &[
             "npx",
             "-y",
-            "@tencent-ai/codebuddy-code@2.187.0",
+            "@tencent-ai/codebuddy-code@2.191.3",
             "--acp",
         ],
     )
@@ -192,15 +194,14 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "cursor",
         "Cursor",
         "Cursor's coding agent",
-        // The Registry's `2026.11.22` build resolves to a real artifact under
-        // `2026.11.22-e9042b2`; Cursor publishes no release note for that
-        // specific build. Its `cursor/*` extension methods are the same set
-        // 2026.10.22 shipped, including the blocking `cursor/ask_question` and
-        // `cursor/create_plan` the runtime answers. The catalog records the
-        // Registry's base version, and the installer compares release builds
-        // by their core triple so the `-<commit>` suffix can neither sort a
-        // build below its own base nor hide an update.
-        "2026.11.22",
+        // The Registry's `2026.12.15` build resolves to `2026.12.15-99da7c2`;
+        // its `cursor/*` extension methods (including blocking
+        // `cursor/ask_question` and `cursor/create_plan`) and `cursor-agent acp`
+        // entry point are unchanged. The catalog records the Registry's base
+        // version, and the installer compares release builds by their core
+        // triple so the `-<commit>` suffix can neither sort a build below its
+        // own base nor hide an update.
+        "2026.12.15",
         "https://docs.cursor.com/en/cli/overview",
         &["cursor-agent", "acp"],
     ),
@@ -257,19 +258,24 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // accepts `mistral-conversations`. The release's moves to the Messages
         // API and its shrunken default catalogue apply to the official
         // `deepseek-official` route, which the projected route does not use.
-        "0.4.43",
+        // 0.4.44 upgrades the bundled Harness runtime to `0.3.0-rc.2` (still
+        // fetched via `@openma/deepseek-harness-acp-runtime@0.4.44` with the
+        // same `vendor/runtime.json` and `cordis.patch.yml` home patch), fixes
+        // picked reasoning effort propagation and default provider route auth
+        // gating, and keeps `engines.dsh >= 0.1.7-rc.2` and `engines.node >= 22.15`.
+        "0.4.44",
         "https://github.com/openma-ai/deepseek-harness-acp",
         &[
             "npx",
             "-y",
-            "@openma/deepseek-harness-acp@0.4.43",
+            "@openma/deepseek-harness-acp@0.4.44",
         ],
     )
     // 0.4.33 qualifies every ACP model option id as `route::model`; Vibex keeps
     // the bare id on the wire and reads the qualified spelling back as an alias
     // so 0.4.32 keeps working. The projection floor therefore stays on 0.4.32
     // even though the pin moved past it; that qualification is byte-identical
-    // through 0.4.43, so the floor still describes a release the alias covers.
+    // through 0.4.44, so the floor still describes a release the alias covers.
     .with_compatible_version("0.4.32"),
     AcpAgentCatalogEntry::new(
         "devin",
@@ -333,10 +339,11 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // fixes mid-stream retries that concatenated text, reports retry
         // attempts to the ACP client (`usage_update` and a retry notice), and
         // serializes `AnsiOutput` in tool-call updates as text — which is the
-        // shape Vibex's tool cards already read. 0.70 and 0.71 are CLI fixes.
-        "0.71.1",
+        // shape Vibex's tool cards already read. 0.70 through 0.74.1 are CLI
+        // fixes keeping the same `--acp` handshake and `engines.node >= 20`.
+        "0.74.1",
         "https://geminicli.com",
-        &["npx", "-y", "@google/gemini-cli@0.71.1", "--acp"],
+        &["npx", "-y", "@google/gemini-cli@0.74.1", "--acp"],
     )
     .with_compatible_version("0.47.0"),
     AcpAgentCatalogEntry::new(
@@ -367,8 +374,8 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // publishes for the same `grok --no-auto-update agent stdio` launch
         // shape; its native binary still documents the root-level
         // `--no-auto-update` flag and both blocking `_x.ai` requests, so the
-        // dialect and the floor are unchanged.
-        "1.0.93",
+        // dialect and the floor are unchanged through 1.0.117.
+        "1.0.117",
         "https://docs.x.ai/build/overview",
         // xAI's guidance for ACP and headless use is to skip background update
         // checks, because a self-update can swap the binary a live session is
@@ -452,7 +459,11 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // change and the removed experimental subagent `fork` parameter are
         // CLI-side. The floor is 2.2.0, the release the trust variable first
         // verified at, which still excludes the archived CLI.
-        "2.8.0",
+        // 2.10.1 keeps the same `KIMI_CODE_HOME`, `KIMI_CODE_TRUST_WORKSPACE`,
+        // `config.toml` provider/model tables, and `model`/`mode`/`thinking`
+        // config options while raising `engines.node` to `>=24.15.0` (tracked
+        // by `KIMI_MINIMUM_NODE_VERSION` in `agent_install.rs`).
+        "2.10.1",
         "https://github.com/MoonshotAI/kimi-code",
         &["kimi", "acp"],
     )
@@ -506,9 +517,12 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         // `mcpServers` field it accepts and drops, `PI_ACP_TRUST_WORKSPACE`,
         // and the `model`/`thinking` option ids — is unchanged, so the floor
         // stays where the projection was verified.
-        "0.0.35",
+        // 0.0.36 adds `_meta.steering.supported` / `_session/steering` (which
+        // Vibex already consumes natively) while keeping the rest of its ACP
+        // surface (`mcpServers`, `model`/`thinking` options) unchanged.
+        "0.0.36",
         "https://github.com/svkozak/pi-acp",
-        &["npx", "-y", "pi-acp@0.0.35"],
+        &["npx", "-y", "pi-acp@0.0.36"],
     )
     .with_compatible_version("0.0.33"),
     AcpAgentCatalogEntry::new(
@@ -950,18 +964,18 @@ mod tests {
             "Augment CLI"
         );
         let pi = entries.iter().find(|entry| entry.id == "pi").unwrap();
-        assert_eq!(pi.version, "0.0.35");
-        assert_eq!(pi.command, &["npx", "-y", "pi-acp@0.0.35"]);
+        assert_eq!(pi.version, "0.0.36");
+        assert_eq!(pi.command, &["npx", "-y", "pi-acp@0.0.36"]);
         assert_eq!(pi.compatible_version, Some("0.0.33"));
         let deepseek = entries
             .iter()
             .find(|entry| entry.id == "deepseek-harness")
             .unwrap();
-        assert_eq!(deepseek.version, "0.4.43");
+        assert_eq!(deepseek.version, "0.4.44");
         assert_eq!(deepseek.compatible_version, Some("0.4.32"));
         assert_eq!(
             deepseek.command,
-            &["npx", "-y", "@openma/deepseek-harness-acp@0.4.43"]
+            &["npx", "-y", "@openma/deepseek-harness-acp@0.4.44"]
         );
         assert!(entries.iter().any(|entry| entry.id == "gitlab-duo"));
         assert!(entries.iter().any(|entry| entry.id == "trae"));
@@ -972,9 +986,9 @@ mod tests {
     fn verified_versions_skip_agents_vibex_does_not_pin() {
         assert_eq!(
             acp_agent_verified_version("deepseek-harness"),
-            Some("0.4.43")
+            Some("0.4.44")
         );
-        assert_eq!(acp_agent_verified_version("gemini"), Some("0.71.1"));
+        assert_eq!(acp_agent_verified_version("gemini"), Some("0.74.1"));
         assert_eq!(acp_agent_verified_version("devin"), None);
         assert_eq!(acp_agent_verified_version("kiro"), None);
         assert_eq!(acp_agent_verified_version("not-a-catalog-agent"), None);
@@ -992,14 +1006,14 @@ mod tests {
     fn moved_pins_keep_their_compatibility_floor() {
         for (agent_id, pin, floor) in [
             ("antigravity", "1.5.32", "1.0.0"),
-            ("cline", "3.0.75", "3.0.29"),
-            ("codebuddy-code", "2.187.0", "2.109.0"),
-            ("copilot", "1.0.115", "1.0.78"),
-            ("deepseek-harness", "0.4.43", "0.4.32"),
-            ("gemini", "0.71.1", "0.47.0"),
-            ("grok", "1.0.93", "1.0.8"),
-            ("kimi", "2.8.0", "2.2.0"),
-            ("pi", "0.0.35", "0.0.33"),
+            ("cline", "3.0.77", "3.0.29"),
+            ("codebuddy-code", "2.191.3", "2.109.0"),
+            ("copilot", "1.0.129", "1.0.78"),
+            ("deepseek-harness", "0.4.44", "0.4.32"),
+            ("gemini", "0.74.1", "0.47.0"),
+            ("grok", "1.0.117", "1.0.8"),
+            ("kimi", "2.10.1", "2.2.0"),
+            ("pi", "0.0.36", "0.0.33"),
         ] {
             let entry = acp_agent_catalog_entries()
                 .iter()

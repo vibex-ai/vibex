@@ -20209,26 +20209,20 @@ fn runtime_config_option_params(
     )
 }
 
-/// Rewrites a Boolean option's legacy `on`/`off` spelling to `true`/`false`.
+/// Rewrites legacy Boolean/Select spellings across Adapter migrations.
 ///
-/// A Boolean config option has two vocabularies and the Adapter picks one per
-/// release: without the client Boolean capability it publishes the option as a
-/// two-row `select` whose values are `on` and `off`, and with it as
-/// `type: "boolean"` carrying `true`/`false`. Claude Code's `fast` and
-/// `ultracode` moved from the first to the second, and it refuses the spelling
-/// it is not currently advertising ("Config option ultracode takes a boolean
-/// value, but received: \"off\"").
+/// 1. Select -> Boolean: Claude Code's `fast` and `ultracode` moved from a
+///    two-row `select` (`on`/`off`) to `type: "boolean"` (`true`/`false`) when
+///    the client advertises Boolean config options.
+/// 2. Boolean -> Select: Codex 2.16.0+ (`codex-acp@2.16.1`) promoted
+///    `fast-mode` (`category: "speed"`) from `type: "boolean"` (`true`/`false`)
+///    to `type: "select"` (`off`/`fast`/`ultrafast`).
 ///
-/// The composer persists whatever vocabulary the catalog showed it, so a
-/// selection saved under the old release — or a session carried across an
-/// Adapter update — still names `off`. Treating that as an unavailable value
-/// failed the whole configuration step before any wire request, which surfaced
-/// as `runtime_switch_configuration_unavailable` on a session whose controls
-/// were all reachable. `on`/`off` mean exactly what `true`/`false` mean, so the
-/// value is translated instead of rejected.
-///
-/// Only a Boolean option is rewritten. A `select` that happens to list `on` and
-/// `off` keeps its own spelling: that is the vocabulary its Agent asked for.
+/// The composer persists whatever vocabulary the catalog previously showed, so
+/// a selection carried across an Adapter update can still hold the previous
+/// vocabulary. Rewriting only against the option kind and rows the Agent
+/// actually advertised prevents `runtime_switch_configuration_unavailable`
+/// without guessing on unrecognized options or values.
 fn canonicalize_boolean_runtime_config_field(
     planner: &SessionConfigPlanner,
     field: &mut RuntimeConfigField,
@@ -20239,18 +20233,34 @@ fn canonicalize_boolean_runtime_config_field(
     let Some(value) = field.value.as_deref() else {
         return;
     };
-    let canonical = match value {
-        "on" => "true",
-        "off" => "false",
-        _ => return,
-    };
     let Ok(Some(option)) = planner.option_for_key(&field.key) else {
         return;
     };
-    if option.kind != ProviderSessionConfigOptionKind::Boolean {
-        return;
+    match option.kind {
+        ProviderSessionConfigOptionKind::Boolean => {
+            let canonical = match value {
+                "on" => "true",
+                "off" => "false",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::Select => {
+            let has_value =
+                |candidate: &str| option.values.iter().any(|item| item.value == candidate);
+            if has_value(value) {
+                return;
+            }
+            let canonical = match value {
+                "false" if has_value("off") => "off",
+                "true" if has_value("fast") && has_value("off") => "fast",
+                "true" if has_value("on") && has_value("off") => "on",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::String => {}
     }
-    field.value = Some(canonical.to_string());
 }
 
 fn runtime_config_value_is_advertised(
@@ -27473,14 +27483,14 @@ mod tests {
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Claude);
 
         let codex = test_acp_config("/managed/node", vec!["/managed/codex-acp.js".to_string()]);
-        persist_managed_runtime(&conn, "codex", "codex-acp", "2.12.0", &codex);
+        persist_managed_runtime(&conn, "codex", "codex-acp", "2.16.1", &codex);
         let identity = client
             .effective_adapter_identity(&AgentId::parse("codex").unwrap(), &codex)
             .unwrap();
-        assert_eq!(identity.adapter_version, "2.12.0");
+        assert_eq!(identity.adapter_version, "2.16.1");
         assert_eq!(
             identity.compatibility_identity,
-            "adapter=codex-acp@2.12.0;runtime=@openai/codex@0.171.0"
+            "adapter=codex-acp@2.16.1;runtime=@openai/codex@0.178.0"
         );
         assert!(identity.exact_descriptor);
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Codex);
@@ -27561,10 +27571,10 @@ mod tests {
         );
         let new = test_acp_config(
             "node",
-            vec!["/managed/opencode/2.4.1/opencode.js".to_string()],
+            vec!["/managed/opencode/2.6.5/opencode.js".to_string()],
         );
         let mut fingerprints = Vec::new();
-        for (config, version) in [(&old, "1.19.3"), (&new, "2.4.1")] {
+        for (config, version) in [(&old, "1.19.3"), (&new, "2.6.5")] {
             client
                 .config_service
                 .update_agent_config(vibex_core::AgentUpdateConfigRequest {
@@ -42298,11 +42308,23 @@ for line in sys.stdin:
                         {"value": "on", "label": "On"},
                         {"value": "off", "label": "Off"}
                     ]
+                },
+                {
+                    "id": "fast-mode",
+                    "label": "Speed",
+                    "category": "speed",
+                    "type": "select",
+                    "currentValue": "off",
+                    "options": [
+                        {"value": "off", "label": "Standard"},
+                        {"value": "fast", "label": "Fast"},
+                        {"value": "ultrafast", "label": "Ultrafast"}
+                    ]
                 }
             ]
         });
         let planner = crate::session_config::SessionConfigPlanner::new(
-            "adapter=claude-agent-acp@0.117.0",
+            "adapter=claude-agent-acp@0.118.1",
             1,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -42319,6 +42341,19 @@ for line in sys.stdin:
             canonicalize_boolean_runtime_config_field(&planner, &mut field);
             assert_eq!(field.value.as_deref(), Some(expected));
         }
+        // Codex 2.16.0+ promoted `fast-mode` from Boolean (`true`/`false`) to a
+        // three-tier speed Select (`off`/`fast`/`ultrafast`). Persisted Boolean
+        // values map cleanly while native Select rows stay untouched.
+        for (requested, expected) in [
+            ("false", "off"),
+            ("true", "fast"),
+            ("ultrafast", "ultrafast"),
+            ("off", "off"),
+        ] {
+            let mut field = field("fast-mode", requested);
+            canonicalize_boolean_runtime_config_field(&planner, &mut field);
+            assert_eq!(field.value.as_deref(), Some(expected));
+        }
         // A value outside the legacy pair is left for the advertisement check
         // to refuse, and a non-Boolean option keeps its own vocabulary.
         let mut unknown = field("ultracode", "maybe");
@@ -42327,6 +42362,9 @@ for line in sys.stdin:
         let mut select = field("provider", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut select);
         assert_eq!(select.value.as_deref(), Some("off"));
+        let mut select_true = field("provider", "true");
+        canonicalize_boolean_runtime_config_field(&planner, &mut select_true);
+        assert_eq!(select_true.value.as_deref(), Some("on"));
         // An option the Agent does not advertise at all is not guessed at.
         let mut absent = field("fast", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut absent);
@@ -50520,7 +50558,7 @@ for line in sys.stdin:
             .unwrap();
         config.models = vec!["mock/model-1".to_string(), "mock/model-2".to_string()];
         let conn = open_database(&fixture.db_path).unwrap();
-        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.35", &config);
+        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.36", &config);
         vibex_db::ProviderSecretReferenceRepository::replace_for_profile(
             &conn,
             &fixture.profile_id,
