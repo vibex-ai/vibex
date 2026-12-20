@@ -195,6 +195,26 @@ impl VibexWorkbench {
         view
     }
 
+    /// Toggles the selected main session's side chat from the right-rail
+    /// activity button so clicking it while open collapses the preview panel,
+    /// matching the toggle behavior of the other right-rail buttons.
+    pub(super) fn toggle_side_chat_for_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.preview_panel_open()
+            && self
+                .selected_session_side_chat_id()
+                .as_deref()
+                .is_some_and(|id| self.code_active_side_chat_session_ids.borrow().contains(id));
+        if active {
+            self.collapse_code_preview(cx);
+        } else {
+            self.open_side_chat_for_selected(None, None, window, cx);
+        }
+    }
+
     /// Opens the selected main session's side chat inside the editor panel,
     /// creating one if none exists yet. Each main session holds at most one
     /// side chat at a time. Optionally inserts `quote_text` into its composer.
@@ -462,6 +482,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.preview_visible = true;
         if !self.last_visibility.preview_docked {
             self.preview_overlay_open = true;
+            self.right_rail_overlay_open = false;
         }
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.open_side_chat_tab(side_chat_id_str, pane_id, cx);

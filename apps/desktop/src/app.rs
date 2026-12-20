@@ -71870,34 +71870,34 @@ impl VibexWorkbench {
                                 "activity-side-chat",
                                 RightRailActivity::SideChat.icon(),
                             )
-                            .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
+                            .tooltip(if side_chat_active {
+                                locale::text("Collapse side chat", "收起侧聊", "收起側聊")
+                            } else {
+                                locale::text("Side Chat", "侧聊", "側聊")
+                            })
                             .selected(side_chat_active)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_side_chat_for_selected(None, None, window, cx)
+                                this.toggle_side_chat_for_selected(window, cx)
                             })),
                         )
                         .context_menu(move |menu, _, _| {
-                            let open_entity = menu_entity.clone();
+                            let toggle_entity = menu_entity.clone();
                             let delete_entity = menu_entity.clone();
                             let delete_id = delete_side_chat_id.clone();
-                            let mut menu = menu
-                                .min_w(px(180.0))
-                                .max_w(px(220.0))
-                                .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Open Side Chat",
-                                        "打开侧聊",
-                                        "開啟側聊",
-                                    ))
+                            let primary_label = if side_chat_active {
+                                locale::text("Collapse Side Chat", "收起侧聊", "收起側聊")
+                            } else {
+                                locale::text("Open Side Chat", "打开侧聊", "開啟側聊")
+                            };
+                            let mut menu = menu.min_w(px(180.0)).max_w(px(220.0)).item(
+                                PopupMenuItem::new(primary_label)
                                     .icon(Icon::default().path("icons/vibex/message-square.svg"))
                                     .on_click(move |_, window, cx| {
-                                        let _ = open_entity.update(cx, |this, cx| {
-                                            this.open_side_chat_for_selected(
-                                                None, None, window, cx,
-                                            );
+                                        let _ = toggle_entity.update(cx, |this, cx| {
+                                            this.toggle_side_chat_for_selected(window, cx);
                                         });
                                     }),
-                                );
+                            );
                             if let Some(sid) = delete_id {
                                 menu = menu.separator().item(
                                     PopupMenuItem::new(locale::text(
@@ -180041,6 +180041,16 @@ mod route_picker_tests {
             "render_right_rail_activity_bar must read the mirrored active side-chat set instead of code_workbench.read(cx)"
         );
         assert!(activity_bar.contains("code_active_side_chat_session_ids"));
+
+        let side_chat_slot = app_source
+            .split_once("RightRailActivity::SideChat => {")
+            .and_then(|(_, tail)| tail.split_once("\n            let drop_position = drop_target"))
+            .map(|(body, _)| body)
+            .expect("RightRailActivity::SideChat branch should remain inspectable");
+        assert!(
+            side_chat_slot.contains("this.toggle_side_chat_for_selected(window, cx)"),
+            "the right-rail side-chat button must toggle open/closed like the other activity buttons"
+        );
 
         let render_fn = app_source
             .split_once("impl Render for VibexWorkbench {")
