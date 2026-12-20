@@ -4,7 +4,7 @@
 //! framed detail identity plates, agent logo clusters, enablement matrices,
 //! skeletons, validation banners, and native import views.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nsh_base::button;
@@ -864,79 +864,136 @@ pub fn detail_identity_plate_with_extras(
     plate.into_element()
 }
 
-/// Compact inline stack of Agent brand marks + summary label for detail spec items.
+/// Maximum number of Agent brand logos shown inline inside a detail spec row
+/// before collapsing remaining enabled Agents into a `{n}+` indicator.
+pub const DETAIL_FACT_AGENTS_MAX_VISIBLE: usize = 8;
+
+/// Deduplicate and sort enabled Agent IDs in canonical catalog order,
+/// appending any unrecognized IDs deterministically at the end.
+pub fn ordered_fact_agents<'a>(
+    enabled_agent_ids: &'a [String],
+    agents: &'a [AgentTargetInfo],
+) -> Vec<&'a str> {
+    let mut enabled_set: BTreeSet<&'a str> = BTreeSet::new();
+    for id in enabled_agent_ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            enabled_set.insert(trimmed);
+        }
+    }
+    let mut ordered: Vec<&'a str> = Vec::with_capacity(enabled_set.len());
+    for agent in agents {
+        if enabled_set.remove(agent.id.as_str()) {
+            ordered.push(agent.id.as_str());
+        }
+    }
+    for remaining in enabled_set {
+        ordered.push(remaining);
+    }
+    ordered
+}
+
+/// Compact inline row of up to 8 enabled Agent brand logos + `{n}+` overflow
+/// counter for detail spec items.
 pub fn facts_agents_summary(
     enabled_agent_ids: &[String],
     agents: &[AgentTargetInfo],
     locale: NshLocale,
     theme: NshTheme,
 ) -> AnyElement {
-    let added_agents: Vec<&AgentTargetInfo> = agents.iter().filter(|a| a.added).collect();
-    let display_ids: Vec<&str> = if enabled_agent_ids.is_empty() {
-        Vec::new()
-    } else {
-        enabled_agent_ids.iter().map(String::as_str).collect()
-    };
+    let ordered = ordered_fact_agents(enabled_agent_ids, agents);
 
-    let all_added_enabled = !added_agents.is_empty()
-        && added_agents
-            .iter()
-            .all(|a| display_ids.contains(&a.id.as_str()));
-
-    let label = if display_ids.is_empty() {
-        locale
-            .tr("No agents", "未分配 Agent", "未分配 Agent")
-            .to_string()
-    } else if all_added_enabled {
-        locale
-            .tr("All added agents", "所有已添加 Agent", "所有已新增 Agent")
-            .to_string()
-    } else {
-        locale.tr_fmt(
-            "{n} agents",
-            "{n} 个 Agent",
-            "{n} 個 Agent",
-            &[("n", display_ids.len().to_string())],
-        )
-    };
+    if ordered.is_empty() {
+        return text(locale.tr("None", "未启用", "未啟用"))
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.fg_muted)
+            .truncate()
+            .into_element();
+    }
 
     let agent_map: BTreeMap<&str, &AgentTargetInfo> =
         agents.iter().map(|a| (a.id.as_str(), a)).collect();
 
-    let mut row = view().flex_row().items_center().gap(px(6.0)).min_w(px(0.0));
+    let visible_count = ordered.len().min(DETAIL_FACT_AGENTS_MAX_VISIBLE);
+    let visible = &ordered[..visible_count];
+    let overflow = &ordered[visible_count..];
 
-    if !display_ids.is_empty() {
-        let mut marks = view()
-            .flex_row()
-            .items_center()
-            .gap(px(3.0))
-            .flex_shrink_0();
-        for id in display_ids.iter().take(4) {
-            let identity = agent_map
-                .get(*id)
-                .map(|a| a.brand_identity.as_str())
-                .unwrap_or(*id);
-            marks = marks.child(icons::agent_brand_logo(
-                identity,
-                false,
-                14.0,
-                theme.fg,
-                theme.fg_muted,
-            ));
-        }
-        row = row.child(marks);
+    let mut marks = view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .flex_shrink_0();
+    for id in visible {
+        let identity = agent_map
+            .get(*id)
+            .map(|a| a.brand_identity.as_str())
+            .unwrap_or(*id);
+        let display_name = agent_map
+            .get(*id)
+            .map(|a| a.display_name.as_str())
+            .unwrap_or(*id);
+        marks = marks.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .tooltip(tonal_tooltip(display_name, theme))
+                .child(icons::agent_brand_logo(
+                    identity,
+                    false,
+                    15.0,
+                    theme.fg,
+                    theme.fg_muted,
+                )),
+        );
     }
 
-    row.child(
-        text(label)
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.fg)
-            .truncate(),
-    )
-    .into_element()
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .min_h(px(18.0))
+        .min_w(px(0.0))
+        .child(marks);
+
+    if !overflow.is_empty() {
+        let extra = overflow.len();
+        let overflow_names: Vec<&str> = overflow
+            .iter()
+            .map(|id| {
+                agent_map
+                    .get(*id)
+                    .map(|a| a.display_name.as_str())
+                    .unwrap_or(*id)
+            })
+            .collect();
+        let overflow_tip = locale.tr_fmt(
+            "{n} more: {names}",
+            "另有 {n} 个：{names}",
+            "另有 {n} 個：{names}",
+            &[
+                ("n", extra.to_string()),
+                ("names", overflow_names.join(", ")),
+            ],
+        );
+        row = row.child(
+            view()
+                .flex_shrink_0()
+                .tooltip(tonal_tooltip(overflow_tip, theme))
+                .child(
+                    text(format!("{extra}+"))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    row.into_element()
 }
 
 /// Equal-height tonal skeleton placeholders shown while a list loads.

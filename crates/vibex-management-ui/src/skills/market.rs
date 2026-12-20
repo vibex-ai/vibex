@@ -399,17 +399,27 @@ pub fn render_skill_install_review(
         facts_agents_summary(&selected, &agents_for_fact, locale, theme)
     });
 
-    let installs_fact = if target.installs > 0 {
-        format_compact_number(target.installs)
+    let publisher_fact = if target.official {
+        locale.tr("Official", "官方认证", "官方認證")
     } else {
-        "—".to_string()
+        locale.tr("Community", "社区贡献", "社群貢獻")
     };
+
     let size_fact = skills
         .market_document
         .as_ref()
         .map(|doc| {
             if doc.files.is_empty() {
-                format_bytes(doc.bytes)
+                let lines = doc.body.lines().count().max(1);
+                locale.tr_fmt(
+                    "{size} · {lines} lines",
+                    "{size} · {lines} 行",
+                    "{size} · {lines} 行",
+                    &[
+                        ("size", format_bytes(doc.bytes)),
+                        ("lines", lines.to_string()),
+                    ],
+                )
             } else {
                 locale.tr_fmt(
                     "{size} · {n} files",
@@ -422,12 +432,10 @@ pub fn render_skill_install_review(
                 )
             }
         })
-        .unwrap_or_else(|| {
-            if skills.market_preview_loading {
-                locale.tr("Loading", "读取中", "讀取中").to_string()
-            } else {
-                "—".to_string()
-            }
+        .or_else(|| {
+            skills
+                .market_preview_loading
+                .then(|| locale.tr("Loading", "读取中", "讀取中").to_string())
         });
 
     let meta_line = if !target.slug.trim().is_empty() {
@@ -442,7 +450,7 @@ pub fn render_skill_install_review(
         .filter(|s| !s.trim().is_empty())
         .map(|s| clamp_card_summary(s, 220));
 
-    let specs = vec![
+    let mut specs = vec![
         DetailSpecItem::custom(
             locale.tr("Agents", "启用 Agent", "啟用 Agent"),
             agents_fact_value,
@@ -454,23 +462,49 @@ pub fn render_skill_install_review(
             theme,
         ),
         DetailSpecItem::text(
-            locale.tr("Installs", "安装量", "安裝量"),
-            installs_fact,
-            false,
-            theme,
-        ),
-        DetailSpecItem::text(
-            locale.tr("Bundle size", "包体大小", "套件大小"),
-            size_fact,
+            locale.tr("Publisher", "来源认证", "來源認證"),
+            publisher_fact,
             false,
             theme,
         ),
     ];
 
+    let slug_trimmed = target.slug.trim();
+    if !slug_trimmed.is_empty() && slug_trimmed != target.name.trim() {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Slug", "Skill 标识", "Skill 識別"),
+            slug_trimmed,
+            true,
+            theme,
+        ));
+    }
+
+    if target.installs > 0 {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Installs", "安装量", "安裝量"),
+            format_compact_number(target.installs),
+            false,
+            theme,
+        ));
+    }
+
+    if let Some(bundle) = size_fact {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Bundle", "包体内容", "套件內容"),
+            bundle,
+            false,
+            theme,
+        ));
+    }
+
+    let card_title_badge = installed.then(|| {
+        status_badge(locale.tr("Installed", "已安装", "已安裝"), theme.success).into_element()
+    });
+
     let identity_plate = detail_identity_plate(
         resource_mark_slot(icon_uri, icons::sparkles(), 48.0, theme).into_element(),
         target.name.clone(),
-        None,
+        card_title_badge,
         Some(meta_line),
         summary,
         specs,

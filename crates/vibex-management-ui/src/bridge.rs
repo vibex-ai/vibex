@@ -6,15 +6,15 @@ use std::sync::Arc;
 
 use vibex_core::{
     AgentAuthMethodKind, AgentBuiltinTool, AgentInstallStatus, AgentManagedInstallStatus,
-    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, McpMarketEntry,
-    McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse, McpServerEnvEntry,
-    McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind, ModelCatalogAvailability,
-    Prompt, PromptStatus, ProviderKind, ProviderModelWireApi, ProviderReasoningEffortLevel,
-    RouteStrategy, Skill, SkillDiscoveryResponse, SkillMarketDocument, SkillMarketEntry,
-    SkillMarketSort,
+    AgentProgramPreference, GatewayKeyState, GatewayTokenWindow, MarketEnvRequirement,
+    McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerDiscoveryResponse,
+    McpServerEnvEntry, McpServerHeaderEntry, McpServerScopeKind, McpServerTransportKind,
+    ModelCatalogAvailability, Prompt, PromptStatus, ProviderKind, ProviderModelWireApi,
+    ProviderReasoningEffortLevel, RouteStrategy, Skill, SkillDiscoveryResponse,
+    SkillMarketDocument, SkillMarketEntry, SkillMarketSort,
 };
 use vibex_desktop_model::ManagementSection;
-use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance};
+use vibex_nsh_ui::{NshBridge, NshLocale, NshThemePalette, NshUiAppearance, format_bytes};
 
 /// Page size used by both MCP and Skill markets (matches desktop contract).
 pub const MARKET_PAGE_SIZE: usize = 20;
@@ -2388,6 +2388,156 @@ pub fn mcp_market_entry_id(tags: &[String]) -> Option<&str> {
         .find_map(|tag| tag.strip_prefix("market:"))
         .map(str::trim)
         .filter(|entry_id| !entry_id.is_empty())
+}
+
+/// Extract the host[:port] component from an `http://` or `https://` URL.
+pub fn extract_url_host(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    if host.is_empty() { None } else { Some(host) }
+}
+
+/// Format a Unix epoch millisecond timestamp as a UTC calendar date
+/// (`YYYY-MM-DD`). Returns `None` for non-positive timestamps.
+pub fn format_epoch_ms_date(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
+    let days = ms / 86_400_000;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Some(format!("{year:04}-{m:02}-{d:02}"))
+}
+
+/// Concise localized summary of an MCP catalog entry's environment / header
+/// configuration requirements for detail header cards.
+pub fn format_mcp_market_env_summary(env: &[MarketEnvRequirement], locale: NshLocale) -> String {
+    if env.is_empty() {
+        return locale.tr("Zero-config", "免配置", "免設定").to_string();
+    }
+    let required = env.iter().filter(|e| e.required).count();
+    let has_secret = env.iter().any(|e| e.secret);
+    let total = env.len();
+
+    if required > 0 && has_secret {
+        locale.tr_fmt(
+            "{n} required · secret",
+            "{n} 项必填 · 含密钥",
+            "{n} 項必填 · 含金鑰",
+            &[("n", required.to_string())],
+        )
+    } else if required > 0 {
+        locale.tr_fmt(
+            "{n} required",
+            "{n} 项必填",
+            "{n} 項必填",
+            &[("n", required.to_string())],
+        )
+    } else if has_secret {
+        locale.tr_fmt(
+            "{n} optional · secret",
+            "{n} 项可选 · 含密钥",
+            "{n} 項可選 · 含金鑰",
+            &[("n", total.to_string())],
+        )
+    } else {
+        locale.tr_fmt(
+            "{n} optional",
+            "{n} 项可选",
+            "{n} 項可選",
+            &[("n", total.to_string())],
+        )
+    }
+}
+
+/// Concise localized summary of an installed MCP server's configured env vars,
+/// headers, and secret references.
+pub fn format_mcp_server_params_summary(server: &McpServer, locale: NshLocale) -> String {
+    let mut parts = Vec::new();
+    if !server.env.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} env",
+            "{n} 环境变量",
+            "{n} 環境變數",
+            &[("n", server.env.len().to_string())],
+        ));
+    }
+    if !server.headers.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} headers",
+            "{n} 请求头",
+            "{n} 請求標頭",
+            &[("n", server.headers.len().to_string())],
+        ));
+    }
+    if !server.secret_references.is_empty() {
+        parts.push(locale.tr_fmt(
+            "{n} secrets",
+            "{n} 密钥",
+            "{n} 金鑰",
+            &[("n", server.secret_references.len().to_string())],
+        ));
+    }
+    if parts.is_empty() {
+        locale.tr("None", "无", "無").to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// Compact localized summary of a Skill Markdown document's byte size and line
+/// count.
+pub fn format_skill_content_summary(content: &str, locale: NshLocale) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    let size = format_bytes(content.len() as u64);
+    let lines = content.lines().count().max(1);
+    Some(locale.tr_fmt(
+        "{size} · {lines} lines",
+        "{size} · {lines} 行",
+        "{size} · {lines} 行",
+        &[("size", size), ("lines", lines.to_string())],
+    ))
+}
+
+/// Filter out internal registry tracking tags (`market:*`) and blanks so detail
+/// cards only show user-facing tags.
+pub fn user_facing_tags(tags: &[String]) -> Vec<&str> {
+    tags.iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty() && !tag.starts_with("market:"))
+        .collect()
+}
+
+/// Derive a repository URL for an installed Skill when its `source_uri` points
+/// to a marketplace slug (`market:<owner>/<repo>/<skill>`) or an HTTP(S) URL.
+pub fn skill_installed_repo_url(source_uri: Option<&str>) -> Option<String> {
+    let raw = source_uri?.trim();
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        return Some(raw.to_string());
+    }
+    let entry_id = raw.strip_prefix("market:")?.trim();
+    let mut parts = entry_id.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() {
+        None
+    } else {
+        Some(format!("https://github.com/{owner}/{repo}"))
+    }
 }
 
 /// Derive the publisher avatar URL from a market-installed Skill's

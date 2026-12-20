@@ -1371,4 +1371,174 @@ mod tests {
         assert!(resolve_model_brand_mark("any").is_none());
         assert!(resolve_model_brand_mark("ephone").is_none());
     }
+
+    #[test]
+    fn detail_header_agent_summary_and_mcp_skill_helpers_match_contract() {
+        use crate::bridge::{
+            AgentTargetInfo, extract_url_host, format_epoch_ms_date, format_mcp_market_env_summary,
+            format_mcp_server_params_summary, format_skill_content_summary,
+            skill_installed_repo_url, user_facing_tags,
+        };
+        use crate::shared::{DETAIL_FACT_AGENTS_MAX_VISIBLE, ordered_fact_agents};
+        use vibex_core::{
+            MarketEnvRequirement, McpServer, McpServerEnvEntry, McpServerHeaderEntry, McpServerId,
+            McpServerScopeKind, McpServerStatus, McpServerTransportKind,
+        };
+
+        // Shared agent summary contract: max 8 visible logos, {extra}+ overflow,
+        // never prints "所有已添加 Agent" / "All added agents".
+        assert_eq!(DETAIL_FACT_AGENTS_MAX_VISIBLE, 8);
+        let shared_src = include_str!("shared.rs");
+        assert!(!shared_src.contains("所有已添加 Agent"));
+        assert!(!shared_src.contains("All added agents"));
+        assert!(shared_src.contains("format!(\"{extra}+\")"));
+
+        let catalog: Vec<AgentTargetInfo> = (1..=10)
+            .map(|i| AgentTargetInfo {
+                id: format!("agent-{i:02}"),
+                display_name: format!("Agent {i}"),
+                brand_identity: format!("agent-{i:02}"),
+                added: true,
+            })
+            .collect();
+        let enabled = vec![
+            "agent-05".to_string(),
+            "agent-02".to_string(),
+            "agent-05".to_string(),
+            "custom-z".to_string(),
+            "agent-01".to_string(),
+        ];
+        assert_eq!(
+            ordered_fact_agents(&enabled, &catalog),
+            vec!["agent-01", "agent-02", "agent-05", "custom-z"]
+        );
+
+        // MCP runtime mode labels describe local/remote transport cleanly.
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Http, NshLocale::ZhCn),
+            "远程 HTTP"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Sse, NshLocale::ZhCn),
+            "远程 SSE"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Stdio, NshLocale::ZhCn),
+            "本地 Stdio"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Http, NshLocale::En),
+            "Remote HTTP"
+        );
+        assert_eq!(
+            i18n::mcp_runtime_mode_label(McpServerTransportKind::Stdio, NshLocale::En),
+            "Local Stdio"
+        );
+
+        assert_eq!(
+            i18n::mcp_package_kind_label("remote", NshLocale::ZhCn).as_deref(),
+            Some("远程托管")
+        );
+        assert_eq!(
+            i18n::mcp_package_kind_label("npm", NshLocale::ZhCn).as_deref(),
+            Some("npm")
+        );
+        assert_eq!(
+            i18n::mcp_package_kind_label("pypi", NshLocale::En).as_deref(),
+            Some("PyPI")
+        );
+
+        // Date and URL host formatting.
+        assert_eq!(format_epoch_ms_date(0), None);
+        assert_eq!(format_epoch_ms_date(-100), None);
+        assert_eq!(
+            format_epoch_ms_date(1_700_000_000_000).as_deref(),
+            Some("2023-11-14")
+        );
+        assert_eq!(
+            format_epoch_ms_date(1_709_164_800_000).as_deref(),
+            Some("2024-02-29")
+        );
+        assert_eq!(
+            extract_url_host("https://colleague.ac/mcp"),
+            Some("colleague.ac")
+        );
+        assert_eq!(
+            extract_url_host("http://localhost:8080/sse"),
+            Some("localhost:8080")
+        );
+        assert_eq!(extract_url_host("not-a-url"), None);
+
+        // Market env & installed server parameter summaries.
+        assert_eq!(
+            format_mcp_market_env_summary(&[], NshLocale::ZhCn),
+            "免配置"
+        );
+        assert_eq!(
+            format_mcp_market_env_summary(
+                &[MarketEnvRequirement {
+                    name: "API_KEY".into(),
+                    target: None,
+                    description: None,
+                    required: true,
+                    secret: true,
+                    default_value: None,
+                    placeholder: None,
+                }],
+                NshLocale::ZhCn,
+            ),
+            "1 项必填 · 含密钥"
+        );
+
+        let server = McpServer {
+            id: McpServerId::new(),
+            display_name: "Demo".into(),
+            transport_kind: McpServerTransportKind::Http,
+            status: McpServerStatus::Enabled,
+            scope_kind: McpServerScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+            command: None,
+            args: vec![],
+            env: vec![McpServerEnvEntry {
+                name: "TOKEN".into(),
+                value: "x".into(),
+            }],
+            url: Some("https://api.example.com/mcp".into()),
+            headers: vec![McpServerHeaderEntry {
+                name: "X-Auth".into(),
+                value: "y".into(),
+            }],
+            description: None,
+            tags: vec!["market:demo/server".into(), "productivity".into()],
+            secret_references: vec![],
+            provider_matrix: vec![],
+            agent_matrix: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 1_709_164_800_000,
+            deleted_at_ms: None,
+        };
+        assert_eq!(
+            format_mcp_server_params_summary(&server, NshLocale::ZhCn),
+            "1 环境变量 · 1 请求头"
+        );
+        assert_eq!(user_facing_tags(&server.tags), vec!["productivity"]);
+
+        // Skill content and repository URL helpers.
+        assert_eq!(format_skill_content_summary("   ", NshLocale::ZhCn), None);
+        assert!(
+            format_skill_content_summary("# Heading\nline 2\nline 3", NshLocale::ZhCn)
+                .as_deref()
+                .is_some_and(|s| s.ends_with("3 行"))
+        );
+        assert_eq!(
+            skill_installed_repo_url(Some("market:acme/skills/deploy")).as_deref(),
+            Some("https://github.com/acme/skills")
+        );
+        assert_eq!(
+            skill_installed_repo_url(Some("https://example.com/repo")).as_deref(),
+            Some("https://example.com/repo")
+        );
+        assert_eq!(skill_installed_repo_url(Some("/local/path")), None);
+    }
 }

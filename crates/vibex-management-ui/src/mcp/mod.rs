@@ -23,8 +23,9 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, mcp_market_entry_id,
-        mcp_server_endpoint_summary, resource_market_icon_url,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, extract_url_host,
+        format_epoch_ms_date, format_mcp_server_params_summary, mcp_market_entry_id,
+        mcp_server_endpoint_summary, resource_market_icon_url, user_facing_tags,
     },
     i18n,
     overlays::ConfirmModalState,
@@ -1154,15 +1155,21 @@ fn render_mcp_server_detail(
     );
 
     let endpoint = mcp_server_endpoint_summary(server);
-    let specs = vec![
+    let market_id = mcp_market_entry_id(&server.tags);
+    let source_fact = if market_id.is_some() {
+        locale.tr("Marketplace", "市场安装", "市集安裝")
+    } else {
+        locale.tr("Custom", "手动配置", "手動設定")
+    };
+    let mut specs = vec![
         DetailSpecItem::custom(
-            locale.tr("Agents", "适用 Agent", "適用 Agent"),
+            locale.tr("Agents", "启用 Agent", "啟用 Agent"),
             facts_agents_summary(&enabled_agent_ids, &snap.agents, locale, theme),
         ),
         DetailSpecItem::text(
-            locale.tr("Transport", "传输方式", "傳輸方式"),
-            i18n::mcp_transport_label(server.transport_kind),
-            true,
+            locale.tr("Runtime", "运行方式", "執行方式"),
+            i18n::mcp_runtime_mode_label(server.transport_kind, locale),
+            false,
             theme,
         ),
         DetailSpecItem::text(
@@ -1172,22 +1179,80 @@ fn render_mcp_server_detail(
             theme,
         ),
         DetailSpecItem::text(
-            locale.tr("Parameters", "环境变量 / 请求头", "環境變數 / 請求標頭"),
-            format!("{}", server.env.len() + server.headers.len()),
-            true,
+            locale.tr("Source", "来源", "來源"),
+            source_fact,
+            false,
             theme,
         ),
     ];
+
+    if server.transport_kind == McpServerTransportKind::Stdio {
+        if let Some(cmd) = server
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            specs.push(DetailSpecItem::text(
+                locale.tr("Command", "启动命令", "啟動指令"),
+                cmd,
+                true,
+                theme,
+            ));
+        }
+    } else if let Some(host) = server.url.as_deref().and_then(extract_url_host) {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Host", "服务域名", "服務網域"),
+            host,
+            true,
+            theme,
+        ));
+    }
+
+    specs.push(DetailSpecItem::text(
+        locale.tr("Config", "配置项", "設定項"),
+        format_mcp_server_params_summary(server, locale),
+        false,
+        theme,
+    ));
+
+    if let Some(updated) = format_epoch_ms_date(server.updated_at_ms) {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Updated", "更新日期", "更新日期"),
+            updated,
+            false,
+            theme,
+        ));
+    }
+
+    let tags = user_facing_tags(&server.tags);
+    if !tags.is_empty() {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Tags", "标签", "標籤"),
+            tags.join(" · "),
+            false,
+            theme,
+        ));
+    }
+
+    let meta_line = if let Some(entry_id) = market_id {
+        format!(
+            "MCP · {} · {entry_id}",
+            i18n::mcp_runtime_mode_label(server.transport_kind, locale)
+        )
+    } else {
+        format!(
+            "MCP · {} · {}",
+            i18n::mcp_runtime_mode_label(server.transport_kind, locale),
+            i18n::mcp_scope_label(server.scope_kind, locale),
+        )
+    };
 
     let identity_plate = detail_identity_plate(
         resource_mark_slot(icon_uri, icons::plug(), 48.0, theme).into_element(),
         server.display_name.clone(),
         None,
-        Some(format!(
-            "{} · {}",
-            i18n::mcp_transport_label(server.transport_kind),
-            i18n::mcp_scope_label(server.scope_kind, locale),
-        )),
+        Some(meta_line),
         server.description.clone(),
         specs,
         theme,

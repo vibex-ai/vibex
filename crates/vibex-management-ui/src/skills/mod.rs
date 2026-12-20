@@ -20,8 +20,9 @@ use vibex_nsh_ui::{
 
 use crate::{
     bridge::{
-        ManagementBridge, ManagementCommand, ManagementSnapshot, resource_market_icon_url,
-        skill_market_icon_url_for_source_uri, skill_market_search_query,
+        ManagementBridge, ManagementCommand, ManagementSnapshot, format_epoch_ms_date,
+        format_skill_content_summary, resource_market_icon_url, skill_installed_repo_url,
+        skill_market_icon_url_for_source_uri, skill_market_search_query, user_facing_tags,
     },
     i18n,
     overlays::ConfirmModalState,
@@ -1055,7 +1056,30 @@ fn render_skill_detail(
     let id_del = skill_id.clone();
     let name_del = skill.display_name.clone();
 
-    let bar_actions = vec![
+    let mut bar_actions: Vec<AnyElement> = Vec::new();
+    if let Some(repo_url) = skill_installed_repo_url(skill.source_uri.as_deref()) {
+        let tip = repo_url.clone();
+        let b_repo = bridge.clone();
+        bar_actions.push(
+            view()
+                .tooltip(tonal_tooltip(tip, theme))
+                .child(secondary_btn(
+                    locale.tr("Repository", "源码仓库", "原始碼倉庫"),
+                    Some(icons::external_link()),
+                    false,
+                    false,
+                    28.0,
+                    theme,
+                    move || {
+                        b_repo.send(ManagementCommand::OpenExternalUrl {
+                            url: repo_url.clone(),
+                        })
+                    },
+                ))
+                .into_element(),
+        );
+    }
+    bar_actions.extend([
         secondary_btn(
             locale.tr("Edit", "编辑", "編輯"),
             Some(icons::pencil()),
@@ -1096,7 +1120,7 @@ fn render_skill_detail(
                 }));
             },
         ),
-    ];
+    ]);
 
     let bar = workbench_breadcrumb_bar(
         locale.tr("Skills", "Skills", "Skills"),
@@ -1117,9 +1141,28 @@ fn render_skill_detail(
         move || local.detail_id.set(None),
     );
 
-    let specs = vec![
+    let body_text = skill
+        .body
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            skill
+                .content_preview
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        });
+
+    let origin_fact = skill
+        .source_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("market:").unwrap_or(s))
+        .unwrap_or_else(|| locale.tr("Local", "本地", "本機"));
+
+    let mut specs = vec![
         DetailSpecItem::custom(
-            locale.tr("Agents", "适用 Agent", "適用 Agent"),
+            locale.tr("Agents", "启用 Agent", "啟用 Agent"),
             facts_agents_summary(&enabled_agent_ids, &snap.agents, locale, theme),
         ),
         DetailSpecItem::text(
@@ -1134,13 +1177,44 @@ fn render_skill_detail(
             false,
             theme,
         ),
-        DetailSpecItem::text(
-            locale.tr("Origin", "源标识", "來源識別"),
-            skill.source_uri.as_deref().unwrap_or("Local"),
-            true,
-            theme,
-        ),
     ];
+
+    if let Some(content_summary) =
+        body_text.and_then(|content| format_skill_content_summary(content, locale))
+    {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Content", "文档体量", "文件體量"),
+            content_summary,
+            false,
+            theme,
+        ));
+    }
+
+    specs.push(DetailSpecItem::text(
+        locale.tr("Origin", "源标识", "來源識別"),
+        origin_fact,
+        true,
+        theme,
+    ));
+
+    if let Some(updated) = format_epoch_ms_date(skill.updated_at_ms) {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Updated", "更新日期", "更新日期"),
+            updated,
+            false,
+            theme,
+        ));
+    }
+
+    let tags = user_facing_tags(&skill.tags);
+    if !tags.is_empty() {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Tags", "标签", "標籤"),
+            tags.join(" · "),
+            false,
+            theme,
+        ));
+    }
 
     let identity_plate = detail_identity_plate(
         resource_mark_slot(icon_uri, icons::sparkles(), 48.0, theme).into_element(),
@@ -1208,16 +1282,6 @@ fn render_skill_detail(
         },
     ));
 
-    let body_text = skill
-        .body
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            skill
-                .content_preview
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-        });
     if let Some(markdown) = body_text {
         let b_md = bridge;
         stage = stage.child(section_card(

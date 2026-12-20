@@ -16,7 +16,8 @@ use vibex_nsh_ui::{
 use crate::{
     bridge::{
         MARKET_PAGE_SIZE, ManagementBridge, ManagementCommand, ManagementSnapshot,
-        market_timestamp_date, mcp_market_command_preview,
+        extract_url_host, format_mcp_market_env_summary, market_timestamp_date,
+        mcp_market_command_preview,
     },
     i18n,
     mcp::McpLocalState,
@@ -280,15 +281,6 @@ pub(crate) fn mcp_card_origin_footnote(entry: &McpMarketEntry) -> String {
     }
 }
 
-fn extract_url_host(raw: &str) -> Option<&str> {
-    let rest = raw
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| raw.trim().strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next()?.trim();
-    if host.is_empty() { None } else { Some(host) }
-}
-
 /// Sticky-breadcrumb (`1120px` stage) MCP Catalog Detail & Install Review page.
 pub fn render_mcp_install_review(
     snap: &ManagementSnapshot,
@@ -368,7 +360,7 @@ pub fn render_mcp_install_review(
         .map(str::to_string);
 
     let mut bar_actions: Vec<AnyElement> = Vec::new();
-    if let Some(url) = homepage_url.or(repo_url) {
+    if let Some(url) = homepage_url {
         let tip = url.clone();
         let b_link = bridge.clone();
         bar_actions.push(
@@ -376,6 +368,24 @@ pub fn render_mcp_install_review(
                 .tooltip(tonal_tooltip(tip, theme))
                 .child(secondary_btn(
                     locale.tr("Website", "主页", "主頁"),
+                    Some(icons::external_link()),
+                    false,
+                    false,
+                    28.0,
+                    theme,
+                    move || b_link.send(ManagementCommand::OpenExternalUrl { url: url.clone() }),
+                ))
+                .into_element(),
+        );
+    }
+    if let Some(url) = repo_url {
+        let tip = url.clone();
+        let b_link = bridge.clone();
+        bar_actions.push(
+            view()
+                .tooltip(tonal_tooltip(tip, theme))
+                .child(secondary_btn(
+                    locale.tr("Repository", "源码仓库", "原始碼倉庫"),
                     Some(icons::external_link()),
                     false,
                     false,
@@ -416,35 +426,24 @@ pub fn render_mcp_install_review(
         facts_agents_summary(&selected, &agents_for_fact, locale, theme)
     });
 
-    let runs_fact = target
-        .url
+    let runtime_fact = i18n::mcp_runtime_mode_label(target.transport, locale);
+    let config_fact = format_mcp_market_env_summary(&target.env, locale);
+    let package_fact = target
+        .package_kind
         .as_deref()
-        .and_then(extract_url_host)
-        .map(str::to_string)
+        .and_then(|kind| i18n::mcp_package_kind_label(kind, locale))
         .or_else(|| {
-            target
-                .command
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|cmd| format!("stdio · {cmd}"))
-        })
-        .unwrap_or_else(|| i18n::mcp_transport_label(target.transport).to_string());
-
-    let version_fact = target
-        .version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|v| format!("v{}", v.trim_start_matches('v')))
-        .unwrap_or_else(|| "—".to_string());
-
-    let updated_fact = target
-        .updated_at
-        .as_deref()
-        .and_then(market_timestamp_date)
-        .map(str::to_string)
-        .unwrap_or_else(|| "—".to_string());
+            (target.transport == McpServerTransportKind::Stdio)
+                .then(|| {
+                    target
+                        .command
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .flatten()
+        });
 
     let publisher_fact = target
         .author
@@ -454,45 +453,78 @@ pub fn render_mcp_install_review(
         .unwrap_or(&target.id)
         .to_string();
 
-    let specs = vec![
+    let mut specs = vec![
         DetailSpecItem::custom(
             locale.tr("Agents", "启用 Agent", "啟用 Agent"),
             agents_fact_value,
         ),
         DetailSpecItem::text(
-            locale.tr("Endpoint", "运行方式", "執行方式"),
-            runs_fact,
-            true,
-            theme,
-        ),
-        DetailSpecItem::text(
-            locale.tr("Publisher", "发布者", "發布者"),
-            publisher_fact,
+            locale.tr("Runtime", "运行方式", "執行方式"),
+            runtime_fact,
             false,
             theme,
         ),
         DetailSpecItem::text(
-            locale.tr("Version", "版本", "版本"),
-            version_fact,
-            true,
-            theme,
-        ),
-        DetailSpecItem::text(
-            locale.tr("Updated", "更新日期", "更新日期"),
-            updated_fact,
+            locale.tr("Config", "配置要求", "設定需求"),
+            config_fact,
             false,
             theme,
         ),
     ];
 
+    if let Some(package) = package_fact {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Distribution", "分发方式", "發佈方式"),
+            package,
+            false,
+            theme,
+        ));
+    }
+
+    specs.push(DetailSpecItem::text(
+        locale.tr("Publisher", "发布者", "發布者"),
+        publisher_fact,
+        false,
+        theme,
+    ));
+
+    if let Some(version) = target
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Version", "版本", "版本"),
+            format!("v{}", version.trim_start_matches('v')),
+            true,
+            theme,
+        ));
+    }
+
+    if let Some(updated) = target.updated_at.as_deref().and_then(market_timestamp_date) {
+        specs.push(DetailSpecItem::text(
+            locale.tr("Updated", "更新日期", "更新日期"),
+            updated,
+            false,
+            theme,
+        ));
+    }
+
+    let card_title_badge = installed.then(|| {
+        status_badge(locale.tr("Installed", "已安装", "已安裝"), theme.success).into_element()
+    });
+    let meta_line = if !target.id.trim().is_empty() && target.id.trim() != target.name.trim() {
+        format!("MCP · {}", target.id.trim())
+    } else {
+        format!("MCP · {}", i18n::mcp_transport_label(target.transport))
+    };
+
     let identity_plate = detail_identity_plate(
         resource_mark_slot(icon_uri, icons::plug(), 48.0, theme).into_element(),
         target.name.clone(),
-        None,
-        Some(format!(
-            "MCP · {}",
-            i18n::mcp_transport_label(target.transport)
-        )),
+        card_title_badge,
+        Some(meta_line),
         target.description.clone(),
         specs,
         theme,
