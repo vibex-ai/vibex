@@ -24978,7 +24978,7 @@ impl VibexWorkbench {
         let agent_monitor = runtime.agent_updates();
         agent_monitor.set_settings(self.ui_state.desktop_behavior.agent_updates.clone());
         agent_monitor.reconcile_all_from_db();
-        let _ = agent_monitor.start_background_loop();
+        let _ = agent_monitor.start_background_loop(&gpui_tokio::Tokio::handle(cx));
         let mut agent_updates = agent_monitor.subscribe();
         self.apply_agent_update_snapshot(agent_updates.borrow_and_update().clone(), cx);
         let (agent_signal_tx, mut agent_signal_rx) = mpsc::channel(8);
@@ -77785,6 +77785,9 @@ impl VibexWorkbench {
 
         panel_shell
             .min_w_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 if this.update_panel_open {
                     this.update_panel_dismissed_by_mouse_down_out_at = Some(Instant::now());
@@ -168883,6 +168886,8 @@ mod tests {
         assert!(panel.contains("close-update-panel"));
         assert!(panel.contains("open-update-notes"));
         assert!(panel.contains("open_update_settings"));
+        assert!(panel.contains(".occlude()"));
+        assert!(panel.contains(".on_scroll("));
 
         let auto = source
             .split_once("    fn maybe_auto_download(")

@@ -318,11 +318,15 @@ impl AgentUpdateMonitor {
         }
     }
 
-    /// Starts the desktop-only background check & idle-drain loop.
+    /// Starts the desktop-only background check & idle-drain loop on the given
+    /// Tokio runtime handle.
     ///
     /// Calling this more than once is a no-op. Headless server, mobile, and
     /// TUI never start this loop.
-    pub fn start_background_loop(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+    pub fn start_background_loop(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Option<JoinHandle<()>> {
         if self.stopped.load(Ordering::Acquire) {
             return None;
         }
@@ -334,7 +338,7 @@ impl AgentUpdateMonitor {
             return None;
         }
         let monitor = Arc::clone(self);
-        Some(tokio::spawn(async move {
+        Some(runtime.spawn(async move {
             monitor.run_background_loop().await;
         }))
     }
@@ -1736,5 +1740,50 @@ mod tests {
                 "0.12.0".to_string(),
             )]
         );
+    }
+
+    #[test]
+    fn start_background_loop_succeeds_from_non_tokio_thread_with_explicit_handle() {
+        use crate::DesktopRuntimeFacade as _;
+
+        let tokio_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let runtime = tokio_rt
+            .block_on(crate::DesktopRuntime::start(
+                crate::DesktopRuntimeConfig::isolated_test(temp_dir.path()),
+            ))
+            .expect("start desktop runtime");
+        let monitor = runtime.agent_updates();
+
+        // Simulate GPUI's main thread, which does not have a Tokio runtime entered.
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        monitor.set_settings(AgentUpdateSettings::default());
+        monitor.reconcile_all_from_db();
+
+        let handle = monitor
+            .start_background_loop(tokio_rt.handle())
+            .expect("first background loop start should spawn on handle");
+        assert!(
+            monitor.start_background_loop(tokio_rt.handle()).is_none(),
+            "second background loop start must be a no-op"
+        );
+
+        monitor.shutdown();
+        tokio_rt
+            .block_on(async { timeout(Duration::from_secs(2), handle).await })
+            .expect("background loop should stop promptly on shutdown")
+            .expect("background loop task should not panic");
+        assert!(
+            monitor.start_background_loop(tokio_rt.handle()).is_none(),
+            "background loop must not start after shutdown"
+        );
+
+        tokio_rt
+            .block_on(runtime.shutdown())
+            .expect("shutdown desktop runtime");
     }
 }
