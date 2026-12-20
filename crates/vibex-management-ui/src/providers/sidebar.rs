@@ -1106,95 +1106,58 @@ fn render_provider_overview_card(
     };
 
     let subtitle = format_provider_card_subtitle(item);
-    let models_label = locale.tr_fmt(
-        "{n} models",
-        "{n} 个模型",
-        "{n} 個模型",
-        &[("n", item.model_ids.len().to_string())],
-    );
 
-    let model_row: AnyElement =
-        if let Some((primary_model, extra)) = provider_primary_model_preview(item) {
-            let mut row = view()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(21.0))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(card_meta_tag(primary_model, true, !item.enabled, theme));
-            if extra > 0 {
-                row = row.child(
-                    text(format!("{extra}+"))
-                        .flex_shrink_0()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .tabular_nums()
-                        .text_color(theme.fg_muted),
-                );
-            }
-            if !item.model_ids.is_empty() {
-                row = row.tooltip(tonal_tooltip(
-                    provider_models_tooltip(&item.model_ids, locale),
-                    theme,
-                ));
-            }
-            row.into_element()
-        } else {
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .min_h(px(21.0))
-                .flex_row()
-                .items_center()
-                .child(
-                    text(locale.tr("No models configured", "未配置模型", "未設定模型"))
-                        .text_size(px(11.5))
-                        .text_color(with_alpha(theme.fg_muted, 0.80))
-                        .truncate(),
-                )
-                .into_element()
-        };
-
-    let mut meta_line = view()
+    let mut body_row = view()
         .w_full()
         .min_w(px(0.0))
-        .min_h(px(17.0))
+        .min_h(px(24.0))
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .child(
-            text(models_label)
-                .text_size(px(11.5))
-                .tabular_nums()
-                .text_color(theme.fg_muted)
-                .flex_shrink_0(),
-        );
+        .gap(px(6.0));
 
-    if !item.needs_key && !item.key_names.is_empty() {
-        let keys_label = locale.tr_fmt(
-            "{n} keys",
-            "{n} 密钥",
-            "{n} 金鑰",
-            &[("n", item.key_names.len().to_string())],
-        );
-        meta_line = meta_line.child(card_meta_sep(theme)).child(
-            text(keys_label)
+    if let Some((primary_model, extra)) = provider_primary_model_preview(item) {
+        let mut model_group = view()
+            .min_w(px(0.0))
+            .flex_shrink(1.0)
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(card_meta_tag(primary_model, true, !item.enabled, theme));
+        if extra > 0 {
+            model_group = model_group.child(
+                text(format!("{extra}+"))
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .tabular_nums()
+                    .text_color(theme.fg_muted),
+            );
+        }
+        if !item.model_ids.is_empty() {
+            model_group = model_group.tooltip(tonal_tooltip(
+                provider_models_tooltip(&item.model_ids, locale),
+                theme,
+            ));
+        }
+        body_row = body_row.child(model_group);
+    } else {
+        body_row = body_row.child(
+            text(locale.tr("No models configured", "未配置模型", "未設定模型"))
                 .text_size(px(11.5))
-                .tabular_nums()
                 .text_color(theme.fg_muted)
-                .flex_shrink_0(),
+                .truncate(),
         );
     }
 
-    let status_el: AnyElement = if !item.enabled {
-        text(locale.tr("Disabled", "已停用", "已停用"))
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_size(px(11.5))
-            .text_color(theme.fg_muted)
-            .truncate()
-            .into_element()
+    // Only surface noteworthy trailing metadata (disabled, real health check
+    // result, or multi-key pool) so steady-state cards stay calm and uncluttered.
+    if !item.enabled {
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(locale.tr("Disabled", "已停用", "已停用"))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
     } else if matches!(
         item.health_tone,
         ProviderHealthTone::Pass | ProviderHealthTone::Warn | ProviderHealthTone::Fail
@@ -1206,60 +1169,47 @@ fn render_provider_overview_card(
             ProviderHealthTone::Warn | ProviderHealthTone::Fail => dot_color,
             _ => theme.fg_muted,
         };
-        view()
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                view()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(dot_color),
-            )
-            .child(
-                text(item.health_label.clone())
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0))
-                    .text_size(px(11.5))
-                    .text_color(text_color)
-                    .truncate(),
-            )
-            .into_element()
-    } else {
-        let label = if !item.health_label.is_empty() {
-            item.health_label.clone()
-        } else {
-            locale.tr("Unchecked", "未检测", "未檢測").to_string()
-        };
-        text(label)
-            .flex_shrink(1.0)
-            .min_w(px(0.0))
-            .text_size(px(11.5))
-            .text_color(with_alpha(theme.fg_muted, 0.80))
-            .truncate()
-            .into_element()
-    };
-
-    meta_line = meta_line.child(card_meta_sep(theme)).child(status_el);
-
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(44.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(model_row)
-        .child(meta_line);
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(dot_color),
+                )
+                .child(
+                    text(item.health_label.clone())
+                        .text_size(px(11.5))
+                        .text_color(text_color),
+                ),
+        );
+    } else if !item.needs_key && item.key_names.len() >= 2 {
+        let keys_label = locale.tr_fmt(
+            "{n} keys",
+            "{n} 密钥",
+            "{n} 金鑰",
+            &[("n", item.key_names.len().to_string())],
+        );
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(keys_label)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .tabular_nums()
+                .text_color(theme.fg_muted),
+        );
+    }
 
     let footer_meta = if !item.bound_agent_ids.is_empty() {
         agent_logo_cluster(&item.bound_agent_ids, agents, theme)
     } else {
         text(locale.tr("No agents bound", "未绑定 Agent", "未綁定 Agent"))
             .text_size(px(11.5))
-            .text_color(with_alpha(theme.fg_muted, 0.78))
+            .text_color(theme.fg_muted)
             .truncate()
             .into_element()
     };
@@ -1286,7 +1236,7 @@ fn render_provider_overview_card(
         title_badge,
         Some(subtitle),
         top_trailing,
-        body.into_element(),
+        body_row.into_element(),
         footer_meta,
         trailing_action,
         theme,
@@ -1314,22 +1264,21 @@ fn render_route_overview_card(
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    let icon_accent = if item.enabled {
-        theme.info
-    } else {
-        theme.fg_muted
-    };
     let icon_tile = view()
         .size(px(34.0))
-        .rounded(px(8.0))
-        .bg(with_alpha(icon_accent, 0.12))
-        .border_1()
-        .border_color(with_alpha(icon_accent, 0.22))
         .flex_shrink_0()
         .flex_row()
         .items_center()
         .justify_center()
-        .child(svg(icons::route()).size(px(18.0)).text_color(icon_accent))
+        .child(
+            svg(icons::route())
+                .size(px(24.0))
+                .text_color(if item.enabled {
+                    theme.info
+                } else {
+                    theme.fg_muted
+                }),
+        )
         .into_element();
 
     let title_badge = if item.hidden {
@@ -1353,15 +1302,7 @@ fn render_route_overview_card(
         })
     });
 
-    let strategy_text = strategy_label(item.strategy, locale);
-    let distinct_virtual_model = item
-        .agent_model_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != item.display_name.trim());
-    let subtitle = distinct_virtual_model
-        .map(str::to_string)
-        .unwrap_or_else(|| strategy_text.to_string());
+    let subtitle = format_route_card_subtitle(item, locale);
 
     let (member_pills, member_extra) = route_member_preview_labels(&item.members);
     let chain_sep = if item.strategy == RouteStrategy::Ordered {
@@ -1369,24 +1310,31 @@ fn render_route_overview_card(
     } else {
         "·"
     };
-    let members_row: AnyElement = if !member_pills.is_empty() {
-        let mut row = view()
-            .w_full()
+    let mut body_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .min_h(px(24.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0));
+
+    if !member_pills.is_empty() {
+        let mut chain = view()
             .min_w(px(0.0))
-            .min_h(px(21.0))
+            .flex_shrink(1.0)
             .flex_row()
             .items_center()
             .gap(px(5.0));
         for (idx, (label, member_enabled)) in member_pills.into_iter().enumerate() {
             if idx > 0 {
-                row = row.child(
+                chain = chain.child(
                     text(chain_sep)
                         .flex_shrink_0()
                         .text_size(px(11.0))
-                        .text_color(with_alpha(theme.fg_muted, 0.72)),
+                        .text_color(theme.fg_muted),
                 );
             }
-            row = row.child(card_meta_tag(
+            chain = chain.child(card_meta_tag(
                 label,
                 false,
                 !item.enabled || !member_enabled,
@@ -1394,7 +1342,7 @@ fn render_route_overview_card(
             ));
         }
         if member_extra > 0 {
-            row = row.child(
+            chain = chain.child(
                 text(format!("{member_extra}+"))
                     .flex_shrink_0()
                     .text_size(px(11.0))
@@ -1403,155 +1351,63 @@ fn render_route_overview_card(
                     .text_color(theme.fg_muted),
             );
         }
-        row.tooltip(tonal_tooltip(
+        body_row = body_row.child(chain.tooltip(tonal_tooltip(
             route_members_tooltip(&item.members, locale),
             theme,
-        ))
-        .into_element()
+        )));
     } else {
-        view()
-            .w_full()
-            .min_w(px(0.0))
-            .min_h(px(21.0))
-            .flex_row()
-            .items_center()
-            .child(
-                text(locale.tr("No upstream members", "未配置上游成员", "未設定上游成員"))
-                    .text_size(px(11.5))
-                    .text_color(with_alpha(theme.fg_muted, 0.80))
-                    .truncate(),
-            )
-            .into_element()
-    };
+        body_row = body_row.child(
+            text(locale.tr("No upstream members", "未配置上游成员", "未設定上游成員"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
 
-    let (dot_color, capacity_text) = if !item.enabled {
-        (
-            theme.fg_muted,
-            locale.tr_fmt(
-                "Disabled · {enabled}/{total} members",
-                "已停用 · {enabled}/{total} 成员",
-                "已停用 · {enabled}/{total} 成員",
-                &[
-                    ("enabled", item.enabled_member_count.to_string()),
-                    ("total", item.total_member_count.to_string()),
-                ],
-            ),
-        )
-    } else if item.total_member_count == 0 {
-        (
-            theme.fg_muted,
-            locale.tr("0 members", "0 个成员", "0 個成員").to_string(),
-        )
-    } else if item.enabled_member_count == 0 {
-        (
-            theme.warning,
-            locale.tr_fmt(
-                "0/{total} active",
-                "0/{total} 成员可用",
-                "0/{total} 成員可用",
-                &[("total", item.total_member_count.to_string())],
-            ),
-        )
-    } else if item.enabled_member_count < item.total_member_count {
-        (
-            theme.warning,
-            locale.tr_fmt(
-                "{enabled}/{total} active",
-                "{enabled}/{total} 成员可用",
-                "{enabled}/{total} 成員可用",
-                &[
-                    ("enabled", item.enabled_member_count.to_string()),
-                    ("total", item.total_member_count.to_string()),
-                ],
-            ),
-        )
-    } else {
-        (
-            theme.success,
-            locale.tr_fmt(
-                "{enabled}/{total} active",
-                "{enabled}/{total} 成员可用",
-                "{enabled}/{total} 成員可用",
-                &[
-                    ("enabled", item.enabled_member_count.to_string()),
-                    ("total", item.total_member_count.to_string()),
-                ],
-            ),
-        )
-    };
-
-    let mut meta_line = view()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(17.0))
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .child(
+    if !item.enabled {
+        body_row = body_row.child(card_meta_sep(theme)).child(
+            text(locale.tr("Disabled", "已停用", "已停用"))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+    } else if item.total_member_count > 0 && item.enabled_member_count < item.total_member_count {
+        body_row = body_row.child(card_meta_sep(theme)).child(
             view()
+                .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .flex_shrink_0()
                 .child(
                     view()
                         .size(px(6.0))
                         .rounded_full()
                         .flex_shrink_0()
-                        .bg(dot_color),
+                        .bg(theme.warning),
                 )
                 .child(
-                    text(capacity_text)
-                        .text_size(px(11.5))
-                        .tabular_nums()
-                        .text_color(if item.enabled {
-                            theme.fg_secondary
-                        } else {
-                            theme.fg_muted
-                        }),
+                    text(locale.tr_fmt(
+                        "{enabled}/{total} active",
+                        "{enabled}/{total} 可用",
+                        "{enabled}/{total} 可用",
+                        &[
+                            ("enabled", item.enabled_member_count.to_string()),
+                            ("total", item.total_member_count.to_string()),
+                        ],
+                    ))
+                    .text_size(px(11.5))
+                    .tabular_nums()
+                    .text_color(theme.warning),
                 ),
         );
-
-    if distinct_virtual_model.is_some() {
-        meta_line = meta_line.child(card_meta_sep(theme)).child(
-            text(strategy_text)
-                .text_size(px(11.5))
-                .text_color(theme.fg_muted)
-                .flex_shrink_0(),
-        );
     }
-
-    if item.rule_count > 0 {
-        let rules_label = locale.tr_fmt(
-            "{n} rules",
-            "{n} 条规则",
-            "{n} 條規則",
-            &[("n", item.rule_count.to_string())],
-        );
-        meta_line = meta_line.child(card_meta_sep(theme)).child(
-            text(rules_label)
-                .text_size(px(11.5))
-                .tabular_nums()
-                .text_color(theme.fg_muted)
-                .flex_shrink_0(),
-        );
-    }
-
-    let body = view()
-        .w_full()
-        .min_w(px(0.0))
-        .min_h(px(44.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(members_row)
-        .child(meta_line);
 
     let footer_meta = if !item.bound_agent_ids.is_empty() {
         agent_logo_cluster(&item.bound_agent_ids, agents, theme)
     } else {
         text(locale.tr("No agents bound", "未绑定 Agent", "未綁定 Agent"))
             .text_size(px(11.5))
-            .text_color(with_alpha(theme.fg_muted, 0.78))
+            .text_color(theme.fg_muted)
             .truncate()
             .into_element()
     };
@@ -1578,7 +1434,7 @@ fn render_route_overview_card(
         title_badge,
         Some(subtitle),
         top_trailing,
-        body.into_element(),
+        body_row.into_element(),
         footer_meta,
         trailing_action,
         theme,
@@ -1602,7 +1458,7 @@ fn card_meta_tag(label: impl Into<String>, monospace: bool, dimmed: bool, theme:
         .text_size(px(11.0))
         .line_height(px(15.0))
         .text_color(if dimmed {
-            with_alpha(theme.fg_muted, 0.78)
+            theme.fg_muted
         } else {
             theme.fg_secondary
         })
@@ -1613,12 +1469,10 @@ fn card_meta_tag(label: impl Into<String>, monospace: bool, dimmed: bool, theme:
     view()
         .min_w(px(0.0))
         .flex_shrink(1.0)
-        .px(px(6.0))
-        .py(px(2.0))
+        .px(px(7.0))
+        .py(px(2.5))
         .rounded(px(5.0))
         .bg(theme.tile_surface)
-        .border_1()
-        .border_color(with_alpha(theme.tile_border, 0.85))
         .overflow_hidden()
         .child(t)
 }
@@ -1627,7 +1481,7 @@ fn card_meta_sep(theme: NshTheme) -> AnyElement {
     text("·")
         .flex_shrink_0()
         .text_size(px(11.5))
-        .text_color(with_alpha(theme.fg_muted, 0.55))
+        .text_color(theme.fg_muted)
         .into_element()
 }
 
@@ -1638,6 +1492,40 @@ pub(crate) fn format_provider_card_subtitle(item: &ProviderSidebarItem) -> Strin
         Some(wire) => format!("{host} · {}", wire_api_compact_label(wire)),
         None => host,
     }
+}
+
+pub(crate) fn format_route_card_subtitle(
+    item: &RouteGroupSidebarItem,
+    locale: NshLocale,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(model_id) = item
+        .agent_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != item.display_name.trim())
+    {
+        parts.push(model_id.to_string());
+    }
+    parts.push(strategy_label(item.strategy, locale).to_string());
+    parts.push(locale.tr_fmt(
+        "{enabled}/{total} members",
+        "{enabled}/{total} 成员",
+        "{enabled}/{total} 成員",
+        &[
+            ("enabled", item.enabled_member_count.to_string()),
+            ("total", item.total_member_count.to_string()),
+        ],
+    ));
+    if item.rule_count > 0 {
+        parts.push(locale.tr_fmt(
+            "{n} rules",
+            "{n} 条规则",
+            "{n} 條規則",
+            &[("n", item.rule_count.to_string())],
+        ));
+    }
+    parts.join(" · ")
 }
 
 pub(crate) fn provider_primary_model_preview(item: &ProviderSidebarItem) -> Option<(&str, usize)> {

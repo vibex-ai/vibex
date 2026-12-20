@@ -463,9 +463,9 @@ pub fn installed_capsule_btn(
 ///   (`min_w(0)` + `flex_shrink(1.0)` + `overflow_hidden()`) + optional compact
 ///   utility icon (`top_trailing`, e.g. favorite star or batch checkbox).
 /// - **Middle**: clean 2-line description or endpoint/agent preview.
-/// - **Bottom rail**: delicate top hairline pinning structured metadata on the
-///   left and the isolated interactive action (`Toggle`, `Install`, `✓`) on the
-///   right so every column aligns horizontally.
+/// - **Bottom rail**: clean spacing pinning structured metadata on the left and
+///   the isolated interactive action (`Toggle`, `Install`, `✓`) on the right so
+///   every column aligns horizontally.
 #[allow(clippy::too_many_arguments)]
 pub fn catalog_card_frame(
     icon_tile: AnyElement,
@@ -576,9 +576,7 @@ pub fn catalog_card_frame(
     let footer_rail = view()
         .w_full()
         .min_w(px(0.0))
-        .pt(px(10.0))
-        .border_t_1()
-        .border_color(with_alpha(theme.divider_border, 0.72))
+        .pt(px(4.0))
         .flex_row()
         .items_center()
         .justify_between()

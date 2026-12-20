@@ -1640,7 +1640,7 @@ mod tests {
             (vec![("any / deepseek-chat".into(), true)], 0)
         );
 
-        // Route group search also matches virtual model ID and member names.
+        // Route group search and subtitle formatting.
         let route = RouteGroupSidebarItem {
             id: "rg-1".into(),
             display_name: "deepseek".into(),
@@ -1654,9 +1654,20 @@ mod tests {
             members: distinct,
             bound_agent_ids: vec![],
         };
+        assert_eq!(
+            crate::providers::sidebar::format_route_card_subtitle(&route, NshLocale::ZhCn),
+            "deepseek-v3 · 按顺序 · 2/3 成员 · 1 条规则"
+        );
         assert!(route_group_matches_search(&route, "deepseek-v3"));
         assert!(route_group_matches_search(&route, "backup"));
         assert!(route_group_matches_search(&route, "reasoner"));
         assert!(!route_group_matches_search(&route, "gpt-5"));
+
+        // Overview cards must stay clean without horizontal divider bars or
+        // high-alpha border overrides on low-alpha border tokens.
+        let shared_src = include_str!("shared.rs");
+        let sidebar_src = include_str!("providers/sidebar.rs");
+        assert!(!shared_src.contains("with_alpha(theme.divider_border"));
+        assert!(!sidebar_src.contains("with_alpha(theme.tile_border"));
     }
 }

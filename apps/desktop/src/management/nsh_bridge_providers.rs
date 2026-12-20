@@ -136,7 +136,7 @@ impl ManagementCenter {
                     health_tone: map_health_tone(health_status),
                     health_label: health_label.to_string(),
                     endpoint_url: primary_api_endpoint(profile),
-                    wire_api: Some(primary_wire_api(profile)),
+                    wire_api: explicit_wire_api(profile, primary_model.as_deref()),
                     primary_model,
                     model_ids: profile
                         .configured_models
@@ -1750,6 +1750,28 @@ fn primary_api_endpoint(profile: &ModelProviderProfile) -> String {
         })
         .map(|e| e.url.clone())
         .unwrap_or_default()
+}
+
+fn explicit_wire_api(
+    profile: &ModelProviderProfile,
+    primary_model_id: Option<&str>,
+) -> Option<ProviderModelWireApi> {
+    if let Some(model_id) = primary_model_id
+        && let Some(model) = profile.configured_models.iter().find(|m| m.id == model_id)
+        && let Some(wire) = model
+            .metadata
+            .iter()
+            .find(|m| m.key == "wireApi" || m.key == "wire_protocol_id")
+            .and_then(|m| ProviderModelWireApi::from_wire_protocol_id(&m.value))
+    {
+        return Some(wire);
+    }
+    profile
+        .endpoints
+        .iter()
+        .find(|e| e.kind == ModelProviderEndpointKind::Api && e.wire_protocol_id.is_some())
+        .and_then(|e| e.wire_protocol_id.as_deref())
+        .and_then(ProviderModelWireApi::from_wire_protocol_id)
 }
 
 fn primary_wire_api(profile: &ModelProviderProfile) -> ProviderModelWireApi {
