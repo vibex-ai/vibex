@@ -678,7 +678,7 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "Docker's YAML-driven multi-agent runtime connected through ACP",
         "1.172.0",
         "https://docs.docker.com/ai/docker-agent/features/acp/",
-        &["cagent", "acp"],
+        &["docker-agent", "serve", "acp"],
     ),
     AcpAgentCatalogEntry::new(
         "blackbox",

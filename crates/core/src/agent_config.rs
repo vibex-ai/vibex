@@ -1007,8 +1007,9 @@ pub fn builtin_agent_user_acp_command_candidates(
         "blackbox" => vec![cmd("blackbox", &["--experimental-acp"])],
         "bob" => vec![cmd("bob", &["acp"])],
         "cagent" => vec![
+            cmd("docker-agent", &["serve", "acp"]),
+            cmd("cagent", &["serve", "acp"]),
             cmd("cagent", &["acp"]),
-            cmd("docker-agent", &["acp"]),
             cmd("docker", &["agent", "serve", "acp"]),
         ],
         "claude" => vec![cmd("claude-agent-acp", &[])],

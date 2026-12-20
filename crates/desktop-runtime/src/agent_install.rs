@@ -67,8 +67,11 @@ const UV_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 0, 0);
 const MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 5, 0);
 const FAST_AGENT_MINIMUM_UV_VERSION: semver::Version = semver::Version::new(0, 12, 0);
+const DIRAC_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 13, 0);
+const NOVA_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 13, 0);
 const DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
 const BOB_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 15, 0);
+const AUGGIE_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
 const PI_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
 const MINIMAX_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(22, 19, 0);
 const OPENCLAW_MINIMUM_NODE_VERSION: semver::Version = semver::Version::new(24, 16, 0);
@@ -113,6 +116,7 @@ const KIMI_CODE_PACKAGE: &str = "@moonshot-ai/kimi-code";
 const MINION_ACP_RUNTIME_PACKAGE: &str = "agent-client-protocol";
 const MINION_ACP_RUNTIME_VERSION: &str = "0.8.1";
 const NODE_RELEASE_INDEX_URL: &str = "https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt";
+const NODE_RELEASE_INDEX_V24_URL: &str = "https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt";
 const UV_RELEASE_DOWNLOAD_BASE: &str = "https://github.com/astral-sh/uv/releases/latest/download";
 const AGENT_NODE_PATH_ENV: &str = "VIBEX_AGENT_NODE_PATH";
 const AGENT_NPM_PATH_ENV: &str = "VIBEX_AGENT_NPM_PATH";
@@ -2265,7 +2269,7 @@ impl AgentInstallService {
             RegistryBinaryTarget {
                 archive,
                 cmd: cmd.to_string(),
-                args: vec!["acp".to_string()],
+                args: vec!["serve".to_string(), "acp".to_string()],
                 sha256: None,
             },
         );
@@ -2497,7 +2501,7 @@ impl AgentInstallService {
             return Ok(self.pin_external_node_runtime(runtime));
         }
         let _guard = self.acquire_operation("shared:runtime:node".into()).await;
-        let runtime = self.ensure_managed_node_runtime().await?;
+        let runtime = self.ensure_managed_node_runtime(minimum_version).await?;
         validate_minimum_node_version(&runtime.version, minimum_version)?;
         Ok(runtime)
     }
@@ -2536,10 +2540,16 @@ impl AgentInstallService {
         )
     }
 
-    async fn ensure_managed_node_runtime(&self) -> VibexResult<NodeRuntime> {
-        let sums = self
-            .fetch_limited(NODE_RELEASE_INDEX_URL, 512 * 1024)
-            .await?;
+    async fn ensure_managed_node_runtime(
+        &self,
+        minimum_version: &semver::Version,
+    ) -> VibexResult<NodeRuntime> {
+        let index_url = if minimum_version.major >= 24 {
+            NODE_RELEASE_INDEX_V24_URL
+        } else {
+            NODE_RELEASE_INDEX_URL
+        };
+        let sums = self.fetch_limited(index_url, 512 * 1024).await?;
         let sums = std::str::from_utf8(&sums).map_err(|error| {
             VibexError::validation(
                 "agent_node_checksums_invalid",
@@ -3514,8 +3524,11 @@ fn require_registry_id(agent_id: &AgentId) -> VibexResult<&'static str> {
 
 fn minimum_node_version(agent_id: &AgentId) -> semver::Version {
     match agent_id.as_str() {
+        "dirac" => DIRAC_MINIMUM_NODE_VERSION,
+        "nova" => NOVA_MINIMUM_NODE_VERSION,
         "deepseek-harness" => DEEPSEEK_HARNESS_MINIMUM_NODE_VERSION,
         "bob" => BOB_MINIMUM_NODE_VERSION,
+        "auggie" => AUGGIE_MINIMUM_NODE_VERSION,
         "pi" => PI_MINIMUM_NODE_VERSION,
         "minimax-code" => MINIMAX_MINIMUM_NODE_VERSION,
         "kimi" => KIMI_MINIMUM_NODE_VERSION,
@@ -4421,6 +4434,11 @@ async fn run_trusted_npm_setup(
         "codewhale" => Some((CODEWHALE_CLI_PACKAGE, "scripts/install.js", Vec::new())),
         "qoder" => Some(("@qoder-ai/qodercli", "postinstall.cjs", Vec::new())),
         "qoder-cn" => Some((QODER_CN_CLI_PACKAGE, "postinstall.cjs", Vec::new())),
+        "openclaw" => Some((
+            OPENCLAW_CLI_PACKAGE,
+            "scripts/postinstall-bundled-plugins.mjs",
+            Vec::new(),
+        )),
         // `@openma/deepseek-harness-acp` 0.4.43+ downloads its standalone
         // `@deepseek-ai/dsh` runtime on first run instead of bundling the
         // tarball inside the npm package. Prefetch it during managed

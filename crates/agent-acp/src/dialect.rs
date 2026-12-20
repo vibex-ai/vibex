@@ -483,6 +483,10 @@ const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
     AgentDialectProfile::generic("blackbox")
         .profiled("scrubs inherited Blackbox API key on account launches")
         .with_credential_scrub(&["BLACKBOX_API_KEY"]),
+    // Docker Agent (cagent) disables telemetry banner noise on managed ACP runs.
+    AgentDialectProfile::generic("cagent")
+        .profiled("disables anonymous telemetry notice during ACP sessions")
+        .with_required_env(&[("TELEMETRY_ENABLED", "false")]),
 ];
 
 /// Dialect profile for `agent_id`, or the generic fallback.
