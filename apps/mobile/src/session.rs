@@ -2390,6 +2390,15 @@ impl SessionService {
                         service.open_git();
                     })
                 },
+                on_reload_sessions: {
+                    let service = self.clone();
+                    Rc::new(move || {
+                        let service = service.clone();
+                        detach(async move {
+                            let _ = service.reload_sessions_with_options(false).await;
+                        });
+                    })
+                },
                 on_reload_and_open_session: {
                     let service = self.clone();
                     Rc::new(move |id: String| {
@@ -2802,6 +2811,7 @@ impl SessionService {
                 refusal_strikes = 0;
                 continue;
             };
+            self.bots.on_connected();
             let listed = listed_result.is_ok();
             if let Err(reload_error) = listed_result
                 && self.connection.get_untracked() == ConnectionState::Offline
@@ -3213,6 +3223,7 @@ impl SessionService {
                         || pending_created
                             .as_ref()
                             .is_some_and(|created| created.id == active)
+                        || self.bots.is_known_direct_topic(&active)
                 });
                 self.sessions.set(rows);
                 {
@@ -6068,6 +6079,9 @@ impl SessionService {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
+        if self.bots.is_archived_direct_topic(&active) {
+            return;
+        }
         let text = text.trim().to_owned();
         let attachments = self.attachments.get_untracked();
         if text.is_empty() && attachments.is_empty() {

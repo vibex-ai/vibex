@@ -229,7 +229,8 @@ pub fn has_bot_chat_topic_bar(banner: &Option<BotChatBannerView>) -> bool {
 /// or inline offer card to render below the floating Bot header.
 pub fn has_bot_chat_notices(banner: &Option<BotChatBannerView>) -> bool {
     banner.as_ref().is_some_and(|v| {
-        v.is_paused
+        v.active_topic_is_archived
+            || v.is_paused
             || v.quota_resume_caption.is_some()
             || v.first_look_summary.is_some()
             || !visible_bot_offers(&v.offers).is_empty()
@@ -950,11 +951,13 @@ pub fn bot_chat_topic_bar(
 pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
     let banner = host.banner;
     let busy = host.busy;
+    let topics_error = host.topics_error;
     when(
-        move || banner.with(has_bot_chat_notices),
+        move || banner.with(has_bot_chat_notices) || topics_error.with(Option::is_some),
         move || {
             let on_pause = host.on_toggle_pause.clone();
             let on_accept_offer = host.on_accept_offer.clone();
+            let on_archive_topic = host.on_archive_topic.clone();
 
             view()
                 .w_full()
@@ -963,6 +966,94 @@ pub fn bot_chat_notices(host: BotChatBannerHost) -> impl IntoElement {
                 .pt(px(theme::SPACING_XS))
                 .pb(px(theme::SPACING_XS))
                 .gap(px(theme::SPACING_XS))
+                // Archived direct-topic read-only notice with one-tap Restore
+                .child(when(
+                    move || {
+                        banner.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
+                    },
+                    move || {
+                        let on_archive_topic = on_archive_topic.clone();
+                        view()
+                            .test_id("mobile-bot-archived-topic-notice")
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(theme::SPACING_SM))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(theme::SPACING_SM))
+                            .rounded(px(14.0))
+                            .bg(theme::block_surface)
+                            .child(
+                                text(copy::text(
+                                    "Archived topic · Read-only",
+                                    "已归档话题 · 只读",
+                                    "已封存話題 · 唯讀",
+                                ))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_caption()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary),
+                            )
+                            .child(
+                                action::tonal(
+                                    copy::text("Restore", "恢复", "恢復"),
+                                    move || {
+                                        if let Some((bot_id, sid)) = banner.with_untracked(|b| {
+                                            b.as_ref().and_then(|v| {
+                                                v.active_session_id
+                                                    .clone()
+                                                    .map(|sid| (v.bot_id.clone(), sid))
+                                            })
+                                        }) {
+                                            on_archive_topic(&bot_id, &sid, false);
+                                        }
+                                    },
+                                )
+                                .test_id("mobile-bot-archived-topic-restore")
+                                .h(px(theme::SEGMENT_HEIGHT))
+                                .disabled(move || busy.get()),
+                            )
+                    },
+                ))
+                // Inline direct-topic RPC error notice (surfaces errors even when sheet is closed)
+                .child(when(
+                    move || topics_error.with(Option::is_some),
+                    move || {
+                        view()
+                            .test_id("mobile-bot-topics-error-notice")
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(theme::SPACING_SM))
+                            .px(px(theme::SPACING_MD))
+                            .py(px(theme::SPACING_SM))
+                            .rounded(px(14.0))
+                            .bg(theme::block_surface)
+                            .child(
+                                text(move || topics_error.get().unwrap_or_default())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme::font_caption()))
+                                    .text_color(theme::accent_red),
+                            )
+                            .child(
+                                button()
+                                    .accessibility_label(copy::text("Dismiss", "关闭", "關閉"))
+                                    .size(px(28.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || topics_error.set(None))
+                                    .child(
+                                        svg(icon!("x"))
+                                            .size(px(14.0))
+                                            .text_color(theme::text_muted),
+                                    ),
+                            )
+                    },
+                ))
                 // Paused or quota-resume compact pill card
                 .child(when(
                     move || {
@@ -1436,6 +1527,29 @@ pub fn bot_topics_sheet(
     on_close: Rc<dyn Fn()>,
 ) -> impl IntoElement {
     let show_archived = signal(false);
+
+    // Reset collapsed state and clear stale errors from another Bot whenever
+    // the sheet opens for a (possibly different) Bot or closes.
+    effect(move || {
+        let cur = open_bot_id.get();
+        show_archived.set(false);
+        if cur.is_some() {
+            error.set(None);
+        }
+    });
+
+    // Dismiss orphan topics sheet if Bots are reset/disabled or the target Bot is deleted.
+    effect(move || {
+        let Some(target_bot_id) = open_bot_id.get() else {
+            return;
+        };
+        let exists = sidebar_bots
+            .with(|rows| rows.iter().any(|row| row.bot_id == target_bot_id))
+            || banner.with(|view| view.as_ref().is_some_and(|v| v.bot_id == target_bot_id));
+        if !exists {
+            open_bot_id.set(None);
+        }
+    });
 
     let resolved = computed(move || {
         let bot_id = open_bot_id.get();

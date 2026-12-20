@@ -1696,8 +1696,11 @@ fn shell(
     let transcript_bounds = signal(None::<(f32, f32)>);
     let bot_topic_bar_visible =
         computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_topic_bar));
-    let bot_notices_visible =
-        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices));
+    let bot_topics_error_signal = host.bot.chat.topics_error;
+    let bot_notices_visible = computed(move || {
+        bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices)
+            || bot_topics_error_signal.with(Option::is_some)
+    });
     let strip_above_bot_notices =
         computed(move || strip_above_bot_banner.get() || bot_topic_bar_visible.get());
     let terminal_strip_above =
@@ -7398,11 +7401,15 @@ fn composer(
     });
     let composer_busy = move || sending.get() && !running.get();
     let composer_busy_untracked = move || sending.get_untracked() && !running.get_untracked();
+    let bot_chat_banner_for_composer = host.bot.chat.banner;
+    let bot_topic_archived = computed(move || {
+        bot_chat_banner_for_composer.with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
+    });
     let submit: Rc<dyn Fn()> = {
         let send = send.clone();
         let on_edit_queued = on_edit_queued.clone();
         Rc::new(move || {
-            if composer_busy_untracked() {
+            if composer_busy_untracked() || bot_topic_archived.get_untracked() {
                 return;
             }
             let text = draft.get_untracked();
@@ -7455,7 +7462,12 @@ fn composer(
                     .is_some_and(|item| item.attachment_count > 0)
             })
     });
-    let can_send = move || !composer_busy() && active.with(Option::is_some) && has_content.get();
+    let can_send = move || {
+        !composer_busy()
+            && !bot_topic_archived.get()
+            && active.with(Option::is_some)
+            && has_content.get()
+    };
     let voice_for_overlay = voice.clone();
     let voice_for_button = voice.clone();
     // The notices, the cards and the prompt card stand in one column. The

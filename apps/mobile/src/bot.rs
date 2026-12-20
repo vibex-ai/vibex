@@ -88,6 +88,8 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_open_session: Rc<dyn Fn(&str)>,
     /// Opens an existing session and switches straight to its Git changes tab.
     pub on_open_session_diff: Rc<dyn Fn(&str)>,
+    /// Reloads the session list from the host without changing the active session.
+    pub on_reload_sessions: Rc<dyn Fn()>,
     /// Reloads the session list from the host and then opens `session_id`.
     pub on_reload_and_open_session: Rc<dyn Fn(String)>,
 }
@@ -136,7 +138,9 @@ pub(crate) struct BotController {
     overview_in_flight: Rc<Cell<bool>>,
     overview_dirty: Rc<Cell<bool>>,
     overview_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
+    event_refresh_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     bot_events_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
+    topics_refresh_seq: Rc<RefCell<BTreeMap<BotId, u64>>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -213,7 +217,9 @@ impl BotController {
             overview_in_flight: Rc::new(Cell::new(false)),
             overview_dirty: Rc::new(Cell::new(false)),
             overview_abort: Rc::new(RefCell::new(None)),
+            event_refresh_abort: Rc::new(RefCell::new(None)),
             bot_events_abort: Rc::new(RefCell::new(None)),
+            topics_refresh_seq: Rc::new(RefCell::new(BTreeMap::new())),
             feature_enabled: signal(false),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
@@ -300,6 +306,7 @@ impl BotController {
             self.generation.set(self.generation.get().wrapping_add(1));
             self.cancel_overview();
             self.cancel_bot_event_subscription();
+            self.topics_refresh_seq.borrow_mut().clear();
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
             self.needs_you_count.set(0);
@@ -310,6 +317,49 @@ impl BotController {
             self.inbox_open.set(false);
         } else {
             self.refresh_overview(None);
+        }
+    }
+
+    /// Returns whether `session_id` is a known Bot direct topic (main chat or
+    /// side topic, including archived topics). Used by `SessionService` to avoid
+    /// kicking users out of an archived direct topic during session list syncs.
+    pub(crate) fn is_known_direct_topic(&self, session_id: &str) -> bool {
+        if !self.feature_enabled.get_untracked() {
+            return false;
+        }
+        let cache = self.cache.borrow();
+        if cache
+            .statuses
+            .iter()
+            .any(|s| s.bot.home_session_id.as_deref() == Some(session_id))
+        {
+            return true;
+        }
+        cache.topics_by_bot.values().any(|topics| {
+            topics
+                .iter()
+                .any(|topic| topic.session_id.as_str() == session_id)
+        })
+    }
+
+    /// Returns whether `session_id` is a known archived Bot direct topic.
+    pub(crate) fn is_archived_direct_topic(&self, session_id: &str) -> bool {
+        if !self.feature_enabled.get_untracked() {
+            return false;
+        }
+        let cache = self.cache.borrow();
+        cache.topics_by_bot.values().any(|topics| {
+            topics
+                .iter()
+                .any(|topic| topic.session_id.as_str() == session_id && topic.archived_at_ms.is_some())
+        })
+    }
+
+    /// Re-establishes live `BotEvent` streaming after a transport reconnect,
+    /// even when the reconnect skips a full Bot overview reload.
+    pub(crate) fn on_connected(&self) {
+        if self.feature_enabled.get_untracked() && self.alive.get() {
+            self.ensure_bot_event_subscription();
         }
     }
 
@@ -344,6 +394,7 @@ impl BotController {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.cancel_overview();
         self.cancel_bot_event_subscription();
+        self.topics_refresh_seq.borrow_mut().clear();
         self.feature_enabled.set(false);
         self.excluded_ids.set(BotExcludedIds::default());
         self.seen_bot_activity_ms.borrow_mut().clear();
@@ -413,16 +464,28 @@ impl BotController {
                 owner
             };
             if let Some(bot_id) = bot_id {
-                self.local_unread_bots.borrow_mut().remove(bot_id.as_str());
-                // Advance seen watermarks for this Bot's sessions so opening it marks them read.
+                // Only advance the seen watermark for the opened session so
+                // opening one topic does not silence unread badges on sibling topics.
                 let sessions = self.session_records.get_untracked();
-                let cache = self.cache.borrow();
-                let mut seen = self.seen_bot_activity_ms.borrow_mut();
-                for session in &sessions {
-                    if cache.session_to_bot.get(session.id.as_str()) == Some(&bot_id) {
-                        let ts = session.last_message_at_ms.max(session.updated_at_ms);
-                        seen.insert(session.id.as_str().to_owned(), ts);
-                    }
+                if let Some(opened) = sessions.iter().find(|s| s.id.as_str() == sid) {
+                    let ts = opened.last_message_at_ms.max(opened.updated_at_ms);
+                    self.seen_bot_activity_ms
+                        .borrow_mut()
+                        .insert(sid.to_owned(), ts);
+                }
+                let has_other_unread_topic = {
+                    let cache = self.cache.borrow();
+                    let local_sessions = self.local_unread_sessions.borrow();
+                    local_sessions
+                        .iter()
+                        .any(|(other_sid, count)| {
+                            *count > 0
+                                && other_sid != sid
+                                && cache.session_to_bot.get(other_sid) == Some(&bot_id)
+                        })
+                };
+                if !has_other_unread_topic {
+                    self.local_unread_bots.borrow_mut().remove(bot_id.as_str());
                 }
             }
         }
@@ -558,8 +621,39 @@ impl BotController {
         if let Some(abort) = self.overview_abort.borrow_mut().take() {
             abort.abort();
         }
+        if let Some(abort) = self.event_refresh_abort.borrow_mut().take() {
+            abort.abort();
+        }
         self.overview_in_flight.set(false);
         self.overview_dirty.set(false);
+    }
+
+    fn schedule_debounced_overview_refresh(&self) {
+        if !self.feature_enabled.get_untracked() || !self.alive.get() {
+            return;
+        }
+        if self.event_refresh_abort.borrow().is_some() {
+            return;
+        }
+        let req_gen = self.generation.get();
+        let (tx, mut rx) = futures_channel::mpsc::unbounded::<()>();
+        let timer = crate::runtime::handle().spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let _ = tx.unbounded_send(());
+        });
+        *self.event_refresh_abort.borrow_mut() = Some(timer.abort_handle());
+        let controller = self.clone();
+        detach(async move {
+            if rx.next().await.is_some() {
+                controller.event_refresh_abort.borrow_mut().take();
+                if controller.alive.get()
+                    && controller.generation.get() == req_gen
+                    && controller.feature_enabled.get_untracked()
+                {
+                    controller.refresh_overview(None);
+                }
+            }
+        });
     }
 
     /// Subscribes to live `BotEvent`s from the paired host so Bot metadata and
@@ -613,15 +707,29 @@ impl BotController {
 
     fn handle_bot_event(&self, event: &BotEvent) {
         match event {
-            BotEvent::BotUpdated { bot } => {
-                self.refresh_topics_for_bot(bot.id.clone());
-                self.refresh_overview(None);
+            BotEvent::BotExpressionChanged { bot_id, expression } => {
+                // Apply expression transitions in-place to avoid firing a full
+                // overview RPC burst on every turn state toggle.
+                let patched = {
+                    let mut cache = self.cache.borrow_mut();
+                    if let Some(status) = cache.statuses.iter_mut().find(|s| &s.bot.id == bot_id) {
+                        status.expression = expression.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if patched {
+                    self.reproject_overview();
+                } else {
+                    self.schedule_debounced_overview_refresh();
+                }
             }
-            BotEvent::BotCreated { .. }
+            BotEvent::BotUpdated { .. }
+            | BotEvent::BotCreated { .. }
             | BotEvent::BotDeleted { .. }
-            | BotEvent::NeedsYouUpdated { .. }
-            | BotEvent::BotExpressionChanged { .. } => {
-                self.refresh_overview(None);
+            | BotEvent::NeedsYouUpdated { .. } => {
+                self.schedule_debounced_overview_refresh();
             }
             _ => {}
         }
@@ -633,6 +741,13 @@ impl BotController {
         if !self.feature_enabled.get_untracked() {
             return;
         }
+        let req_gen = self.generation.get();
+        let seq = {
+            let mut map = self.topics_refresh_seq.borrow_mut();
+            let entry = map.entry(bot_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         let controller = self.clone();
         let backend = self.bot_backend.clone();
         let req_bot_id = bot_id.clone();
@@ -640,7 +755,16 @@ impl BotController {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.list_home_sessions(req_bot_id).await })
                 .await;
-            if !controller.alive.get() || !controller.feature_enabled.get_untracked() {
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+                || controller
+                    .topics_refresh_seq
+                    .borrow()
+                    .get(&bot_id)
+                    .copied()
+                    != Some(seq)
+            {
                 return;
             }
             match result {
@@ -661,7 +785,7 @@ impl BotController {
                     }
                     controller.reproject_overview();
                 }
-                Ok(Err(err)) if is_bot_unsupported(&err) => {
+                Ok(Err(err)) if is_direct_topics_unsupported(&err) => {
                     controller.cache.borrow_mut().topics_supported = false;
                     controller.reproject_overview();
                 }
@@ -701,7 +825,6 @@ impl BotController {
         }
         self.local_unread_sessions.borrow_mut().remove(session_id);
         (nav.on_open_session)(session_id);
-        self.sync_active_session(Some(session_id));
     }
 
     /// Opens the target session for a `Needs you` card. When the target belongs
@@ -716,7 +839,6 @@ impl BotController {
             self.local_unread_sessions.borrow_mut().remove(session_id);
         }
         (nav.on_open_session)(session_id);
-        self.sync_active_session(Some(session_id));
     }
 
     /// Creates a new parallel side topic under `bot_id`, refreshes the topic
@@ -727,12 +849,13 @@ impl BotController {
         title: Option<String>,
         nav: BotNavigationCallbacks,
     ) {
-        if !self.feature_enabled.get_untracked() {
+        if !self.feature_enabled.get_untracked() || self.chat_busy.get_untracked() {
             return;
         }
         let Ok(parsed) = BotId::parse(bot_id) else {
             return;
         };
+        let req_gen = self.generation.get();
         self.chat_busy.set(true);
         self.topics_error.set(None);
         let controller = self.clone();
@@ -742,7 +865,10 @@ impl BotController {
             let result = crate::runtime::handle()
                 .spawn(async move { backend.create_direct_topic(req_bot, title).await })
                 .await;
-            if !controller.alive.get() {
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
                 return;
             }
             controller.chat_busy.set(false);
@@ -779,12 +905,13 @@ impl BotController {
                     if controller.excluded_ids.get_untracked() != excluded {
                         controller.excluded_ids.set(excluded);
                     }
-                    controller.sync_active_session(Some(&new_id));
-                    (nav.on_reload_and_open_session)(new_id.clone());
-                    controller.refresh_topics_for_bot(parsed);
-                    controller.refresh_overview(Some(new_id));
+                    // Project sidebar immediately but defer `sync_active_session`
+                    // until `on_reload_and_open_session` switches `SessionService.active`
+                    // so the header never desyncs from the active message stream.
+                    controller.reproject_overview();
+                    (nav.on_reload_and_open_session)(new_id);
                 }
-                Ok(Err(err)) if is_bot_unsupported(&err) => {
+                Ok(Err(err)) if is_direct_topics_unsupported(&err) => {
                     controller.cache.borrow_mut().topics_supported = false;
                     controller.reproject_overview();
                 }
@@ -808,6 +935,7 @@ impl BotController {
         else {
             return;
         };
+        let req_gen = self.generation.get();
         self.chat_busy.set(true);
         self.topics_error.set(None);
         let controller = self.clone();
@@ -821,7 +949,10 @@ impl BotController {
                         .await
                 })
                 .await;
-            if !controller.alive.get() {
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
                 return;
             }
             controller.chat_busy.set(false);
@@ -839,6 +970,10 @@ impl BotController {
                     }
                     controller.reproject_overview();
                     controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) if is_direct_topics_unsupported(&err) => {
+                    controller.cache.borrow_mut().topics_supported = false;
+                    controller.reproject_overview();
                 }
                 Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
                 Err(err) => controller.topics_error.set(Some(err.to_string().into())),
@@ -864,6 +999,7 @@ impl BotController {
         else {
             return;
         };
+        let req_gen = self.generation.get();
         let target_sid = session_id.to_owned();
         self.chat_busy.set(true);
         self.topics_error.set(None);
@@ -878,7 +1014,10 @@ impl BotController {
                         .await
                 })
                 .await;
-            if !controller.alive.get() {
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
                 return;
             }
             controller.chat_busy.set(false);
@@ -897,11 +1036,18 @@ impl BotController {
                     };
                     if let Some(home_id) = fallback_home {
                         (nav.on_open_session)(&home_id);
-                        controller.sync_active_session(Some(&home_id));
                     } else {
                         controller.reproject_overview();
+                        if !archived {
+                            // Unarchived topic becomes visible again in host session catalog.
+                            (nav.on_reload_sessions)();
+                        }
                     }
                     controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) if is_direct_topics_unsupported(&err) => {
+                    controller.cache.borrow_mut().topics_supported = false;
+                    controller.reproject_overview();
                 }
                 Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
                 Err(err) => controller.topics_error.set(Some(err.to_string().into())),
@@ -1334,10 +1480,14 @@ impl BotController {
             controller.chat_busy.set(false);
             if let Ok(Ok(session)) = result {
                 let new_id = session.id.as_str().to_owned();
-                {
+                let excluded = {
                     let mut cache = controller.cache.borrow_mut();
                     cache.session_to_bot.insert(new_id.clone(), parsed.clone());
                     cache.selected_session_by_bot.insert(parsed, new_id.clone());
+                    build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+                };
+                if controller.excluded_ids.get_untracked() != excluded {
+                    controller.excluded_ids.set(excluded);
                 }
                 (nav.on_reload_and_open_session)(new_id.clone());
                 controller.refresh_overview(Some(new_id));
@@ -2244,7 +2394,7 @@ async fn fetch_bot_overview_with<B: OverviewDataSource + ?Sized>(
         );
         let topics = match topics_res {
             Ok(list) => TopicsFetchResult::Loaded(list),
-            Err(err) if is_bot_unsupported(&err) => TopicsFetchResult::Unsupported,
+            Err(err) if is_direct_topics_unsupported(&err) => TopicsFetchResult::Unsupported,
             Err(_) => TopicsFetchResult::Error,
         };
         let links = links_res.unwrap_or_default();
@@ -2341,7 +2491,10 @@ fn resolve_preferred_session_for_bot(
         {
             return Some(selected.to_owned());
         }
-        if topics.is_empty() {
+        // When `topics` is empty (legacy host or first fetch failed), prefer an
+        // updated `home_session_id` over a stale selection so `start_fresh` on
+        // desktop never strands mobile on the superseded session.
+        if topics.is_empty() && status.bot.home_session_id.is_none() {
             return Some(selected.to_owned());
         }
     }
@@ -2499,7 +2652,9 @@ fn resolve_needs_you_open(cache: &mut BotCache, session_id: &str) -> Option<BotI
                 .as_ref()
                 .is_some_and(|worker_id| worker_id.as_str() == session_id)
         });
-        if !is_worker_session {
+        let direct_topic_target = is_direct_topic_session(cache, bot_id, session_id)
+            || !cache.topics_by_bot.contains_key(bot_id);
+        if !is_worker_session && direct_topic_target {
             cache
                 .session_to_bot
                 .insert(session_id.to_owned(), bot_id.clone());
@@ -2522,6 +2677,13 @@ struct ActivityFetch {
 
 fn is_bot_unsupported(err: &BackendError) -> bool {
     err.kind == BackendErrorKind::Unsupported || err.code == "bot_service_unavailable"
+}
+
+/// Older hosts that support Bots (`list_bot_statuses`) but do not yet recognize
+/// newer `RemoteBotAction` variants reject the enum deserialization with
+/// `Validation` + `remote_agent_payload_invalid`.
+fn is_direct_topics_unsupported(err: &BackendError) -> bool {
+    is_bot_unsupported(err) || err.code == "remote_agent_payload_invalid"
 }
 
 fn now_utc_ms() -> i64 {
@@ -4076,6 +4238,24 @@ mod tests {
                 .get(&status.bot.id)
                 .map(String::as_str),
             Some(side_sid.as_str())
+        );
+    }
+
+    #[test]
+    fn direct_topics_legacy_remote_payload_invalid_triggers_graceful_degrade() {
+        let err = BackendError::validation(
+            "remote_agent_payload_invalid",
+            "remote Agent operation payload is invalid",
+        );
+        assert!(is_direct_topics_unsupported(&err));
+
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let new_home = status.bot.home_session_id.as_ref().expect("home").as_str();
+        let stale_home = VibexSessionId::new();
+        assert_eq!(
+            resolve_preferred_session_for_bot(&status, &[], Some(stale_home.as_str())).as_deref(),
+            Some(new_home),
+            "empty topics list must fall back to updated home_session_id rather than stale selection"
         );
     }
 }
