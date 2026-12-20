@@ -586,9 +586,15 @@ const ACP_AGENT_CATALOG: &[AcpAgentCatalogEntry] = &[
         "fast-agent",
         "fast-agent",
         "Code and build agents with comprehensive multi-provider support",
-        "0.10.66",
+        "0.10.86",
         "https://fast-agent.ai/acp/",
-        &["uvx", "--from", "fast-agent-acp==0.10.66", "fast-agent-acp", "-x"],
+        &[
+            "uvx",
+            "--from",
+            "fast-agent-acp==0.10.86",
+            "fast-agent-acp",
+            "-x",
+        ],
     )
     .with_env(&[("FAST_AGENT_MODEL", "codexplan")]),
     AcpAgentCatalogEntry::new(

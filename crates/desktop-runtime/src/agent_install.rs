@@ -98,6 +98,9 @@ const AUTODEV_CLI_PACKAGE: &str = "@xiuper/cli";
 const CRUSH_ACP_PACKAGE: &str = "crush-acp";
 const OPENCLAW_CLI_PACKAGE: &str = "openclaw";
 const OPENHANDS_PYPI_PACKAGE: &str = "openhands";
+const OPENHANDS_AUTHLIB_PACKAGE: &str = "authlib";
+const OPENHANDS_AUTHLIB_VERSION: &str = "1.9.12";
+const FAST_AGENT_PYPI_PACKAGE: &str = "fast-agent-acp";
 const HERMES_CLI_PACKAGE: &str = "hermes-agent";
 /// The newest `hermes-agent` release published on PyPI.
 ///
@@ -1162,6 +1165,14 @@ impl AgentInstallService {
                     agent.registry_id(),
                     OPENHANDS_PYPI_PACKAGE,
                     vec!["acp".to_string()],
+                )
+                .await?
+            }
+            ManagedCliAgent::FastAgent => {
+                self.load_latest_uvx_entry(
+                    agent.registry_id(),
+                    FAST_AGENT_PYPI_PACKAGE,
+                    vec!["-x".to_string()],
                 )
                 .await?
             }
@@ -3080,6 +3091,7 @@ enum ManagedCliAgent {
     QoderCn,
     Omp,
     OpenHands,
+    FastAgent,
     DockerAgent,
     OpenClaw,
     CommandCode,
@@ -3100,6 +3112,7 @@ impl ManagedCliAgent {
             "qoder-cn" => Some(Self::QoderCn),
             "omp" => Some(Self::Omp),
             "openhands" => Some(Self::OpenHands),
+            "fast-agent" => Some(Self::FastAgent),
             "cagent" => Some(Self::DockerAgent),
             "openclaw" => Some(Self::OpenClaw),
             "command-code" => Some(Self::CommandCode),
@@ -3121,6 +3134,7 @@ impl ManagedCliAgent {
             Self::QoderCn => "qoder-cn",
             Self::Omp => "omp",
             Self::OpenHands => "openhands",
+            Self::FastAgent => "fast-agent",
             Self::DockerAgent => "cagent",
             Self::OpenClaw => "openclaw",
             Self::CommandCode => "command-code",
@@ -3568,12 +3582,17 @@ fn managed_uvx_runtime_dependencies(agent_id: &AgentId) -> Vec<VerifiedUvxPackag
             extras: Vec::new(),
             version: MINION_ACP_RUNTIME_VERSION.to_string(),
         }],
+        "openhands" => vec![VerifiedUvxPackage {
+            name: OPENHANDS_AUTHLIB_PACKAGE.to_string(),
+            extras: Vec::new(),
+            version: OPENHANDS_AUTHLIB_VERSION.to_string(),
+        }],
         _ => Vec::new(),
     }
 }
 
-fn managed_uvx_allows_prereleases(agent_id: &AgentId) -> bool {
-    agent_id.as_str() == "fast-agent"
+fn managed_uvx_allows_prereleases(_agent_id: &AgentId) -> bool {
+    false
 }
 
 fn npm_companion_command(agent_id: &AgentId) -> Option<&'static str> {
