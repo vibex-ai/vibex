@@ -673,11 +673,13 @@ pub fn settings_search_candidates_with_visibility(
             ),
             keywords: &[
                 "phone",
+                "phone control",
                 "mobile",
                 "preview",
                 "relay",
                 "bandwidth",
                 "手机",
+                "手机控制",
                 "预览",
             ],
         },

@@ -99,7 +99,7 @@ impl SettingsSection {
             Self::Terminal => locale.tr("Terminal", "终端", "終端機"),
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
-            Self::Phone => locale.tr("Phone", "手机", "手機"),
+            Self::Phone => locale.tr("Phone control", "手机控制", "手機控制"),
             Self::ComputeWorkers => locale.tr("Compute workers", "计算节点", "運算節點"),
             Self::Connections => locale.tr("Remote instances", "远端实例", "遠端實例"),
             Self::OperatorAccess => locale.tr("External control", "外部控制", "外部控制"),
