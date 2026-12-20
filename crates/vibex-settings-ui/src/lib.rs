@@ -31,6 +31,7 @@ use nsh_core::{
     keymap::{OverFocused, When},
     prelude::*,
 };
+use vibex_nsh_ui::HoverHighlightState;
 
 pub use bridge::{
     AboutSettingsSnapshot, AboutUpdatePhase, ArchivedFolderItem, ArchivedGroupItem,
@@ -977,8 +978,10 @@ fn render_wide_sidebar(
         }
 
         let hovered_section: Signal<Option<SettingsSection>> = signal(None);
+        let hover_highlight = HoverHighlightState::new();
 
         let mut nav_groups = view()
+            .relative()
             .w_full()
             .flex_col()
             .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
@@ -986,7 +989,18 @@ fn render_wide_sidebar(
             .pb(px(14.0))
             .on_mouse_leave(move |_: &MouseEvent| {
                 hovered_section.set(None);
-            });
+                hover_highlight.leave();
+            })
+            .child(hover_highlight.indicator_with_suppression(
+                12.0,
+                7.0,
+                theme.surface_hover,
+                move || {
+                    hovered_section
+                        .get()
+                        .is_some_and(|section| section == active_section_sig.get())
+                },
+            ));
 
         for group in NAV_GROUPS {
             let visible_sections: Vec<SettingsSection> = group
@@ -1017,24 +1031,24 @@ fn render_wide_sidebar(
             for section in visible_sections {
                 let b = b_body.clone();
                 let icon_muted = with_alpha(theme.fg_muted, 0.85);
+                let row_ref = element_ref();
 
                 group_col = group_col.child(
                     button()
+                        .element_ref(&row_ref)
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
                             if active_section_sig.get_untracked() != section {
                                 active_section_sig.set(section);
                             }
+                            hover_highlight.suppress_at(row_ref);
                             b.send(SettingsCommand::SelectSection(section));
                         })
                         .on_mouse_enter(move |_: &MouseEvent| {
                             hovered_section.set(Some(section));
-                        })
-                        .on_mouse_leave(move |_: &MouseEvent| {
-                            if hovered_section.get_untracked() == Some(section) {
-                                hovered_section.set(None);
-                            }
+                            hover_highlight
+                                .enter(row_ref, active_section_sig.get_untracked() == section);
                         })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
@@ -1043,8 +1057,6 @@ fn render_wide_sidebar(
                         .bg(move || {
                             if active_section_sig.get() == section {
                                 theme.surface_active
-                            } else if hovered_section.get() == Some(section) {
-                                theme.surface_hover
                             } else {
                                 rgba(0x00000000).into()
                             }
@@ -1485,7 +1497,14 @@ fn render_inline_search_results(
             .into_element();
     }
 
-    let mut list = view().w_full().flex_col().gap(px(2.0));
+    let hover_highlight = HoverHighlightState::new();
+    let mut list = view()
+        .relative()
+        .w_full()
+        .flex_col()
+        .gap(px(2.0))
+        .on_mouse_leave(move |_: &MouseEvent| hover_highlight.leave())
+        .child(hover_highlight.indicator(0.0, 7.0, theme.surface_hover));
     let mut last_section: Option<SettingsSection> = None;
 
     for (idx, cand) in results.iter().enumerate() {
@@ -1513,11 +1532,6 @@ fn render_inline_search_results(
             theme.surface_active
         } else {
             rgba(0x00000000).into()
-        };
-        let hover = if is_sel {
-            theme.surface_active
-        } else {
-            theme.surface_hover
         };
         let icon_color = if is_sel {
             theme.fg
@@ -1559,7 +1573,10 @@ fn render_inline_search_results(
             );
         }
 
+        let row_ref = element_ref();
         let mut row_btn = button()
+            .element_ref(&row_ref)
+            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_ref, is_sel))
             .on_press(move || {
                 signals.search_selected_index.set(idx);
                 signals.highlighted_title.set(Some(target_title.clone()));
@@ -1575,7 +1592,6 @@ fn render_inline_search_results(
             .py(px(6.0))
             .rounded(px(7.0))
             .bg(bg)
-            .hover(move |s| s.bg(hover))
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -1588,20 +1604,17 @@ fn render_inline_search_results(
             .child(text_col);
 
         if is_sel {
-            let sel_ref = element_ref();
-            let sel_cb = sel_ref;
+            let sel_cb = row_ref;
             let revealed = Cell::new(false);
-            row_btn = row_btn
-                .element_ref(&sel_ref)
-                .on_layout(move |_: &Bounds<Points>| {
-                    if !revealed.replace(true) {
-                        sel_cb.reveal(
-                            RevealOptions::default()
-                                .vertical(ScrollAlignment::Nearest)
-                                .animated(!reduce_motion()),
-                        );
-                    }
-                });
+            row_btn = row_btn.on_layout(move |_: &Bounds<Points>| {
+                if !revealed.replace(true) {
+                    sel_cb.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Nearest)
+                            .animated(!reduce_motion()),
+                    );
+                }
+            });
         }
 
         list = list.child(row_btn);
@@ -1808,9 +1821,10 @@ mod tests {
         assert!(prod_src.contains("OverFocused::Always"));
         assert!(!prod_src.contains(".on_key_down("));
 
-        // Sidebar rows render direct instant hover/active fills without
-        // delayed `follow()` pills or press-scale ghosting.
-        assert!(!prod_src.contains("hover_pill"));
+        // Active sidebar row paints a direct instant fill with no press-scale
+        // ghosting, while a shared sliding hover highlight follows the pointer
+        // across rows and steps aside over the active section.
+        assert!(prod_src.contains("HoverHighlightState::new()"));
         assert!(!prod_src.contains("active_pill"));
         assert!(!prod_src.contains(".active(|s| s.scale("));
 

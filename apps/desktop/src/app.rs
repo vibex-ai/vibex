@@ -1124,6 +1124,20 @@ const SESSION_GROUP_SPLIT_GUARD_INSET: f32 = 4.0;
 const SESSION_GROUP_PANE_FRAME_REST_WEIGHT: f32 = 0.35;
 const SESSION_GROUP_PANE_FRAME_HOVER_WEIGHT: f32 = 2.2;
 const SIDEBAR_PROJECT_GROUP_GAP: f32 = 12.0;
+const SIDEBAR_TOP_NAV_HOVER_TRACK: &str = "sidebar-top-nav";
+const SIDEBAR_SESSION_LIST_HOVER_TRACK: &str = "sidebar-session-list";
+
+/// Ghost-style button variant with a transparent hover surface so a shared
+/// sliding hover highlight behind the navigation list acts as the sole hover
+/// fill while preserving the selected/active fill and foreground tokens.
+fn sidebar_nav_ghost_variant(cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .foreground(cx.theme().secondary_foreground)
+        .hover_foreground(cx.theme().accent_foreground)
+        .hover(cx.theme().transparent)
+        .active(cx.theme().secondary_active)
+}
 const SIDEBAR_PROJECT_REORDER_GAP: f32 = 12.0;
 const SIDEBAR_PROJECT_CONTENT_GAP: f32 = 4.0;
 const SIDEBAR_SESSION_CONTENT_GAP: f32 = 2.0;
@@ -35569,6 +35583,15 @@ impl VibexWorkbench {
                 } else {
                     cx.theme().warning
                 };
+                let attn_hover_key = motion::hover_key(
+                    "sidebar-agg-attn",
+                    format!(
+                        "{}:{}",
+                        item.scoped_session_id.runtime_id,
+                        item.scoped_session_id.id.as_str()
+                    ),
+                );
+                let attn_owns_fill = item.is_selected;
                 attention_block = attention_block.child(
                     h_flex()
                         .id(row_id)
@@ -35584,7 +35607,18 @@ impl VibexWorkbench {
                         } else {
                             cx.theme().transparent
                         })
-                        .hover(|s| s.bg(theme::hover_wash(is_dark)))
+                        .on_hover(motion::hover_track_row_listener(
+                            cx.entity_id(),
+                            SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                            attn_hover_key.clone(),
+                            attn_owns_fill,
+                        ))
+                        .on_prepaint(motion::hover_track_row_prepaint(
+                            SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                            attn_hover_key,
+                            7.0,
+                            attn_owns_fill,
+                        ))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_scoped_session_with_options(
                                 rt_id.clone(),
@@ -78388,93 +78422,188 @@ impl VibexWorkbench {
         } else {
             strings.sidebar_new_session
         };
-        let top_nav =
-            v_flex()
-                .flex_none()
-                .gap_1()
-                .px_4()
-                .pt_3()
-                .child(
-                    div()
-                        .mb_1()
-                        .child(self.render_sidebar_instance_switcher(window, cx)),
-                )
-                .child(
-                    Button::new("sidebar-new-session")
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .icon(Icon::new(IconName::Plus).mr_2())
-                        .label(top_action_label)
-                        .child(div().flex_1())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.ui_state.developer.vibex_bot_beta && this.bot_shell.bot_mode {
-                                this.open_create_bot_home(cx);
-                            } else {
-                                this.open_new_session(None, window, cx);
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("sidebar-config-center")
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(management_selected)
-                        .icon(Icon::new(IconName::Settings).mr_2())
-                        .label(strings.sidebar_providers)
-                        .child(div().flex_1())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
-                )
-                .child(
-                    Button::new("sidebar-usage-statistics")
-                        .small()
-                        .ghost()
-                        .w_full()
-                        .h(px(32.0))
-                        .justify_start()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                        .selected(usage_selected)
-                        .icon(
-                            Icon::default()
-                                .path("icons/vibex/activity.svg")
-                                .size(px(16.0))
-                                .mr_2(),
-                        )
-                        .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
-                        .child(div().flex_1())
-                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
-                )
-                .when(repo_hub_beta, |this| {
-                    this.child(
-                        Button::new("sidebar-repo-hub")
-                            .small()
-                            .ghost()
+        let nav_owner = cx.entity_id();
+        let nav_variant = sidebar_nav_ghost_variant(cx);
+        let nav_hover_wash = theme::hover_wash(cx.theme().is_dark());
+        let nav_suppressed = cx.has_active_drag();
+        let top_nav = v_flex()
+            .flex_none()
+            .gap_1()
+            .px_4()
+            .pt_3()
+            .child(
+                div()
+                    .mb_1()
+                    .child(self.render_sidebar_instance_switcher(window, cx)),
+            )
+            .child(
+                v_flex()
+                    .id("sidebar-top-nav-links")
+                    .relative()
+                    .w_full()
+                    .gap_1()
+                    .on_hover(motion::hover_track_container_listener(
+                        nav_owner,
+                        SIDEBAR_TOP_NAV_HOVER_TRACK,
+                    ))
+                    .child(motion::hover_track_backdrop(
+                        SIDEBAR_TOP_NAV_HOVER_TRACK,
+                        nav_hover_wash,
+                        nav_suppressed,
+                    ))
+                    .child(
+                        div()
+                            .id("sidebar-top-nav-item-new-session")
                             .w_full()
-                            .h(px(32.0))
-                            .justify_start()
-                            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
-                            .selected(forge_selected)
-                            .icon(
-                                Icon::default()
-                                    .path("icons/vibex/git-branch.svg")
-                                    .size(px(16.0))
-                                    .mr_2(),
-                            )
-                            .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
-                            .child(div().flex_1())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_forge_hub(None, None, false, cx)
-                            })),
+                            .on_hover(motion::hover_track_row_listener(
+                                nav_owner,
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-new-session",
+                                false,
+                            ))
+                            .on_prepaint(motion::hover_track_row_prepaint(
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-new-session",
+                                8.0,
+                                false,
+                            ))
+                            .child(
+                                Button::new("sidebar-new-session")
+                                    .small()
+                                    .custom(nav_variant)
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .justify_start()
+                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                                    .icon(Icon::new(IconName::Plus).mr_2())
+                                    .label(top_action_label)
+                                    .child(div().flex_1())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.ui_state.developer.vibex_bot_beta
+                                            && this.bot_shell.bot_mode
+                                        {
+                                            this.open_create_bot_home(cx);
+                                        } else {
+                                            this.open_new_session(None, window, cx);
+                                        }
+                                    })),
+                            ),
                     )
-                })
-                .into_any_element();
+                    .child(
+                        div()
+                            .id("sidebar-top-nav-item-config-center")
+                            .w_full()
+                            .on_hover(motion::hover_track_row_listener(
+                                nav_owner,
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-config-center",
+                                management_selected,
+                            ))
+                            .on_prepaint(motion::hover_track_row_prepaint(
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-config-center",
+                                8.0,
+                                management_selected,
+                            ))
+                            .child(
+                                Button::new("sidebar-config-center")
+                                    .small()
+                                    .custom(nav_variant)
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .justify_start()
+                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                                    .selected(management_selected)
+                                    .icon(Icon::new(IconName::Settings).mr_2())
+                                    .label(strings.sidebar_providers)
+                                    .child(div().flex_1())
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_management(cx)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-top-nav-item-usage-statistics")
+                            .w_full()
+                            .on_hover(motion::hover_track_row_listener(
+                                nav_owner,
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-usage-statistics",
+                                usage_selected,
+                            ))
+                            .on_prepaint(motion::hover_track_row_prepaint(
+                                SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                "sidebar-usage-statistics",
+                                8.0,
+                                usage_selected,
+                            ))
+                            .child(
+                                Button::new("sidebar-usage-statistics")
+                                    .small()
+                                    .custom(nav_variant)
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .justify_start()
+                                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                                    .selected(usage_selected)
+                                    .icon(
+                                        Icon::default()
+                                            .path("icons/vibex/activity.svg")
+                                            .size(px(16.0))
+                                            .mr_2(),
+                                    )
+                                    .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
+                                    .child(div().flex_1())
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.open_usage(None, cx)),
+                                    ),
+                            ),
+                    )
+                    .when(repo_hub_beta, |this| {
+                        this.child(
+                            div()
+                                .id("sidebar-top-nav-item-repo-hub")
+                                .w_full()
+                                .on_hover(motion::hover_track_row_listener(
+                                    nav_owner,
+                                    SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                    "sidebar-repo-hub",
+                                    forge_selected,
+                                ))
+                                .on_prepaint(motion::hover_track_row_prepaint(
+                                    SIDEBAR_TOP_NAV_HOVER_TRACK,
+                                    "sidebar-repo-hub",
+                                    8.0,
+                                    forge_selected,
+                                ))
+                                .child(
+                                    Button::new("sidebar-repo-hub")
+                                        .small()
+                                        .custom(nav_variant)
+                                        .w_full()
+                                        .h(px(32.0))
+                                        .justify_start()
+                                        .rounded(gpui_component::button::ButtonRounded::Size(px(
+                                            8.0,
+                                        )))
+                                        .selected(forge_selected)
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/git-branch.svg")
+                                                .size(px(16.0))
+                                                .mr_2(),
+                                        )
+                                        .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                                        .child(div().flex_1())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_forge_hub(None, None, false, cx)
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element();
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
                 .flex_none()
@@ -79076,7 +79205,7 @@ impl VibexWorkbench {
             cx.has_active_drag() && self.session_group_tab_removal_active;
         let root_menu_entity = cx.weak_entity();
 
-        v_flex()
+        let list = v_flex()
             .id("sidebar-session-list")
             .size_full()
             // Keep the boundary from the previous project's last
@@ -79335,7 +79464,23 @@ impl VibexWorkbench {
                     .context_menu(move |menu, window, cx| {
                         Self::build_sidebar_root_menu(menu, root_menu_entity.clone(), window, cx)
                     }),
-            )
+            );
+
+        div()
+            .id("sidebar-session-list-viewport")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .on_hover(motion::hover_track_container_listener(
+                cx.entity_id(),
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+            ))
+            .child(motion::hover_track_backdrop(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                theme::hover_wash(cx.theme().is_dark()),
+                cx.has_active_drag(),
+            ))
+            .child(list)
             .into_any_element()
     }
 
@@ -83311,11 +83456,7 @@ impl VibexWorkbench {
         } else {
             cx.theme().transparent
         };
-        let row_hover_tone = if drop_active || renaming {
-            row_rest_background
-        } else {
-            theme::hover_wash(cx.theme().is_dark())
-        };
+        let row_owns_fill = drop_active || context_menu_hovered || renaming;
 
         let mut row = div()
             .id(rt.scoped_id("sidebar-group-row", &group_id))
@@ -83338,11 +83479,18 @@ impl VibexWorkbench {
             .aria_expanded(!collapsed)
             .aria_label(group_name.clone())
             .bg(row_rest_background)
-            .on_hover(hover_listener(cx.entity_id(), group_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&group_hover_key, row_rest_background, row_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
+            .on_hover(motion::hover_track_row_listener(
+                cx.entity_id(),
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                group_hover_key.clone(),
+                row_owns_fill,
+            ))
+            .on_prepaint(motion::hover_track_row_prepaint(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                group_hover_key,
+                8.0,
+                row_owns_fill,
+            ))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
                 if renaming {
@@ -84070,11 +84218,7 @@ impl VibexWorkbench {
         } else {
             cx.theme().transparent
         };
-        let row_hover_tone = if folder_drop_into || renaming {
-            row_rest_background
-        } else {
-            theme::hover_wash(cx.theme().is_dark())
-        };
+        let row_owns_fill = folder_drop_into || context_menu_hovered || renaming;
 
         let row = div()
             .id(rt.scoped_id("sidebar-folder-row", &folder_id))
@@ -84100,11 +84244,18 @@ impl VibexWorkbench {
             .aria_label(folder_name.clone())
             .rounded(px(8.0))
             .bg(row_rest_background)
-            .on_hover(hover_listener(cx.entity_id(), folder_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&folder_hover_key, row_rest_background, row_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
+            .on_hover(motion::hover_track_row_listener(
+                cx.entity_id(),
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                folder_hover_key.clone(),
+                row_owns_fill,
+            ))
+            .on_prepaint(motion::hover_track_row_prepaint(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                folder_hover_key,
+                8.0,
+                row_owns_fill,
+            ))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
                 if renaming {
@@ -85138,11 +85289,7 @@ impl VibexWorkbench {
         } else {
             cx.theme().transparent
         };
-        let row_hover_tone = if project_scope_drop_active || renaming {
-            row_rest_background
-        } else {
-            theme::hover_wash(cx.theme().is_dark())
-        };
+        let row_owns_fill = project_scope_drop_active || context_menu_hovered || renaming;
         let project_row_selector = rt.debug_selector("sidebar-project-row", &project_id_string);
         let project_row = div()
             .id(rt.scoped_raw_id(format!("sidebar-project-row-{project_id_string}")))
@@ -85165,11 +85312,18 @@ impl VibexWorkbench {
             })
             .rounded(px(8.0))
             .bg(row_rest_background)
-            .on_hover(hover_listener(cx.entity_id(), project_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&project_hover_key, row_rest_background, row_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
+            .on_hover(motion::hover_track_row_listener(
+                cx.entity_id(),
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                project_hover_key.clone(),
+                row_owns_fill,
+            ))
+            .on_prepaint(motion::hover_track_row_prepaint(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                project_hover_key,
+                8.0,
+                row_owns_fill,
+            ))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.clear_sidebar_context_menu_target(cx);
                 if renaming {
@@ -85914,6 +86068,8 @@ impl VibexWorkbench {
                     runtime_id, drag.project_id, drag.workspace_id, target.after, workspace_id
                 )
             });
+        let workspace_hover_key =
+            motion::hover_key("sidebar-workspace", rt.scoped_hover_target(&workspace_id));
         let workspace_row_selector = rt.debug_selector("sidebar-workspace-row", &workspace_id);
         let row =
             div()
@@ -85927,6 +86083,18 @@ impl VibexWorkbench {
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .rounded(px(8.0))
+                .on_hover(motion::hover_track_row_listener(
+                    cx.entity_id(),
+                    SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                    workspace_hover_key.clone(),
+                    false,
+                ))
+                .on_prepaint(motion::hover_track_row_prepaint(
+                    SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                    workspace_hover_key,
+                    8.0,
+                    false,
+                ))
                 .when(collapsed, |this| {
                     this.border_1().border_color(cx.theme().transparent)
                 })
@@ -87092,11 +87260,6 @@ impl VibexWorkbench {
             "sidebar-session",
             rt.scoped_hover_target(&session_id_string),
         );
-        let row_hover_tone = if selected || move_selected {
-            row_background
-        } else {
-            theme::hover_wash(is_dark)
-        };
 
         if renaming {
             let rename_error = self.sidebar_rename_error.clone();
@@ -87479,6 +87642,8 @@ impl VibexWorkbench {
             rt.debug_selector("sidebar-session-select", &session_id_string);
         let session_logo_selector = rt.debug_selector("sidebar-session-logo", &session_id_string);
 
+        let row_owns_fill =
+            selected || move_selected || active_drop_after.is_some() || context_menu_hovered;
         let row = div()
             .id(rt.scoped_raw_id(format!("sidebar-session-row-{session_id_string}")))
             .debug_selector(move || session_row_selector.clone())
@@ -87515,11 +87680,18 @@ impl VibexWorkbench {
             .anchor_scroll(selected.then(|| self.selected_session_scroll_anchor.clone()))
             .rounded(px(8.0))
             .bg(row_rest_background)
-            .on_hover(hover_listener(workbench_id, session_hover_key.clone()))
-            .map(|row| {
-                let tone = hover_blend(&session_hover_key, row_rest_background, row_hover_tone);
-                row.hover(move |style| style.bg(tone))
-            })
+            .on_hover(motion::hover_track_row_listener(
+                workbench_id,
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                session_hover_key.clone(),
+                row_owns_fill,
+            ))
+            .on_prepaint(motion::hover_track_row_prepaint(
+                SIDEBAR_SESSION_LIST_HOVER_TRACK,
+                session_hover_key,
+                8.0,
+                row_owns_fill,
+            ))
             .when_some(active_drop_after, |this, after| {
                 this.child(
                     div()
@@ -143968,6 +144140,31 @@ mod tests {
     #[test]
     fn sidebar_project_folder_and_group_rows_use_animated_hover_highlight() {
         let source = include_str!("app.rs");
+        let top_nav = source
+            .split_once("    fn render_agent_sidebar_top_nav(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_sidebar_header("))
+            .map(|(body, _)| body)
+            .expect("sidebar top nav should remain inspectable");
+        assert!(
+            top_nav.contains("motion::hover_track_backdrop(")
+                && top_nav.contains("SIDEBAR_TOP_NAV_HOVER_TRACK")
+                && top_nav.contains("motion::hover_track_row_listener(")
+                && top_nav.contains("motion::hover_track_row_prepaint("),
+            "sidebar top nav should share a sliding hover highlight track"
+        );
+
+        let list = source
+            .split_once("    fn render_sidebar_session_list(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("sidebar session list should remain inspectable");
+        assert!(
+            list.contains("motion::hover_track_backdrop(")
+                && list.contains("SIDEBAR_SESSION_LIST_HOVER_TRACK")
+                && list.contains("theme::hover_wash(cx.theme().is_dark())"),
+            "sidebar session list should mount the shared sliding hover backdrop"
+        );
+
         for (name, start, end, key_ns) in [
             (
                 "render_sidebar_group",
@@ -143998,17 +144195,14 @@ mod tests {
                 "{name} should allocate its own motion hover key"
             );
             assert!(
-                body.contains(".on_hover(hover_listener(cx.entity_id(),"),
-                "{name} should drive its hover fade via hover_listener"
-            );
-            assert!(
-                body.contains("hover_blend(")
-                    && body.contains("row.hover(move |style| style.bg(tone))"),
-                "{name} should blend and paint the hover background wash like session rows"
+                body.contains("motion::hover_track_row_listener(")
+                    && body.contains("motion::hover_track_row_prepaint(")
+                    && body.contains("SIDEBAR_SESSION_LIST_HOVER_TRACK"),
+                "{name} should drive the shared sliding hover highlight track"
             );
             assert!(
                 body.contains("theme::hover_wash(cx.theme().is_dark())"),
-                "{name} should use theme::hover_wash for hover highlight"
+                "{name} should keep theme::hover_wash for context-menu resting highlight"
             );
         }
     }

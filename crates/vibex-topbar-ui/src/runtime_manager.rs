@@ -16,6 +16,7 @@ use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
+use vibex_nsh_ui::HoverHighlightState;
 
 use crate::{
     controls::{
@@ -653,12 +654,21 @@ fn render_list_stage(
     };
 
     // Body
+    let hover_highlight = HoverHighlightState::new();
+    let row_hover_fill = mix_hsla(
+        theme.shell_bg(),
+        theme.fg,
+        if theme.dark { 0.055 } else { 0.04 },
+    );
     let mut body = view()
+        .relative()
         .flex_col()
         .w_full()
         .px(px(8.0))
         .py(px(6.0))
-        .gap(px(4.0));
+        .gap(px(4.0))
+        .on_mouse_leave(move |_: &MouseEvent| hover_highlight.leave())
+        .child(hover_highlight.indicator(8.0, 9.0, row_hover_fill));
 
     // In-flight progress strip (non-error progress only; errors live in hint_layer)
     if let Some(note) = snap
@@ -683,6 +693,7 @@ fn render_list_stage(
         .gap(px(4.0))
         .child(render_runtime_row(
             &snap.local_runtime,
+            hover_highlight,
             locale,
             snap.switch_pending,
             theme,
@@ -728,6 +739,7 @@ fn render_list_stage(
     // list_filter-tracking dynamic block so keystrokes never rebuild or blur it).
     if snap.remotes.len() > 3 {
         let filter_bar = view()
+            .on_mouse_enter(move |_: &MouseEvent| hover_highlight.leave())
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -818,6 +830,7 @@ fn render_list_stage(
                 for item in filtered_remotes {
                     section = section.child(render_runtime_row(
                         item,
+                        hover_highlight,
                         locale,
                         switch_pending,
                         theme,
@@ -915,6 +928,7 @@ fn render_list_stage(
 
 fn render_runtime_row(
     item: &RuntimeListItem,
+    hover_highlight: HoverHighlightState,
     locale: TopbarLocale,
     switch_pending: bool,
     theme: TopbarTheme,
@@ -925,9 +939,8 @@ fn render_runtime_row(
         && matches!(item.state_tone, RuntimeTone::Muted | RuntimeTone::Danger)
         && !item.switching;
 
-    // Neutral tonal elevation for active & hover rows so monochrome dark themes
-    // never wash out into harsh high-contrast slabs, and wrap the entire row
-    // (including trailing action icons) in one continuous rounded highlight.
+    // Neutral tonal elevation for active rows while the shared sliding hover
+    // highlight provides the hover wash behind inactive rows.
     let row_bg = if item.active {
         mix_hsla(
             theme.shell_bg(),
@@ -936,19 +949,6 @@ fn render_runtime_row(
         )
     } else {
         rgba(0x00000000).into()
-    };
-    let row_hover_bg = if item.active {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.115 } else { 0.075 },
-        )
-    } else {
-        mix_hsla(
-            theme.shell_bg(),
-            theme.fg,
-            if theme.dark { 0.055 } else { 0.04 },
-        )
     };
 
     let icon_color = if item.active {
@@ -1181,16 +1181,16 @@ fn render_runtime_row(
         );
     }
 
+    let row_ref = element_ref();
+    let is_active = item.active;
     view()
+        .element_ref(&row_ref)
+        .on_mouse_enter(move |_: &MouseEvent| hover_highlight.enter(row_ref, is_active))
         .flex_row()
         .items_center()
         .w_full()
         .rounded(px(9.0))
         .bg(row_bg)
-        .transition_all()
-        .duration(110.0)
-        .ease_out()
-        .hover(move |s| s.bg(row_hover_bg))
         .child(main_btn)
         .child(trailing)
 }

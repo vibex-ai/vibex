@@ -5,11 +5,28 @@
 //! honor `nsh_core::prelude::reduce_motion()` at call sites.
 
 use nsh_core::{
+    LayoutCurve, LayoutTransition,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
     element::Spring,
 };
 
 const DECEL_CURVE: Easing = Easing::Bezier(0.22, 1.0, 0.36, 1.0);
+const HOVER_HIGHLIGHT_CURVE: [f32; 4] = [0.16, 1.0, 0.3, 1.0];
+
+/// Duration (ms) for sliding a shared hover highlight pill between rows.
+pub const HOVER_HIGHLIGHT_MOVE_MS: f32 = 180.0;
+
+/// Duration (ms) for fading a shared hover highlight pill in or out.
+pub const HOVER_HIGHLIGHT_FADE_MS: f32 = 160.0;
+
+/// Exponential-out layout transition for a shared hover highlight pill
+/// moving between adjacent rows.
+pub fn hover_highlight_transition() -> LayoutTransition {
+    LayoutTransition::new(
+        LayoutCurve::Bezier(HOVER_HIGHLIGHT_CURVE),
+        HOVER_HIGHLIGHT_MOVE_MS,
+    )
+}
 
 /// Subtle page / section enter transition (210ms fade + 6px vertical settle).
 pub fn page_enter_motion_spec() -> MotionSpec {

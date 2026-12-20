@@ -8,6 +8,7 @@
 pub mod badges;
 pub mod buttons;
 pub mod data;
+pub mod hover_highlight;
 pub mod inputs;
 pub mod markdown;
 pub mod overlays;
@@ -29,6 +30,7 @@ pub use data::{
     FactItem, FilterChipItem, SortDirection, TableColumn, facts_strip, filter_chip_bar,
     pagination_bar, pill_filter_bar, reorder_controls, sortable_table_header,
 };
+pub use hover_highlight::HoverHighlightState;
 pub use inputs::{
     multiline_field, number_stepper, search_bar, search_bar_submit, secret_field, slider_control,
     text_field, text_field_interactive, toggle_switch,

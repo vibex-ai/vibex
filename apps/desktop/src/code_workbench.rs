@@ -138,6 +138,9 @@ use commit_message::{
 
 const FILE_ROW_HEIGHT: f32 = 28.0;
 const FILE_TREE_INDENT: f32 = 20.0;
+const FILE_TREE_HOVER_TRACK: &str = "code-workbench-file-tree";
+const GIT_CHANGES_HOVER_TRACK: &str = "code-workbench-git-changes";
+const GIT_COMMIT_FILES_HOVER_TRACK: &str = "code-workbench-git-commit-files";
 const FILE_TREE_GUIDE_OFFSET: f32 = 16.0;
 const FILE_MANAGER_OPEN_TOOL_ID: &str = "file_manager";
 const NATIVE_TERMINAL_OPEN_TOOL_ID: &str = "native_terminal";
@@ -24734,8 +24737,19 @@ impl CodeRightRail {
             .track_scroll(&scroll)
             .size_full();
             div()
+                .id("code-workbench-file-list-viewport")
                 .relative()
                 .size_full()
+                .overflow_hidden()
+                .on_hover(crate::motion::hover_track_container_listener(
+                    cx.entity_id(),
+                    FILE_TREE_HOVER_TRACK,
+                ))
+                .child(crate::motion::hover_track_backdrop(
+                    FILE_TREE_HOVER_TRACK,
+                    crate::theme::hover_wash(cx.theme().is_dark()),
+                    cx.has_active_drag(),
+                ))
                 .child(list)
                 .scrollbar(&file_scrollbar_handle, ScrollbarAxis::Both)
                 .into_any_element()
@@ -25567,22 +25581,23 @@ impl CodeRightRail {
             } else {
                 cx.theme().transparent
             })
-            .when(
-                !row_drop_active && !selected && !row_drop_scope_active && !typeahead_active,
-                |this| {
-                    // Animated hover wash: rest → wash over 150ms instead of a
-                    // snap (theme state washes; frames driven by the window
-                    // root's hover-fade tick).
-                    let is_dark = cx.theme().is_dark();
-                    let hover_key = crate::motion::hover_key("file-tree", &row.id);
-                    this.on_hover(hover_listener(cx.entity_id(), hover_key.clone()))
-                        .bg(hover_blend(
-                            &hover_key,
-                            cx.theme().transparent,
-                            crate::theme::hover_wash(is_dark),
-                        ))
-                },
-            )
+            .map(|this| {
+                let owns_fill =
+                    row_drop_active || selected || row_drop_scope_active || typeahead_active;
+                let hover_key = crate::motion::hover_key("file-tree", &row.id);
+                this.on_hover(crate::motion::hover_track_row_listener(
+                    cx.entity_id(),
+                    FILE_TREE_HOVER_TRACK,
+                    hover_key.clone(),
+                    owns_fill,
+                ))
+                .on_prepaint(crate::motion::hover_track_row_prepaint(
+                    FILE_TREE_HOVER_TRACK,
+                    hover_key,
+                    4.0,
+                    owns_fill,
+                ))
+            })
             .when(is_cut, |this| this.opacity(0.45))
             .when(!is_cut && row_dragging, |this| this.opacity(0.50))
             .focusable()
@@ -27511,11 +27526,22 @@ impl CodeRightRail {
                 )
             } else {
                 div()
+                    .id("code-workbench-git-changes-viewport")
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .overflow_hidden()
                     .px_2()
                     .py_2()
+                    .on_hover(crate::motion::hover_track_container_listener(
+                        cx.entity_id(),
+                        GIT_CHANGES_HOVER_TRACK,
+                    ))
+                    .child(crate::motion::hover_track_backdrop(
+                        GIT_CHANGES_HOVER_TRACK,
+                        crate::theme::hover_wash(cx.theme().is_dark()),
+                        cx.has_active_drag(),
+                    ))
                     .child(
                         uniform_list(
                             "git-change-rows",
@@ -27971,6 +27997,10 @@ impl CodeRightRail {
                 .into_any_element()
         });
 
+        let git_hover_track = match interaction {
+            GitTreeInteraction::Changes => GIT_CHANGES_HOVER_TRACK,
+            GitTreeInteraction::Commit { .. } => GIT_COMMIT_FILES_HOVER_TRACK,
+        };
         if row.kind == GitTreeRowKind::Directory {
             let toggle_chain = path_chain.clone();
             let toggle_interaction = interaction.clone();
@@ -27978,6 +28008,7 @@ impl CodeRightRail {
             let keyboard_interaction = interaction.clone();
             let directory_label = path.clone();
             let git_tree_row_id = row.id.clone();
+            let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
             return h_flex()
                 .id(row.id)
                 .relative()
@@ -27987,17 +28018,18 @@ impl CodeRightRail {
                 .min_w_0()
                 .items_center()
                 .px_1()
-                .when(!selected_path, |this| {
-                    // Animated hover wash (see the file tree rows).
-                    let is_dark = cx.theme().is_dark();
-                    let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
-                    this.on_hover(hover_listener(cx.entity_id(), hover_key.clone()))
-                        .bg(hover_blend(
-                            &hover_key,
-                            cx.theme().transparent,
-                            crate::theme::hover_wash(is_dark),
-                        ))
-                })
+                .on_hover(crate::motion::hover_track_row_listener(
+                    cx.entity_id(),
+                    git_hover_track,
+                    hover_key.clone(),
+                    selected_path,
+                ))
+                .on_prepaint(crate::motion::hover_track_row_prepaint(
+                    git_hover_track,
+                    hover_key,
+                    4.0,
+                    selected_path,
+                ))
                 .children(file_tree_guides(row.depth, cx))
                 .child(div().w(px(row.depth as f32 * FILE_TREE_INDENT)).flex_none())
                 .when_some(selection_button, |this, selection| this.child(selection))
@@ -28084,6 +28116,7 @@ impl CodeRightRail {
         let status_color = git_change_text_color(&change, cx);
         let deleted = change.kind == GitChangeKind::Deleted;
         let git_tree_row_id = row.id.clone();
+        let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
 
         h_flex()
             .id(row.id)
@@ -28105,17 +28138,18 @@ impl CodeRightRail {
             } else {
                 cx.theme().transparent
             })
-            .when(!selected_path, |this| {
-                // Animated hover wash (see the file tree rows).
-                let is_dark = cx.theme().is_dark();
-                let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
-                this.on_hover(hover_listener(cx.entity_id(), hover_key.clone()))
-                    .bg(hover_blend(
-                        &hover_key,
-                        cx.theme().transparent,
-                        crate::theme::hover_wash(is_dark),
-                    ))
-            })
+            .on_hover(crate::motion::hover_track_row_listener(
+                cx.entity_id(),
+                git_hover_track,
+                hover_key.clone(),
+                selected_path,
+            ))
+            .on_prepaint(crate::motion::hover_track_row_prepaint(
+                git_hover_track,
+                hover_key,
+                4.0,
+                selected_path,
+            ))
             .children(file_tree_guides(row.depth, cx))
             .child(div().w(px(row.depth as f32 * FILE_TREE_INDENT)).flex_none())
             .when_some(selection_button, |this, selection| this.child(selection))
@@ -29094,41 +29128,57 @@ impl CodeRightRail {
                     cx,
                 )
             } else {
-                v_flex()
+                div()
+                    .id("code-workbench-git-commit-files-viewport")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .py_2()
-                    // The tree rows run edge to edge, so the region itself has
-                    // to keep the bar off their trailing end.
-                    .scroll_gutter()
-                    .children(rows.into_iter().map(|(row, change)| {
-                        self.render_git_tree_row(row, change, context.clone(), cx)
-                    }))
-                    .when(total_rows > 200, |this| {
-                        this.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(match locale::current_locale() {
-                                    locale::ResolvedLocale::En => {
-                                        format!("{} more files", total_rows - 200)
-                                    }
-                                    locale::ResolvedLocale::ZhCn => {
-                                        format!("还有 {} 个文件", total_rows - 200)
-                                    }
-                                    locale::ResolvedLocale::ZhTw => {
-                                        format!("還有 {} 個檔案", total_rows - 200)
-                                    }
-                                    _ => {
-                                        format!("{} more files", total_rows - 200)
-                                    }
-                                }),
-                        )
-                    })
+                    .overflow_hidden()
+                    .on_hover(crate::motion::hover_track_container_listener(
+                        cx.entity_id(),
+                        GIT_COMMIT_FILES_HOVER_TRACK,
+                    ))
+                    .child(crate::motion::hover_track_backdrop(
+                        GIT_COMMIT_FILES_HOVER_TRACK,
+                        crate::theme::hover_wash(cx.theme().is_dark()),
+                        cx.has_active_drag(),
+                    ))
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .px_2()
+                            .py_2()
+                            // The tree rows run edge to edge, so the region itself has
+                            // to keep the bar off their trailing end.
+                            .scroll_gutter()
+                            .children(rows.into_iter().map(|(row, change)| {
+                                self.render_git_tree_row(row, change, context.clone(), cx)
+                            }))
+                            .when(total_rows > 200, |this| {
+                                this.child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(match locale::current_locale() {
+                                            locale::ResolvedLocale::En => {
+                                                format!("{} more files", total_rows - 200)
+                                            }
+                                            locale::ResolvedLocale::ZhCn => {
+                                                format!("还有 {} 个文件", total_rows - 200)
+                                            }
+                                            locale::ResolvedLocale::ZhTw => {
+                                                format!("還有 {} 個檔案", total_rows - 200)
+                                            }
+                                            _ => {
+                                                format!("{} more files", total_rows - 200)
+                                            }
+                                        }),
+                                )
+                            }),
+                    )
                     .into_any_element()
             })
             .into_any_element()
