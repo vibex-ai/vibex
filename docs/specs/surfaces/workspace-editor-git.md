@@ -731,3 +731,196 @@ and writes the answer into the box with `replace_all` (undoable).
 - Tests: `code_workbench::commit_message` unit tests and the
   `the_commit_message_button_*`, `a_generated_commit_message_*`,
   `a_commit_*` and `commit_suggestion_preview_*` tests in `code_workbench.rs`.
+
+## Scenario: Git Workbench Stash
+
+### 1. Scope / Trigger
+
+- Trigger: GPUI Desktop's integrated Git panel (`CodeRightRail` in
+  `RightRailMode::Git`) exposes Git Stash (`Stashes` / `储藏` / `儲藏`)
+  creation, browsing, diff inspection, restore (`Pop` / `Apply`), branch
+  creation (`Branch`), and deletion (`Drop` / `Clear`).
+- `DesktopRuntime` (`GitWorkbenchService`) remains the sole authoritative
+  executor of Git stash reads and mutations; `vibex-desktop-model` owns pure
+  projection, caching, and scope presentation state; `apps/desktop` owns GPUI
+  rendering, dialogs, and backend orchestration.
+
+### 2. Signatures
+
+```rust
+// crates/core/src/git.rs
+pub enum GitStashAction { List, Push, Apply, Pop, Drop, Clear, Branch }
+pub struct GitStashEntry {
+    pub reference: String,
+    #[serde(default)] pub oid: Option<String>,
+    pub summary: String,
+    pub branch: Option<String>,
+    pub created_at_ms: Option<i64>,
+}
+pub struct GitStashRequest {
+    pub workspace_id: WorkspaceId,
+    pub action: GitStashAction,
+    #[serde(default)] pub message: Option<String>,
+    #[serde(default)] pub include_untracked: bool,
+    #[serde(default)] pub stash_ref: Option<String>,
+    #[serde(default)] pub expected_oid: Option<String>,
+    #[serde(default)] pub paths: Vec<String>,
+    #[serde(default)] pub branch_name: Option<String>,
+}
+pub struct GitStashResult {
+    pub workspace_id: WorkspaceId,
+    pub action: GitStashAction,
+    pub summary: String,
+    pub entries: Vec<GitStashEntry>,
+    pub status_after: Option<GitStatusSummary>,
+    #[serde(default)] pub conflicted: bool,
+    #[serde(default)] pub conflicts: Vec<GitWorktreeConflictFile>,
+}
+pub struct GitStashDetailRequest {
+    pub workspace_id: WorkspaceId,
+    pub stash_ref: String,
+    #[serde(default)] pub expected_oid: Option<String>,
+    #[serde(default)] pub include_patch: bool,
+}
+pub struct GitStashDetail {
+    pub workspace_id: WorkspaceId,
+    pub entry: GitStashEntry,
+    pub files: Vec<GitCommitFileChange>,
+    pub patch: Option<String>,
+    pub patch_truncated: bool,
+}
+
+// crates/vibex-backend/src/capability.rs & git.rs
+BackendOperation::{GitStashRead, GitStashMutate}
+GitBackend::git_stash(&self, request: MutationRequest<GitStashRequest>) -> BackendFuture<'_, GitStashResult>
+GitBackend::git_stash_detail(&self, request: GitStashDetailRequest) -> BackendFuture<'_, GitStashDetail>
+
+// crates/desktop-model/src/git_workbench.rs & preview.rs
+GitWorkbenchMode::{Changes, History, Stashes}
+GitQueryKind::{Stashes, StashDetail}
+GitMutationKind::{StashPush, StashApply, StashPop, StashDrop, StashClear, StashBranch}
+PreviewTarget::GitStash { oid: String, stash_ref: String, summary: String, focus_path: Option<String>, focus_request_id: Option<u64> }
+```
+
+### 3. Contracts
+
+- **Terminology & copy**: English uses `Stashes` / `Stash`; Simplified Chinese
+  uses `储藏` (never `暂存`, which collides with `Stage`); Traditional Chinese
+  uses `儲藏`. Buttons and menu items omit trailing ellipses (`…` / `...`).
+- **Layout & placement**:
+  - The mode tab strip becomes 3 tabs when `GitStashRead` is advertised:
+    `Changes` (`更改`) · `Commits` (`提交`) · `Stashes` (`储藏`), with a
+    neutral tabular count badge on `Stashes` when `stash_count > 0`. Narrow
+    rails (`224px`) keep all three tabs readable by tightening or hiding
+    secondary sync badges without clipping tab labels.
+  - `Changes` keeps a toolbar `Stash` button (`icons/vibex/archive.svg`) next
+    to `Rollback` when `GitStashMutate` is available, plus a clean-tree CTA
+    (`View N stashes`) when `change_count == 0 && stash_count > 0`.
+  - `Stashes` mirrors `Commits` master–detail layout: top toolbar (`Refresh`,
+    `Stash`, search input, `More` overflow with `Clear all stashes`), middle
+    virtualized stash card list (`uniform_list`), bottom resizable `Changed
+    files` drawer with explicit non-hover-only `Pop` / `Apply` / `More`
+    controls and file tree (`GitTreeInteraction::Stash`), and right-side
+    read-only `PreviewTarget::GitStash` patch preview.
+- **Stable identity & OID guard**:
+  - Stash rows, caches, selection, and GPUI `ElementId`s are keyed by commit
+    `oid` (falling back to `reference` only if `oid` is absent), never by list
+    index, because `stash@{n}` shifts when stashes are pushed or dropped.
+  - `Apply`, `Pop`, `Drop`, and `Branch` pass `expected_oid`. The Git engine
+    verifies `rev-parse <stash_ref>` still matches `expected_oid` before
+    mutating and returns conflict error `git_stash_oid_mismatch` if shifted by
+    an external command; the UI refreshes the list so the user acts on fresh
+    state.
+- **Scoped push matching Vibex checkbox selection**:
+  - Opening `Stash changes` from `Changes` defaults scope to `Selected changes
+    (N files)` when `0 < selected_count < change_count` (`git stash push --
+    <paths>`), or `All changes` otherwise, with `Include untracked (-u)`
+    pre-checked whenever any targeted file is untracked. `--keep-index` is
+    intentionally omitted while the UI abstracts index vs worktree into file
+    checkboxes.
+- **Conflict preservation**:
+  - When `Apply` or `Pop` exits with merge conflicts, `vibex_git::stash`
+    returns `Ok(GitStashResult { conflicted: true, conflicts, entries,
+    status_after, .. })` rather than a generic error. The stash entry remains
+    present in `entries` (matching Git's behavior on conflicted `pop`), the UI
+    refreshes `Changes` and surfaces conflict guidance.
+- **Fencing & capability gating**:
+  - All stash mutations (`Push`, `Apply`, `Pop`, `Drop`, `Clear`, `Branch`)
+    acquire `GitMutationClaim` and obey `assert_target_operation_fence`.
+    During active `merge` / `rebase` or target Worktree conflict fencing,
+    stash write controls are disabled while read-only inspection stays
+    available.
+  - Remote gateways advertise feature `"git_stash"`. Clients map
+    `GitStashRead` to `has_stash && ReadProject` and `GitStashMutate` to
+    `has_stash && MutateGit`. Without `GitStashRead`, the `Stashes` tab is
+    omitted; with `GitStashRead` only, all mutation controls are hidden while
+    browsing and diff previews work normally.
+- **Workspace state scope & redaction**:
+  - `GitWorkbenchPresentation` parks/adopts `mode`, `selected_stash_oid`, and
+    `expanded_stash_directories` per `Project`/`Session` scope; loaded stash
+    entries and details stay workspace-scoped and fenced by `GitQueryTicket`.
+  - Destructive `Drop` and `Clear` always require an explicit `AlertDialog`
+    naming the target stash ref/summary or count.
+  - Stash messages, file paths, and diff contents never enter `Debug` logs or
+    audit summaries.
+
+### 4. Validation & Error Matrix
+
+| Condition | Required result |
+| --- | --- |
+| `change_count == 0` in `Changes` | Disable `Stash` toolbar action; show `View N stashes` button in clean empty card when `stash_count > 0` |
+| `0 < selected_count < change_count` | `Stash changes` dialog defaults to `Selected changes (N)` and passes `paths` |
+| `stash@{n}` shifted externally before `Apply`/`Pop`/`Drop`/`Branch` | Backend rejects with `git_stash_oid_mismatch`; UI refreshes stash list |
+| `Pop` or `Apply` hits merge conflicts | Return `conflicted: true` with `conflicts` and preserved `entries`; refresh `Changes` and notify user stash was kept |
+| Worktree target fence or active `merge`/`rebase` | Disable stash mutations; allow read-only list and diff inspection |
+| Backend lacks `GitStashMutate` (read-only remote) | Hide `Stash`, `Pop`, `Apply`, `Create branch`, `Drop`, and `Clear` controls; keep list and diff preview |
+| Backend lacks `GitStashRead` (pre-stash remote) | Hide `Stashes` tab and all stash controls; fall back to `Changes` if parked mode was `Stashes` |
+| Stash dropped while open in Preview | Clear selection/detail cache and refresh or invalidate open `PreviewTarget::GitStash` tab |
+| Stale `GitQueryTicket` after workspace switch | Ignore late `Stashes` / `StashDetail` response |
+
+### 5. Good/Base/Bad Cases
+
+- Good: user checks 2 of 5 modified files, clicks `Stash`, saves only those 2
+  files with a message, switches branches, inspects the stash diff in Preview,
+  and pops cleanly.
+- Good: `Pop` hits a conflict; the stash entry stays in `Stashes`, `Changes`
+  shows the unmerged files, and the notice states the stash was preserved.
+- Base: a clean workspace with zero stashes shows a helpful empty state in
+  `Stashes` and keeps `Changes` and `Commits` unchanged.
+- Bad: keying stash cards by index `0..N`, deleting a shifted stash without
+  `expected_oid` check, translating Stash as `暂存`, hiding `Pop`/`Apply`
+  behind hover-only buttons, or rendering mutation controls on a read-only
+  remote runtime.
+
+### 6. Tests Required
+
+- `crates/git`: temp-repo tests for `stash` push (all + selected `paths` +
+  `include_untracked`), list returning `oid`, `stash_detail` (tracked +
+  untracked files and patch), `expected_oid` mismatch rejection, `apply` /
+  `pop` conflict preservation (`conflicted: true` + kept entry), `branch`,
+  `drop`, and `clear`.
+- `crates/desktop-model`: unit tests for `GitWorkbenchMode::Stashes`,
+  `GitQueryTicket` fencing for `Stashes` / `StashDetail`, `oid`-keyed detail
+  cache & selection preservation, presentation park/adopt, and
+  `PreviewTarget::GitStash` tab identity/focus.
+- `crates/vibex-remote-client`: capability mapping tests for `"git_stash"`
+  (full control vs read-only vs legacy server without feature).
+- `apps/desktop`: `cargo clippy` clean and unit/source-contract tests covering
+  3-tab layout, `储藏` localization, capability gating, and stash dialogs.
+
+### 7. Wrong vs Correct
+
+```rust
+// Wrong: key by stash index and drop without verifying OID.
+let stash_ref = format!("stash@{{{ix}}}");
+backend.git().git_stash(GitStashRequest { action: Drop, stash_ref: Some(stash_ref), expected_oid: None, .. });
+
+// Correct: key by stable OID and pass expected_oid to guard against reflog shifts.
+let id = entry.oid.as_deref().unwrap_or(&entry.reference);
+backend.git().git_stash(GitStashRequest {
+    action: GitStashAction::Drop,
+    stash_ref: Some(entry.reference.clone()),
+    expected_oid: entry.oid.clone(),
+    ..
+});
+```

@@ -42,7 +42,8 @@ use vibex_core::{
     GitCommitDetailRequest, GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse,
     GitHistoryRequest, GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility,
     GitRebaseRequest, GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult,
-    GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
+    GitStageRequest, GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest,
+    GitStashResult, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeAssistanceSessionRequest, GitWorktreeConflictResolveRequest,
     GitWorktreeConflictStageRequest, GitWorktreeCreateRequest, GitWorktreeCreateResult,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
@@ -2531,6 +2532,28 @@ impl GitBackend for NativeBackend {
             runtime.ensure_accepting_actions()?;
             runtime.git().rebase(&request.payload).map_err(Into::into)
         })
+    }
+
+    fn git_stash(
+        &self,
+        request: MutationRequest<GitStashRequest>,
+    ) -> BackendFuture<'_, GitStashResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            if request.payload.action != GitStashAction::List {
+                request.validate()?;
+                runtime.ensure_accepting_actions()?;
+            }
+            runtime.git().stash(&request.payload).map_err(Into::into)
+        })
+    }
+
+    fn git_stash_detail(
+        &self,
+        request: GitStashDetailRequest,
+    ) -> BackendFuture<'_, GitStashDetail> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move { runtime.git().stash_detail(&request).map_err(Into::into) })
     }
 }
 

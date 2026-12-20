@@ -1,6 +1,7 @@
 mod commit_message;
 mod editor_commands;
 mod formatter;
+mod git_stash;
 mod outline;
 mod trash;
 
@@ -75,7 +76,8 @@ use vibex_core::{
     GitCommitDetailRequest, GitCommitRequest, GitCommitSummary, GitDiffRequest, GitDiffResponse,
     GitHistoryAuthor, GitHistoryRequest, GitManagedWorktreeStatus, GitMergeAction, GitMergeRequest,
     GitPullStrategy, GitRebaseAction, GitRebaseRequest, GitRemoteActionKind,
-    GitRemoteActionRequest, GitRemoteSummary, GitStageRequest, GitStatusSummary,
+    GitRemoteActionRequest, GitRemoteSummary, GitStageRequest, GitStashAction,
+    GitStashDetailRequest, GitStashEntry, GitStashRequest, GitStatusSummary,
     GitWorktreeArchiveRequest, GitWorktreeConflictFile, GitWorktreeConflictKind,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeConflictVersion,
     GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest, GitWorktreeLifecycleSnapshot,
@@ -141,6 +143,7 @@ const FILE_TREE_INDENT: f32 = 20.0;
 const FILE_TREE_HOVER_TRACK: &str = "code-workbench-file-tree";
 const GIT_CHANGES_HOVER_TRACK: &str = "code-workbench-git-changes";
 const GIT_COMMIT_FILES_HOVER_TRACK: &str = "code-workbench-git-commit-files";
+const GIT_STASH_FILES_HOVER_TRACK: &str = "code-workbench-git-stash-files";
 const FILE_TREE_GUIDE_OFFSET: f32 = 16.0;
 const FILE_MANAGER_OPEN_TOOL_ID: &str = "file_manager";
 const NATIVE_TERMINAL_OPEN_TOOL_ID: &str = "native_terminal";
@@ -238,6 +241,28 @@ fn git_mutation_result_notice(kind: GitMutationKind) -> Option<&'static str> {
         GitMutationKind::RebaseAbort => {
             Some(locale::text("Rebase aborted", "变基已中止", "變基已中止"))
         }
+        GitMutationKind::StashPush => {
+            Some(locale::text("Changes stashed", "更改已储藏", "變更已儲藏"))
+        }
+        GitMutationKind::StashApply => {
+            Some(locale::text("Stash applied", "储藏已应用", "儲藏已套用"))
+        }
+        GitMutationKind::StashPop => {
+            Some(locale::text("Stash popped", "储藏已弹出", "儲藏已彈出"))
+        }
+        GitMutationKind::StashDrop => {
+            Some(locale::text("Stash dropped", "储藏已丢弃", "儲藏已丟棄"))
+        }
+        GitMutationKind::StashClear => Some(locale::text(
+            "All stashes cleared",
+            "已清空全部储藏",
+            "已清空全部儲藏",
+        )),
+        GitMutationKind::StashBranch => Some(locale::text(
+            "Branch created from stash",
+            "已基于储藏创建分支",
+            "已基於儲藏建立分支",
+        )),
         _ => None,
     }
 }
@@ -268,6 +293,36 @@ fn git_mutation_failure_label(kind: GitMutationKind) -> Option<&'static str> {
             "Abort rebase failed",
             "中止变基失败",
             "中止變基失敗",
+        )),
+        GitMutationKind::StashPush => Some(locale::text(
+            "Stash changes failed",
+            "储藏更改失败",
+            "儲藏變更失敗",
+        )),
+        GitMutationKind::StashApply => Some(locale::text(
+            "Apply stash failed",
+            "应用储藏失败",
+            "套用儲藏失敗",
+        )),
+        GitMutationKind::StashPop => Some(locale::text(
+            "Pop stash failed",
+            "弹出储藏失败",
+            "彈出儲藏失敗",
+        )),
+        GitMutationKind::StashDrop => Some(locale::text(
+            "Drop stash failed",
+            "丢弃储藏失败",
+            "丟棄儲藏失敗",
+        )),
+        GitMutationKind::StashClear => Some(locale::text(
+            "Clear stashes failed",
+            "清空储藏失败",
+            "清空儲藏失敗",
+        )),
+        GitMutationKind::StashBranch => Some(locale::text(
+            "Create branch from stash failed",
+            "基于储藏创建分支失败",
+            "基於儲藏建立分支失敗",
         )),
         _ => None,
     }
@@ -1483,7 +1538,15 @@ struct PreviewPaneDropTarget {
 #[derive(Clone)]
 enum GitTreeInteraction {
     Changes,
-    Commit { hash: String, subject: String },
+    Commit {
+        hash: String,
+        subject: String,
+    },
+    Stash {
+        oid: String,
+        stash_ref: String,
+        summary: String,
+    },
 }
 
 #[derive(Clone)]
@@ -1521,6 +1584,9 @@ struct CodeRightRailRevision {
     file_mutation_pending: bool,
     status_loading: bool,
     history_loading: bool,
+    stashes_loading: bool,
+    stash_read_available: bool,
+    stash_mutate_available: bool,
     lifecycle_snapshot: Option<String>,
     lifecycle_confirmation: u64,
     lifecycle_loading: bool,
@@ -1610,9 +1676,24 @@ struct CodeRightRailGitProjection {
     commit_additions: u32,
     commit_deletions: u32,
     commit_rows: Arc<Vec<CodeRightRailGitTreeRow>>,
+    current_branch: Option<String>,
+    stashes: Arc<Vec<GitStashEntry>>,
+    stashes_loaded: bool,
+    stashes_loading: bool,
+    stash_read_available: bool,
+    stash_mutate_available: bool,
+    selected_stash_id: Option<String>,
+    stash_detail_loaded: bool,
+    stash_file_count: usize,
+    stash_additions: u32,
+    stash_deletions: u32,
+    stash_rows: Arc<Vec<CodeRightRailGitTreeRow>>,
+    has_untracked_selected: bool,
+    has_untracked_any: bool,
     status_loading: bool,
     history_loading: bool,
     scroll: UniformListScrollHandle,
+    stash_scroll: UniformListScrollHandle,
 }
 
 impl CodeRightRailGitProjection {
@@ -1651,11 +1732,16 @@ struct CodeRightRailProjection {
     branch_forge_status: Option<vibex_core::BranchForgeStatus>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn right_rail_git_projection(
     git: &GitWorkbenchState,
     status_loading: bool,
     history_loading: bool,
+    stashes_loading: bool,
+    stash_read_available: bool,
+    stash_mutate_available: bool,
     scroll: UniformListScrollHandle,
+    stash_scroll: UniformListScrollHandle,
 ) -> CodeRightRailGitProjection {
     let change_rows = (0..git.change_tree_row_count())
         .filter_map(|index| {
@@ -1737,6 +1823,51 @@ fn right_rail_git_projection(
                 })
         })
         .collect::<Vec<_>>();
+    let selected_stash_id = git.selected_stash_id.clone();
+    let selected_stash_detail = selected_stash_id.as_ref().and_then(|id| {
+        git.stash_detail
+            .as_ref()
+            .filter(|detail| detail.entry.stable_id() == id.as_str())
+    });
+    let (stash_file_count, stash_additions, stash_deletions) = selected_stash_detail
+        .map(|detail| {
+            let (additions, deletions) =
+                detail.files.iter().fold((0_u32, 0_u32), |summary, file| {
+                    (
+                        summary.0.saturating_add(file.additions),
+                        summary.1.saturating_add(file.deletions),
+                    )
+                });
+            (detail.files.len(), additions, deletions)
+        })
+        .unwrap_or_default();
+    let stash_rows = (0..git.stash_tree_row_count())
+        .filter_map(|index| {
+            git.stash_tree_row(index)
+                .map(|(row, change)| CodeRightRailGitTreeRow {
+                    row: row.clone(),
+                    change: change.cloned(),
+                })
+        })
+        .collect::<Vec<_>>();
+    let selected_path_set = git
+        .selected_change_paths()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let (current_branch, has_untracked_any, has_untracked_selected) = git
+        .status
+        .as_ref()
+        .map(|status| {
+            let any_untracked = status
+                .changes
+                .iter()
+                .any(|change| change.kind == GitChangeKind::Untracked);
+            let selected_untracked = status.changes.iter().any(|change| {
+                change.kind == GitChangeKind::Untracked && selected_path_set.contains(&change.path)
+            });
+            (status.branch.clone(), any_untracked, selected_untracked)
+        })
+        .unwrap_or_default();
 
     let pending_kind = git.pending_mutation.as_ref().map(|scope| scope.kind);
     CodeRightRailGitProjection {
@@ -1771,9 +1902,24 @@ fn right_rail_git_projection(
         commit_additions,
         commit_deletions,
         commit_rows: Arc::new(commit_rows),
+        current_branch,
+        stashes: Arc::new(git.stashes.clone()),
+        stashes_loaded: git.stashes_loaded,
+        stashes_loading,
+        stash_read_available,
+        stash_mutate_available,
+        selected_stash_id,
+        stash_detail_loaded: selected_stash_detail.is_some(),
+        stash_file_count,
+        stash_additions,
+        stash_deletions,
+        stash_rows: Arc::new(stash_rows),
+        has_untracked_selected,
+        has_untracked_any,
         status_loading,
         history_loading,
         scroll,
+        stash_scroll,
     }
 }
 
@@ -1949,6 +2095,10 @@ enum GitMutationOperation {
         request: GitRebaseRequest,
         status_workspace: WorkspaceId,
     },
+    Stash {
+        request: GitStashRequest,
+        status_workspace: WorkspaceId,
+    },
 }
 
 struct ActiveGitConflictNotice {
@@ -1960,6 +2110,7 @@ struct ActiveGitConflictNotice {
 struct GitMutationOutcome {
     status: Option<GitStatusSummary>,
     conflict_notice: Option<ActiveGitConflictNotice>,
+    stashes: Option<Vec<GitStashEntry>>,
 }
 
 pub(crate) type SharedGitStatusSnapshot =
@@ -2149,6 +2300,7 @@ pub struct CodeWorkbench {
     tree_loading: bool,
     status_loading: bool,
     history_loading: bool,
+    stashes_loading: bool,
     file_mutation_pending: bool,
     tree_tasks: BTreeMap<String, Task<()>>,
     tree_refreshing: bool,
@@ -2158,12 +2310,14 @@ pub struct CodeWorkbench {
     status_task: Option<Task<()>>,
     history_task: Option<Task<()>>,
     branch_task: Option<Task<()>>,
+    stash_task: Option<Task<()>>,
     terminal_list_task: Option<Task<()>>,
     lifecycle_task: Option<Task<()>>,
     lifecycle_action_task: Option<Task<()>>,
     file_tasks: BTreeMap<String, Task<()>>,
     diff_tasks: BTreeMap<GitSelectionKey, Task<()>>,
     commit_detail_tasks: BTreeMap<String, Task<()>>,
+    stash_detail_tasks: BTreeMap<String, Task<()>>,
     mutation_task: Option<Task<()>>,
     lifecycle_snapshot: Option<GitWorktreeLifecycleSnapshot>,
     lifecycle_confirmation: Option<WorktreeLifecycleConfirmation>,
@@ -2177,9 +2331,12 @@ pub struct CodeWorkbench {
     branch_forge_revision: u64,
     file_scroll: UniformListScrollHandle,
     git_scroll: UniformListScrollHandle,
+    stash_scroll: UniformListScrollHandle,
     preview_diff_lists: BTreeMap<String, PatchListState>,
     preview_commit_lists: BTreeMap<String, PatchListState>,
     preview_commit_focus_requests: BTreeMap<String, u64>,
+    preview_stash_lists: BTreeMap<String, PatchListState>,
+    preview_stash_focus_requests: BTreeMap<String, u64>,
     /// Commit hashes whose message body the reader expanded past the collapsed
     /// preview. A long body would otherwise push the patch off screen, so the
     /// three-line summary is the default and this is the opt-out.
@@ -2421,6 +2578,7 @@ impl CodeWorkbench {
             tree_loading: false,
             status_loading: false,
             history_loading: false,
+            stashes_loading: false,
             file_mutation_pending: false,
             tree_tasks: BTreeMap::new(),
             tree_refreshing: false,
@@ -2430,12 +2588,14 @@ impl CodeWorkbench {
             status_task: None,
             history_task: None,
             branch_task: None,
+            stash_task: None,
             terminal_list_task: None,
             lifecycle_task: None,
             lifecycle_action_task: None,
             file_tasks: BTreeMap::new(),
             diff_tasks: BTreeMap::new(),
             commit_detail_tasks: BTreeMap::new(),
+            stash_detail_tasks: BTreeMap::new(),
             mutation_task: None,
             lifecycle_snapshot: None,
             lifecycle_confirmation: None,
@@ -2449,9 +2609,12 @@ impl CodeWorkbench {
             branch_forge_revision: 0,
             file_scroll: UniformListScrollHandle::new(),
             git_scroll: UniformListScrollHandle::new(),
+            stash_scroll: UniformListScrollHandle::new(),
             preview_diff_lists: BTreeMap::new(),
             preview_commit_lists: BTreeMap::new(),
             preview_commit_focus_requests: BTreeMap::new(),
+            preview_stash_lists: BTreeMap::new(),
+            preview_stash_focus_requests: BTreeMap::new(),
             commit_body_expanded: BTreeSet::new(),
             git_preview_errors: BTreeMap::new(),
             preview_tab_scrolls: BTreeMap::new(),
@@ -2810,6 +2973,24 @@ impl CodeWorkbench {
         }
     }
 
+    fn git_stash_read_available(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| {
+            backend
+                .capabilities()
+                .git
+                .supports(BackendOperation::GitStashRead)
+        })
+    }
+
+    fn git_stash_mutate_available(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| {
+            backend
+                .capabilities()
+                .git
+                .supports(BackendOperation::GitStashMutate)
+        })
+    }
+
     fn right_rail_revision(&self) -> CodeRightRailRevision {
         CodeRightRailRevision {
             file_tree: self.file_tree.presentation_revision(),
@@ -2822,6 +3003,9 @@ impl CodeWorkbench {
             file_mutation_pending: self.file_mutation_pending,
             status_loading: self.status_loading,
             history_loading: self.history_loading,
+            stashes_loading: self.stashes_loading,
+            stash_read_available: self.git_stash_read_available(),
+            stash_mutate_available: self.git_stash_mutate_available(),
             lifecycle_snapshot: self
                 .lifecycle_snapshot
                 .as_ref()
@@ -2890,7 +3074,11 @@ impl CodeWorkbench {
                 &self.git,
                 self.status_loading,
                 self.history_loading,
+                self.stashes_loading,
+                self.git_stash_read_available(),
+                self.git_stash_mutate_available(),
                 self.git_scroll.clone(),
+                self.stash_scroll.clone(),
             ),
             workspace_name,
             git_repository_available: self.git_repository_available,
@@ -3685,6 +3873,7 @@ impl CodeWorkbench {
         self.code_font_size = size.clamp(10, 24);
         self.preview_diff_lists.clear();
         self.preview_commit_lists.clear();
+        self.preview_stash_lists.clear();
         cx.notify();
     }
 
@@ -3987,6 +4176,8 @@ impl CodeWorkbench {
         self.preview_diff_lists.clear();
         self.preview_commit_lists.clear();
         self.preview_commit_focus_requests.clear();
+        self.preview_stash_lists.clear();
+        self.preview_stash_focus_requests.clear();
         self.git_preview_errors.clear();
     }
 
@@ -4593,9 +4784,12 @@ impl CodeWorkbench {
         self.history_loading = false;
         self.history_task = None;
         self.branch_task = None;
+        self.stashes_loading = false;
+        self.stash_task = None;
         self.terminal_list_task = None;
         self.diff_tasks.clear();
         self.commit_detail_tasks.clear();
+        self.stash_detail_tasks.clear();
         self.mutation_task = None;
         self.file_mutation_pending = false;
         self.lifecycle_task = None;
@@ -4751,6 +4945,8 @@ impl CodeWorkbench {
         self.history_loading = false;
         self.history_task = None;
         self.branch_task = None;
+        self.stashes_loading = false;
+        self.stash_task = None;
         self.terminal_list_task = None;
         self.lifecycle_task = None;
         self.lifecycle_action_task = None;
@@ -4764,6 +4960,7 @@ impl CodeWorkbench {
         self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
         self.diff_tasks.clear();
         self.commit_detail_tasks.clear();
+        self.stash_detail_tasks.clear();
         self.file_tree.reset_workspace(workspace_id.clone());
         let root_name = self
             .workspace
@@ -5263,11 +5460,22 @@ impl CodeWorkbench {
         } else {
             BTreeSet::new()
         };
+        let stash_targets = if git_hydration_ready && self.git_stash_read_available() {
+            stashes_pending_hydration(
+                &self.preview,
+                &self.git,
+                |oid| self.stash_detail_tasks.contains_key(oid),
+                &self.git_preview_errors,
+            )
+        } else {
+            Vec::new()
+        };
         if paths.is_empty()
             && terminal_ids.is_empty()
             && browser_tab_ids.is_empty()
             && diff_keys.is_empty()
             && commit_hashes.is_empty()
+            && stash_targets.is_empty()
         {
             return;
         }
@@ -5317,6 +5525,9 @@ impl CodeWorkbench {
                 }
                 for hash in commit_hashes {
                     this.load_commit_detail(hash, cx);
+                }
+                for (oid, stash_ref) in stash_targets {
+                    this.load_stash_detail(oid, stash_ref, cx);
                 }
                 if let Some(active_tab) = active_tab {
                     this.preview.focus(&active_tab);
@@ -5851,6 +6062,9 @@ impl CodeWorkbench {
         self.load_git_status(cx);
         self.load_worktree_lifecycle(cx);
         self.load_branches(cx);
+        if self.git_stash_read_available() {
+            self.load_stashes(cx);
+        }
         if self.git.mode == GitWorkbenchMode::History {
             self.load_history(false, cx);
         }
@@ -5870,10 +6084,13 @@ impl CodeWorkbench {
         self.git_repository_available = false;
         self.status_loading = false;
         self.history_loading = false;
+        self.stashes_loading = false;
         self.lifecycle_loading = false;
         self.status_task = None;
         self.history_task = None;
         self.branch_task = None;
+        self.stash_task = None;
+        self.stash_detail_tasks.clear();
         self.lifecycle_task = None;
         self.lifecycle_snapshot = None;
         self.set_lifecycle_confirmation(None);
@@ -7002,6 +7219,11 @@ impl CodeWorkbench {
 
     pub(crate) fn set_git_mode(&mut self, mode: GitWorkbenchMode, cx: &mut Context<Self>) {
         self.right_rail_mode = RightRailMode::Git;
+        let mode = if mode == GitWorkbenchMode::Stashes && !self.git_stash_read_available() {
+            GitWorkbenchMode::Changes
+        } else {
+            mode
+        };
         self.git.set_mode(mode);
         if mode == GitWorkbenchMode::History {
             if self.git.branches.is_none() {
@@ -7011,6 +7233,8 @@ impl CodeWorkbench {
             if filter_changed || self.git.history.is_empty() {
                 self.load_history(false, cx);
             }
+        } else if mode == GitWorkbenchMode::Stashes && !self.git.stashes_loaded {
+            self.load_stashes(cx);
         }
         cx.notify();
     }
@@ -7225,6 +7449,72 @@ impl CodeWorkbench {
                             && this.ensure_history_ref_filter()
                         {
                             this.load_history(false, cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        if Self::is_missing_workspace(&error) {
+                            this.handle_missing_workspace(cx);
+                            return;
+                        }
+                        if Self::is_missing_workspace_root(&error) {
+                            this.mark_workspace_root_unavailable(cx);
+                        } else if Self::is_missing_repository(&error) {
+                            this.disable_git_for_workspace(cx);
+                        }
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn load_stashes(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace_root_available
+            || !self.git_repository_available
+            || !self.git_stash_read_available()
+        {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let Some(ticket) = self.git.begin_query(GitQueryKind::Stashes, "stashes") else {
+            return;
+        };
+        self.stashes_loading = true;
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let request = GitStashRequest {
+            workspace_id: workspace.id,
+            action: GitStashAction::List,
+            message: None,
+            include_untracked: false,
+            stash_ref: None,
+            expected_oid: None,
+            paths: Vec::new(),
+            branch_name: None,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.git().git_stash(MutationRequest::new(request)).await
+        });
+        self.stash_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                this.stashes_loading = false;
+                match outcome {
+                    Ok(Ok(result)) => {
+                        if this.git.apply_stashes(&ticket, result.entries)
+                            && let Some(selected) = this.git.selected_stash().cloned()
+                        {
+                            let oid = selected.stable_id().to_string();
+                            if !this.git.stash_patch_ready(&oid) {
+                                this.load_stash_detail(oid, selected.reference, cx);
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -10717,6 +11007,7 @@ impl CodeWorkbench {
 
     fn cleanup_closed_tab(&mut self, tab_id: &str, force: bool, cx: &mut Context<Self>) {
         self.close_lifecycle(tab_id);
+        self.cleanup_closed_tab_stash(tab_id);
         self.preview_diff_lists.remove(tab_id);
         self.preview_commit_lists.remove(tab_id);
         self.preview_commit_focus_requests.remove(tab_id);
@@ -14340,6 +14631,420 @@ impl CodeWorkbench {
         cx.notify();
     }
 
+    fn cleanup_closed_tab_stash(&mut self, tab_id: &str) {
+        self.preview_stash_lists.remove(tab_id);
+        self.preview_stash_focus_requests.remove(tab_id);
+    }
+
+    pub(crate) fn open_stash(&mut self, entry: GitStashEntry, cx: &mut Context<Self>) {
+        if self.backend.is_none() || self.workspace.is_none() {
+            return;
+        }
+        let oid = entry.stable_id().to_string();
+        if oid.is_empty() {
+            return;
+        }
+        let summary = git_stash::stash_display_summary(&entry);
+        self.git.select_stash(oid.clone());
+        let tab_id = self.preview.open(
+            PreviewTarget::GitStash {
+                oid: oid.clone(),
+                stash_ref: entry.reference.clone(),
+                summary: Some(summary),
+                focus_path: None,
+                focus_request_id: None,
+            },
+            None,
+            unix_timestamp_ms(),
+        );
+        if let Some(tab_id) = tab_id {
+            self.activate_tab(&tab_id, cx);
+        }
+        self.load_stash_detail(oid, entry.reference, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_stash_at_path(
+        &mut self,
+        oid: String,
+        stash_ref: String,
+        summary: String,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.backend.is_none() || self.workspace.is_none() {
+            return;
+        }
+        let oid = oid.trim().to_string();
+        if oid.is_empty() {
+            return;
+        }
+        let opened_at_ms = unix_timestamp_ms();
+        let focus_request_id = opened_at_ms.max(0) as u64;
+        self.git.select_stash(oid.clone());
+        let tab_id = self.preview.open(
+            PreviewTarget::GitStash {
+                oid: oid.clone(),
+                stash_ref: stash_ref.clone(),
+                summary: Some(summary),
+                focus_path: Some(path),
+                focus_request_id: Some(focus_request_id),
+            },
+            None,
+            opened_at_ms,
+        );
+        if let Some(tab_id) = tab_id {
+            self.activate_tab(&tab_id, cx);
+        }
+        self.load_stash_detail(oid, stash_ref, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn load_stash_detail(&mut self, oid: String, stash_ref: String, cx: &mut Context<Self>) {
+        if !self.workspace_root_available
+            || !self.git_repository_available
+            || !self.git_stash_read_available()
+        {
+            return;
+        }
+        let oid = oid.trim().to_string();
+        if oid.is_empty() {
+            return;
+        }
+        if self.git.stash_patch_ready(&oid) || self.stash_detail_tasks.contains_key(&oid) {
+            return;
+        }
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let resolved_ref = self
+            .git
+            .stash_by_id(&oid)
+            .map(|entry| entry.reference.clone())
+            .unwrap_or(stash_ref);
+        let expected_oid = self
+            .git
+            .stash_by_id(&oid)
+            .and_then(|entry| entry.oid.clone());
+        let tab_id = git_stash_tab_id(&oid);
+        self.git_preview_errors.remove(&tab_id);
+        let Some(ticket) = self
+            .git
+            .begin_query(GitQueryKind::StashDetail, oid.clone())
+        else {
+            return;
+        };
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let request = GitStashDetailRequest {
+            workspace_id: workspace.id,
+            stash_ref: resolved_ref,
+            expected_oid,
+            include_patch: true,
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.git().git_stash_detail(request).await
+        });
+        let task_oid = oid.clone();
+        let task = cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                if !workspace_fence.matches(this.workspace.as_ref()) {
+                    return;
+                }
+                this.stash_detail_tasks.remove(&task_oid);
+                match outcome {
+                    Ok(Ok(detail)) => {
+                        if this.git.apply_stash_detail(&ticket, detail) {
+                            this.git_preview_errors.remove(&tab_id);
+                        }
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.handle_missing_workspace(cx);
+                        return;
+                    }
+                    Ok(Err(error)) if Self::is_missing_workspace_root(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.mark_workspace_root_unavailable(cx);
+                    }
+                    Ok(Err(error)) if Self::is_missing_repository(&error) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.file_tree.set_git_changes(&[]);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        this.disable_git_for_workspace(cx);
+                    }
+                    Ok(Err(error)) => {
+                        this.git.fail_query(&ticket, &error.code);
+                        this.git_preview_errors
+                            .insert(tab_id.clone(), format!("{}: {}", error.code, error.message));
+                        if error.code == "git_stash_oid_mismatch"
+                            || error.code == "git_stash_not_found"
+                        {
+                            this.load_stashes(cx);
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("Stash detail task failed: {error}");
+                        this.git
+                            .fail_query(&ticket, "git_stash_detail_task_failed");
+                        this.git_preview_errors.insert(tab_id.clone(), message);
+                    }
+                }
+                this.persist(cx);
+                cx.notify();
+            });
+        });
+        self.stash_detail_tasks.insert(oid, task);
+    }
+
+    pub(crate) fn push_stash(
+        &mut self,
+        message: Option<String>,
+        selected_only: bool,
+        include_untracked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let paths = if selected_only {
+            self.git.selected_change_paths()
+        } else {
+            Vec::new()
+        };
+        if selected_only && paths.is_empty() {
+            self.pending_error = Some(
+                locale::text(
+                    "Select one or more changes first",
+                    "请先选择一个或多个更改",
+                    "請先選擇一個或多個變更",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Push,
+            message,
+            include_untracked,
+            stash_ref: None,
+            expected_oid: None,
+            paths: paths.clone(),
+            branch_name: None,
+        };
+        self.run_git_mutation(
+            mutation_scope(RequestId::new().as_str(), GitMutationKind::StashPush, paths, None),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_stash(
+        &mut self,
+        entry: GitStashEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let target = entry.reference.clone();
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Apply,
+            message: None,
+            include_untracked: false,
+            stash_ref: Some(entry.reference),
+            expected_oid: entry.oid,
+            paths: Vec::new(),
+            branch_name: None,
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashApply,
+                Vec::new(),
+                Some(target),
+            ),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn pop_stash(
+        &mut self,
+        entry: GitStashEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let target = entry.reference.clone();
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Pop,
+            message: None,
+            include_untracked: false,
+            stash_ref: Some(entry.reference),
+            expected_oid: entry.oid,
+            paths: Vec::new(),
+            branch_name: None,
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashPop,
+                Vec::new(),
+                Some(target),
+            ),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn drop_stash(
+        &mut self,
+        entry: GitStashEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let target = entry.reference.clone();
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Drop,
+            message: None,
+            include_untracked: false,
+            stash_ref: Some(entry.reference),
+            expected_oid: entry.oid,
+            paths: Vec::new(),
+            branch_name: None,
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashDrop,
+                Vec::new(),
+                Some(target),
+            ),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn clear_stashes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Clear,
+            message: None,
+            include_untracked: false,
+            stash_ref: None,
+            expected_oid: None,
+            paths: Vec::new(),
+            branch_name: None,
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashClear,
+                Vec::new(),
+                None,
+            ),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(crate) fn create_branch_from_stash(
+        &mut self,
+        entry: GitStashEntry,
+        branch_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.git_stash_mutate_available() {
+            return;
+        }
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let target = branch_name.clone();
+        let request = GitStashRequest {
+            workspace_id: workspace.id.clone(),
+            action: GitStashAction::Branch,
+            message: None,
+            include_untracked: false,
+            stash_ref: Some(entry.reference),
+            expected_oid: entry.oid,
+            paths: Vec::new(),
+            branch_name: Some(branch_name),
+        };
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::StashBranch,
+                Vec::new(),
+                Some(target),
+            ),
+            GitMutationOperation::Stash {
+                request,
+                status_workspace: workspace.id,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
     pub(crate) fn revert_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = self.git.selected_change_paths();
         let Some(workspace) = self.workspace.clone() else {
@@ -14830,6 +15535,15 @@ impl CodeWorkbench {
             // box.
             self.discard_commit_assist();
         }
+        if matches!(
+            scope.kind,
+            GitMutationKind::StashPush
+                | GitMutationKind::StashPop
+                | GitMutationKind::StashApply
+                | GitMutationKind::StashBranch
+        ) {
+            self.discard_commit_assist();
+        }
         let notification_window = window.map(|window| window.window_handle());
         let workspace_generation = self.workspace_generation;
         let mutation_kind = scope.kind;
@@ -14843,6 +15557,7 @@ impl CodeWorkbench {
                     .map(|status| GitMutationOutcome {
                         status: Some(status),
                         conflict_notice: None,
+                        stashes: None,
                     }),
                 GitMutationOperation::Revert(request) => git
                     .git_revert(MutationRequest::new(request))
@@ -14850,6 +15565,7 @@ impl CodeWorkbench {
                     .map(|status| GitMutationOutcome {
                         status: Some(status),
                         conflict_notice: None,
+                        stashes: None,
                     }),
                 GitMutationOperation::Commit {
                     request,
@@ -14861,6 +15577,7 @@ impl CodeWorkbench {
                         .map(|status| GitMutationOutcome {
                             status: Some(status),
                             conflict_notice: None,
+                            stashes: None,
                         })
                 }
                 GitMutationOperation::RemoteAction {
@@ -14875,6 +15592,7 @@ impl CodeWorkbench {
                     Ok(GitMutationOutcome {
                         status,
                         conflict_notice: None,
+                        stashes: None,
                     })
                 }
                 GitMutationOperation::Merge {
@@ -14894,6 +15612,7 @@ impl CodeWorkbench {
                     Ok(GitMutationOutcome {
                         status,
                         conflict_notice,
+                        stashes: None,
                     })
                 }
                 GitMutationOperation::Rebase {
@@ -14913,6 +15632,27 @@ impl CodeWorkbench {
                     Ok(GitMutationOutcome {
                         status,
                         conflict_notice,
+                        stashes: None,
+                    })
+                }
+                GitMutationOperation::Stash {
+                    request,
+                    status_workspace,
+                } => {
+                    let result = git.git_stash(MutationRequest::new(request)).await?;
+                    let conflict_notice = result.conflicted.then_some(ActiveGitConflictNotice {
+                        operation: "stash",
+                        conflict_count: result.conflicts.len(),
+                        summary: result.summary,
+                    });
+                    let status = match result.status_after {
+                        Some(status) => Some(status),
+                        None => Some(git.git_status(status_workspace).await?),
+                    };
+                    Ok(GitMutationOutcome {
+                        status,
+                        conflict_notice,
+                        stashes: Some(result.entries),
                     })
                 }
             }
@@ -14924,6 +15664,9 @@ impl CodeWorkbench {
                     Ok(Ok(outcome)) => {
                         let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
+                        if let Some(entries) = outcome.stashes {
+                            this.git.replace_stashes(entries);
+                        }
                         this.sync_git_status_snapshot();
                         if reset_commit_form {
                             this.reset_commit_form(cx);
@@ -14931,13 +15674,27 @@ impl CodeWorkbench {
                         if let Some(status) = status {
                             this.file_tree.set_git_changes(&status.changes);
                         }
+                        let had_stash_conflict = outcome
+                            .conflict_notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.operation == "stash");
+                        if had_stash_conflict {
+                            this.git.set_mode(GitWorkbenchMode::Changes);
+                        }
                         if let Some(window_handle) = notification_window {
                             if let Some(conflict_notice) = outcome.conflict_notice {
-                                let message = localized_active_git_conflict_notice(
-                                    conflict_notice.operation,
-                                    conflict_notice.conflict_count,
-                                    &conflict_notice.summary,
-                                );
+                                let message = if conflict_notice.operation == "stash" {
+                                    git_stash::localized_stash_conflict_notice(
+                                        conflict_notice.conflict_count,
+                                        &conflict_notice.summary,
+                                    )
+                                } else {
+                                    localized_active_git_conflict_notice(
+                                        conflict_notice.operation,
+                                        conflict_notice.conflict_count,
+                                        &conflict_notice.summary,
+                                    )
+                                };
                                 let _ = cx.update_window(window_handle, |_, window, cx| {
                                     push_git_mutation_warning_notice(message, window, cx);
                                 });
@@ -14951,8 +15708,9 @@ impl CodeWorkbench {
                         this.load_branches(cx);
                         if mutation_kind == GitMutationKind::Fetch {
                             // The refresh control is a fetch, so the panel it
-                            // refreshes includes the worktree lifecycle.
+                            // refreshes includes the worktree lifecycle and stashes.
                             this.load_worktree_lifecycle(cx);
+                            this.load_stashes(cx);
                         }
                         if this.git.mode == GitWorkbenchMode::History {
                             this.load_history(false, cx);
@@ -14963,6 +15721,19 @@ impl CodeWorkbench {
                             this.commit_reset_window = None;
                         }
                         this.git.fail_mutation(&operation_id, &error.code);
+                        if error.code == "git_stash_oid_mismatch"
+                            || matches!(
+                                mutation_kind,
+                                GitMutationKind::StashPush
+                                    | GitMutationKind::StashApply
+                                    | GitMutationKind::StashPop
+                                    | GitMutationKind::StashDrop
+                                    | GitMutationKind::StashClear
+                                    | GitMutationKind::StashBranch
+                            )
+                        {
+                            this.load_stashes(cx);
+                        }
                         if matches!(
                             mutation_kind,
                             GitMutationKind::Pull
@@ -16498,7 +17269,11 @@ impl CodeWorkbench {
                             // tab keeps a fixed share of the strip and ellipsizes; the
                             // tooltip carries the whole message.
                             .when(
-                                matches!(tab.target, PreviewTarget::GitCommit { .. }),
+                                matches!(
+                                    tab.target,
+                                    PreviewTarget::GitCommit { .. }
+                                        | PreviewTarget::GitStash { .. }
+                                ),
                                 |this| this.max_w(px(COMMIT_TAB_LABEL_MAX_WIDTH)).truncate(),
                             )
                             .when(
@@ -17040,6 +17815,20 @@ impl CodeWorkbench {
                 tab_id,
                 commit_hash,
                 subject,
+                focus_path,
+                focus_request_id,
+                cx,
+            ),
+            PreviewTarget::GitStash {
+                oid,
+                stash_ref,
+                focus_path,
+                focus_request_id,
+                ..
+            } => self.render_stash_content(
+                tab_id,
+                oid,
+                stash_ref,
                 focus_path,
                 focus_request_id,
                 cx,
@@ -20714,6 +21503,7 @@ impl CodeWorkbench {
                             render_commit_patch_row(
                                 row,
                                 hash_for_list.clone(),
+                                false,
                                 list_font_family.clone(),
                                 code_font_size,
                                 diff_row_height,
@@ -20986,6 +21776,267 @@ impl CodeWorkbench {
         }
     }
 
+    fn render_stash_content(
+        &mut self,
+        tab_id: &str,
+        oid: String,
+        stash_ref: String,
+        focus_path: Option<String>,
+        focus_request_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(unavailable) = self.render_git_preview_unavailable(cx) {
+            return unavailable;
+        }
+        let preview_error = self.git_preview_errors.get(tab_id).cloned();
+        if let Some(error) = preview_error {
+            return self.render_git_preview_error(&stash_ref, error, cx);
+        }
+        let Some(detail) = self.git.stash_detail_for(&oid).cloned() else {
+            return self.render_git_preview_loading(&stash_ref, cx);
+        };
+        if !self.git.stash_patch_ready(&oid) {
+            return self.render_git_preview_loading(&detail.entry.reference, cx);
+        }
+
+        let mut focused_row_index = None;
+        if let Some(path) = focus_path.as_deref() {
+            let request_id = focus_request_id.unwrap_or_default();
+            if self.preview_stash_focus_requests.get(tab_id).copied() != Some(request_id) {
+                focused_row_index = self.git.focus_stash_file(&oid, path);
+                self.preview_stash_focus_requests
+                    .insert(tab_id.to_string(), request_id);
+            }
+        }
+        let view_options = self.git.stash_view_options(&oid);
+        let all_files_collapsed = self.git.stash_all_files_collapsed(&oid);
+        let row_count = self.git.stash_preview_row_count(&oid);
+        let stash_revision = format!("stash:{oid}");
+        let diff_row_height = diff_row_height(self.code_font_size);
+        let file_row_height = commit_file_row_height(diff_row_height);
+        let list_state = self
+            .preview_stash_lists
+            .entry(tab_id.to_string())
+            .or_insert_with(|| {
+                PatchListState::new(stash_revision.clone(), row_count, file_row_height)
+            });
+        list_state.reconcile(&stash_revision, row_count, file_row_height);
+        let list_state = list_state.list.clone();
+        if let Some(row_index) = focused_row_index {
+            list_state.scroll_to(ListOffset {
+                item_ix: row_index,
+                offset_in_item: px(0.0),
+            });
+        }
+        let oid_for_list = oid.clone();
+        let code_font_family = self.code_font_family.clone();
+        let code_font_size = self.code_font_size;
+        let list_font_family = code_font_family.clone();
+        let wrap_lines = view_options.wrap_lines;
+        let list = if row_count == 0 {
+            self.render_empty(
+                locale::text("Stash detail", "储藏详情", "儲藏詳細資料"),
+                cx,
+            )
+        } else {
+            self.render_patch_list(
+                format!("stash-rows:{oid}"),
+                list_state,
+                move |this, index, _, cx| {
+                    this.git
+                        .stash_preview_window(&oid_for_list, index, 1)
+                        .into_iter()
+                        .next()
+                        .map(|row| {
+                            render_commit_patch_row(
+                                row,
+                                oid_for_list.clone(),
+                                true,
+                                list_font_family.clone(),
+                                code_font_size,
+                                diff_row_height,
+                                file_row_height,
+                                wrap_lines,
+                                cx,
+                            )
+                        })
+                        .unwrap_or_else(|| div().w_full().h(px(file_row_height)).into_any_element())
+                },
+                cx,
+            )
+        };
+
+        let display_summary = git_stash::stash_display_summary(&detail.entry);
+        let short_oid = git_stash::stash_short_oid(&detail.entry);
+        let file_count_label = commit_file_count_label(detail.files.len());
+        let total_additions: u64 = detail
+            .files
+            .iter()
+            .map(|file| u64::from(file.additions))
+            .sum();
+        let total_deletions: u64 = detail
+            .files
+            .iter()
+            .map(|file| u64::from(file.deletions))
+            .sum();
+        let split_oid = oid.clone();
+        let wrap_oid = oid.clone();
+        let wrap_tab_id = tab_id.to_string();
+        let collapse_oid = oid.clone();
+        let mut meta_items = vec![detail.entry.reference.clone(), short_oid];
+        if let Some(branch) = detail.entry.branch.as_ref() {
+            meta_items.push(branch.clone());
+        }
+        let timestamp = git_commit_authored_at(detail.entry.created_at_ms);
+        if !timestamp.is_empty() {
+            meta_items.push(timestamp);
+        }
+
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(
+                v_flex()
+                    .flex_none()
+                    .min_w_0()
+                    .gap_1()
+                    .px_4()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().muted.opacity(0.20))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .w_full()
+                            .truncate()
+                            .text_sm()
+                            .font_semibold()
+                            .child(display_summary),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .children(meta_items),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(file_count_label),
+                            )
+                            .child(commit_stat_label(
+                                format!("+{total_additions}"),
+                                cx.theme().success,
+                                &code_font_family,
+                                cx,
+                            ))
+                            .child(commit_stat_label(
+                                format!("-{total_deletions}"),
+                                cx.theme().danger,
+                                &code_font_family,
+                                cx,
+                            ))
+                            .child(div().flex_1())
+                            .child(commit_view_toggle(
+                                format!("stash-split:{oid}"),
+                                Icon::default()
+                                    .path("icons/vibex/columns-2.svg")
+                                    .size(px(14.0))
+                                    .into_any_element(),
+                                locale::text("Side-by-side diff", "双栏显示", "雙欄顯示"),
+                                view_options.split_view,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_stash_split_view(&split_oid, cx);
+                                }),
+                            ))
+                            .child(commit_view_toggle(
+                                format!("stash-wrap:{oid}"),
+                                Icon::default()
+                                    .path("icons/vibex/text-wrap.svg")
+                                    .size(px(14.0))
+                                    .into_any_element(),
+                                locale::text("Wrap long lines", "自动换行", "自動換行"),
+                                view_options.wrap_lines,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_stash_wrap_lines(&wrap_oid, &wrap_tab_id, cx);
+                                }),
+                            ))
+                            .child(commit_view_toggle(
+                                format!("stash-collapse-all:{oid}"),
+                                if all_files_collapsed {
+                                    Icon::new(IconName::ChevronsUpDown)
+                                        .size(px(14.0))
+                                        .into_any_element()
+                                } else {
+                                    Icon::default()
+                                        .path("icons/vibex/chevrons-down-up.svg")
+                                        .size(px(14.0))
+                                        .into_any_element()
+                                },
+                                if all_files_collapsed {
+                                    locale::text("Expand all files", "展开全部文件", "展開全部檔案")
+                                } else {
+                                    locale::text(
+                                        "Collapse all files",
+                                        "折叠全部文件",
+                                        "摺疊全部檔案",
+                                    )
+                                },
+                                all_files_collapsed,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_all_stash_files(&collapse_oid, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(render_truncated_alert(detail.patch_truncated, cx))
+                    .child(div().relative().flex_1().min_h_0().child(list)),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_stash_split_view(&mut self, oid: &str, cx: &mut Context<Self>) {
+        let mut options = self.git.stash_view_options(oid);
+        options.split_view = !options.split_view;
+        if self.git.set_stash_view_options(oid, options) {
+            cx.notify();
+        }
+    }
+
+    fn toggle_stash_wrap_lines(&mut self, oid: &str, tab_id: &str, cx: &mut Context<Self>) {
+        let mut options = self.git.stash_view_options(oid);
+        options.wrap_lines = !options.wrap_lines;
+        if !self.git.set_stash_view_options(oid, options) {
+            return;
+        }
+        if let Some(list_state) = self.preview_stash_lists.get(tab_id) {
+            list_state.list.remeasure();
+        }
+        cx.notify();
+    }
+
+    fn toggle_all_stash_files(&mut self, oid: &str, cx: &mut Context<Self>) {
+        let collapsed = !self.git.stash_all_files_collapsed(oid);
+        if self.git.set_all_stash_files_collapsed(oid, collapsed) {
+            cx.notify();
+        }
+    }
+
     fn render_patch_list<F>(
         &mut self,
         list_id: String,
@@ -21207,6 +22258,10 @@ impl Render for CodeWorkbench {
         self.preview_commit_lists
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.preview_commit_focus_requests
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.preview_stash_lists
+            .retain(|tab_id, _| tab_ids.contains(tab_id));
+        self.preview_stash_focus_requests
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         self.git_preview_errors
             .retain(|tab_id, _| tab_ids.contains(tab_id));
@@ -21538,6 +22593,7 @@ pub struct CodeRightRail {
     history_search_input: Entity<InputState>,
     history_search_generation: u64,
     history_search_task: Option<Task<()>>,
+    stash_search_input: Entity<InputState>,
     history_branch_select: Entity<SelectState<Vec<GitHistoryBranchChoice>>>,
     history_author_select: Entity<SelectState<Vec<GitHistoryAuthorChoice>>>,
     history_date_picker: Entity<DatePickerState>,
@@ -21616,6 +22672,13 @@ impl CodeRightRail {
                 ))
                 .default_value(projection.git.history_query.clone().unwrap_or_default())
         });
+        let stash_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale::text(
+                "Search stashes",
+                "搜索储藏",
+                "搜尋儲藏",
+            ))
+        });
         let branch_choices = git_history_branch_choices(
             projection.git.branches.as_ref(),
             projection.git.remotes.as_ref(),
@@ -21679,6 +22742,8 @@ impl CodeRightRail {
                     this.history_search_generation = this.history_search_generation.wrapping_add(1);
                     this.history_search_task = None;
                     this.history_search_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.stash_search_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     this.history_drawer_height = GIT_HISTORY_DRAWER_DEFAULT_HEIGHT;
                 }
@@ -21775,6 +22840,15 @@ impl CodeRightRail {
                 _ => {}
             },
         );
+        let stash_search_subscription = cx.subscribe_in(
+            &stash_search_input,
+            window,
+            |_, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let history_branch_subscription = cx.subscribe(
             &history_branch_select,
             |this, _, event: &SelectEvent<Vec<GitHistoryBranchChoice>>, cx| {
@@ -21841,6 +22915,7 @@ impl CodeRightRail {
             history_search_input,
             history_search_generation: 0,
             history_search_task: None,
+            stash_search_input,
             history_branch_select,
             history_author_select,
             history_date_picker,
@@ -21876,6 +22951,7 @@ impl CodeRightRail {
                 input_subscription,
                 file_mutation_subscription,
                 history_search_subscription,
+                stash_search_subscription,
                 history_branch_subscription,
                 history_author_subscription,
                 history_date_subscription,
@@ -26806,8 +27882,20 @@ impl CodeRightRail {
             );
         }
 
-        let changes_active = mode == GitWorkbenchMode::Changes;
-        let history_active = mode == GitWorkbenchMode::History;
+        let stash_read_available = git.stash_read_available;
+        let stash_mutate_available = git.stash_mutate_available;
+        let stash_count = git.stashes.len();
+        let stashes_loading = git.stashes_loading;
+        let has_untracked_selected = git.has_untracked_selected;
+        let has_untracked_any = git.has_untracked_any;
+        let effective_mode = if mode == GitWorkbenchMode::Stashes && !stash_read_available {
+            GitWorkbenchMode::Changes
+        } else {
+            mode
+        };
+        let changes_active = effective_mode == GitWorkbenchMode::Changes;
+        let history_active = effective_mode == GitWorkbenchMode::History;
+        let stashes_active = effective_mode == GitWorkbenchMode::Stashes;
         let lifecycle_fenced = lifecycle_view.as_ref().is_some_and(|view| {
             view.target_owned
                 && view.operation.as_ref().is_some_and(|operation| {
@@ -26823,15 +27911,20 @@ impl CodeRightRail {
             .filter(|op| matches!(*op, "rebase" | "merge"))
             .filter(|_| !(changes_active && lifecycle_fenced))
             .map(str::to_string);
+        let stash_fenced = self.git_stash_mutations_fenced();
         let additions = git.additions;
         let deletions = git.deletions;
         let change_count = git.change_count;
         let history_search_input = self.history_search_input.clone();
+        let stash_search_input = self.stash_search_input.clone();
         let (pull_count, push_count) = git_sync_counts(&git.branches);
 
         let toolbar_icon_color = cx.theme().sidebar_foreground.opacity(0.85);
         let pull_menu_workbench = self.workbench.downgrade();
         let pull_dropdown_workbench = self.workbench.downgrade();
+        let stash_push_workbench = self.workbench.downgrade();
+        let stash_tab_push_workbench = self.workbench.downgrade();
+        let stash_clear_workbench = self.workbench.downgrade();
 
         v_flex()
             .size_full()
@@ -26922,7 +28015,95 @@ impl CodeRightRail {
                             } else {
                                 cx.theme().transparent
                             })),
-                    ),
+                    )
+                    .when(stash_read_available, |this| {
+                        this.child(
+                            v_flex()
+                                .h_full()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    Button::new("git-mode-stashes")
+                                        .ghost()
+                                        .rounded_none()
+                                        .h_full()
+                                        .w_full()
+                                        .px_1()
+                                        .font_semibold()
+                                        .child(
+                                            h_flex()
+                                                .min_w_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(locale::text(
+                                                            "Stashes", "储藏", "儲藏",
+                                                        )),
+                                                )
+                                                .when(stash_count > 0, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .min_w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(px(4.0))
+                                                            .border_1()
+                                                            .border_color(if stashes_active {
+                                                                cx.theme().primary.opacity(0.35)
+                                                            } else {
+                                                                cx.theme().border.opacity(0.70)
+                                                            })
+                                                            .bg(if stashes_active {
+                                                                cx.theme().primary.opacity(0.12)
+                                                            } else {
+                                                                cx.theme().muted.opacity(0.45)
+                                                            })
+                                                            .px_1()
+                                                            .font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
+                                                            .font_features(
+                                                                crate::typography::tabular_numerals(
+                                                                ),
+                                                            )
+                                                            .text_xs()
+                                                            .text_color(if stashes_active {
+                                                                cx.theme().sidebar_foreground
+                                                            } else {
+                                                                cx.theme().muted_foreground
+                                                            })
+                                                            .child(stash_count.to_string()),
+                                                    )
+                                                }),
+                                        )
+                                        .text_color(if stashes_active {
+                                            cx.theme().sidebar_foreground
+                                        } else {
+                                            cx.theme().sidebar_foreground.opacity(0.55)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_workbench(cx, |workbench, cx| {
+                                                workbench.set_git_mode(
+                                                    GitWorkbenchMode::Stashes,
+                                                    cx,
+                                                )
+                                            })
+                                        })),
+                                )
+                                .child(div().h(px(2.0)).w_full().bg(if stashes_active {
+                                    cx.theme().sidebar_foreground.opacity(0.55)
+                                } else {
+                                    cx.theme().transparent
+                                })),
+                        )
+                    }),
             )
             .when(changes_active, |this| {
                 let branch_forge_status = self
@@ -26965,7 +28146,8 @@ impl CodeRightRail {
                     cx,
                 ))
             })
-            .child(
+            .when(!stashes_active, |this| {
+                this.child(
                 h_flex()
                     .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
@@ -27256,6 +28438,54 @@ impl CodeRightRail {
                                     )
                                 })),
                         )
+                        .when(stash_mutate_available, |this| {
+                            let stash_wb = stash_push_workbench.clone();
+                            let tooltip = if change_count == 0 {
+                                locale::text(
+                                    "No changes to stash",
+                                    "没有可储藏的更改",
+                                    "沒有可儲藏的變更",
+                                )
+                                .to_string()
+                            } else if selected_count > 0 && selected_count < change_count {
+                                match locale::current_locale() {
+                                    locale::ResolvedLocale::ZhCn => {
+                                        format!("储藏所选更改 ({selected_count})")
+                                    }
+                                    locale::ResolvedLocale::ZhTw => {
+                                        format!("儲藏所選變更 ({selected_count})")
+                                    }
+                                    _ => format!("Stash selected changes ({selected_count})"),
+                                }
+                            } else {
+                                locale::text("Stash changes", "储藏更改", "儲藏變更").to_string()
+                            };
+                            this.child(
+                                Button::new("git-stash-push-toolbar")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(Icon::default().path("icons/vibex/archive.svg"))
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(tooltip)
+                                    .loading(pending_kind == Some(GitMutationKind::StashPush))
+                                    .disabled(pending || stash_fenced || change_count == 0)
+                                    .on_click(move |_, window, cx| {
+                                        git_stash::open_stash_push_dialog(
+                                            stash_wb.clone(),
+                                            selected_count,
+                                            change_count,
+                                            has_untracked_selected,
+                                            has_untracked_any,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
                         .child(div().flex_1())
                         .when(
                             self.projection
@@ -27332,7 +28562,156 @@ impl CodeRightRail {
                                 })),
                         )
                     }),
-            )
+                )
+            })
+            .when(stashes_active, |this| {
+                let clear_wb = stash_clear_workbench.clone();
+                let push_wb = stash_tab_push_workbench.clone();
+                this.child(
+                    h_flex()
+                        .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                        .flex_none()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .border_b_1()
+                        .border_color(cx.theme().border.opacity(0.70))
+                        .child(
+                            Button::new("refresh-git-stashes")
+                                .xsmall()
+                                .ghost()
+                                .compact()
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .p_0()
+                                .icon(crate::theme::refresh_icon())
+                                .text_color(toolbar_icon_color)
+                                .tooltip(locale::text(
+                                    "Refresh stashes",
+                                    "刷新储藏列表",
+                                    "重新整理儲藏清單",
+                                ))
+                                .loading(stashes_loading)
+                                .disabled(pending)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.load_stashes(cx);
+                                    })
+                                })),
+                        )
+                        .when(stash_mutate_available, |this| {
+                            this.child(
+                                Button::new("git-stashes-new")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(Icon::default().path("icons/vibex/archive.svg"))
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(if change_count == 0 {
+                                        locale::text(
+                                            "No changes to stash",
+                                            "没有可储藏的更改",
+                                            "沒有可儲藏的變更",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Stash current changes",
+                                            "储藏当前更改",
+                                            "儲藏目前變更",
+                                        )
+                                    })
+                                    .loading(pending_kind == Some(GitMutationKind::StashPush))
+                                    .disabled(pending || stash_fenced || change_count == 0)
+                                    .on_click(move |_, window, cx| {
+                                        git_stash::open_stash_push_dialog(
+                                            push_wb.clone(),
+                                            selected_count,
+                                            change_count,
+                                            has_untracked_selected,
+                                            has_untracked_any,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                        })
+                        .child(
+                            Input::new(&stash_search_input)
+                                .small()
+                                .h(px(26.0))
+                                .flex_1()
+                                .min_w(px(80.0))
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .suffix(
+                                    Button::new("clear-git-stash-search-toolbar")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .p_0()
+                                        .icon(IconName::Close)
+                                        .tooltip(locale::text(
+                                            "Clear stash search",
+                                            "清除储藏搜索",
+                                            "清除儲藏搜尋",
+                                        ))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.stash_search_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(stash_mutate_available, |this| {
+                            this.child(
+                                Button::new("git-stashes-overflow")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(IconName::Ellipsis)
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(locale::text(
+                                        "More stash actions",
+                                        "更多储藏操作",
+                                        "更多儲藏操作",
+                                    ))
+                                    .disabled(pending || stash_fenced || stash_count == 0)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let clear_wb = clear_wb.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(
+                                                git_stash::localized_clear_all_stashes_label(
+                                                    stash_count,
+                                                ),
+                                            )
+                                            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                                            .disabled(pending || stash_fenced || stash_count == 0)
+                                            .on_click(move |_, window, cx| {
+                                                git_stash::open_stash_clear_dialog(
+                                                    clear_wb.clone(),
+                                                    stash_count,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .anchor(Anchor::TopRight),
+                            )
+                        }),
+                )
+            })
             .when(changes_active, |this| {
                 this.child(
                     h_flex()
@@ -27434,15 +28813,18 @@ impl CodeRightRail {
                         ),
                 )
             })
-            .child(match mode {
+            .child(match effective_mode {
                 GitWorkbenchMode::Changes => self.render_git_changes(pending, cx),
                 GitWorkbenchMode::History => self.render_git_history(cx),
+                GitWorkbenchMode::Stashes => self.render_git_stashes(pending, cx),
             })
             .into_any_element()
     }
 
     fn render_git_changes(&mut self, pending: bool, cx: &mut Context<Self>) -> AnyElement {
         let change_row_count = self.projection.git.change_rows.len();
+        let stash_read_available = self.projection.git.stash_read_available;
+        let stash_count = self.projection.git.stashes.len();
         let pending_kind = self.projection.git.pending_kind;
         let commit_message = self.projection.commit_message.clone();
         let amend = self.projection.amend_commit;
@@ -27503,27 +28885,75 @@ impl CodeRightRail {
                 ))
             })
             .child(if change_row_count == 0 {
-                rail_empty_card(
-                    if has_conflicts {
-                        locale::text("Other changes", "其他更改", "其他變更")
-                    } else {
-                        locale::text("clean", "干净", "乾淨")
-                    },
-                    if has_conflicts {
-                        locale::text(
-                            "No other changed files in this workspace.",
-                            "此工作区没有其他更改的文件。",
-                            "此工作區沒有其他變更的檔案。",
+                if !has_conflicts && stash_read_available && stash_count > 0 {
+                    v_flex()
+                        .size_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_center()
+                        .gap_2p5()
+                        .px_4()
+                        .py_6()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_center()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(cx.theme().foreground)
+                                .child(locale::text("clean", "干净", "乾淨")),
                         )
-                    } else {
-                        locale::text(
-                            "No changed files in this workspace.",
-                            "此工作区没有更改的文件。",
-                            "此工作區沒有變更的檔案。",
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_center()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale::text(
+                                    "No changed files in this workspace.",
+                                    "此工作区没有更改的文件。",
+                                    "此工作區沒有變更的檔案。",
+                                )),
                         )
-                    },
-                    cx,
-                )
+                        .child(
+                            Button::new("git-changes-empty-view-stashes")
+                                .small()
+                                .secondary()
+                                .icon(Icon::default().path("icons/vibex/archive.svg"))
+                                .label(git_stash::localized_view_stashes_label(stash_count))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.set_git_mode(GitWorkbenchMode::Stashes, cx);
+                                    })
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    rail_empty_card(
+                        if has_conflicts {
+                            locale::text("Other changes", "其他更改", "其他變更")
+                        } else {
+                            locale::text("clean", "干净", "乾淨")
+                        },
+                        if has_conflicts {
+                            locale::text(
+                                "No other changed files in this workspace.",
+                                "此工作区没有其他更改的文件。",
+                                "此工作區沒有其他變更的檔案。",
+                            )
+                        } else {
+                            locale::text(
+                                "No changed files in this workspace.",
+                                "此工作区没有更改的文件。",
+                                "此工作區沒有變更的檔案。",
+                            )
+                        },
+                        cx,
+                    )
+                }
             } else {
                 div()
                     .id("code-workbench-git-changes-viewport")
@@ -27941,7 +29371,7 @@ impl CodeRightRail {
     ) -> AnyElement {
         let selection = match interaction {
             GitTreeInteraction::Changes => Some(self.projection.git.selection_state(&row.path)),
-            GitTreeInteraction::Commit { .. } => None,
+            GitTreeInteraction::Commit { .. } | GitTreeInteraction::Stash { .. } => None,
         };
         let selected_path = self.projection.selected_git_path.as_deref() == Some(row.path.as_str());
         let path = row.path.clone();
@@ -28000,6 +29430,7 @@ impl CodeRightRail {
         let git_hover_track = match interaction {
             GitTreeInteraction::Changes => GIT_CHANGES_HOVER_TRACK,
             GitTreeInteraction::Commit { .. } => GIT_COMMIT_FILES_HOVER_TRACK,
+            GitTreeInteraction::Stash { .. } => GIT_STASH_FILES_HOVER_TRACK,
         };
         if row.kind == GitTreeRowKind::Directory {
             let toggle_chain = path_chain.clone();
@@ -28070,6 +29501,9 @@ impl CodeRightRail {
                                     GitTreeInteraction::Commit { .. } => {
                                         workbench.git.toggle_commit_directories(&paths)
                                     }
+                                    GitTreeInteraction::Stash { .. } => {
+                                        workbench.git.toggle_stash_directories(&paths)
+                                    }
                                 }
                                 cx.notify();
                             })
@@ -28087,6 +29521,9 @@ impl CodeRightRail {
                                     }
                                     GitTreeInteraction::Commit { .. } => {
                                         workbench.git.toggle_commit_directories(&paths)
+                                    }
+                                    GitTreeInteraction::Stash { .. } => {
+                                        workbench.git.toggle_stash_directories(&paths)
                                     }
                                 }
                                 cx.notify();
@@ -28118,7 +29555,7 @@ impl CodeRightRail {
         let git_tree_row_id = row.id.clone();
         let hover_key = crate::motion::hover_key("git-tree", &git_tree_row_id);
 
-        h_flex()
+        let row = h_flex()
             .id(row.id)
             .relative()
             .h(px(GIT_ROW_HEIGHT))
@@ -28249,6 +29686,13 @@ impl CodeRightRail {
                                 GitTreeInteraction::Commit { hash, subject } => {
                                     workbench.open_commit_at_path(hash, subject, path, cx)
                                 }
+                                GitTreeInteraction::Stash {
+                                    oid,
+                                    stash_ref,
+                                    summary,
+                                } => {
+                                    workbench.open_stash_at_path(oid, stash_ref, summary, path, cx)
+                                }
                             }
                         });
                         cx.stop_propagation();
@@ -28272,6 +29716,13 @@ impl CodeRightRail {
                                 ),
                                 GitTreeInteraction::Commit { hash, subject } => {
                                     workbench.open_commit_at_path(hash, subject, path, cx)
+                                }
+                                GitTreeInteraction::Stash {
+                                    oid,
+                                    stash_ref,
+                                    summary,
+                                } => {
+                                    workbench.open_stash_at_path(oid, stash_ref, summary, path, cx)
                                 }
                             }
                         });
@@ -28317,8 +29768,54 @@ impl CodeRightRail {
                             ),
                     )
                 },
-            )
+            );
+
+        if matches!(interaction, GitTreeInteraction::Changes)
+            && self.projection.git.stash_mutate_available
+            && change.kind != GitChangeKind::Unmerged
+        {
+            let stash_wb = self.workbench.downgrade();
+            let stash_path = path.clone();
+            let stash_is_untracked = change.kind == GitChangeKind::Untracked;
+            let total_changes = self.projection.git.change_count;
+            let has_untracked_any = self.projection.git.has_untracked_any;
+            let stash_disabled = self.projection.git.pending || self.git_stash_mutations_fenced();
+            row.context_menu(move |menu, _, _| {
+                let wb = stash_wb.clone();
+                let target_path = stash_path.clone();
+                menu.item(
+                    PopupMenuItem::new(locale::text(
+                        "Stash this file",
+                        "储藏此文件",
+                        "儲藏此檔案",
+                    ))
+                    .icon(Icon::default().path("icons/vibex/archive.svg"))
+                    .disabled(stash_disabled)
+                    .on_click(move |_, window, cx| {
+                        let selected_count = wb
+                            .update(cx, |workbench, cx| {
+                                workbench.git.select_path_prefix("", false);
+                                workbench.git.select_path(&target_path, true);
+                                cx.notify();
+                                workbench.git.selected_path_count()
+                            })
+                            .unwrap_or(1);
+                        git_stash::open_stash_push_dialog(
+                            wb.clone(),
+                            selected_count,
+                            total_changes.max(selected_count),
+                            stash_is_untracked,
+                            has_untracked_any,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+            })
             .into_any_element()
+        } else {
+            row.into_any_element()
+        }
     }
 
     fn render_git_history(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -30887,6 +32384,12 @@ fn tab_label(target: &PreviewTarget) -> String {
             .clone()
             .map(|subject| truncate_label(&subject, COMMIT_TAB_LABEL_MAX_CHARS))
             .unwrap_or_else(|| commit_hash.chars().take(8).collect()),
+        PreviewTarget::GitStash {
+            stash_ref, summary, ..
+        } => summary
+            .clone()
+            .map(|summary| truncate_label(&summary, COMMIT_TAB_LABEL_MAX_CHARS))
+            .unwrap_or_else(|| stash_ref.clone()),
         PreviewTarget::SideChat { .. } => locale::text("Side Chat", "侧聊", "側聊").to_string(),
     }
 }
@@ -30917,6 +32420,11 @@ fn tab_tooltip(target: &PreviewTarget, label: &str) -> String {
             subject: Some(subject),
             ..
         } => subject.clone(),
+        PreviewTarget::GitStash {
+            stash_ref,
+            summary: Some(summary),
+            ..
+        } => format!("{stash_ref} · {summary}"),
         _ => label.to_string(),
     }
 }
@@ -31229,6 +32737,10 @@ fn git_commit_tab_id(hash: &str) -> String {
     format!("git-commit:{hash}")
 }
 
+fn git_stash_tab_id(oid: &str) -> String {
+    format!("git-stash:{oid}")
+}
+
 fn diff_keys_pending_hydration(
     preview: &PreviewState,
     git: &GitWorkbenchState,
@@ -31292,6 +32804,38 @@ fn commit_hashes_pending_hydration(
         .collect()
 }
 
+fn stashes_pending_hydration(
+    preview: &PreviewState,
+    git: &GitWorkbenchState,
+    is_in_flight: impl Fn(&str) -> bool,
+    preview_errors: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut seen = BTreeSet::new();
+    preview
+        .tabs
+        .values()
+        .filter_map(|tab| match &tab.target {
+            PreviewTarget::GitStash { oid, stash_ref, .. } => {
+                let oid = oid.trim();
+                if oid.is_empty() || !seen.insert(oid.to_string()) {
+                    return None;
+                }
+                let tab_id = git_stash_tab_id(oid);
+                if git.stash_patch_ready(oid)
+                    || is_in_flight(oid)
+                    || preview_errors.contains_key(&tab.id)
+                    || preview_errors.contains_key(&tab_id)
+                {
+                    None
+                } else {
+                    Some((oid.to_string(), stash_ref.clone()))
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 fn preview_target_icon(
     target: &PreviewTarget,
     browser_favicon: Option<Arc<RenderImage>>,
@@ -31312,6 +32856,10 @@ fn preview_target_icon(
             .into_any_element(),
         PreviewTarget::GitCommit { .. } => Icon::default()
             .path("icons/vibex/hash.svg")
+            .size(px(14.0))
+            .into_any_element(),
+        PreviewTarget::GitStash { .. } => Icon::default()
+            .path("icons/vibex/archive.svg")
             .size(px(14.0))
             .into_any_element(),
         PreviewTarget::Terminal { .. } => Icon::new(IconName::SquareTerminal)
@@ -31367,6 +32915,7 @@ fn preview_tab_visual_status(
             })
             .map(git_preview_visual_status),
         PreviewTarget::GitCommit { .. }
+        | PreviewTarget::GitStash { .. }
         | PreviewTarget::Terminal { .. }
         | PreviewTarget::Browser { .. }
         | PreviewTarget::SideChat { .. } => None,
@@ -31593,6 +33142,7 @@ fn surface_kind(target: &PreviewTarget) -> ContentSurfaceKind {
         PreviewTarget::SideChat { .. } => ContentSurfaceKind::SideChat,
         PreviewTarget::GitDiff { .. } => ContentSurfaceKind::GitDiff,
         PreviewTarget::GitCommit { .. } => ContentSurfaceKind::GitCommit,
+        PreviewTarget::GitStash { .. } => ContentSurfaceKind::GitStash,
     }
 }
 
@@ -31917,6 +33467,7 @@ fn commit_file_row_height(diff_row_height: f32) -> f32 {
 fn render_commit_patch_row(
     row: GitCommitPatchRow,
     hash: String,
+    is_stash: bool,
     code_font_family: String,
     code_font_size: u16,
     diff_row_height: f32,
@@ -32027,7 +33578,12 @@ fn render_commit_patch_row(
                         )),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.git.toggle_commit_file(&click_hash, &click_path) {
+                    let toggled = if is_stash {
+                        this.git.toggle_stash_file(&click_hash, &click_path)
+                    } else {
+                        this.git.toggle_commit_file(&click_hash, &click_path)
+                    };
+                    if toggled {
                         cx.notify();
                     }
                 }))
@@ -32035,7 +33591,12 @@ fn render_commit_patch_row(
                     if event.keystroke.key != "enter" && event.keystroke.key != "space" {
                         return;
                     }
-                    if this.git.toggle_commit_file(&key_hash, &key_path) {
+                    let toggled = if is_stash {
+                        this.git.toggle_stash_file(&key_hash, &key_path)
+                    } else {
+                        this.git.toggle_commit_file(&key_hash, &key_path)
+                    };
+                    if toggled {
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -33038,7 +34599,8 @@ fn preview_target_references_path(target: &PreviewTarget, path: &str) -> bool {
         PreviewTarget::File { path: target } | PreviewTarget::GitDiff { path: target, .. } => {
             path_is_equal_or_descendant(target, path)
         }
-        PreviewTarget::GitCommit { focus_path, .. } => focus_path
+        PreviewTarget::GitCommit { focus_path, .. }
+        | PreviewTarget::GitStash { focus_path, .. } => focus_path
             .as_deref()
             .is_some_and(|target| path_is_equal_or_descendant(target, path)),
         PreviewTarget::Terminal { .. } => false,
@@ -39122,5 +40684,78 @@ mod tests {
         let pending_commits =
             commit_hashes_pending_hydration(&preview, &git, |_| false, &preview_errors);
         assert_eq!(pending_commits, BTreeSet::from(["cafebabe".to_string()]));
+    }
+
+    #[test]
+    fn git_stash_panel_contract_hydration_and_notices() {
+        let mut preview = PreviewState::default();
+        let failed_stash_tab = preview
+            .open(
+                PreviewTarget::GitStash {
+                    oid: "oid-failed".to_string(),
+                    stash_ref: "stash@{0}".to_string(),
+                    summary: Some("failed".to_string()),
+                    focus_path: None,
+                    focus_request_id: None,
+                },
+                None,
+                1,
+            )
+            .expect("failed stash tab");
+        preview.open(
+            PreviewTarget::GitStash {
+                oid: "oid-pending".to_string(),
+                stash_ref: "stash@{1}".to_string(),
+                summary: Some("pending".to_string()),
+                focus_path: None,
+                focus_request_id: None,
+            },
+            None,
+            2,
+        );
+        preview.open(
+            PreviewTarget::GitStash {
+                oid: "oid-inflight".to_string(),
+                stash_ref: "stash@{2}".to_string(),
+                summary: Some("inflight".to_string()),
+                focus_path: None,
+                focus_request_id: None,
+            },
+            None,
+            3,
+        );
+
+        let git = GitWorkbenchState::default();
+        let mut preview_errors = BTreeMap::new();
+        preview_errors.insert(failed_stash_tab, "git_stash_not_found".to_string());
+
+        let pending = stashes_pending_hydration(
+            &preview,
+            &git,
+            |oid| oid == "oid-inflight",
+            &preview_errors,
+        );
+        assert_eq!(
+            pending,
+            vec![("oid-pending".to_string(), "stash@{1}".to_string())]
+        );
+
+        for kind in [
+            GitMutationKind::StashPush,
+            GitMutationKind::StashApply,
+            GitMutationKind::StashPop,
+            GitMutationKind::StashDrop,
+            GitMutationKind::StashClear,
+            GitMutationKind::StashBranch,
+        ] {
+            assert!(git_mutation_result_notice(kind).is_some());
+            assert!(git_mutation_failure_label(kind).is_some());
+        }
+
+        let source = include_str!("code_workbench.rs");
+        assert!(source.contains("git-mode-stashes"));
+        assert!(source.contains("git-stash-push-toolbar"));
+        assert!(source.contains("git-stashes-overflow"));
+        assert!(source.contains("\"储藏\""));
     }
 }
