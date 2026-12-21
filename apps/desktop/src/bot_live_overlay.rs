@@ -19,9 +19,13 @@
 //! - Linux Wayland requests `WindowKind::LayerShell(Layer::Overlay)` with
 //!   `KeyboardInteractivity::None`; compositors lacking `zwlr_layer_shell_v1`
 //!   (such as stock GNOME Mutter) degrade gracefully without error spam.
-//! - Windows applies `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through and
-//!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so `cua-driver` captures
-//!   never see Vibex HUD surfaces.
+//! - Windows uses `WindowKind::PopUp` (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`),
+//!   applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` paired with
+//!   `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)` so DirectComposition
+//!   stays visible while passing clicks through, and keeps
+//!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` opt-in via
+//!   `VIBEX_BOT_LIVE_EXCLUDE_CAPTURE=1` so remote-desktop viewers (ToDesk,
+//!   RustDesk, Parsec, RDP) never hide the HUD from the user.
 
 use std::time::{Duration, Instant};
 
@@ -86,7 +90,10 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
         }
     };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let kind = WindowKind::PopUp;
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let kind = WindowKind::Floating;
 
     WindowOptions {
@@ -96,9 +103,30 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
         app_id,
         ..Default::default()
     }
+}
+
+/// Whether Vibex should call `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
+/// on Windows Live Co-Pilot HUD surfaces.
+///
+/// Kept off by default on Windows because `WDA_EXCLUDEFROMCAPTURE` also hides
+/// the window from remote-desktop viewers (ToDesk, RustDesk, Parsec, AnyDesk,
+/// Sunshine, RDP) and screen recorders, leaving remote users looking at
+/// invisible Companion Pill / Confirm Gate windows. Set
+/// `VIBEX_BOT_LIVE_EXCLUDE_CAPTURE=1` on a physical local display to opt in.
+#[cfg(target_os = "windows")]
+fn windows_exclude_capture_opted_in() -> bool {
+    std::env::var("VIBEX_BOT_LIVE_EXCLUDE_CAPTURE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("true")
+        })
 }
 
 /// Excludes a Vibex floating HUD or overlay window from OS screen capture where
@@ -106,6 +134,9 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
 pub fn exclude_window_from_capture(window: &Window) {
     #[cfg(target_os = "windows")]
     {
+        if !windows_exclude_capture_opted_in() {
+            return;
+        }
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -139,9 +170,11 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{COLORREF, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW,
+            SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
         };
 
         if let Ok(handle) = HasWindowHandle::window_handle(window)
@@ -149,17 +182,29 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
         {
             let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
             // SAFETY: valid HWND borrowed from the active GPUI window.
+            // A Win32 `WS_EX_LAYERED` window stays completely invisible (alpha 0)
+            // until `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)` is called.
             unsafe {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let flags = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                let click_flags = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
                 let next_style = if click_through {
-                    ex_style | flags
+                    ex_style | (WS_EX_LAYERED.0 as isize) | click_flags
                 } else {
-                    ex_style & !(WS_EX_TRANSPARENT.0 as isize)
+                    (ex_style | (WS_EX_LAYERED.0 as isize)) & !click_flags
                 };
                 if next_style != ex_style {
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
                 }
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }

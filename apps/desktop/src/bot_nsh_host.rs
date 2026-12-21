@@ -5597,17 +5597,20 @@ impl VibexWorkbench {
                     Ok(live) => {
                         this.bot_shell.active_live_copilot = Some(live.clone());
                         this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
-                        this.open_bot_live_pill_window(
+                        // Open the click-through overlay first and the interactive
+                        // Companion Pill second so the Pill stays above the overlay
+                        // in topmost Z-order.
+                        this.open_bot_live_overlay_window(
                             backend_for_open.clone(),
                             bot_for_open.clone(),
                             Some(live.clone()),
-                            None,
                             cx,
                         );
-                        this.open_bot_live_overlay_window(
+                        this.open_bot_live_pill_window(
                             backend_for_open,
                             bot_for_open,
                             Some(live),
+                            None,
                             cx,
                         );
                     }
@@ -5845,17 +5848,31 @@ impl VibexWorkbench {
                 gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
             )
         };
+        let initial_bounds = cx
+            .primary_display()
+            .map(|display| {
+                let bounds = display.bounds();
+                let x = bounds.origin.x + (bounds.size.width - initial_size.width) * 0.5;
+                let y = bounds.origin.y + gpui::px(24.0);
+                gpui::Bounds::new(gpui::point(x, y), initial_size)
+            })
+            .unwrap_or_else(|| gpui::Bounds::centered(None, initial_size, cx));
+
+        #[cfg(target_os = "windows")]
+        let kind = gpui::WindowKind::PopUp;
+        #[cfg(not(target_os = "windows"))]
+        let kind = gpui::WindowKind::Floating;
+
         let options = gpui::WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                None,
-                initial_size,
-                cx,
-            ))),
-            kind: gpui::WindowKind::Floating,
+            window_bounds: Some(gpui::WindowBounds::Windowed(initial_bounds)),
+            kind,
             titlebar: None,
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             focus: false,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
             window_min_size: Some(gpui::size(
                 gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
                 gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
@@ -5874,6 +5891,8 @@ impl VibexWorkbench {
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
             let surface = cx.new(|cx| {
                 crate::bot_live_pill::BotLivePillSurface::new(
                     backend,
@@ -5931,7 +5950,10 @@ impl VibexWorkbench {
                 },
             )
             .detach();
-            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+            // Return `BotLivePillSurface` directly without `gpui_component::Root`
+            // so the kit host never paints an opaque rectangular background plate
+            // or window border around the rounded transparent capsule.
+            surface
         });
 
         self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
@@ -5966,6 +5988,8 @@ impl VibexWorkbench {
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
             let surface = cx.new(|cx| {
                 crate::bot_live_overlay::BotLiveOverlaySurface::new(
                     backend,
@@ -5998,7 +6022,10 @@ impl VibexWorkbench {
                 },
             )
             .detach();
-            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+            // Return `BotLiveOverlaySurface` directly without `gpui_component::Root`
+            // so the full-screen click-through overlay stays truly transparent
+            // instead of painting an opaque background plate across the display.
+            surface
         });
 
         self.bot_live_overlay_open_task = Some(cx.spawn(async move |this, cx| {

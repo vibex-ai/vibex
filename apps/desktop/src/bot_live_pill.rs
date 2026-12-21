@@ -92,8 +92,6 @@ impl BotLivePillSurface {
             pointer_gaze: None,
         };
 
-        crate::bot_live_overlay::exclude_window_from_capture(window);
-
         let (bridge, mut command_rx) = BotLivePillBridge::new(initial_snapshot.clone());
         let (nsh_view, nsh_env) = mount_nsh_view::<BotLivePillRoot, BotLivePillBridge, Self>(
             "vibex-bot-live-pill",
@@ -539,10 +537,23 @@ impl Render for BotLivePillSurface {
 
         div()
             .id("bot-live-pill-window")
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
-            .window_control_area(WindowControlArea::Drag)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(self.nsh_view.clone())
+            .child(
+                // Restrict `WindowControlArea::Drag` to the passive leading 3D avatar slot
+                // so Windows `WM_NCHITTEST -> HTCAPTION` never intercepts clicks on buttons
+                // or text inputs inside the Companion Pill.
+                div()
+                    .id("bot-live-pill-drag-handle")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(48.0))
+                    .h(px(PILL_COLLAPSED_HEIGHT_PX))
+                    .window_control_area(WindowControlArea::Drag),
+            )
     }
 }
