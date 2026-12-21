@@ -1118,6 +1118,13 @@ fn build_session_fork_params(
     protocol::build_session_fork_params(native_session_id, cwd, mcp_servers_json(mcp_servers))
 }
 
+/// `session/fork` params with the process's session `_meta` merged in, next
+/// to any fork extension block already there.
+fn with_fork_session_meta(mut params: Value, session_request_meta: Option<&Value>) -> Value {
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
+    params
+}
+
 fn build_inclusive_session_fork_params(
     native_session_id: &str,
     cwd: &Path,
@@ -18292,6 +18299,12 @@ impl AcpRuntimeClient {
                 &process.wire_mcp_servers(),
             )
         };
+        // The fork is a new session on the same process, so it carries the
+        // same session `_meta` as `session/new` and `session/load`: for Claude
+        // that is the provider Profile's settings (endpoint, model aliases,
+        // environment). Without it the forked session fell back to the
+        // adapter's defaults and could talk to a different endpoint or model.
+        let params = with_fork_session_meta(params, process.session_request_meta());
         let (result, registration_barrier) = process
             .request_with_registration_barrier(
                 AcpOperation::SessionFork.method(),
@@ -34061,6 +34074,37 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             ),
             None
         );
+    }
+
+    /// A fork carries the same session `_meta` as `session/new`, merged with
+    /// the inclusive-cut extension rather than replacing it.
+    #[test]
+    fn session_fork_params_carry_the_session_meta() {
+        let meta = json!({
+            "claudeCode": { "options": { "env": { "ANTHROPIC_BASE_URL": "https://example.invalid" } } }
+        });
+        let plain = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            Some(&meta),
+        );
+        assert_eq!(plain["sessionId"], "native-1");
+        assert_eq!(plain["_meta"], meta);
+
+        let cut = with_fork_session_meta(
+            build_inclusive_session_fork_params("native-1", Path::new("/work"), &[], "2:1"),
+            Some(&meta),
+        );
+        assert_eq!(
+            cut["_meta"]["jetbrains"]["air"]["fork"],
+            json!({ "version": 1, "messageId": "2:1" })
+        );
+        assert_eq!(cut["_meta"]["claudeCode"], meta["claudeCode"]);
+
+        let without = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            None,
+        );
+        assert!(without.get("_meta").is_none());
     }
 
     /// Plan approval as the Claude adapter sends it after a bypass session
