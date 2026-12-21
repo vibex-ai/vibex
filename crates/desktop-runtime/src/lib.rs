@@ -4118,6 +4118,30 @@ impl DesktopRuntime {
             if let Some(acp_quota_task) = runtime.agent_quota.spawn_acp_quota_listener() {
                 bot_tasks.push(acp_quota_task);
             }
+            // The ACP runtime records a mode the Agent switched to on its own
+            // as the session's mode; republish the selection so every client
+            // shows it.
+            let mut agent_mode_changes = acp_runtime.subscribe_agent_mode_changes();
+            let mode_runtime_selection = runtime.agent.runtime_selection();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    match agent_mode_changes.recv().await {
+                        Ok(session_id) => {
+                            if let Err(error) =
+                                mode_runtime_selection.publish_selection(&session_id)
+                            {
+                                tracing::warn!(
+                                    target: "vibex_desktop",
+                                    error_code = %error.code,
+                                    "failed to publish the mode the Agent switched to"
+                                );
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
             let mut bot_events_rx = runtime.bots.subscribe_events();
             let remote_gateway = runtime.remote.gateway.clone();
             bot_tasks.push(tokio::spawn(async move {

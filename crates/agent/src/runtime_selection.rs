@@ -167,6 +167,16 @@ impl RuntimeSelectionService {
         }
     }
 
+    /// Republishes a session's durable selection to subscribers, for a change
+    /// that did not go through this service: the Agent switching mode on its
+    /// own, which the runtime records directly.
+    pub fn publish_selection(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<AgentSessionRuntimeSelectionEvent> {
+        self.emit_authoritative(session_id)
+    }
+
     pub fn get_selection_state(
         &self,
         session_id: &VibexSessionId,
