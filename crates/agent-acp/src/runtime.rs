@@ -23017,6 +23017,8 @@ struct AgentAuthProcess {
     process: Arc<AcpProcess>,
     profile_id: ProviderProfileId,
     parsed: crate::auth::ParsedAcpAuthCatalog,
+    agent_version: Option<String>,
+    env_overlays: Vec<(String, String)>,
 }
 
 struct ActiveAgentAuthentication {
@@ -23476,6 +23478,8 @@ async fn launch_agent_auth_process(
                         process,
                         profile_id,
                         parsed,
+                        agent_version: None,
+                        env_overlays,
                     });
                 }
             }
@@ -23483,6 +23487,13 @@ async fn launch_agent_auth_process(
             return Err(error);
         }
     };
+    let agent_version = initialize
+        .get("agentInfo")
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_string);
     let mut parsed = parse_initialize_auth_catalog(
         agent_id.clone(),
         &initialize,
@@ -23516,6 +23527,8 @@ async fn launch_agent_auth_process(
         process,
         profile_id,
         parsed,
+        agent_version,
+        env_overlays,
     })
 }
 
@@ -24176,6 +24189,13 @@ impl AcpClient for AcpRuntimeClient {
                         ))
                     }
                     Ok(_) => {
+                        let _antigravity_onboarding_guard =
+                            crate::antigravity::spawn_antigravity_1_5_32_onboarding_workaround(
+                                &request.agent_id,
+                                auth.agent_version.as_deref(),
+                                &request.method_id,
+                                &auth.env_overlays,
+                            );
                         auth.process
                             .request(
                                 AcpOperation::Authenticate.method(),
