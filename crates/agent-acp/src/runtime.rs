@@ -168,7 +168,8 @@ use crate::session_config::{
 };
 use crate::session_restore::{
     RestoreCapabilityEvidence, RestoreCapabilityMap, classify_restore_error,
-    is_retryable_restore_transient_error, resolve_restore_compatibility, restore_methods,
+    is_auth_required_error_text, is_retryable_restore_transient_error,
+    is_transient_network_error_text, resolve_restore_compatibility, restore_methods,
     result_for_failure, result_for_success,
 };
 use crate::spawn_config::{ProcessSpawnConfigSnapshot, secret_reference_version};
@@ -208,6 +209,14 @@ const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT
 #[cfg(test)]
 const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES] =
     [Duration::from_millis(10), Duration::from_millis(20)];
+/// Bounded fresh-process retries when materializing an existing durable binding
+/// fails due to a transient network/config-replay error (for example,
+/// Antigravity's `session/resume` returning an empty model catalogue after a
+/// cold-start `loadCodeAssist: EOF` and caching that failure inside the worker).
+const ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES: usize = 2;
+/// Bounded fresh-process retries when `session/resume` / `session/load` itself
+/// already exhausted in-place transient retries on the same worker process.
+const ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES: usize = 1;
 /// How long a control request may wait for its answer.
 ///
 /// Steering and channel commands are answered at once by every adapter: they
@@ -3813,6 +3822,16 @@ struct AcpAttachmentShared {
     session_config_state: Option<ProviderSessionConfigState>,
     session_runtime_config_state: SessionRuntimeConfigState,
     session_config_planner: Option<SessionConfigPlanner>,
+    /// First non-converging outcome recorded during the latest
+    /// `replay_attachment_preferred_state` pass on this attachment, if any.
+    ///
+    /// `acquire_attachment` does not fail-fast on replay outcomes because a
+    /// subsequent switch patch may supersede the old preference; retaining the
+    /// blocked outcome here lets `materialize_current_runtime` surface the real
+    /// RPC refusal or classify a transient network outage for fresh-process
+    /// retry instead of collapsing it into an opaque
+    /// `session_config_not_converged`.
+    last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
@@ -6616,6 +6635,29 @@ impl AcpSessionAttachment {
         if let Ok(mut state) = self.state.lock() {
             state.session_config_planner = Some(planner);
         }
+    }
+
+    fn last_config_replay_failure(&self) -> Option<SessionRuntimeConfigFieldOutcome> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_config_replay_failure.clone())
+    }
+
+    fn set_last_config_replay_failure(&self, failure: Option<SessionRuntimeConfigFieldOutcome>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_config_replay_failure = failure;
+        }
+    }
+
+    fn has_advertised_models(&self) -> bool {
+        self.state.lock().ok().is_some_and(|state| {
+            !state.model_ids.is_empty()
+                || state
+                    .session_config_state
+                    .as_ref()
+                    .is_some_and(|discovery| !discovery.models.is_empty())
+        })
     }
 
     fn publish_profile_config_evidence(&self) {
@@ -11523,50 +11565,87 @@ impl AcpRuntimeSwitchBridge {
         })?;
         let mut prepared_binding = binding.clone();
         prepared_binding.activation_generation = next_generation;
-        let intent = SwitchIntent {
-            switch_id: RuntimeSwitchId::new(),
-            session_id: session_id.clone(),
-            source_revision: runtime_state.revision,
-            source_binding_id: None,
-            desired_selection_revision: runtime_state.selection_revision,
-            target_binding_id: Some(binding_id.clone()),
-            target_adapter_id: binding.adapter_id.clone(),
-            target_auth_source_revision: binding.auth_source_revision,
-            target_selection: selection,
-            requested_policy: RuntimeSwitchPolicy::PreferResume,
-            active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
-            requested_session_config: None,
-            fork_native_session_id: None,
-            fork_cut_message_id: None,
-            created_at_ms: unix_timestamp_ms(),
-        };
-        let prepared = match self
-            .acquire_durable_binding_with_persistence(&intent, &prepared_binding, false)
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let lease = self
-                    .prepared_processes
-                    .lock()
-                    .ok()
-                    .and_then(|mut processes| processes.remove(&intent.switch_id));
-                if let Some(lease) = lease {
-                    self.client.release_process_reservation(&lease).await;
+        let mut config_replay_retries = 0usize;
+        let mut restore_err_fresh_retries = 0usize;
+        let (intent, prepared, rebuilt_state) = loop {
+            let intent = SwitchIntent {
+                switch_id: RuntimeSwitchId::new(),
+                session_id: session_id.clone(),
+                source_revision: runtime_state.revision,
+                source_binding_id: None,
+                desired_selection_revision: runtime_state.selection_revision,
+                target_binding_id: Some(binding_id.clone()),
+                target_adapter_id: binding.adapter_id.clone(),
+                target_auth_source_revision: binding.auth_source_revision,
+                target_selection: selection.clone(),
+                requested_policy: RuntimeSwitchPolicy::PreferResume,
+                active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
+                requested_session_config: None,
+                fork_native_session_id: None,
+                fork_cut_message_id: None,
+                created_at_ms: unix_timestamp_ms(),
+            };
+            let prepared = match self
+                .acquire_durable_binding_with_persistence(&intent, &prepared_binding, false)
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let lease = self
+                        .prepared_processes
+                        .lock()
+                        .ok()
+                        .and_then(|mut processes| processes.remove(&intent.switch_id));
+                    if let Some(lease) = lease {
+                        self.client.release_process_reservation(&lease).await;
+                    }
+                    let _ = self.client.runtime_config_states.lock().map(|mut states| {
+                        states.remove(&binding_id);
+                    });
+                    if error.code == "acp_restore_transient_failure"
+                        && restore_err_fresh_retries < ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES
+                    {
+                        let backoff =
+                            ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[restore_err_fresh_retries];
+                        restore_err_fresh_retries += 1;
+                        tracing::warn!(
+                            target: "vibex_agent_acp",
+                            session_id = %session_id,
+                            binding_id = %binding_id,
+                            retry = restore_err_fresh_retries,
+                            max_retries = ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES,
+                            backoff_ms = backoff.as_millis() as u64,
+                            error_code = %error.code,
+                            "Retrying ACP runtime materialization on a fresh process after transient restore failure"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            // Never advance the durable generation or overwrite the current
+            // binding with an unconverged or mismatched config state. Doing so
+            // leaves `applied_activation_generation = None` in SQLite and makes
+            // every subsequent prompt fail with
+            // `message_submission_runtime_binding_mismatch`.
+            let rebuilt_state = prepared.payload().runtime_config_state();
+            let selection_matches = intent
+                .target_selection
+                .matches_effective_config(&rebuilt_state);
+            if rebuilt_state.is_applied_to_generation(next_generation) && selection_matches {
+                break (intent, prepared, rebuilt_state);
             }
-        };
-        // Never advance the durable generation or overwrite the current
-        // binding with an unconverged or mismatched config state. Doing so
-        // leaves `applied_activation_generation = None` in SQLite and makes
-        // every subsequent prompt fail with
-        // `message_submission_runtime_binding_mismatch`.
-        let rebuilt_state = prepared.payload().runtime_config_state();
-        let selection_matches = intent
-            .target_selection
-            .matches_effective_config(&rebuilt_state);
-        if !rebuilt_state.is_applied_to_generation(next_generation) || !selection_matches {
+
+            let replay_failure = prepared.payload().last_config_replay_failure();
+            let has_advertised_models = prepared.payload().has_advertised_models();
+            let process_agent_id = prepared.payload().process().agent_id.clone();
+            let is_transient = is_transient_materialize_config_failure(
+                &process_agent_id,
+                &intent.target_selection,
+                has_advertised_models,
+                replay_failure.as_ref(),
+            );
             tracing::warn!(
                 target: "vibex_agent_acp",
                 session_id = %session_id,
@@ -11575,30 +11654,51 @@ impl AcpRuntimeSwitchBridge {
                 selection_matches,
                 converged = rebuilt_state.is_converged(),
                 applied_generation = ?rebuilt_state.applied_activation_generation,
+                has_advertised_models,
+                is_transient,
+                replay_error_code = ?replay_failure.as_ref().and_then(|outcome| outcome.error_code.as_deref()),
+                replay_error_detail = ?replay_failure.as_ref().and_then(|outcome| outcome.error_detail.as_deref()),
                 "refusing to activate rebuilt ACP attachment whose session config did not converge"
             );
-            self.client.detach_attachment(prepared.fence()).await;
+            if is_transient {
+                // Force shutdown of the unshared worker process so the next
+                // attempt starts with a fresh backend (clearing in-memory
+                // negative caches such as Antigravity's `loadCodeAssist: EOF`).
+                self.client.detach_wedged_attachment(prepared.fence()).await;
+            } else {
+                self.client.detach_attachment(prepared.fence()).await;
+            }
             let _ = self.prepared_processes.lock().map(|mut processes| {
                 processes.remove(&intent.switch_id);
             });
             let _ = self.client.runtime_config_states.lock().map(|mut states| {
                 states.remove(&binding_id);
             });
-            return Err(
-                runtime_configuration_unavailable("session_config_not_converged")
-                    .with_diagnostic("bindingId", binding_id.as_str())
-                    .with_diagnostic("expectedGeneration", next_generation.to_string())
-                    .with_diagnostic("selectionMatches", selection_matches.to_string())
-                    .with_diagnostic("converged", rebuilt_state.is_converged().to_string())
-                    .with_diagnostic(
-                        "appliedGeneration",
-                        rebuilt_state
-                            .applied_activation_generation
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "<none>".to_string()),
-                    ),
-            );
-        }
+            if is_transient && config_replay_retries < ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES {
+                let backoff = ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[config_replay_retries];
+                config_replay_retries += 1;
+                tracing::warn!(
+                    target: "vibex_agent_acp",
+                    session_id = %session_id,
+                    binding_id = %binding_id,
+                    retry = config_replay_retries,
+                    max_retries = ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Retrying ACP runtime materialization on a fresh process after transient config replay failure"
+                );
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            return Err(materialize_unconverged_config_error(
+                &binding_id,
+                next_generation,
+                selection_matches,
+                &rebuilt_state,
+                is_transient,
+                has_advertised_models,
+                replay_failure.as_ref(),
+            ));
+        };
         let cas = open_database(&self.db_path).and_then(|mut conn| {
             AgentSessionRuntimeRepository::advance_current_activation_generation(
                 &mut conn,
@@ -13076,6 +13176,148 @@ fn runtime_configuration_unavailable(cause_code: &str) -> VibexError {
         "causeCode",
         safe_runtime_configuration_cause_code(cause_code),
     )
+}
+
+fn first_non_applied_config_outcome(
+    outcomes: &[SessionRuntimeConfigFieldOutcome],
+) -> Option<SessionRuntimeConfigFieldOutcome> {
+    outcomes
+        .iter()
+        .find(|outcome| {
+            !matches!(
+                outcome.status,
+                SessionRuntimeConfigApplyStatus::Applied | SessionRuntimeConfigApplyStatus::NoOp
+            )
+        })
+        .cloned()
+}
+
+fn is_transient_config_replay_outcome(outcome: &SessionRuntimeConfigFieldOutcome) -> bool {
+    if matches!(
+        outcome.status,
+        SessionRuntimeConfigApplyStatus::Applied | SessionRuntimeConfigApplyStatus::NoOp
+    ) {
+        return false;
+    }
+    if let Some(detail) = outcome.error_detail.as_deref() {
+        if is_auth_required_error_text(detail) {
+            return false;
+        }
+        if is_transient_network_error_text(detail) {
+            return true;
+        }
+    }
+    matches!(
+        outcome.error_code.as_deref(),
+        Some(
+            "acp_request_timeout"
+                | "acp_process_exited"
+                | "acp_transport_closed"
+                | "acp_transport_error"
+                | "acp_rpc_transport_error"
+        )
+    )
+}
+
+fn is_transient_materialize_config_failure(
+    agent_id: &AgentId,
+    selection: &SessionRuntimeSelection,
+    has_advertised_models: bool,
+    replay_failure: Option<&SessionRuntimeConfigFieldOutcome>,
+) -> bool {
+    if let Some(outcome) = replay_failure {
+        if is_transient_config_replay_outcome(outcome) {
+            return true;
+        }
+        if outcome
+            .error_detail
+            .as_deref()
+            .is_some_and(is_auth_required_error_text)
+        {
+            return false;
+        }
+    }
+    // Antigravity's unified CLI (`antigravity acp` / `agy acp`, 1.5.x+)
+    // answers `session/resume` with `Ok` and an empty model catalogue when its
+    // cold-start `loadCodeAssist` / `fetchAvailableModels` HTTP request fails
+    // (such as `Post "...": EOF` through a proxy) and caches the failure inside
+    // the worker process. Replaying a previously committed model or reasoning
+    // effort on that worker then fails immediately (`Unknown model ID` /
+    // `failed to get model config`) or cannot be planned. Treat an
+    // empty-catalogue Antigravity rebuild failure on a model/effort selection
+    // as a transient restore error so `materialize_current_runtime` recycles
+    // the worker and retries cleanly.
+    agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && !has_advertised_models
+        && (selection.model_id().is_some() || selection.reasoning_effort.is_some())
+        && replay_failure.is_none_or(|outcome| {
+            matches!(
+                outcome.key.as_str(),
+                crate::session_config::CANONICAL_MODEL
+                    | crate::session_config::CANONICAL_REASONING_EFFORT
+            ) && matches!(
+                outcome.error_code.as_deref(),
+                Some("acp_rpc_error" | "acp_session_config_unavailable") | None
+            )
+        })
+}
+
+fn materialize_unconverged_config_error(
+    binding_id: &RuntimeBindingId,
+    expected_generation: i64,
+    selection_matches: bool,
+    rebuilt_state: &SessionRuntimeConfigState,
+    is_transient: bool,
+    has_advertised_models: bool,
+    replay_failure: Option<&SessionRuntimeConfigFieldOutcome>,
+) -> VibexError {
+    let default_cause_code = if is_transient && !has_advertised_models {
+        "antigravity_empty_model_catalog_on_restore"
+    } else {
+        "session_config_not_converged"
+    };
+    let cause_code = replay_failure
+        .and_then(|outcome| outcome.error_code.as_deref())
+        .unwrap_or(default_cause_code);
+    let mut error = if is_transient {
+        VibexError::provider(
+            "acp_restore_transient_failure",
+            "Session restore failed due to a temporary network or runtime error",
+        )
+        .with_recovery_hint("Check network or proxy connectivity and retry sending the message.")
+        .with_diagnostic(
+            "causeCode",
+            safe_runtime_configuration_cause_code(cause_code),
+        )
+    } else {
+        runtime_configuration_unavailable(cause_code)
+    };
+    if let Some(detail) = replay_failure.and_then(|outcome| outcome.error_detail.as_deref()) {
+        error = error.with_diagnostic("agentRefusal", detail);
+    } else if is_transient && !has_advertised_models {
+        error = error.with_diagnostic(
+            "agentRefusal",
+            "Agent restored the session without an available model catalog (likely a temporary upstream network error)",
+        );
+    }
+    if let Some(key) = replay_failure.map(|outcome| outcome.key.as_str()) {
+        error = error.with_diagnostic("configKey", key);
+    }
+    if !has_advertised_models {
+        error = error.with_diagnostic("emptyModelCatalogOnRestore", "true");
+    }
+    error
+        .with_diagnostic("bindingId", binding_id.as_str())
+        .with_diagnostic("expectedGeneration", expected_generation.to_string())
+        .with_diagnostic("selectionMatches", selection_matches.to_string())
+        .with_diagnostic("converged", rebuilt_state.is_converged().to_string())
+        .with_diagnostic(
+            "appliedGeneration",
+            rebuilt_state
+                .applied_activation_generation
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<none>".to_string()),
+        )
 }
 
 /// The reader-facing sentence for a launch failure that is not about the
@@ -15322,8 +15564,14 @@ impl AcpRuntimeClient {
                     );
                 }
                 self.configure_attachment_runtime_state(&handle, activation_mode.mutation_mode())?;
-                self.replay_attachment_preferred_state(&handle, activation_mode.mutation_mode())
+                let replay_result = self
+                    .replay_attachment_preferred_state(&handle, activation_mode.mutation_mode())
                     .await?;
+                handle
+                    .payload()
+                    .set_last_config_replay_failure(first_non_applied_config_outcome(
+                        &replay_result.outcomes,
+                    ));
                 self.attachment_router.publish_attachment(
                     &handle,
                     if activation_mode == AttachmentActivationMode::Immediate {
@@ -15387,8 +15635,14 @@ impl AcpRuntimeClient {
                     );
                 }
                 self.configure_attachment_runtime_state(&ready, activation_mode.mutation_mode())?;
-                self.replay_attachment_preferred_state(&ready, activation_mode.mutation_mode())
+                let replay_result = self
+                    .replay_attachment_preferred_state(&ready, activation_mode.mutation_mode())
                     .await?;
+                ready
+                    .payload()
+                    .set_last_config_replay_failure(first_non_applied_config_outcome(
+                        &replay_result.outcomes,
+                    ));
                 self.attachment_router.publish_attachment(
                     &ready,
                     if activation_mode == AttachmentActivationMode::Immediate {
@@ -18685,6 +18939,9 @@ impl AcpRuntimeClient {
             final_state.mark_generation_if_converged(generation);
             self.store_runtime_config_state(attachment, &final_state, mutation_mode)?;
         }
+        if final_state.is_converged() && first_non_applied_config_outcome(&outcomes).is_none() {
+            payload.set_last_config_replay_failure(None);
+        }
         Ok(SessionRuntimeConfigMutationResult {
             state: final_state,
             outcomes,
@@ -20102,6 +20359,7 @@ impl AcpRuntimeClient {
             |current| {
                 current.set_runtime_config_state(runtime_state.clone());
                 current.set_session_config_planner(planner.clone());
+                current.set_last_config_replay_failure(None);
             },
         )?;
         self.runtime_config_states
@@ -34364,7 +34622,8 @@ for line in sys.stdin:
         # A real Agent validates the shape before it looks at the value, and its
         # complaint is the only description of what it wanted. Reproducing that
         # refusal is what lets the host's diagnostics be checked end to end.
-        if control_value("set_config_option_mode", "success") == "shape_refusal":
+        set_config_option_mode = control_value("set_config_option_mode", "success")
+        if set_config_option_mode == "shape_refusal":
             send({
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -34374,6 +34633,36 @@ for line in sys.stdin:
                 },
             })
             continue
+        if set_config_option_mode == "transient_eof_always":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32603,
+                    "message": 'failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+                },
+            })
+            continue
+        if set_config_option_mode == "transient_eof_once":
+            marker_path = (
+                request_log_path + ".set_config_eof_once"
+                if request_log_path
+                else None
+            )
+            already_failed = bool(marker_path and os.path.exists(marker_path))
+            if not already_failed:
+                if marker_path:
+                    with open(marker_path, "w", encoding="utf-8") as marker:
+                        marker.write("1")
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {
+                        "code": -32603,
+                        "message": 'failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+                    },
+                })
+                continue
         option = {
             "id": config_id,
             "label": config_id,
@@ -39169,6 +39458,323 @@ for line in sys.stdin:
                 .unwrap()
                 .is_none()
         );
+        drop(conn);
+
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_empty_model_catalog_on_restore_classifies_as_transient() {
+        let antigravity = AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let other_agent = AgentId::parse("mock-acp").unwrap();
+        let selection = SessionRuntimeSelection {
+            agent_id: antigravity.clone(),
+            auth_source: RuntimeAuthSource::AgentAccount {
+                auth_context_id: vibex_core::AgentAuthContextId::new(),
+            },
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".to_string()),
+            mode_id: Some("yolo".to_string()),
+            config_values: BTreeMap::new(),
+        };
+        let unknown_model_outcome = SessionRuntimeConfigFieldOutcome {
+            key: crate::session_config::CANONICAL_REASONING_EFFORT.to_string(),
+            status: SessionRuntimeConfigApplyStatus::Failed,
+            operation: Some("session/set_config_option".to_string()),
+            encoding: Some("typed".to_string()),
+            error_code: Some("acp_rpc_error".to_string()),
+            error_detail: Some(
+                "session/set_config_option: Unknown model ID: gemini-4-neon-xhigh".to_string(),
+            ),
+        };
+        // Antigravity empty catalog on restore -> transient (cold-start loadCodeAssist failure).
+        assert!(is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            Some(&unknown_model_outcome),
+        ));
+        assert!(is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            None,
+        ));
+        // Healthy advertised catalog -> genuine config error, never transient.
+        assert!(!is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            true,
+            Some(&unknown_model_outcome),
+        ));
+        // Other agents without a transient network error -> not transient.
+        assert!(!is_transient_materialize_config_failure(
+            &other_agent,
+            &selection,
+            false,
+            Some(&unknown_model_outcome),
+        ));
+        // Explicit authentication error -> never transient.
+        let auth_outcome = SessionRuntimeConfigFieldOutcome {
+            error_detail: Some(
+                "session/set_config_option: You are not logged in to Antigravity".to_string(),
+            ),
+            ..unknown_model_outcome
+        };
+        assert!(!is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            Some(&auth_outcome),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_surfaces_config_replay_rpc_refusal_without_retry() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-replay-rpc-refusal").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture.client.detach_attachment(previous.fence()).await;
+        let set_cfg_before =
+            logged_request_count(&fixture.fixture.request_log(), "session/set_config_option");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "shape_refusal");
+
+        let error = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "runtime_switch_configuration_unavailable");
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "causeCode" && diagnostic.value == "acp_rpc_error"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "configKey" && diagnostic.value == "reasoning_effort"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "agentRefusal"
+                && diagnostic
+                    .value
+                    .contains("Invalid params: expected string, received boolean")
+        }));
+        let set_cfg_after =
+            logged_request_count(&fixture.fixture.request_log(), "session/set_config_option");
+        assert_eq!(set_cfg_after - set_cfg_before, 1);
+
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_retries_on_fresh_process_after_transient_eof_config_replay()
+    {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-transient-eof-once").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture
+            .client
+            .detach_wedged_attachment(previous.fence())
+            .await;
+        let init_before = logged_request_count(&fixture.fixture.request_log(), "initialize");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "transient_eof_once");
+
+        let rebuilt = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.fence().activation_generation as i64,
+            source_generation + 1
+        );
+        let log = fixture.fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "initialize") - init_before,
+            2,
+            "transient config replay failure must recycle the worker and retry on a fresh process"
+        );
+
+        fixture.client.detach_attachment(rebuilt.fence()).await;
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_exhausted_transient_eof_surfaces_transient_restore_error() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-transient-eof-always").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture
+            .client
+            .detach_wedged_attachment(previous.fence())
+            .await;
+        let init_before = logged_request_count(&fixture.fixture.request_log(), "initialize");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "transient_eof_always");
+
+        let error = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "acp_restore_transient_failure");
+        assert!(error.recovery_hint.is_some());
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "causeCode" && diagnostic.value == "acp_rpc_error"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "configKey" && diagnostic.value == "reasoning_effort"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "agentRefusal"
+                && diagnostic.value.contains("v1internal:loadCodeAssist")
+                && diagnostic.value.contains("EOF")
+        }));
+        let log = fixture.fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "initialize") - init_before,
+            1 + ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.activation_generation, source_generation);
         drop(conn);
 
         drop(fixture.message_submission);

@@ -190,21 +190,74 @@ fn restore_error_text(error: &VibexError) -> String {
     format!("{code} {diagnostics}")
 }
 
+fn has_bounded_colon_eof(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = b": eof";
+    let mut offset = 0;
+    while let Some(pos) = text[offset..].find(": eof") {
+        let end = offset + pos + needle.len();
+        let next_is_boundary = bytes
+            .get(end)
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+        if next_is_boundary {
+            return true;
+        }
+        offset += pos + needle.len();
+    }
+    false
+}
+
+fn has_go_network_eof(text: &str) -> bool {
+    if !has_bounded_colon_eof(text) {
+        return false;
+    }
+    // Go `net/http` `*url.Error` formats as `<Op> "<URL>": EOF`, and Go
+    // `net.OpError` / gRPC / HTTP clients pair `: EOF` with transport or
+    // endpoint context. Require that context so unrelated local parser errors
+    // like `json syntax error: eof` are not misclassified as transient network
+    // outages.
+    text.contains("\": eof")
+        || [
+            "http://",
+            "https://",
+            "net/http",
+            "read tcp",
+            "write tcp",
+            "dial tcp",
+            "tls",
+            "ssl",
+            "proxy",
+            "loadcodeassist",
+            "load code assist",
+            "fetchavailablemodels",
+            "googleapis.com",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
 fn is_transient_restore_text(text: &str) -> bool {
     [
         "timeout",
         "timed out",
+        "context deadline exceeded",
+        "client.timeout exceeded",
         "transport",
         "process_exited",
         "network connection failed",
         "socket operation failed",
         "eof occurred in violation of protocol",
+        "unexpected eof",
         "ssleoferror",
         "sslerror",
         "tls handshake",
         "ssl handshake",
+        "tls: bad record mac",
         "httpsconnectionpool",
         "httpconnectionpool",
+        "http2: client connection lost",
+        "http2: server sent goaway",
+        "use of closed network connection",
         "max retries exceeded",
         "connection reset",
         "connection refused",
@@ -239,6 +292,21 @@ fn is_transient_restore_text(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| text.contains(needle))
+        || has_go_network_eof(text)
+}
+
+/// Whether an error message or RPC detail describes a transient network or
+/// transport error (including Go `net/http` `EOF` and Python SSL EOF).
+pub(crate) fn is_transient_network_error_text(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    is_transient_restore_text(&lowered)
+}
+
+/// Whether an error message or RPC detail explicitly signals an authentication
+/// or login failure rather than a transient transport error.
+pub(crate) fn is_auth_required_error_text(text: &str) -> bool {
+    let lowered = text.to_ascii_lowercase();
+    is_auth_required_text(&lowered)
 }
 
 fn is_explicit_auth_code(code: &str) -> bool {
@@ -733,5 +801,52 @@ mod tests {
             classify_restore_error(&local_mkdir_denied),
             AgentSessionRestoreOutcome::FatalFailure
         );
+    }
+
+    #[test]
+    fn go_net_http_eof_and_deadline_errors_classify_as_transient_without_false_positives() {
+        for message in [
+            r#"failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF"#,
+            r#"Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF"#,
+            "read tcp 127.0.0.1:41234->127.0.0.1:7890: EOF",
+            r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels": unexpected EOF"#,
+            r#"Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": context deadline exceeded"#,
+        ] {
+            let error =
+                VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                    .with_diagnostic("method", "session/resume")
+                    .with_diagnostic("rpcCode", "-32603")
+                    .with_diagnostic("rpcMessage", message);
+            assert_eq!(
+                classify_restore_error(&error),
+                AgentSessionRestoreOutcome::TransientFailure,
+                "expected transient classification for: {message}"
+            );
+            assert!(
+                is_retryable_restore_transient_error(&error),
+                "expected retryable transient error for: {message}"
+            );
+            assert!(is_transient_network_error_text(message));
+        }
+
+        for non_transient in [
+            "json syntax error: eof",
+            "unexpected database corruption",
+            "Invalid params: unknown model: gemini-4-neon",
+            "You are not logged into Antigravity",
+        ] {
+            let error =
+                VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                    .with_diagnostic("rpcMessage", non_transient);
+            assert_ne!(
+                classify_restore_error(&error),
+                AgentSessionRestoreOutcome::TransientFailure,
+                "did not expect transient classification for: {non_transient}"
+            );
+            assert!(!is_transient_network_error_text(non_transient));
+        }
+        assert!(is_auth_required_error_text(
+            "You are not logged in to Antigravity"
+        ));
     }
 }
