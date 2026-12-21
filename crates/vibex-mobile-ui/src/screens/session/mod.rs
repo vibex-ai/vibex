@@ -1032,6 +1032,10 @@ pub struct SessionHost {
     pub bot: BotSessionHost,
     /// Native mobile Repo Hub (Forge) host bindings and compact Changes branch PR/CI card.
     pub forge: crate::screens::forge::ForgeHost,
+    /// Native mobile Config Center host bindings.
+    pub management: crate::screens::management::ManagementHost,
+    /// Native mobile Usage Statistics host bindings.
+    pub usage: crate::screens::usage::UsageHost,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -1339,6 +1343,16 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 }
                 true
             }
+            ShellPage::Home if host.management.open.get_untracked() => {
+                dismiss_keyboard();
+                (host.management.on_close)();
+                true
+            }
+            ShellPage::Home if host.usage.open.get_untracked() => {
+                dismiss_keyboard();
+                (host.usage.on_close)();
+                true
+            }
             // Backing out of a session being written puts its Agent settings
             // sheet away first, then returns to the open session.
             ShellPage::Home if creating.get_untracked() => {
@@ -1362,23 +1376,31 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             _ => false,
         }
     });
-    // A session is written (or Repo Hub opened) on the conversation page, whichever page asked
-    // for it.
+    // A session is written (or Repo Hub / Config Center / Usage opened) on the conversation page,
+    // whichever page asked for it.
     let forge_open = host.forge.open;
+    let management_open = host.management.open;
+    let usage_open = host.usage.open;
     effect(move || {
-        if (creating.get() || forge_open.get()) && pager.page_untracked() != ShellPage::Home {
+        if (creating.get() || forge_open.get() || management_open.get() || usage_open.get())
+            && pager.page_untracked() != ShellPage::Home
+        {
             pager.close();
         }
     });
-    // Bot chats are conversational IM surfaces with no right-side Workbench
-    // pane; disabling it in the pager blocks both left-swipe and programmatic
-    // opens while a Bot chat is active.
+    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage) have no
+    // right-side Workbench pane; disabling it in the pager blocks both left-swipe and
+    // programmatic opens while active.
     let bot_banner = host.bot.chat.banner;
     let forge_open_for_pager = host.forge.open;
+    let management_open_for_pager = host.management.open;
+    let usage_open_for_pager = host.usage.open;
     effect(move || {
         let bot_active = !creating.get() && bot_banner.with(Option::is_some);
-        let repo_hub_active = forge_open_for_pager.get();
-        pager.set_workbench_enabled(!bot_active && !repo_hub_active);
+        let overlay_active = forge_open_for_pager.get()
+            || management_open_for_pager.get()
+            || usage_open_for_pager.get();
+        pager.set_workbench_enabled(!bot_active && !overlay_active);
     });
     let active = host.active;
     let session = active_session(&host);
@@ -1389,7 +1411,12 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     effect(move || {
         let is_terminal =
             session.with(|session| session.as_ref().is_some_and(|session| session.terminal));
-        let open = pager.page() == ShellPage::Home && !creating.get() && is_terminal;
+        let open = pager.page() == ShellPage::Home
+            && !creating.get()
+            && !forge_open.get()
+            && !management_open.get()
+            && !usage_open.get()
+            && is_terminal;
         session_terminal_visible.set(open);
         if !open {
             session_terminal_find.set(false);
@@ -1739,6 +1766,12 @@ fn shell(
 
     let forge_host = host.forge.clone();
     let repo_hub_open = forge_host.open;
+    let management_host = host.management.clone();
+    let management_open = management_host.open;
+    let usage_host = host.usage.clone();
+    let usage_open = usage_host.open;
+    let aux_page_open =
+        computed(move || repo_hub_open.get() || management_open.get() || usage_open.get());
 
     view()
         .flex_1()
@@ -1749,12 +1782,12 @@ fn shell(
         .bg(theme::block_page_adaptive())
         .flex_col()
         .test_id("conversation-page")
-        .child(when(move || !repo_hub_open.get(), {
+        .child(when(move || !aux_page_open.get(), {
             let host = host.clone();
             move || header(host.clone(), pager, overlays, session_terminal_find)
         }))
         .child(when(
-            move || !repo_hub_open.get() && bot_chat_active.get(),
+            move || !aux_page_open.get() && bot_chat_active.get(),
             {
                 let bot_chat_host = bot_chat_host.clone();
                 let active = host.active;
@@ -1773,12 +1806,21 @@ fn shell(
             move || crate::screens::forge::repo_hub_page(forge_host.clone()),
         ))
         .child(when(
-            move || !repo_hub_open.get() && creating.get(),
+            move || !repo_hub_open.get() && management_open.get(),
+            move || crate::screens::management::management_page(management_host.clone()),
+        ))
+        .child(when(
+            move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
+            move || crate::screens::usage::usage_page(usage_host.clone()),
+        ))
+        .child(when(
+            move || !aux_page_open.get() && creating.get(),
             move || new_session_page(create_host.clone()),
         ))
         .child({
             // The conversation stays mounted under a session being written or
-            // Repo Hub being browsed, so backing out finds it where it was left.
+            // Repo Hub / Config Center / Usage being browsed, so backing out
+            // finds it where it was left.
             let column = view()
                 .flex_1()
                 .min_h(px(0.0))
@@ -1800,7 +1842,7 @@ fn shell(
                 // `timeline_view`), so a message scrolled up keeps showing
                 // through the glass instead of stopping at a hard edge.
                 .style_when(
-                    move || creating.get() || repo_hub_open.get(),
+                    move || creating.get() || aux_page_open.get(),
                     |style| style.hidden(),
                 )
                 .child(group_tabs(&host))
@@ -11410,13 +11452,23 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let stop_creating = host.on_close_new_session.clone();
             let forge_open = host.forge.open;
             let close_forge = host.forge.on_close.clone();
+            let management_open = host.management.open;
+            let close_management = host.management.on_close.clone();
+            let usage_open = host.usage.open;
+            let close_usage = host.usage.on_close.clone();
             Rc::new(move |row| {
-                // Opening a session puts away the one that was being written or Repo Hub.
+                // Opening a session puts away any active auxiliary surface.
                 if creating.get_untracked() {
                     stop_creating();
                 }
                 if forge_open.get_untracked() {
                     close_forge();
+                }
+                if management_open.get_untracked() {
+                    close_management();
+                }
+                if usage_open.get_untracked() {
+                    close_usage();
                 }
                 select(&row.id)
             })
@@ -11534,20 +11586,108 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     )
                     .otherwise({
                         let root_menu = root_menu.clone();
+                        let creating = host.new_session_open;
+                        let stop_creating = host.on_close_new_session.clone();
                         let repo_hub_enabled = host.forge.feature_enabled;
+                        let forge_open = host.forge.open;
                         let on_open_repo_hub = host.forge.on_open.clone();
+                        let on_close_repo_hub = host.forge.on_close.clone();
                         let corner_status_tone = host.forge.corner_status_tone;
+                        let management_open = host.management.open;
+                        let management_updates = host.management.actionable_update_count;
+                        let on_open_management = host.management.on_open.clone();
+                        let on_close_management = host.management.on_close.clone();
+                        let usage_open = host.usage.open;
+                        let on_open_usage = host.usage.on_open.clone();
+                        let on_close_usage = host.usage.on_close.clone();
                         move || {
                             let root_menu = root_menu.clone();
+                            let stop_creating_mgmt = stop_creating.clone();
+                            let stop_creating_usage = stop_creating.clone();
+                            let stop_creating_forge = stop_creating.clone();
+                            let on_open_management = on_open_management.clone();
+                            let on_close_repo_hub_for_mgmt = on_close_repo_hub.clone();
+                            let on_close_usage_for_mgmt = on_close_usage.clone();
+                            let on_open_usage = on_open_usage.clone();
+                            let on_close_repo_hub_for_usage = on_close_repo_hub.clone();
+                            let on_close_management_for_usage = on_close_management.clone();
                             let on_open_repo_hub = on_open_repo_hub.clone();
+                            let on_close_management_for_forge = on_close_management.clone();
+                            let on_close_usage_for_forge = on_close_usage.clone();
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(theme::SPACING_SM))
+                                .gap(px(6.0))
+                                .child(
+                                    view()
+                                        .relative()
+                                        .child(
+                                            surface::round_button(
+                                                icon!("sliders-horizontal"),
+                                                copy::text("Config Center", "配置中心", "配置中心"),
+                                                move || {
+                                                    dismiss_keyboard();
+                                                    if creating.get_untracked() {
+                                                        stop_creating_mgmt();
+                                                    }
+                                                    if forge_open.get_untracked() {
+                                                        on_close_repo_hub_for_mgmt();
+                                                    }
+                                                    if usage_open.get_untracked() {
+                                                        on_close_usage_for_mgmt();
+                                                    }
+                                                    on_open_management();
+                                                    pager.close();
+                                                },
+                                            )
+                                            .test_id("sessions-header-management"),
+                                        )
+                                        .child(when(
+                                            move || management_updates.get() > 0,
+                                            move || {
+                                                view()
+                                                    .absolute()
+                                                    .top(px(2.0))
+                                                    .right(px(2.0))
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(theme::background)
+                                                    .bg(theme::accent_success)
+                                                    .test_id("sessions-header-management-dot")
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    surface::round_button(
+                                        icon!("chart-column"),
+                                        copy::text("Usage Statistics", "用量统计", "用量統計"),
+                                        move || {
+                                            dismiss_keyboard();
+                                            if creating.get_untracked() {
+                                                stop_creating_usage();
+                                            }
+                                            if forge_open.get_untracked() {
+                                                on_close_repo_hub_for_usage();
+                                            }
+                                            if management_open.get_untracked() {
+                                                on_close_management_for_usage();
+                                            }
+                                            on_open_usage();
+                                            pager.close();
+                                        },
+                                    )
+                                    .test_id("sessions-header-usage"),
+                                )
                                 .child(when(
                                     move || repo_hub_enabled.get(),
                                     move || {
                                         let on_open_repo_hub = on_open_repo_hub.clone();
+                                        let stop_creating_forge = stop_creating_forge.clone();
+                                        let on_close_management_for_forge =
+                                            on_close_management_for_forge.clone();
+                                        let on_close_usage_for_forge =
+                                            on_close_usage_for_forge.clone();
                                         view()
                                             .relative()
                                             .child(
@@ -11556,6 +11696,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                     copy::text("Repo Hub", "仓库中心", "倉庫中心"),
                                                     move || {
                                                         dismiss_keyboard();
+                                                        if creating.get_untracked() {
+                                                            stop_creating_forge();
+                                                        }
+                                                        if management_open.get_untracked() {
+                                                            on_close_management_for_forge();
+                                                        }
+                                                        if usage_open.get_untracked() {
+                                                            on_close_usage_for_forge();
+                                                        }
                                                         on_open_repo_hub();
                                                         pager.close();
                                                     },
@@ -11645,6 +11794,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 )
                 .child({
                     let on_new_session = on_new_session.clone();
+                    let forge_open = host.forge.open;
+                    let close_forge = host.forge.on_close.clone();
+                    let management_open = host.management.open;
+                    let close_management = host.management.on_close.clone();
+                    let usage_open = host.usage.open;
+                    let close_usage = host.usage.on_close.clone();
                     // A speech bubble taking a plus, not a bare plus: the
                     // button makes a conversation, and the drawer's other plus
                     // makes a project — two marks that said the same thing sat
@@ -11658,7 +11813,18 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     surface::bare_icon_button(
                         icon!("chat-alt-add"),
                         copy::text("New session", "新建会话", "新增工作階段"),
-                        move || on_new_session(),
+                        move || {
+                            if forge_open.get_untracked() {
+                                close_forge();
+                            }
+                            if management_open.get_untracked() {
+                                close_management();
+                            }
+                            if usage_open.get_untracked() {
+                                close_usage();
+                            }
+                            on_new_session();
+                        },
                         theme::ROUND_CONTROL,
                         theme::sidebar_duotone_ink,
                     )
@@ -11667,22 +11833,49 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         // Persistent Vibex Bots above the project tree (hidden when none exist).
         .child({
             let on_select_bot = host.bot.on_select_bot.clone();
-            let select_and_close: Rc<dyn Fn(&str)> = Rc::new(move |bot_id: &str| {
-                on_select_bot(bot_id);
-                pager.close();
+            let forge_open_bot = host.forge.open;
+            let close_forge_bot = host.forge.on_close.clone();
+            let management_open_bot = host.management.open;
+            let close_management_bot = host.management.on_close.clone();
+            let usage_open_bot = host.usage.open;
+            let close_usage_bot = host.usage.on_close.clone();
+            let close_aux_pages = Rc::new(move || {
+                if forge_open_bot.get_untracked() {
+                    close_forge_bot();
+                }
+                if management_open_bot.get_untracked() {
+                    close_management_bot();
+                }
+                if usage_open_bot.get_untracked() {
+                    close_usage_bot();
+                }
             });
+            let select_and_close: Rc<dyn Fn(&str)> = {
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move |bot_id: &str| {
+                    close_aux();
+                    on_select_bot(bot_id);
+                    pager.close();
+                })
+            };
             let on_select_topic = host.bot.chat.on_select_topic.clone();
-            let select_topic_and_close: crate::screens::bot_chat::BotSelectTopicCallback =
+            let select_topic_and_close: crate::screens::bot_chat::BotSelectTopicCallback = {
+                let close_aux = close_aux_pages.clone();
                 Rc::new(move |bot_id: &str, session_id: &str| {
+                    close_aux();
                     on_select_topic(bot_id, session_id);
                     pager.close();
-                });
+                })
+            };
             let on_create_topic = host.bot.chat.on_create_topic.clone();
-            let create_topic_and_close: crate::screens::bot_chat::BotCreateTopicCallback =
+            let create_topic_and_close: crate::screens::bot_chat::BotCreateTopicCallback = {
+                let close_aux = close_aux_pages.clone();
                 Rc::new(move |bot_id: &str, title: Option<String>| {
+                    close_aux();
                     on_create_topic(bot_id, title);
                     pager.close();
-                });
+                })
+            };
             let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
                 overlays.menu.with_untracked(|menu| {
                     menu.as_ref()
