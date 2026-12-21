@@ -77056,21 +77056,27 @@ impl VibexWorkbench {
                         // number the helper was started with.
                         let wayland = runtime.detect_wayland_windows().await;
                         let driver = runtime.detect_driver().await;
+                        let driver_update = if driver.is_installed() {
+                            runtime.check_driver_update(false).await
+                        } else {
+                            None
+                        };
                         let availability = runtime.availability().await;
-                        Some((applied, driver, availability, wayland))
+                        Some((applied, driver, driver_update, availability, wayland))
                     })
                     .await
                     .ok()
                     .flatten(),
                 None => None,
             };
-            let (note, driver, availability, wayland) = match outcome {
-                Some((Ok(()), driver, availability, wayland)) => {
-                    (None, driver, Some(availability), wayland)
+            let (note, driver, driver_update, availability, wayland) = match outcome {
+                Some((Ok(()), driver, driver_update, availability, wayland)) => {
+                    (None, driver, driver_update, Some(availability), wayland)
                 }
-                Some((Err(error), driver, availability, wayland)) => (
+                Some((Err(error), driver, driver_update, availability, wayland)) => (
                     Some(format!("{}: {}", error.code, error.message)),
                     driver,
+                    driver_update,
                     Some(availability),
                     wayland,
                 ),
@@ -77086,11 +77092,13 @@ impl VibexWorkbench {
                     DriverState::Unknown,
                     None,
                     None,
+                    None,
                 ),
             };
             let _ = entity.update(cx, |this, cx| {
                 this.computer_status = Some(ComputerSettingsStatus {
                     driver,
+                    driver_update,
                     availability,
                     note,
                     wayland,
@@ -77121,20 +77129,26 @@ impl VibexWorkbench {
             let Some(handle) = handle else {
                 return;
             };
-            let (driver, availability, wayland) = handle
+            let (driver, driver_update, availability, wayland) = handle
                 .spawn(async move {
                     // Check again means "look at the desktop now": the cached
                     // Wayland measurement goes first, so a window opened since
                     // the last look can change the answer.
                     runtime.forget_wayland_detection().await;
                     let driver = runtime.detect_driver().await;
+                    let driver_update = if driver.is_installed() {
+                        runtime.check_driver_update(true).await
+                    } else {
+                        None
+                    };
                     let wayland = runtime.detect_wayland_windows().await;
                     let availability = runtime.availability().await;
-                    (driver, availability, wayland)
+                    (driver, driver_update, availability, wayland)
                 })
                 .await
                 .unwrap_or((
                     DriverState::Unknown,
+                    None,
                     ComputerAvailability::unavailable(
                         ComputerUnavailableReason::EngineMissing,
                         Some("the runtime did not answer".to_string()),
@@ -77168,6 +77182,7 @@ impl VibexWorkbench {
             let _ = entity.update(cx, |this, cx| {
                 this.computer_status = Some(ComputerSettingsStatus {
                     driver,
+                    driver_update,
                     availability: Some(availability),
                     note,
                     wayland,
@@ -77184,6 +77199,15 @@ impl VibexWorkbench {
 
     /// Runs the platform installer, because the user asked for it.
     fn install_computer_driver(&mut self, cx: &mut Context<Self>) {
+        self.run_computer_driver_install_or_upgrade(false, cx);
+    }
+
+    /// Upgrades an already-installed `cua-driver` to the latest release.
+    fn upgrade_computer_driver(&mut self, cx: &mut Context<Self>) {
+        self.run_computer_driver_install_or_upgrade(true, cx);
+    }
+
+    fn run_computer_driver_install_or_upgrade(&mut self, upgrade: bool, cx: &mut Context<Self>) {
         let Some(runtime) = self.computer_runtime.clone() else {
             return;
         };
@@ -77191,11 +77215,19 @@ impl VibexWorkbench {
         self.computer_status = Some(ComputerSettingsStatus {
             busy: true,
             note: Some(
-                locale::text(
-                    "Installing the desktop driver. This can take a few minutes.",
-                    "正在安装桌面驱动，可能需要几分钟。",
-                    "正在安裝桌面驅動，可能需要幾分鐘。",
-                )
+                if upgrade {
+                    locale::text(
+                        "Updating the desktop driver. This can take a few minutes.",
+                        "正在更新桌面驱动，可能需要几分钟。",
+                        "正在更新桌面驅動，可能需要幾分鐘。",
+                    )
+                } else {
+                    locale::text(
+                        "Installing the desktop driver. This can take a few minutes.",
+                        "正在安装桌面驱动，可能需要几分钟。",
+                        "正在安裝桌面驅動，可能需要幾分鐘。",
+                    )
+                }
                 .to_string(),
             ),
             ..self.computer_status()
@@ -77205,18 +77237,28 @@ impl VibexWorkbench {
             let Some(handle) = handle else {
                 return;
             };
-            let (driver, availability, wayland) = handle
+            let (driver, driver_update, availability, wayland) = handle
                 .spawn(async move {
-                    let driver = runtime.install_driver().await;
+                    let driver = if upgrade {
+                        runtime.upgrade_driver().await
+                    } else {
+                        runtime.install_driver().await
+                    };
                     // A fresh driver is a fresh look at the desktop.
                     runtime.forget_wayland_detection().await;
+                    let driver_update = if driver.is_installed() {
+                        runtime.check_driver_update(true).await
+                    } else {
+                        None
+                    };
                     let wayland = runtime.detect_wayland_windows().await;
                     let availability = runtime.availability().await;
-                    (driver, availability, wayland)
+                    (driver, driver_update, availability, wayland)
                 })
                 .await
                 .unwrap_or((
                     DriverState::Unknown,
+                    None,
                     ComputerAvailability::unavailable(
                         ComputerUnavailableReason::EngineMissing,
                         Some("the runtime did not answer".to_string()),
@@ -77231,25 +77273,45 @@ impl VibexWorkbench {
                 } => Some(match version {
                     Some(version) => format!(
                         "{} {version} — {}",
-                        locale::text("Installed", "已安装", "已安裝"),
+                        if upgrade {
+                            locale::text("Updated to", "已更新到", "已更新至")
+                        } else {
+                            locale::text("Installed", "已安装", "已安裝")
+                        },
                         path.display()
                     ),
                     None => format!(
                         "{} — {}",
-                        locale::text("Installed", "已安装", "已安裝"),
+                        if upgrade {
+                            locale::text("Updated", "已更新", "已更新")
+                        } else {
+                            locale::text("Installed", "已安装", "已安裝")
+                        },
                         path.display()
                     ),
                 }),
                 DriverState::InstallFailed { detail } => Some(format!(
                     "{} {detail}",
-                    locale::text("The install failed:", "安装失败：", "安裝失敗：")
+                    if upgrade {
+                        locale::text("The update failed:", "更新失败：", "更新失敗：")
+                    } else {
+                        locale::text("The install failed:", "安装失败：", "安裝失敗：")
+                    }
                 )),
                 DriverState::Installing => Some(
-                    locale::text(
-                        "The install is still running.",
-                        "安装仍在进行。",
-                        "安裝仍在進行。",
-                    )
+                    if upgrade {
+                        locale::text(
+                            "The update is still running.",
+                            "更新仍在进行。",
+                            "更新仍在進行。",
+                        )
+                    } else {
+                        locale::text(
+                            "The install is still running.",
+                            "安装仍在进行。",
+                            "安裝仍在進行。",
+                        )
+                    }
                     .to_string(),
                 ),
                 _ => Some(
@@ -77264,6 +77326,7 @@ impl VibexWorkbench {
             let _ = entity.update(cx, |this, cx| {
                 this.computer_status = Some(ComputerSettingsStatus {
                     driver,
+                    driver_update,
                     availability: Some(availability),
                     note,
                     wayland,
@@ -134894,6 +134957,15 @@ impl FoundationSettings {
             readiness_note: computer_readiness_note(&readiness, &computer_status),
             driver_busy: computer_status.busy,
             driver_installed: readiness.driver_present(),
+            driver_update_available: computer_status
+                .driver_update
+                .as_ref()
+                .is_some_and(|u| u.update_available),
+            driver_latest_version: computer_status
+                .driver_update
+                .as_ref()
+                .filter(|u| u.update_available)
+                .and_then(|u| u.latest_version.clone()),
             permissions_summary: Some(computer_permission_summary(
                 computer_status.availability.as_ref(),
                 computer.enabled,
@@ -135814,6 +135886,12 @@ impl FoundationSettings {
                 let _ = self
                     .workbench
                     .update(cx, |wb, cx| wb.install_computer_driver(cx));
+                cx.notify();
+            }
+            SettingsCommand::UpgradeComputerDriver => {
+                let _ = self
+                    .workbench
+                    .update(cx, |wb, cx| wb.upgrade_computer_driver(cx));
                 cx.notify();
             }
             SettingsCommand::RecheckComputerDriver => {
@@ -138317,6 +138395,8 @@ fn computer_use_requested_by_environment() -> bool {
 #[derive(Clone, PartialEq)]
 struct ComputerSettingsStatus {
     driver: DriverState,
+    /// Optional update metadata returned by `cua-driver check-update --json`.
+    driver_update: Option<vibex_computer::driver::DriverUpdateInfo>,
     availability: Option<ComputerAvailability>,
     /// The last message from an install or a check, shown inline.
     note: Option<String>,
@@ -138332,6 +138412,7 @@ impl Default for ComputerSettingsStatus {
     fn default() -> Self {
         Self {
             driver: DriverState::Unknown,
+            driver_update: None,
             availability: None,
             note: None,
             wayland: None,
@@ -138483,6 +138564,11 @@ fn computer_readiness_note(
     readiness: &ComputerReadiness,
     status: &ComputerSettingsStatus,
 ) -> String {
+    if status.busy
+        && let Some(note) = status.note.as_deref()
+    {
+        return note.to_string();
+    }
     match readiness {
         ComputerReadiness::RemoteRuntime => locale::text(
             "This window is paired with a runtime on another machine. Install and manage computer \
@@ -138606,30 +138692,58 @@ fn computer_readiness_note(
             };
             format!("{what} ({})", path.display())
         }
-        ComputerReadiness::Off { path, version } => match version {
-            Some(version) => format!(
-                "{version} {} — {}",
-                locale::text("ready at", "已就绪：", "已就緒："),
-                path.display()
-            ),
-            None => format!(
-                "{} — {}",
-                locale::text("Ready at", "已就绪：", "已就緒："),
-                path.display()
-            ),
-        },
-        ComputerReadiness::Ready { path, version } => match version {
-            Some(version) => format!(
-                "{} {version} — {}",
-                locale::text("Running with", "正在使用", "正在使用"),
-                path.display()
-            ),
-            None => format!(
-                "{} — {}",
-                locale::text("Running with", "正在使用", "正在使用"),
-                path.display()
-            ),
-        },
+        ComputerReadiness::Off { path, version } => {
+            let mut note = match version {
+                Some(version) => format!(
+                    "{version} {} — {}",
+                    locale::text("ready at", "已就绪：", "已就緒："),
+                    path.display()
+                ),
+                None => format!(
+                    "{} — {}",
+                    locale::text("Ready at", "已就绪：", "已就緒："),
+                    path.display()
+                ),
+            };
+            if let Some(latest) = status
+                .driver_update
+                .as_ref()
+                .filter(|u| u.update_available)
+                .and_then(|u| u.latest_version.as_deref())
+            {
+                note.push_str(&format!(
+                    " · {} {latest}",
+                    locale::text("Update available:", "有新版本：", "有新版本：")
+                ));
+            }
+            note
+        }
+        ComputerReadiness::Ready { path, version } => {
+            let mut note = match version {
+                Some(version) => format!(
+                    "{} {version} — {}",
+                    locale::text("Running with", "正在使用", "正在使用"),
+                    path.display()
+                ),
+                None => format!(
+                    "{} — {}",
+                    locale::text("Running with", "正在使用", "正在使用"),
+                    path.display()
+                ),
+            };
+            if let Some(latest) = status
+                .driver_update
+                .as_ref()
+                .filter(|u| u.update_available)
+                .and_then(|u| u.latest_version.as_deref())
+            {
+                note.push_str(&format!(
+                    " · {} {latest}",
+                    locale::text("Update available:", "有新版本：", "有新版本：")
+                ));
+            }
+            note
+        }
     }
 }
 
@@ -140904,6 +141018,29 @@ mod tests {
         );
         assert!(note.contains("/opt/stale/cua-driver"), "{note}");
         assert!(!note.contains("No driver"), "{note}");
+
+        // When an installed driver has a newer upstream release, the readiness
+        // note surfaces the latest version inline.
+        let ready = computer_readiness(
+            true,
+            &installed_driver(),
+            Some(&availability_with(None)),
+            true,
+        );
+        let outdated_note = computer_readiness_note(
+            &ready,
+            &ComputerSettingsStatus {
+                driver: installed_driver(),
+                driver_update: Some(vibex_computer::driver::DriverUpdateInfo {
+                    current_version: Some("0.31.0".to_string()),
+                    latest_version: Some("0.82.1".to_string()),
+                    update_available: true,
+                    release_notes_url: None,
+                }),
+                ..ComputerSettingsStatus::default()
+            },
+        );
+        assert!(outdated_note.contains("0.82.1"), "{outdated_note}");
     }
 
     /// The master switch is disabled exactly while an install is the action

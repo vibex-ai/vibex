@@ -80,6 +80,65 @@ pub const DRIVER_TIMEOUT_MS: u64 = 20_000;
 const DRIVER_PROBE_TIMEOUT_DURATION: Duration = Duration::from_millis(DRIVER_PROBE_TIMEOUT_MS);
 /// Deadline for the readiness probe, which must never hold startup.
 pub const DRIVER_PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Deadline for `cua-driver check-update --json`, bounded so offline hosts
+/// never stall Settings.
+const DRIVER_UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+/// Best-effort deadline for stopping a running `cua-driver` daemon before
+/// swapping binaries during an upgrade.
+const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Result of querying `cua-driver check-update --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverUpdateInfo {
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_notes_url: Option<String>,
+}
+
+/// Parses the structured JSON emitted by `cua-driver check-update --json`.
+///
+/// Returns `None` when the output is empty, unparseable, or reports an error
+/// without a usable latest version.
+pub fn parse_driver_update_json(raw: &str) -> Option<DriverUpdateInfo> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = value.as_object()?;
+    let current_version = obj
+        .get("current_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let latest_version = obj
+        .get("latest_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let release_notes_url = obj
+        .get("release_notes_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_error = obj
+        .get("error")
+        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+    if has_error && latest_version.is_none() {
+        return None;
+    }
+    let update_available = obj
+        .get("update_available")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && latest_version.is_some();
+    Some(DriverUpdateInfo {
+        current_version,
+        latest_version,
+        update_available,
+        release_notes_url,
+    })
+}
 /// How long the resolved application directory is reused.
 ///
 /// Short on purpose: a window that opened or closed between two calls must not
@@ -551,6 +610,35 @@ impl CuaDriverCli {
         } else {
             false
         }
+    }
+
+    /// Checks whether a newer `cua-driver` release is available via the
+    /// driver's own read-only `check-update --json` subcommand.
+    ///
+    /// Never fails hard: older drivers lacking `check-update` or offline
+    /// environments cleanly return `None`.
+    pub async fn check_update(&self, force_refresh: bool) -> Option<DriverUpdateInfo> {
+        let mut command = self.command();
+        command.arg("check-update").arg("--json");
+        if force_refresh {
+            command.arg("--no-cache");
+        }
+        command.stdin(Stdio::null()).kill_on_drop(true);
+        let output = output_within(command, DRIVER_UPDATE_CHECK_TIMEOUT)
+            .await
+            .ok()?
+            .ok()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_driver_update_json(&stdout)
+    }
+
+    /// Best-effort stop of any user-level `cua-driver` daemon before upgrading
+    /// the binary in place so locked executables (Windows) or stale daemons
+    /// (Linux/macOS) do not outlive the upgrade.
+    pub async fn stop_daemon_best_effort(&self) {
+        let mut command = self.command();
+        command.arg("stop").stdin(Stdio::null()).kill_on_drop(true);
+        let _ = output_within(command, DRIVER_STOP_TIMEOUT).await;
     }
 
     /// Reads `cua-driver manifest` once (read-only, no daemon required).
@@ -4924,6 +5012,40 @@ exit 1
             ..EngineCapabilities::default()
         };
         assert!(exact.meets_live_copilot_floor());
+    }
+
+    #[test]
+    fn parse_driver_update_json_detects_available_and_current_releases() {
+        let outdated = parse_driver_update_json(
+            r#"{
+                "current_version": "0.31.0",
+                "latest_version": "0.82.1",
+                "update_available": true,
+                "release_notes_url": "https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.82.1",
+                "error": null
+            }"#,
+        )
+        .expect("valid outdated update JSON");
+        assert!(outdated.update_available);
+        assert_eq!(outdated.current_version.as_deref(), Some("0.31.0"));
+        assert_eq!(outdated.latest_version.as_deref(), Some("0.82.1"));
+
+        let current = parse_driver_update_json(
+            r#"{
+                "current_version": "0.82.1",
+                "latest_version": "0.82.1",
+                "update_available": false,
+                "error": null
+            }"#,
+        )
+        .expect("valid up-to-date JSON");
+        assert!(!current.update_available);
+        assert_eq!(current.latest_version.as_deref(), Some("0.82.1"));
+
+        assert!(
+            parse_driver_update_json(r#"{"error": "offline", "latest_version": null}"#).is_none()
+        );
+        assert!(parse_driver_update_json("not json").is_none());
     }
 
     #[test]

@@ -118,6 +118,7 @@ pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
+    driver_upgrade_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 pub use forge_watcher::{

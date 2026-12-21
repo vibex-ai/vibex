@@ -693,6 +693,7 @@ pub fn render_computer_page(
     let vd = cu.virtual_desktop;
     let b_vd = bridge.clone();
     let b_install = bridge.clone();
+    let b_upgrade = bridge.clone();
     let b_recheck = bridge.clone();
 
     let driver_gate = matches!(
@@ -750,34 +751,70 @@ pub fn render_computer_page(
         setting_row(
             locale.tr("Desktop driver", "桌面操作驱动", "桌面操作驅動"),
             Some(meta.readiness_note.clone()),
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .children((!meta.driver_installed).then(|| {
-                    primary_btn(
-                        if meta.driver_busy {
-                            locale.tr("Installing", "安装中", "安裝中")
+            {
+                let is_remote = meta.readiness == ComputerReadinessKind::RemoteRuntime;
+                let mut actions = view().flex_row().items_center().gap(px(8.0));
+                if !is_remote {
+                    if !meta.driver_installed {
+                        actions = actions.child(primary_btn(
+                            if meta.driver_busy {
+                                locale.tr("Installing", "安装中", "安裝中")
+                            } else {
+                                locale.tr("Install driver", "安装驱动", "安裝驅動")
+                            },
+                            Some(icons::download()),
+                            meta.driver_busy,
+                            30.0,
+                            theme,
+                            move || b_install.send(SettingsCommand::InstallComputerDriver),
+                        ));
+                    } else if meta.driver_update_available {
+                        let label = if meta.driver_busy {
+                            locale.tr("Updating", "更新中", "更新中").to_string()
+                        } else if let Some(latest) = meta.driver_latest_version.as_deref() {
+                            format!(
+                                "{} {latest}",
+                                locale.tr("Update to", "更新到", "更新至")
+                            )
                         } else {
-                            locale.tr("Install driver", "安装驱动", "安裝驅動")
-                        },
-                        Some(icons::download()),
-                        meta.driver_busy,
+                            locale.tr("Update driver", "更新驱动", "更新驅動").to_string()
+                        };
+                        actions = actions.child(primary_btn(
+                            label,
+                            Some(icons::download()),
+                            meta.driver_busy,
+                            30.0,
+                            theme,
+                            move || b_upgrade.send(SettingsCommand::UpgradeComputerDriver),
+                        ));
+                    } else {
+                        actions = actions.child(secondary_btn(
+                            if meta.driver_busy {
+                                locale.tr("Updating", "更新中", "更新中")
+                            } else {
+                                locale.tr("Update driver", "更新驱动", "更新驅動")
+                            },
+                            Some(icons::download()),
+                            meta.driver_busy,
+                            true,
+                            30.0,
+                            theme,
+                            move || b_upgrade.send(SettingsCommand::UpgradeComputerDriver),
+                        ));
+                    }
+                }
+                actions
+                    .child(secondary_btn(
+                        locale.tr("Check again", "重新检测", "重新偵測"),
+                        Some(icons::refresh()),
+                        meta.driver_busy || is_remote,
+                        true,
                         30.0,
                         theme,
-                        move || b_install.send(SettingsCommand::InstallComputerDriver),
-                    )
-                }))
-                .child(secondary_btn(
-                    locale.tr("Check again", "重新检测", "重新偵測"),
-                    Some(icons::refresh()),
-                    meta.driver_busy,
-                    true,
-                    30.0,
-                    theme,
-                    move || b_recheck.send(SettingsCommand::RecheckComputerDriver),
-                ))
-                .into_element(),
+                        move || b_recheck.send(SettingsCommand::RecheckComputerDriver),
+                    ))
+                    .into_element()
+            },
             stacked,
             false,
             theme,
