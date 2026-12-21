@@ -4730,6 +4730,7 @@ fn clear_remembered_workbench_layout(state: &mut DesktopUiStateV1) {
         ..vibex_desktop_model::PreviewUiState::default()
     };
     state.workspace_layouts.clear();
+    state.session_split.clear();
     state.terminal = vibex_desktop_model::TerminalUiState::default();
     state.right_rail = vibex_desktop_model::RightRailUiState::default();
     state.composer.terminal_ids.clear();
@@ -23877,6 +23878,17 @@ impl VibexWorkbench {
                                 if is_focal {
                                     if this.new_session_group_id.as_deref() == Some(local_id) {
                                         this.new_session_group_id = Some(server_id.clone());
+                                    }
+                                    if matches!(
+                                        &this.new_session_pane_target,
+                                        Some((PaneHostKey::Group(id), _)) if id == local_id
+                                    ) && let Some((_, pane_id)) =
+                                        this.new_session_pane_target.take()
+                                    {
+                                        this.new_session_pane_target = Some((
+                                            PaneHostKey::Group(server_id.clone()),
+                                            pane_id,
+                                        ));
                                     }
                                     let local_item =
                                         SidebarOrganizationItem::Group(local_id.to_string());
@@ -66279,6 +66291,7 @@ impl VibexWorkbench {
                         this.reconcile_sidebar_state();
                         this.selected_session_id = Some(session_id.clone());
                         this.sync_session_group_focus(&session_id);
+                        this.sync_selected_session_workspace_scope(cx);
                         this.clear_submitted_new_session_draft(window, cx);
                         this.publish_sidebar_invalidation();
                         this.queue_ui_state();
@@ -83990,6 +84003,7 @@ impl VibexWorkbench {
         };
         if layout.tree.pane_count() <= 1 {
             self.dissolve_ad_hoc_pane_layout();
+            self.sync_selected_session_workspace_scope(cx);
             cx.notify();
             return true;
         }
@@ -84012,9 +84026,37 @@ impl VibexWorkbench {
             && self.selected_session_id.as_ref() != Some(&next)
         {
             self.select_session(next, cx);
+        } else {
+            self.sync_selected_session_workspace_scope(cx);
         }
         cx.notify();
         true
+    }
+
+    fn sync_selected_session_workspace_scope(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .selected_session_id
+            .as_ref()
+            .and_then(|id| self.registered_session(id.as_str()))
+            .cloned()
+        else {
+            return;
+        };
+        let state_owner = self.workspace_state_owner(&session);
+        self.switch_workspace_layout_owner(Some(state_owner.clone()), cx);
+        self.ui_state.workbench.selected_workspace_id =
+            Some(session.workspace_id.as_str().to_string());
+        if let Some(backend) = self.backend.clone() {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_workspace(
+                    backend,
+                    session.workspace_id,
+                    std::path::PathBuf::from(session.workspace_root),
+                    Some(state_owner),
+                    cx,
+                )
+            });
+        }
     }
 
     /// Whether the ad-hoc split can be saved as a session group. See
@@ -84106,6 +84148,7 @@ impl VibexWorkbench {
             self.sync_session_group_focus(&selected);
         }
         self.commit_pane_layout_change(&PaneHostKey::Group(group_id));
+        self.sync_selected_session_workspace_scope(cx);
         cx.notify();
         true
     }
@@ -85768,6 +85811,9 @@ impl VibexWorkbench {
         self.session_group_pane_drop_target = None;
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
         changed
@@ -86092,6 +86138,9 @@ impl VibexWorkbench {
         self.session_group_pane_drop_target = None;
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
     }
@@ -86117,6 +86166,9 @@ impl VibexWorkbench {
         };
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
     }

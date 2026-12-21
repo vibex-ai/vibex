@@ -321,7 +321,7 @@ impl PaneTree {
             }
         }
 
-        self.prune_empty_panes_preserving(&already_empty);
+        self.prune_empty_panes_preserving_nested(&already_empty);
         if !self.has_any_pane() {
             *self = Self::Pane {
                 pane: Pane::new(preferred_first_pane_id),
@@ -337,7 +337,7 @@ impl PaneTree {
     fn has_any_pane(&self) -> bool {
         match self {
             Self::Pane { .. } => true,
-            Self::Split { children, .. } => !children.is_empty(),
+            Self::Split { children, .. } => children.iter().any(Self::has_any_pane),
         }
     }
 
@@ -385,7 +385,7 @@ impl PaneTree {
                 }
                 children.retain(|child| match child {
                     Self::Pane { pane } => !pane.is_empty() || keep.contains(&pane.id),
-                    Self::Split { .. } => true,
+                    Self::Split { children, .. } => !children.is_empty(),
                 });
                 // A split that lost every child is itself empty.
                 if children.is_empty() {
@@ -3259,5 +3259,87 @@ mod tests {
             group.pane_layout.tree.ordered_session_ids(),
             group.member_session_ids
         );
+    }
+
+    #[test]
+    fn normalize_free_drops_emptied_nested_split_without_leaving_blank_void() {
+        let leaf = |id: &str, sid: &str| PaneTree::Pane {
+            pane: Pane {
+                id: id.to_string(),
+                session_ids: vec![sid.to_string()],
+                active_session_id: Some(sid.to_string()),
+            },
+        };
+        let mut layout = PaneLayout {
+            tree: PaneTree::Split {
+                id: "root".to_string(),
+                direction: SplitDirection::Horizontal,
+                children: vec![
+                    PaneTree::Split {
+                        id: "left".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("p1", "s1"), leaf("p2", "s2")],
+                        sizes: vec![500, 500],
+                    },
+                    PaneTree::Split {
+                        id: "right".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("p3", "s3"), leaf("p4", "s4")],
+                        sizes: vec![500, 500],
+                    },
+                ],
+                sizes: vec![500, 500],
+            },
+            focused_pane_id: "p3".to_string(),
+            maximized_pane_id: None,
+        };
+        let known = ["s1", "s2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>();
+        layout.normalize_free(&known);
+        assert_eq!(layout.tree.pane_ids(), ["p1", "p2"]);
+        assert_eq!(layout.focused_pane_id, "p1");
+        assert!(matches!(
+            layout.tree,
+            PaneTree::Split {
+                ref id,
+                direction: SplitDirection::Vertical,
+                ref children,
+                ..
+            } if id == "left" && children.len() == 2
+        ));
+    }
+
+    #[test]
+    fn reconcile_members_preserves_nested_empty_pane() {
+        let leaf = |id: &str, sid: &str| PaneTree::Pane {
+            pane: Pane {
+                id: id.to_string(),
+                session_ids: vec![sid.to_string()],
+                active_session_id: Some(sid.to_string()),
+            },
+        };
+        let mut group = SessionGroupUiState::new("g", "project", "workspace", members(&["a", "b"]));
+        group.pane_layout = PaneLayout {
+            tree: PaneTree::Split {
+                id: "split-1".to_string(),
+                direction: SplitDirection::Horizontal,
+                children: vec![
+                    leaf("main", "a"),
+                    PaneTree::Split {
+                        id: "split-2".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("pane-2", "b"), PaneTree::pane("nested-empty")],
+                        sizes: vec![500, 500],
+                    },
+                ],
+                sizes: vec![500, 500],
+            },
+            focused_pane_id: "nested-empty".to_string(),
+            maximized_pane_id: None,
+        };
+        group.add_members(&members(&["c"]));
+        assert!(group.pane_layout.tree.contains_pane("nested-empty"));
     }
 }
