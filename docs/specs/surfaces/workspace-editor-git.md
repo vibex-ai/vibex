@@ -138,7 +138,7 @@ self.pending_editor_refresh.insert(path);
 ### 2. Signatures
 
 ```rust
-WorkspaceStateScope { Project, Session } // WorkbenchUiState.workspace_state_scope
+WorkspaceStateScope { Project, Session, Group } // WorkbenchUiState.workspace_state_scope
 
 WorkspaceLayoutState {
     right_rail_visible: bool,
@@ -178,7 +178,10 @@ VibexWorkbench::set_workspace_state_scope(scope: WorkspaceStateScope, cx)
 
 - One key scopes the whole right-hand column. In `Project` scope the key is the
   session's project checkout (`AgentSession::workspace_id`); in `Session` scope
-  it is the session id. `None` means no session owns the column, and a
+  it is the session id; in `Group` scope it is `group:<group id>` for a group
+  member and the checkout otherwise. A session the ad-hoc split shows falls back
+  to its checkout even when it is a group member: the split may hold several
+  Worktrees, and it is the host on screen for that session. `None` means no session owns the column, and a
   workspace change then resets it instead of parking it.
 - Project scope is per checkout, not per project. Preview tabs, expanded
   directories, and Git filters are relative to the checkout root, so a different

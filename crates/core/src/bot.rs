@@ -1254,6 +1254,8 @@ pub struct BotNeedsYouEntry {
     pub worker_session_id: Option<VibexSessionId>,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
     pub approval_request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_instance_id: Option<String>,

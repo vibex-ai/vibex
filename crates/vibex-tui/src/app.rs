@@ -7935,7 +7935,7 @@ impl App {
             if !queued.is_due(now_ms) {
                 continue;
             }
-            if self.session_is_running(&queued.session_id) {
+            if self.session_blocks_queue_drain(&queued.session_id) {
                 continue;
             }
             ready.push(queued.session_id.clone());
@@ -8608,6 +8608,62 @@ impl App {
             .unwrap_or_default()
             .iter()
             .any(running)
+    }
+
+    /// Whether one session cannot accept an automatically drained queued
+    /// message right now — either because a turn is active/pending, the session
+    /// is closed/archived, or its latest turn stopped abnormally (for example,
+    /// interrupted on restart) and must recover and finish normally first.
+    fn session_blocks_queue_drain(&self, session_id: &VibexSessionId) -> bool {
+        if self.session_is_running(session_id) {
+            return true;
+        }
+        let session = self
+            .active_session()
+            .filter(|session| &session.id == session_id)
+            .or_else(|| {
+                self.agent
+                    .state
+                    .sessions
+                    .value
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|session| &session.id == session_id)
+            });
+        let Some(session) = session else {
+            return false;
+        };
+        match session.state {
+            vibex_core::AgentSessionState::Running
+            | vibex_core::AgentSessionState::NeedsInput
+            | vibex_core::AgentSessionState::Closed
+            | vibex_core::AgentSessionState::Archived => true,
+            vibex_core::AgentSessionState::Initializing => false,
+            vibex_core::AgentSessionState::Error | vibex_core::AgentSessionState::Idle => {
+                let probed_ended_normally = self
+                    .auto_continue
+                    .turn_status(session_id, session.updated_at_ms)
+                    .and_then(|status| status.ended_normally);
+                let timeline_ended_normally = (self.agent.state.timeline.session_id.as_ref()
+                    == Some(session_id))
+                .then(|| {
+                    vibex_core::latest_timeline_turn_ended_normally(
+                        &self.agent.state.timeline.items,
+                    )
+                })
+                .flatten();
+                let ended_normally = probed_ended_normally.or(timeline_ended_normally);
+                if session.state == vibex_core::AgentSessionState::Error {
+                    return ended_normally != Some(true);
+                }
+                self.auto_continue.is_counting_down(session_id)
+                    || self
+                        .auto_continue
+                        .is_probing(session_id, session.updated_at_ms)
+                    || ended_normally == Some(false)
+            }
+        }
     }
 
     // ---- composer history -------------------------------------------------
@@ -11163,6 +11219,60 @@ mod tests {
             taken.ok().flatten(),
         );
         assert!(app.drain_queue().is_empty(), "it left before its hour");
+    }
+
+    #[test]
+    fn drain_queue_holds_messages_until_interrupted_turn_completes_normally() {
+        let session_id = VibexSessionId::new();
+        let mut app = scheduled_app(&session_id);
+        let mut session = AgentSession {
+            id: session_id.clone(),
+            title: "Interrupted".to_string(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/repo".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("codex").expect("agent id"),
+            state: vibex_core::AgentSessionState::Error,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 1,
+            updated_at_ms: 10,
+            last_message_at_ms: 10,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        app.agent.state.sessions.value = Some(vec![session.clone()]);
+        app.enqueue(session_id.clone(), "follow-up".to_string(), Vec::new());
+
+        // Interrupted Error session on restart must not auto-drain its queue.
+        assert!(
+            app.drain_queue().is_empty(),
+            "interrupted Error session must hold queued messages until recovered"
+        );
+
+        // An Idle session whose latest turn ended abnormally still holds it.
+        session.state = vibex_core::AgentSessionState::Idle;
+        session.updated_at_ms = 20;
+        app.agent.state.sessions.value = Some(vec![session.clone()]);
+        app.auto_continue
+            .note_status(&session_id, session.updated_at_ms, Some(false));
+        assert!(
+            app.drain_queue().is_empty(),
+            "abnormally ended Idle session must keep holding queued messages"
+        );
+
+        // Once the recovered turn completes normally, drain_queue releases it.
+        session.updated_at_ms = 30;
+        app.agent.state.sessions.value = Some(vec![session.clone()]);
+        app.auto_continue
+            .note_status(&session_id, session.updated_at_ms, Some(true));
+        let released = app.drain_queue();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].0, session_id);
+        assert_eq!(released[0].1, "follow-up");
     }
 
     #[test]

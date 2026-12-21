@@ -729,13 +729,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         redacted_diagnostics: Some(extra_diagnostics),
                     },
                 )?;
-                ScheduledTaskRepository::mark_task_after_run(
-                    &conn,
-                    &task.id,
-                    task_status,
-                    next_run_at_ms,
-                    now_ms,
-                )?;
+                apply_task_state_after_run(&conn, task, task_status, next_run_at_ms, now_ms)?;
                 Ok(run)
             }
             (_, task_status, diagnostics) => {
@@ -748,13 +742,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     "scheduled task next run could not be computed",
                 );
                 let conn = self.manager.open_migrated()?;
-                ScheduledTaskRepository::mark_task_after_run(
-                    &conn,
-                    &task.id,
-                    task_status,
-                    None,
-                    now_ms,
-                )?;
+                apply_task_state_after_run(&conn, task, task_status, None, now_ms)?;
                 ScheduledTaskRepository::update_run(
                     &conn,
                     ScheduledTaskRunUpdateRequest {
@@ -854,13 +842,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                 redacted_diagnostics: Some(diagnostics),
             },
         )?;
-        ScheduledTaskRepository::mark_task_after_run(
-            &conn,
-            &task.id,
-            task_status,
-            next_run_at_ms,
-            now_ms,
-        )?;
+        apply_task_state_after_run(&conn, task, task_status, next_run_at_ms, now_ms)?;
         Ok(run)
     }
 
@@ -868,6 +850,46 @@ impl<'a> ScheduledTaskRunner<'a> {
         let conn = self.manager.open_migrated()?;
         ScheduledTaskRepository::get(&conn, task_id)
     }
+}
+
+fn apply_task_state_after_run(
+    conn: &vibex_db::DbConnection,
+    snapshot: &ScheduledTask,
+    computed_status: ScheduledTaskStatus,
+    computed_next_run_at_ms: Option<i64>,
+    now_ms: i64,
+) -> VibexResult<()> {
+    let Some(live) = ScheduledTaskRepository::get(conn, &snapshot.id)? else {
+        return Ok(());
+    };
+    if live.status == ScheduledTaskStatus::Paused {
+        ScheduledTaskRepository::mark_task_after_run(
+            conn,
+            &snapshot.id,
+            ScheduledTaskStatus::Paused,
+            live.next_run_at_ms,
+            now_ms,
+        )?;
+        return Ok(());
+    }
+    if live.schedule != snapshot.schedule {
+        ScheduledTaskRepository::mark_task_after_run(
+            conn,
+            &snapshot.id,
+            live.status,
+            live.next_run_at_ms,
+            now_ms,
+        )?;
+        return Ok(());
+    }
+    ScheduledTaskRepository::mark_task_after_run(
+        conn,
+        &snapshot.id,
+        computed_status,
+        computed_next_run_at_ms,
+        now_ms,
+    )?;
+    Ok(())
 }
 
 pub fn next_run_after(
@@ -1008,6 +1030,10 @@ fn next_daily_candidate(after_ms: i64, local_time_minutes: i64, offset_minutes: 
         local_candidate += DAY_MS;
     }
     local_candidate - offset_ms
+}
+
+pub fn is_supported_daily_timezone(timezone: &str) -> bool {
+    timezone_offset_minutes(timezone).is_some()
 }
 
 fn timezone_offset_minutes(timezone: &str) -> Option<i64> {
@@ -1243,6 +1269,113 @@ mod tests {
         });
         let err = next_run_after(&daily, 0, 0).unwrap_err();
         assert_eq!(err.code, "scheduler/unsupported_timezone");
+        assert!(!is_supported_daily_timezone("Mars/Base"));
+        assert!(is_supported_daily_timezone("UTC"));
+        assert!(is_supported_daily_timezone("Asia/Shanghai"));
+    }
+
+    #[test]
+    fn apply_task_state_after_run_preserves_mid_run_pause_reschedule_and_delete() {
+        let db_path = temp_db_path("scheduler-mid-run-mutations");
+        let manager = test_manager(&db_path);
+        let original_schedule = ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+            every_seconds: 300,
+            start_at_ms: 1_000,
+            end_at_ms: None,
+        });
+        let task_paused = insert_task(
+            &db_path,
+            "Mid-run pause",
+            "prompt",
+            original_schedule.clone(),
+            Some(1_000),
+        );
+        let task_rescheduled = insert_task(
+            &db_path,
+            "Mid-run reschedule",
+            "prompt",
+            original_schedule.clone(),
+            Some(1_000),
+        );
+        let task_deleted = insert_task(
+            &db_path,
+            "Mid-run delete",
+            "prompt",
+            original_schedule,
+            Some(1_000),
+        );
+
+        let conn = manager.open_migrated().unwrap();
+        ScheduledTaskRepository::pause(&conn, &task_paused.id).unwrap();
+        apply_task_state_after_run(
+            &conn,
+            &task_paused,
+            ScheduledTaskStatus::Active,
+            Some(301_000),
+            2_000,
+        )
+        .unwrap();
+        let after_pause = ScheduledTaskRepository::get(&conn, &task_paused.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_pause.status, ScheduledTaskStatus::Paused);
+        assert_eq!(after_pause.next_run_at_ms, Some(1_000));
+
+        let new_schedule = ScheduledTaskSchedule::Interval(ScheduledTaskIntervalSchedule {
+            every_seconds: 1_800,
+            start_at_ms: 2_000,
+            end_at_ms: None,
+        });
+        ScheduledTaskRepository::update(
+            &conn,
+            vibex_core::ScheduledTaskUpdateRequest {
+                id: task_rescheduled.id.clone(),
+                title: None,
+                prompt: None,
+                project_id: None,
+                clear_project_id: false,
+                workspace_id: None,
+                clear_workspace_id: false,
+                workspace_root: None,
+                workspace_mode: None,
+                provider_kind: None,
+                provider_profile_id: None,
+                clear_provider_profile_id: false,
+                schedule: Some(new_schedule.clone()),
+                safety: None,
+                next_run_at_ms: Some(1_802_000),
+                clear_next_run_at_ms: false,
+            },
+        )
+        .unwrap();
+        apply_task_state_after_run(
+            &conn,
+            &task_rescheduled,
+            ScheduledTaskStatus::Active,
+            Some(301_000),
+            2_000,
+        )
+        .unwrap();
+        let after_reschedule = ScheduledTaskRepository::get(&conn, &task_rescheduled.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_reschedule.schedule, new_schedule);
+        assert_eq!(after_reschedule.next_run_at_ms, Some(1_802_000));
+
+        ScheduledTaskRepository::soft_delete(&conn, &task_deleted.id).unwrap();
+        apply_task_state_after_run(
+            &conn,
+            &task_deleted,
+            ScheduledTaskStatus::Active,
+            Some(301_000),
+            2_000,
+        )
+        .unwrap();
+        assert!(
+            ScheduledTaskRepository::get(&conn, &task_deleted.id)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

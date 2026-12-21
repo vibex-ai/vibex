@@ -24,7 +24,8 @@ use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
     BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
+    BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
+    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
@@ -1139,6 +1140,9 @@ impl VibexWorkbench {
             .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
             .collect();
 
+        let (multi_instance_mode, selected_runtime_id, runtime_sections) =
+            self.build_bot_sidebar_multi_instance_state();
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -1229,7 +1233,118 @@ impl VibexWorkbench {
             bot_live_configs,
             live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
             live_provider_profiles,
+            multi_instance_mode,
+            selected_runtime_id,
+            runtime_sections,
         }
+    }
+
+    /// Projects the unified multi-instance sidebar mode (`Single`, `Tabs`, or
+    /// `Grouped`) and ordered per-instance Bot sections for [`BotSidebarRoot`].
+    fn build_bot_sidebar_multi_instance_state(
+        &self,
+    ) -> (
+        BotSidebarMultiInstanceMode,
+        Option<String>,
+        Vec<BotRuntimeSectionSnapshot>,
+    ) {
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        if !is_aggregated {
+            return (BotSidebarMultiInstanceMode::Single, None, Vec::new());
+        }
+
+        let mode = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            BotSidebarMultiInstanceMode::Tabs
+        } else {
+            BotSidebarMultiInstanceMode::Grouped
+        };
+        let agg_model = self.build_aggregated_sidebar_model_for_render();
+        let active_id = self.runtime_registry.active_runtime_id();
+        let selected_runtime_id = if mode == BotSidebarMultiInstanceMode::Tabs {
+            self.sidebar_multi_instance_selected_tab_id
+                .as_ref()
+                .filter(|id| agg_model.sections.iter().any(|s| s.runtime_id == **id))
+                .cloned()
+                .or_else(|| {
+                    agg_model
+                        .sections
+                        .iter()
+                        .find(|s| s.runtime_id == active_id)
+                        .map(|s| s.runtime_id.clone())
+                })
+                .or_else(|| agg_model.sections.first().map(|s| s.runtime_id.clone()))
+        } else {
+            None
+        };
+
+        let mut sections = Vec::with_capacity(agg_model.sections.len());
+        for sec in agg_model.sections {
+            let is_focal = sec.runtime_id == active_id;
+            let state = if sec.is_local {
+                self.runtime_state(super::RuntimeTarget::Local)
+            } else {
+                self.runtime_state(super::RuntimeTarget::Remote(&sec.runtime_id))
+            };
+            let health_tone = if sec.needs_attention_home_conflict || sec.is_connecting {
+                BotRuntimeHealthTone::Warning
+            } else {
+                match state {
+                    super::RuntimeStatePresentation::Ready => BotRuntimeHealthTone::Ready,
+                    super::RuntimeStatePresentation::Connecting
+                    | super::RuntimeStatePresentation::Degraded
+                    | super::RuntimeStatePresentation::Reconnecting
+                    | super::RuntimeStatePresentation::NeedsAttention
+                    | super::RuntimeStatePresentation::Incompatible => {
+                        BotRuntimeHealthTone::Warning
+                    }
+                    super::RuntimeStatePresentation::Offline
+                    | super::RuntimeStatePresentation::Revoked
+                    | super::RuntimeStatePresentation::Failed => BotRuntimeHealthTone::Danger,
+                    super::RuntimeStatePresentation::Stopped
+                    | super::RuntimeStatePresentation::Paused => BotRuntimeHealthTone::Muted,
+                }
+            };
+            let route_label = if sec.is_local {
+                crate::locale::text("Local", "本机", "本機").to_string()
+            } else {
+                sec.route_badge
+                    .clone()
+                    .unwrap_or_else(|| crate::locale::text("Remote", "远程", "遠端").to_string())
+            };
+            let mirror = if is_focal && !self.bot_shell.snapshot_stale_after_switch {
+                self.snapshot_focal_bot_mirror()
+            } else {
+                self.bot_shell
+                    .runtime_mirrors
+                    .get(&sec.runtime_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            sections.push(BotRuntimeSectionSnapshot {
+                runtime_id: sec.runtime_id,
+                display_name: sec.display_name,
+                is_local: sec.is_local,
+                is_focal,
+                is_online: sec.is_online,
+                is_connecting: sec.is_connecting,
+                needs_attention_home_conflict: sec.needs_attention_home_conflict,
+                health_tone,
+                route_label,
+                offline_relative_label: sec.offline_relative_label,
+                collapsed: sec.collapsed,
+                statuses: mirror.statuses,
+                rooms: mirror.rooms,
+                bot_topics: mirror.bot_topics,
+                bot_previews: mirror.bot_previews,
+                bot_last_activity_ms: mirror.bot_last_activity_ms,
+                room_previews: mirror.room_previews,
+                room_unread_counts: mirror.room_unread_counts,
+                selected_session_by_bot: mirror.selected_session_by_bot,
+            });
+        }
+
+        (mode, selected_runtime_id, sections)
     }
 
     fn collect_bot_runtime_brand_icons(
@@ -1368,6 +1483,96 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::SelectBotTopic { bot_id, session_id } => {
                 self.select_bot_space_topic(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::SelectScopedBot { runtime_id, bot_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Bot(bot_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedBotTopic {
+                runtime_id,
+                bot_id,
+                session_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::BotTopic { bot_id, session_id },
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedRoom {
+                runtime_id,
+                room_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Room(room_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenCreateBotForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::CreateBot,
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenNewGroupForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::NewGroup,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ToggleRuntimeSectionCollapsed { runtime_id } => {
+                self.ui_state.sidebar.toggle_runtime_collapsed(&runtime_id);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ConnectRuntime { runtime_id } => {
+                self.switch_to_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::FocusRuntime { runtime_id } => {
+                self.select_single_runtime_scope(runtime_id, cx);
+            }
+            BotSpaceCommand::OpenRuntimeDetails { runtime_id } => {
+                self.open_runtime_manager(cx);
+                self.open_runtime_detail(runtime_id, cx);
+            }
+            BotSpaceCommand::ReconnectRuntime { runtime_id } => {
+                self.reconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::DisconnectRuntime { runtime_id } => {
+                self.disconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::MoveRuntimeSectionToTop { runtime_id } => {
+                let avail = self.all_registered_runtime_ids();
+                self.ui_state
+                    .sidebar
+                    .move_runtime_to_front(&runtime_id, &avail);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ReorderRuntimeSection {
+                runtime_id,
+                target_runtime_id,
+                after,
+            } => {
+                let avail = self.all_registered_runtime_ids();
+                if self.ui_state.sidebar.reorder_runtime_relative(
+                    &runtime_id,
+                    &target_runtime_id,
+                    after,
+                    &avail,
+                ) {
+                    self.queue_ui_state();
+                    self.publish_sidebar_invalidation();
+                }
+                cx.notify();
             }
             BotSpaceCommand::CreateDirectTopic { bot_id, title } => {
                 self.create_direct_topic_from_ui(bot_id, title, cx);
@@ -1766,6 +1971,31 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
+            }
+            BotSpaceCommand::ReplyNeedsYouItem {
+                bot_id,
+                item_id,
+                session_id,
+                item_title,
+                reply_text,
+            } => {
+                let formatted = format!("> {item_title}\n{reply_text}");
+                self.update_bot_item_status_from_ui(
+                    bot_id.clone(),
+                    item_id,
+                    vibex_core::BotItemStatus::Working,
+                    cx,
+                );
+                self.dispatch_direct_bot_nsh_message(
+                    bot_id,
+                    Some(session_id),
+                    formatted,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    cx,
+                );
             }
             BotSpaceCommand::ResolvePermission {
                 bot_id,
@@ -5600,17 +5830,20 @@ impl VibexWorkbench {
                     Ok(live) => {
                         this.bot_shell.active_live_copilot = Some(live.clone());
                         this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
-                        this.open_bot_live_pill_window(
+                        // Open the click-through overlay first and the interactive
+                        // Companion Pill second so the Pill stays above the overlay
+                        // in topmost Z-order.
+                        this.open_bot_live_overlay_window(
                             backend_for_open.clone(),
                             bot_for_open.clone(),
                             Some(live.clone()),
-                            None,
                             cx,
                         );
-                        this.open_bot_live_overlay_window(
+                        this.open_bot_live_pill_window(
                             backend_for_open,
                             bot_for_open,
                             Some(live),
+                            None,
                             cx,
                         );
                     }
@@ -5837,28 +6070,97 @@ impl VibexWorkbench {
         initial_error: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let initial_size = if initial_error.is_some() {
-            gpui::size(
-                gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
-                gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
-            )
+        self.open_bot_live_pill_window_with_mode(
+            backend,
+            bot,
+            initial_live,
+            initial_error,
+            true,
+            cx,
+        );
+    }
+
+    fn open_bot_live_pill_window_with_mode(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        prefer_wayland_layer_shell: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let use_wayland_layer_shell =
+            prefer_wayland_layer_shell && crate::bot_live_overlay::is_wayland_session();
+        let fixed_region_mode = cfg!(target_os = "windows") || use_wayland_layer_shell;
+        let canvas_overlay_mode = use_wayland_layer_shell;
+
+        // On Linux Wayland LayerShell, use a full-display transparent overlay
+        // canvas shaped via `wl_surface::set_input_region` so the floating Bot
+        // supports 60 fps dragging across the whole screen plus Left/Right/Top
+        // edge-snap collapse with zero compositor blur, border, or flash.
+        // On Windows, keep a fixed `352 × 486` frameless `WS_POPUP` shaped via
+        // `SetWindowRgn` and dragged via `SetWindowPos(SWP_NOSIZE)`.
+        let initial_bounds = if canvas_overlay_mode {
+            cx.primary_display().map(|d| d.bounds()).unwrap_or_else(|| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                    gpui::size(gpui::px(1920.0), gpui::px(1080.0)),
+                )
+            })
         } else {
-            gpui::size(
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
-            )
+            let initial_size = if fixed_region_mode || initial_error.is_some() {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+                )
+            } else {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+                )
+            };
+            cx.primary_display()
+                .map(|display| {
+                    let bounds = display.bounds();
+                    let x = bounds.origin.x + (bounds.size.width - initial_size.width) * 0.5;
+                    let y = bounds.origin.y + gpui::px(24.0);
+                    gpui::Bounds::new(gpui::point(x, y), initial_size)
+                })
+                .unwrap_or_else(|| gpui::Bounds::centered(None, initial_size, cx))
         };
+
+        #[cfg(target_os = "windows")]
+        let kind = gpui::WindowKind::PopUp;
+        #[cfg(target_os = "linux")]
+        let kind = if use_wayland_layer_shell {
+            gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                namespace: "vibex-bot-live-pill".to_string(),
+                layer: gpui::layer_shell::Layer::Overlay,
+                anchor: gpui::layer_shell::Anchor::TOP
+                    | gpui::layer_shell::Anchor::BOTTOM
+                    | gpui::layer_shell::Anchor::LEFT
+                    | gpui::layer_shell::Anchor::RIGHT,
+                exclusive_zone: None,
+                exclusive_edge: None,
+                margin: None,
+                keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
+            })
+        } else {
+            gpui::WindowKind::Floating
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let kind = gpui::WindowKind::Floating;
+
         let options = gpui::WindowOptions {
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                None,
-                initial_size,
-                cx,
-            ))),
-            kind: gpui::WindowKind::Floating,
+            window_bounds: Some(gpui::WindowBounds::Windowed(initial_bounds)),
+            kind,
             titlebar: None,
             window_decorations: Some(gpui::WindowDecorations::Client),
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             focus: false,
+            is_movable: !use_wayland_layer_shell,
+            is_resizable: false,
+            is_minimizable: false,
             window_min_size: Some(gpui::size(
                 gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
                 gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
@@ -5874,9 +6176,15 @@ impl VibexWorkbench {
         let bot_appearance = self.build_bot_space_appearance(cx);
         let tokio = gpui_tokio::Tokio::handle(cx);
         let workbench = cx.weak_entity();
+        let fallback_backend = backend.clone();
+        let fallback_bot = bot.clone();
+        let fallback_live = initial_live.clone();
+        let fallback_error = initial_error.clone();
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
             let surface = cx.new(|cx| {
                 crate::bot_live_pill::BotLivePillSurface::new(
                     backend,
@@ -5888,6 +6196,8 @@ impl VibexWorkbench {
                     initial_error,
                     theme_palette,
                     bot_appearance,
+                    fixed_region_mode,
+                    canvas_overlay_mode,
                     window,
                     cx,
                 )
@@ -5934,16 +6244,39 @@ impl VibexWorkbench {
                 },
             )
             .detach();
-            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+            // Return `BotLivePillSurface` directly without `gpui_component::Root`
+            // so the kit host never paints an opaque rectangular background plate
+            // or window border around the rounded transparent capsule.
+            surface
         });
 
         self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
             let opened = open_window.await;
             let _ = this.update(cx, |this, cx| {
                 this.bot_live_pill_open_task = None;
-                if let Ok(handle) = opened {
-                    this.bot_live_pill_window = Some(handle.into());
-                    cx.notify();
+                match opened {
+                    Ok(handle) => {
+                        this.bot_live_pill_window = Some(handle.into());
+                        cx.notify();
+                    }
+                    Err(err) if use_wayland_layer_shell => {
+                        // Stock Wayland compositors lacking `zwlr_layer_shell_v1`
+                        // (such as GNOME Mutter) fall back cleanly to Floating.
+                        tracing::info!(
+                            "live co-pilot layer-shell pill unavailable on this compositor, falling back to floating window: {err}"
+                        );
+                        this.open_bot_live_pill_window_with_mode(
+                            fallback_backend,
+                            fallback_bot,
+                            fallback_live,
+                            fallback_error,
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to open live co-pilot companion pill window: {err}");
+                    }
                 }
             });
         }));
@@ -5969,6 +6302,8 @@ impl VibexWorkbench {
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
             let surface = cx.new(|cx| {
                 crate::bot_live_overlay::BotLiveOverlaySurface::new(
                     backend,
@@ -6001,7 +6336,10 @@ impl VibexWorkbench {
                 },
             )
             .detach();
-            cx.new(|cx| gpui_component::Root::new(surface, window, cx))
+            // Return `BotLiveOverlaySurface` directly without `gpui_component::Root`
+            // so the full-screen click-through overlay stays truly transparent
+            // instead of painting an opaque background plate across the display.
+            surface
         });
 
         self.bot_live_overlay_open_task = Some(cx.spawn(async move |this, cx| {

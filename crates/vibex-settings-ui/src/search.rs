@@ -1021,7 +1021,7 @@ pub fn settings_search_candidates_with_visibility(
     out.push(SettingsSearchCandidate {
         section: SettingsSection::RepoHub,
         title: t(
-            "Composer Forge references",
+            "Composer PR / Issue references",
             "输入框 PR / Issue 引用提示",
             "輸入框 PR / Issue 引用提示",
         ),

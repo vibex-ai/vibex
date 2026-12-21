@@ -9,6 +9,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use reqwest::header::{HeaderName, HeaderValue};
 use url::{Host, Url};
+use vibex_agent_acp::{
+    ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER,
+    probe_and_rewrite_antigravity_1_5_32_onboarding_url,
+};
 #[cfg(target_os = "macos")]
 use vibex_core::VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV;
 pub use vibex_core::extract_loopback_callback_target;
@@ -375,7 +379,7 @@ impl BrowserLaunchInterceptor {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    drain_capture_dir(&dir, &op_id, &reg);
+                    drain_capture_dir(&dir, &op_id, &reg).await;
                 }
             })
         };
@@ -818,7 +822,7 @@ fn prepend_to_current_path(bin_dir: &Path) -> String {
         .unwrap_or_else(|_| bin_dir.to_string_lossy().into_owned())
 }
 
-fn drain_capture_dir(
+async fn drain_capture_dir(
     capture_dir: &Path,
     operation_id: &AgentAuthenticationOperationId,
     registry: &BrowserHandoffRegistry,
@@ -826,6 +830,9 @@ fn drain_capture_dir(
     let Ok(read_dir) = fs::read_dir(capture_dir) else {
         return;
     };
+    let antigravity_1_5_32_workaround = capture_dir
+        .join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER)
+        .is_file();
     let mut files = read_dir
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
@@ -841,16 +848,23 @@ fn drain_capture_dir(
     for path in files {
         let content = fs::read_to_string(&path).ok();
         let _ = fs::remove_file(&path);
-        if let Some(raw_url) = content
-            && let Some(handoff) = registry.record_captured_url(operation_id, &raw_url)
-        {
-            tracing::info!(
-                target: "vibex_desktop",
-                operation_id = %operation_id,
-                sequence = handoff.sequence,
-                callback_port = ?handoff.callback_port,
-                "Captured remote Agent authentication browser launch URL"
-            );
+        if let Some(raw_url) = content {
+            let effective_url = if antigravity_1_5_32_workaround {
+                probe_and_rewrite_antigravity_1_5_32_onboarding_url(&raw_url)
+                    .await
+                    .unwrap_or(raw_url)
+            } else {
+                raw_url
+            };
+            if let Some(handoff) = registry.record_captured_url(operation_id, &effective_url) {
+                tracing::info!(
+                    target: "vibex_desktop",
+                    operation_id = %operation_id,
+                    sequence = handoff.sequence,
+                    callback_port = ?handoff.callback_port,
+                    "Captured remote Agent authentication browser launch URL"
+                );
+            }
         }
     }
 }
@@ -1466,5 +1480,60 @@ mod tests {
         assert!(fallback_text.contains("com\\.apple\\.lsd\\."));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn drain_capture_dir_rewrites_antigravity_1_5_32_onboarding_only_when_marked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n")
+                        .await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let raw_url = format!("http://127.0.0.1:{port}/onboarding?login=true&acpOnboarding=1");
+        let rewritten_url = format!("{raw_url}&useWebSocket=false");
+        let registry = BrowserHandoffRegistry::new();
+
+        // Without the 1.5.32 marker (e.g. any other version or agent), URL stays untouched.
+        let unmarked_op = AgentAuthenticationOperationId::new();
+        registry.register_operation(&unmarked_op);
+        let unmarked_dir = create_private_bridge_dir(&unmarked_op).unwrap();
+        fs::write(unmarked_dir.join("url_1.url"), format!("{raw_url}\n")).unwrap();
+        drain_capture_dir(&unmarked_dir, &unmarked_op, &registry).await;
+        assert_eq!(registry.latest(&unmarked_op).unwrap().url, raw_url);
+        let _ = fs::remove_dir_all(&unmarked_dir);
+
+        // With the 1.5.32 marker, a broken /connect-websocket response rewrites the URL
+        // and deduplicates against a subsequent already-rewritten capture.
+        let marked_op = AgentAuthenticationOperationId::new();
+        registry.register_operation(&marked_op);
+        let marked_dir = create_private_bridge_dir(&marked_op).unwrap();
+        fs::write(
+            marked_dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
+            b"1",
+        )
+        .unwrap();
+        fs::write(marked_dir.join("url_1.url"), format!("{raw_url}\n")).unwrap();
+        fs::write(marked_dir.join("url_2.url"), format!("{rewritten_url}\n")).unwrap();
+        drain_capture_dir(&marked_dir, &marked_op, &registry).await;
+        let handoff = registry.latest(&marked_op).unwrap();
+        assert_eq!(handoff.url, rewritten_url);
+        assert_eq!(handoff.sequence, 1);
+        let _ = fs::remove_dir_all(&marked_dir);
+
+        server.abort();
     }
 }

@@ -8,21 +8,22 @@ use nsh_core::prelude::*;
 use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
     AgentSessionState, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
-    BotExecutionPolicy, BotExpressionState, BotId, BotItemFilter, BotItemStatus,
-    BotLiveBackendSelection, BotLiveBrainSource, BotLiveCapabilitySupport, BotLiveCaptureScope,
-    BotLiveCoPilotConfig, BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveSttConfig,
-    BotLiveTtsConfig, BotManagedSessionOrigin, BotManagedSessionState, BotMemoryScope,
-    BotPeerMessageKind, BotRemoteDelegationKind, BotRemoteDelegationStatus, BotRemoteGrantKind,
-    BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotStatusSnapshot,
-    BotSuggestionStatus, BotWaitKind, ComputerPlatform, QualifiedBotRef,
-    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus,
-    WorkspaceMode, default_bot_silhouette, unix_timestamp_ms,
+    BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotItemFilter, BotItemId,
+    BotItemStatus, BotLiveBackendSelection, BotLiveBrainSource, BotLiveCapabilitySupport,
+    BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotMode, BotLiveCoPilotPhase,
+    BotLiveSttConfig, BotLiveTtsConfig, BotManagedSessionOrigin, BotManagedSessionState,
+    BotMemoryScope, BotPeerMessageKind, BotRemoteDelegationKind, BotRemoteDelegationStatus,
+    BotRemoteGrantKind, BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotWait, BotWaitId, BotWaitKind,
+    ComputerPlatform, QualifiedBotRef, REMOTE_CAPABILITY_BOT_EVENTS_V1,
+    REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus, VibexSessionId, WorkspaceMode,
+    default_bot_silhouette, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_circle, bot_avatar_live, bot_group_avatar},
-    bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+    bridge::{BotRoutinePreset, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot},
     carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
     controls::{
@@ -37,7 +38,7 @@ use crate::{
         resolve_runtime_summary_icon, runtime_status_badge, summarize_runtime,
     },
     theme::{
-        ALL_AVATAR_COLORS, SpaceTheme, autonomy_label, bot_palette, reply_style_label,
+        ALL_AVATAR_COLORS, BotPalette, SpaceTheme, autonomy_label, bot_palette, reply_style_label,
         room_reply_mode_label, with_alpha,
     },
 };
@@ -1920,9 +1921,8 @@ fn render_bot_details_tab(
         }
     }
 
-    let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
-    let snooze_presets = build_smart_snooze_presets(now_ms, 0);
-    let has_items_or_waits = !status.open_items.is_empty() || !status.pending_waits.is_empty();
+    let code_family = SharedString::from(snap.appearance.code_font_family_or_default().to_string());
+    let local_tz_offset_minutes = local_tz_offset_minutes_at(now_ms);
     let mut details_col = view()
         .w_full()
         .p(px(14.0))
@@ -1931,205 +1931,33 @@ fn render_bot_details_tab(
         .child(history_card)
         .child(organization_card);
 
-    if has_items_or_waits {
-        let mut items_waits_card = card_box(theme).child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(section_header(
-                    locale.tr("Items & Waits", "任务与等待", "任務與等待"),
-                    theme,
-                ))
-                .child(badge_pill(
-                    format!(
-                        "{} · {}",
-                        status.open_items.len(),
-                        status.pending_waits.len()
-                    ),
-                    theme.surface_subtle,
-                    theme.fg_muted,
-                )),
-        );
+    if let Some(items_card) = render_bot_items_card(
+        status,
+        &code_family,
+        theme,
+        &bridge,
+        locale,
+        now_ms,
+        local_tz_offset_minutes,
+        true,
+    ) {
+        details_col = details_col.child(items_card);
+    }
 
-        let ordered_items = partitioned.active.into_iter().chain(partitioned.stale);
-        for item in ordered_items.take(8) {
-            let stale = is_item_stale(&item, now_ms);
-            let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
-            let status_label = match item.status {
-                BotItemStatus::NeedsYou => locale.tr("Needs you", "待确认", "待確認"),
-                BotItemStatus::Working => locale.tr("Working", "进行中", "進行中"),
-                BotItemStatus::Waiting => locale.tr("Waiting", "等待中", "等待中"),
-                BotItemStatus::Planned => locale.tr("Planned", "已计划", "已規劃"),
-                BotItemStatus::Done => locale.tr("Done", "已完成", "已完成"),
-                BotItemStatus::Canceled => locale.tr("Canceled", "已取消", "已取消"),
-            };
-            let mut badges = view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
-                .child(badge_pill(
-                    status_label,
-                    theme.surface_active,
-                    theme.fg_secondary,
-                ));
-            if stale {
-                badges = badges.child(badge_pill(
-                    locale.tr("Stale >5d", "已滞留 >5天", "已滯留 >5天"),
-                    with_alpha(theme.warning, 0.16),
-                    theme.warning,
-                ));
-            }
-            if snoozed {
-                badges = badges.child(badge_pill(
-                    locale.tr("Snoozed", "已延后", "已延後"),
-                    theme.surface_subtle,
-                    theme.fg_muted,
-                ));
-            }
-
-            let b_done = bridge.clone();
-            let bid_done = bot.id.clone();
-            let iid_done = item.id.clone();
-            let b_cancel = bridge.clone();
-            let bid_cancel = bot.id.clone();
-            let iid_cancel = item.id.clone();
-
-            let mut actions_row = view()
-                .w_full()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
-                .child(pill_button(
-                    locale.tr("Done", "完成", "完成"),
-                    Some(icons::check()),
-                    with_alpha(theme.success, 0.13),
-                    with_alpha(theme.success, 0.22),
-                    theme.success,
-                    None,
-                    move || {
-                        b_done.send(BotSpaceCommand::UpdateItemStatus {
-                            bot_id: bid_done.clone(),
-                            item_id: iid_done.clone(),
-                            status: BotItemStatus::Done,
-                        })
-                    },
-                ))
-                .child(pill_button(
-                    locale.tr("Cancel", "取消", "取消"),
-                    None,
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg_muted,
-                    Some(theme.border_subtle),
-                    move || {
-                        b_cancel.send(BotSpaceCommand::UpdateItemStatus {
-                            bot_id: bid_cancel.clone(),
-                            item_id: iid_cancel.clone(),
-                            status: BotItemStatus::Canceled,
-                        })
-                    },
-                ));
-
-            for preset in snooze_presets.iter().take(2) {
-                let b_snz = bridge.clone();
-                let bid_snz = bot.id.clone();
-                let iid_snz = item.id.clone();
-                let until_ms = preset.until_ms;
-                actions_row = actions_row.child(pill_button(
-                    preset.label.clone(),
-                    Some(icons::clock()),
-                    theme.surface_subtle,
-                    theme.surface_hover,
-                    theme.fg_secondary,
-                    Some(theme.border_subtle),
-                    move || {
-                        b_snz.send(BotSpaceCommand::SnoozeItem {
-                            bot_id: bid_snz.clone(),
-                            item_id: iid_snz.clone(),
-                            until_ms,
-                        })
-                    },
-                ));
-            }
-
-            items_waits_card = items_waits_card.child(
-                view()
-                    .w_full()
-                    .p(px(8.0))
-                    .rounded(px(9.0))
-                    .bg(theme.surface_subtle)
-                    .gap(px(5.0))
-                    .child(
-                        text(item.title.clone())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    )
-                    .child(badges)
-                    .child(actions_row),
-            );
-        }
-
-        for wait in status.pending_waits.iter().take(6) {
-            let kind_label = match wait.kind {
-                BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
-                BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
-                BotWaitKind::QuotaResume => locale.tr("Quota resume", "配额恢复", "配額恢復"),
-            };
-            let b_cw = bridge.clone();
-            let bid_cw = bot.id.clone();
-            let wid_cw = wait.id.clone();
-            items_waits_card = items_waits_card.child(
-                view()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(9.0))
-                    .bg(theme.surface_subtle)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(badge_pill(
-                                kind_label,
-                                with_alpha(theme.primary, 0.13),
-                                theme.primary,
-                            ))
-                            .child(
-                                text(wait.prompt.clone())
-                                    .text_size(px(11.0))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    )
-                    .child(icon_btn(
-                        icons::x_mark(),
-                        22.0,
-                        12.0,
-                        theme.fg_muted,
-                        with_alpha(theme.danger, 0.14),
-                        None,
-                        move || {
-                            b_cw.send(BotSpaceCommand::CancelWait {
-                                bot_id: bid_cw.clone(),
-                                wait_id: wid_cw.clone(),
-                            })
-                        },
-                    )),
-            );
-        }
-
-        details_col = details_col.child(items_waits_card);
+    if let Some(waits_card) = render_bot_waits_card(
+        status,
+        active_session_id.as_ref(),
+        home_sessions,
+        snap.direct_today_digest.as_ref(),
+        &code_family,
+        pal,
+        theme,
+        &bridge,
+        locale,
+        now_ms,
+        local_tz_offset_minutes,
+    ) {
+        details_col = details_col.child(waits_card);
     }
 
     // Look Around `Up Next` proactive suggestions
@@ -6660,6 +6488,821 @@ fn render_bot_live_readiness_card(
     card
 }
 
+/// Returns the local timezone offset in minutes east of UTC at `now_ms`.
+fn local_tz_offset_minutes_at(now_ms: i64) -> i32 {
+    let local_dt = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|utc| utc.with_timezone(&chrono::Local))
+        .unwrap_or_else(chrono::Local::now);
+    local_dt.offset().local_minus_utc() / 60
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalizedSnoozePreset {
+    key: String,
+    label: String,
+    until_ms: i64,
+}
+
+fn localize_snooze_preset_label(key: &str, fallback: &str, locale: BotSpaceLocale) -> String {
+    vibex_ui::bot::bot_snooze_preset_label_for_locale(key, fallback, locale.shared())
+}
+
+/// Builds smart Snooze presets for an explicit timezone offset (minutes east of UTC)
+/// with localized labels for deterministic rendering and unit testing.
+fn build_localized_snooze_presets(
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    locale: BotSpaceLocale,
+) -> Vec<LocalizedSnoozePreset> {
+    build_smart_snooze_presets(now_ms, tz_offset_minutes)
+        .into_iter()
+        .map(|preset| LocalizedSnoozePreset {
+            label: localize_snooze_preset_label(&preset.key, &preset.label, locale),
+            key: preset.key,
+            until_ms: preset.until_ms,
+        })
+        .collect()
+}
+
+/// Snooze quick buttons are only meaningful on items currently waiting on user input.
+fn should_show_item_snooze_actions(status: BotItemStatus) -> bool {
+    matches!(status, BotItemStatus::NeedsYou)
+}
+
+fn format_item_number_badge(number: u64) -> Option<String> {
+    (number > 0).then(|| format!("#{number}"))
+}
+
+fn format_pr_ref_badge(number: u64) -> String {
+    format!("PR #{number}")
+}
+
+fn item_number_chip(
+    label: String,
+    code_family: SharedString,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    view()
+        .px(px(5.0))
+        .py(px(1.5))
+        .rounded(px(5.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .child(
+            text(label)
+                .font_family(code_family)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted),
+        )
+}
+
+fn build_item_number_index(
+    status: &BotStatusSnapshot,
+    digest: Option<&BotTodayDigest>,
+) -> HashMap<BotItemId, u64> {
+    let mut index = HashMap::new();
+    for item in &status.open_items {
+        if item.number > 0 {
+            index.insert(item.id.clone(), item.number);
+        }
+    }
+    for entry in &status.needs_you {
+        if let (Some(id), Some(number)) = (&entry.item_id, entry.item_number)
+            && number > 0
+        {
+            index.entry(id.clone()).or_insert(number);
+        }
+    }
+    if let Some(digest) = digest {
+        for entry in digest.blockers.iter().chain(digest.delivered.iter()) {
+            if let (Some(id), Some(number)) = (&entry.item_id, entry.item_number)
+                && number > 0
+            {
+                index.entry(id.clone()).or_insert(number);
+            }
+        }
+    }
+    index
+}
+
+fn resolve_wait_topic_label(
+    session_id: &VibexSessionId,
+    home_session_id: Option<&VibexSessionId>,
+    topics: &[BotHomeSessionSummary],
+    bot_name: &str,
+    locale: BotSpaceLocale,
+) -> String {
+    if let Some(summary) = topics.iter().find(|topic| &topic.session_id == session_id) {
+        return direct_topic_display_title(summary, bot_name, locale);
+    }
+    if home_session_id.is_some_and(|home| home == session_id) {
+        return locale.tr("Main", "主话题", "主話題").to_string();
+    }
+    locale.tr("Topic", "话题", "話題").to_string()
+}
+
+fn format_wait_due_label_with_offset(
+    due_at_ms: i64,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    locale: BotSpaceLocale,
+) -> String {
+    use chrono::{Datelike as _, Duration, FixedOffset, TimeZone as _, Utc};
+
+    let delta_ms = due_at_ms.saturating_sub(now_ms);
+    if delta_ms <= 0 {
+        return locale.tr("Due now", "即将触发", "即將觸發").to_string();
+    }
+    if delta_ms < 60_000 {
+        return locale.tr("In <1m", "1 分钟内", "1 分鐘內").to_string();
+    }
+
+    let clamped_offset_secs = tz_offset_minutes.clamp(-14 * 60, 14 * 60) * 60;
+    let offset = FixedOffset::east_opt(clamped_offset_secs)
+        .unwrap_or_else(|| FixedOffset::east_opt(0).expect("UTC offset valid"));
+    let due_local = Utc
+        .timestamp_millis_opt(due_at_ms)
+        .single()
+        .map(|dt| dt.with_timezone(&offset));
+    let now_local = Utc
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .map(|dt| dt.with_timezone(&offset));
+    let time_hm = due_local
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_else(|| "--:--".to_string());
+
+    if delta_ms < 3_600_000 {
+        let minutes = (delta_ms / 60_000).max(1);
+        return locale.tr_fmt(
+            "In {minutes}m · {time}",
+            "{minutes} 分钟后 · {time}",
+            "{minutes} 分鐘後 · {time}",
+            &[("minutes", minutes.to_string()), ("time", time_hm)],
+        );
+    }
+
+    if delta_ms < 86_400_000 {
+        let hours = delta_ms / 3_600_000;
+        let rem_minutes = (delta_ms % 3_600_000) / 60_000;
+        if rem_minutes == 0 {
+            return locale.tr_fmt(
+                "In {hours}h · {time}",
+                "{hours} 小时后 · {time}",
+                "{hours} 小時後 · {time}",
+                &[("hours", hours.to_string()), ("time", time_hm)],
+            );
+        }
+        return locale.tr_fmt(
+            "In {hours}h {minutes}m · {time}",
+            "{hours} 小时 {minutes} 分后 · {time}",
+            "{hours} 小時 {minutes} 分後 · {time}",
+            &[
+                ("hours", hours.to_string()),
+                ("minutes", rem_minutes.to_string()),
+                ("time", time_hm),
+            ],
+        );
+    }
+
+    if let (Some(due_dt), Some(now_dt)) = (due_local, now_local) {
+        let due_date = due_dt.date_naive();
+        let now_date = now_dt.date_naive();
+        if due_date == now_date + Duration::days(1) {
+            return locale.tr_fmt(
+                "Tomorrow {time}",
+                "明天 {time}",
+                "明天 {time}",
+                &[("time", time_hm)],
+            );
+        }
+        if due_date.year() == now_date.year() {
+            return due_dt.format("%m-%d %H:%M").to_string();
+        }
+        return due_dt.format("%Y-%m-%d %H:%M").to_string();
+    }
+
+    time_hm
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BotWaitDisplayRow {
+    wait_id: BotWaitId,
+    session_id: VibexSessionId,
+    kind: BotWaitKind,
+    prompt: String,
+    due_label: String,
+    is_due_now: bool,
+    topic_label: String,
+    is_current_topic: bool,
+    can_jump_to_topic: bool,
+    linked_item_number: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wait_display_rows(
+    waits: &[BotWait],
+    active_session_id: Option<&VibexSessionId>,
+    home_session_id: Option<&VibexSessionId>,
+    topics: &[BotHomeSessionSummary],
+    bot_name: &str,
+    item_numbers: &HashMap<BotItemId, u64>,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    locale: BotSpaceLocale,
+) -> Vec<BotWaitDisplayRow> {
+    let mut ordered: Vec<&BotWait> = waits.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_current = active_session_id.is_some_and(|sid| sid == &a.session_id);
+        let b_current = active_session_id.is_some_and(|sid| sid == &b.session_id);
+        b_current
+            .cmp(&a_current)
+            .then_with(|| a.due_at_ms.cmp(&b.due_at_ms))
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+    });
+
+    ordered
+        .into_iter()
+        .map(|wait| {
+            let is_current_topic = active_session_id.is_some_and(|sid| sid == &wait.session_id);
+            let is_navigable_topic = home_session_id == Some(&wait.session_id)
+                || topics
+                    .iter()
+                    .any(|topic| topic.session_id == wait.session_id);
+            let can_jump_to_topic = !is_current_topic && is_navigable_topic;
+            let topic_label = resolve_wait_topic_label(
+                &wait.session_id,
+                home_session_id,
+                topics,
+                bot_name,
+                locale,
+            );
+            let linked_item_number = wait
+                .item_id
+                .as_ref()
+                .and_then(|id| item_numbers.get(id).copied());
+            let due_label = format_wait_due_label_with_offset(
+                wait.due_at_ms,
+                now_ms,
+                tz_offset_minutes,
+                locale,
+            );
+            BotWaitDisplayRow {
+                wait_id: wait.id.clone(),
+                session_id: wait.session_id.clone(),
+                kind: wait.kind,
+                prompt: wait.prompt.clone(),
+                due_label,
+                is_due_now: wait.due_at_ms <= now_ms,
+                topic_label,
+                is_current_topic,
+                can_jump_to_topic,
+                linked_item_number,
+            }
+        })
+        .collect()
+}
+
+/// Renders the standalone Follow-ups (`bot_items`) card. Returns `None` when empty.
+#[allow(clippy::too_many_arguments)]
+fn render_bot_items_card(
+    status: &BotStatusSnapshot,
+    code_family: &SharedString,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+    locale: BotSpaceLocale,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+    recompute_snooze_on_press: bool,
+) -> Option<View> {
+    if status.open_items.is_empty() {
+        return None;
+    }
+
+    let bot_id = &status.bot.id;
+    let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
+    let snooze_presets = build_localized_snooze_presets(now_ms, tz_offset_minutes, locale);
+
+    let mut card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(section_header(
+                locale.tr("Follow-ups", "跟进事项", "跟進事項"),
+                theme,
+            ))
+            .child(badge_pill(
+                status.open_items.len().to_string(),
+                theme.surface_subtle,
+                theme.fg_muted,
+            )),
+    );
+
+    let ordered_items = partitioned.active.into_iter().chain(partitioned.stale);
+    for item in ordered_items.take(8) {
+        let stale = is_item_stale(&item, now_ms);
+        let snoozed = item.snoozed_until_ms.is_some_and(|until| until > now_ms);
+        let (status_label, status_bg, status_fg) = match item.status {
+            BotItemStatus::NeedsYou => (
+                locale.tr("Needs you", "待确认", "待確認"),
+                with_alpha(theme.warning, 0.16),
+                theme.warning,
+            ),
+            BotItemStatus::Working => (
+                locale.tr("Working", "进行中", "進行中"),
+                with_alpha(theme.primary, 0.13),
+                theme.primary,
+            ),
+            BotItemStatus::Waiting => (
+                locale.tr("Waiting", "等待中", "等待中"),
+                theme.surface_active,
+                theme.fg_secondary,
+            ),
+            BotItemStatus::Planned => (
+                locale.tr("Planned", "已计划", "已規劃"),
+                theme.surface_active,
+                theme.fg_secondary,
+            ),
+            BotItemStatus::Done => (
+                locale.tr("Done", "已完成", "已完成"),
+                with_alpha(theme.success, 0.14),
+                theme.success,
+            ),
+            BotItemStatus::Canceled => (
+                locale.tr("Canceled", "已取消", "已取消"),
+                theme.surface_active,
+                theme.fg_muted,
+            ),
+        };
+
+        let mut title_row = view().w_full().flex_row().items_center().gap(px(5.0));
+        if let Some(num_label) = format_item_number_badge(item.number) {
+            title_row = title_row.child(item_number_chip(num_label, code_family.clone(), theme));
+        }
+        title_row = title_row.child(
+            text(item.title.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+        let mut badges = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .child(badge_pill(status_label, status_bg, status_fg));
+        for pr in item
+            .linked_pr_refs
+            .iter()
+            .filter(|pr| pr.number > 0)
+            .take(3)
+        {
+            let pr_label = format_pr_ref_badge(pr.number);
+            if let Some(url) = pr
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| {
+                    !u.is_empty()
+                        && matches!(
+                            vibex_ui::markdown::markdown_link_kind(u),
+                            vibex_ui::markdown::MarkdownLinkKind::Web
+                        )
+                })
+                .map(ToOwned::to_owned)
+            {
+                let b_pr = bridge.clone();
+                badges = badges.child(
+                    button()
+                        .on_press(move || {
+                            b_pr.send(BotSpaceCommand::OpenExternalUrl(url.clone()));
+                        })
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.primary, 0.12))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .transition_colors()
+                        .duration(120.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(with_alpha(theme.primary, 0.22)))
+                        .active(|s| s.scale(0.96))
+                        .child(
+                            text(pr_label)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary),
+                        ),
+                );
+            } else {
+                badges = badges.child(badge_pill(
+                    pr_label,
+                    with_alpha(theme.primary, 0.12),
+                    theme.primary,
+                ));
+            }
+        }
+        if stale {
+            badges = badges.child(badge_pill(
+                locale.tr("Stale >5d", "已滞留 >5天", "已滯留 >5天"),
+                with_alpha(theme.warning, 0.16),
+                theme.warning,
+            ));
+        }
+        if snoozed {
+            badges = badges.child(badge_pill(
+                locale.tr("Snoozed", "已延后", "已延後"),
+                theme.surface_card,
+                theme.fg_muted,
+            ));
+        }
+
+        let b_done = bridge.clone();
+        let bid_done = bot_id.clone();
+        let iid_done = item.id.clone();
+        let b_cancel = bridge.clone();
+        let bid_cancel = bot_id.clone();
+        let iid_cancel = item.id.clone();
+
+        let actions_row = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .child(pill_button(
+                locale.tr("Done", "完成", "完成"),
+                Some(icons::check()),
+                with_alpha(theme.success, 0.13),
+                with_alpha(theme.success, 0.22),
+                theme.success,
+                None,
+                move || {
+                    b_done.send(BotSpaceCommand::UpdateItemStatus {
+                        bot_id: bid_done.clone(),
+                        item_id: iid_done.clone(),
+                        status: BotItemStatus::Done,
+                    })
+                },
+            ))
+            .child(pill_button(
+                locale.tr("Cancel", "取消", "取消"),
+                None,
+                theme.surface_card,
+                theme.surface_hover,
+                theme.fg_muted,
+                Some(theme.border_subtle),
+                move || {
+                    b_cancel.send(BotSpaceCommand::UpdateItemStatus {
+                        bot_id: bid_cancel.clone(),
+                        item_id: iid_cancel.clone(),
+                        status: BotItemStatus::Canceled,
+                    })
+                },
+            ));
+
+        let mut row_box = view()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(9.0))
+            .bg(theme.surface_subtle)
+            .gap(px(5.0))
+            .child(title_row)
+            .child(badges)
+            .child(actions_row);
+
+        if should_show_item_snooze_actions(item.status) && !snooze_presets.is_empty() {
+            let mut snooze_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .pr(px(2.0))
+                        .child(
+                            svg(icons::clock())
+                                .size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(
+                            text(locale.tr("Snooze", "稍后提醒", "稍後提醒"))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+            for preset in snooze_presets.iter().take(2) {
+                let b_snz = bridge.clone();
+                let bid_snz = bot_id.clone();
+                let iid_snz = item.id.clone();
+                let preset_key = preset.key.clone();
+                let until_ms = preset.until_ms;
+                snooze_row = snooze_row.child(pill_button(
+                    preset.label.clone(),
+                    None,
+                    theme.surface_card,
+                    theme.surface_hover,
+                    theme.fg_secondary,
+                    Some(theme.border_subtle),
+                    move || {
+                        let effective_until_ms = if recompute_snooze_on_press {
+                            let press_now_ms = unix_timestamp_ms();
+                            let press_tz = local_tz_offset_minutes_at(press_now_ms);
+                            build_smart_snooze_presets(press_now_ms, press_tz)
+                                .into_iter()
+                                .find(|p| p.key == preset_key)
+                                .map(|p| p.until_ms)
+                                .unwrap_or_else(|| until_ms.max(press_now_ms + 3 * 3_600_000))
+                        } else {
+                            until_ms
+                        };
+                        b_snz.send(BotSpaceCommand::SnoozeItem {
+                            bot_id: bid_snz.clone(),
+                            item_id: iid_snz.clone(),
+                            until_ms: effective_until_ms,
+                        })
+                    },
+                ));
+            }
+            row_box = row_box.child(snooze_row);
+        }
+
+        card = card.child(row_box);
+    }
+
+    Some(card)
+}
+
+/// Renders the standalone Pending watches (`bot_waits`) card. Returns `None` when empty.
+#[allow(clippy::too_many_arguments)]
+fn render_bot_waits_card(
+    status: &BotStatusSnapshot,
+    active_session_id: Option<&VibexSessionId>,
+    home_sessions: &[BotHomeSessionSummary],
+    digest: Option<&BotTodayDigest>,
+    code_family: &SharedString,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    bridge: &Arc<BotSpaceBridge>,
+    locale: BotSpaceLocale,
+    now_ms: i64,
+    tz_offset_minutes: i32,
+) -> Option<View> {
+    if status.pending_waits.is_empty() {
+        return None;
+    }
+
+    let bot_id = &status.bot.id;
+    let item_numbers = build_item_number_index(status, digest);
+    let rows = build_wait_display_rows(
+        &status.pending_waits,
+        active_session_id,
+        status.bot.home_session_id.as_ref(),
+        home_sessions,
+        &status.bot.name,
+        &item_numbers,
+        now_ms,
+        tz_offset_minutes,
+        locale,
+    );
+
+    let mut card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(section_header(
+                locale.tr("Pending watches", "挂起监听", "掛起監聽"),
+                theme,
+            ))
+            .child(badge_pill(
+                status.pending_waits.len().to_string(),
+                theme.surface_subtle,
+                theme.fg_muted,
+            )),
+    );
+
+    for row in rows.into_iter().take(6) {
+        let kind_label = match row.kind {
+            BotWaitKind::CheckBack => locale.tr("Check back", "定时回查", "定時回查"),
+            BotWaitKind::WatchPr => locale.tr("PR watch", "PR 监听", "PR 監聽"),
+            BotWaitKind::QuotaResume => locale.tr("Quota resume", "配额恢复", "配額恢復"),
+        };
+
+        let mut meta_badges = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .child(badge_pill(
+                kind_label,
+                with_alpha(theme.primary, 0.13),
+                theme.primary,
+            ));
+
+        if let Some(item_num) = row.linked_item_number.and_then(format_item_number_badge) {
+            meta_badges = meta_badges.child(item_number_chip(item_num, code_family.clone(), theme));
+        }
+
+        if row.is_current_topic {
+            meta_badges = meta_badges.child(
+                view()
+                    .max_w(px(140.0))
+                    .overflow_hidden()
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(pal.soft_tint)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(
+                        svg(icons::message_circle())
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(pal.accent),
+                    )
+                    .child(
+                        text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent)
+                            .truncate(),
+                    ),
+            );
+        } else if row.can_jump_to_topic {
+            let b_topic = bridge.clone();
+            let bid_topic = bot_id.clone();
+            let sid_topic = row.session_id.clone();
+            meta_badges = meta_badges.child(
+                button()
+                    .on_press(move || {
+                        b_topic.send(BotSpaceCommand::SelectBotTopic {
+                            bot_id: bid_topic.clone(),
+                            session_id: sid_topic.clone(),
+                        });
+                    })
+                    .max_w(px(140.0))
+                    .overflow_hidden()
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.surface_card)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.5))
+                    .cursor_pointer()
+                    .transition_colors()
+                    .duration(120.0)
+                    .ease_out()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .active(|s| s.scale(0.96))
+                    .child(
+                        svg(icons::message_circle())
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                    ),
+            );
+        } else {
+            meta_badges = meta_badges.child(
+                view()
+                    .max_w(px(140.0))
+                    .overflow_hidden()
+                    .px(px(6.5))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.surface_card)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(
+                        svg(icons::message_circle())
+                            .size(px(10.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(row.topic_label)
+                            .min_w(px(0.0))
+                            .flex_shrink(1.0)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+
+        let due_color = if row.is_due_now {
+            theme.warning
+        } else {
+            theme.fg_muted
+        };
+        let due_row = view()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                svg(icons::clock())
+                    .size(px(10.5))
+                    .flex_shrink_0()
+                    .text_color(due_color),
+            )
+            .child(
+                text(row.due_label)
+                    .min_w(px(0.0))
+                    .flex_shrink(1.0)
+                    .text_size(px(10.5))
+                    .text_color(due_color)
+                    .truncate(),
+            );
+
+        let b_cw = bridge.clone();
+        let bid_cw = bot_id.clone();
+        let wid_cw = row.wait_id.clone();
+
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(4.0))
+                        .child(meta_badges)
+                        .child(
+                            text(row.prompt)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .child(due_row),
+                )
+                .child(icon_btn(
+                    icons::x_mark(),
+                    22.0,
+                    12.0,
+                    theme.fg_muted,
+                    with_alpha(theme.danger, 0.14),
+                    None,
+                    move || {
+                        b_cw.send(BotSpaceCommand::CancelWait {
+                            bot_id: bid_cw.clone(),
+                            wait_id: wid_cw.clone(),
+                        })
+                    },
+                )),
+        );
+    }
+
+    Some(card)
+}
+
 #[cfg(test)]
 mod live_copilot_inspector_tests {
     use super::*;
@@ -6747,5 +7390,953 @@ mod live_copilot_inspector_tests {
                 assert!(!hint.ends_with('…') && !hint.ends_with("..."));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use chrono::{TimeZone as _, Utc};
+    use nsh_core::{
+        AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size, TextEngine,
+        TextLayout,
+        element::{IntoElement, Root, component},
+    };
+    use vibex_core::{
+        AgentSessionSafety, BotItem, BotLookAroundConfig, BotMemoryConfig, BotPrRef, BotRecord,
+        BotTodayEntry, BotWaitStatus, SessionToolSettings, WorkspaceId,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FixedTextEngine;
+
+    impl TextEngine for FixedTextEngine {
+        type Prepared = usize;
+        fn prepare(&self, text: &AttributedText) -> usize {
+            text.text.chars().count()
+        }
+        fn measure(&self, &chars: &usize, _max_width: Option<Points>) -> Size<Points> {
+            Size {
+                width: Points((chars as f32) * 8.0),
+                height: Points(16.0),
+            }
+        }
+        fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    struct MountedSnapshot {
+        core: Core<FixedTextEngine>,
+        parents: HashMap<NodeId, NodeId>,
+        pressable: std::collections::HashSet<NodeId>,
+        ordered_texts: Vec<(NodeId, String)>,
+    }
+
+    impl MountedSnapshot {
+        fn all_texts(&self) -> Vec<String> {
+            self.ordered_texts.iter().map(|(_, t)| t.clone()).collect()
+        }
+
+        fn find_clickable_ancestor(&self, text_match: &str) -> Option<NodeId> {
+            let &(mut cur, _) = self
+                .ordered_texts
+                .iter()
+                .find(|(_, value)| value == text_match)?;
+            loop {
+                if self.pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *self.parents.get(&cur)?;
+            }
+        }
+
+        fn press_text(&mut self, text_match: &str) {
+            let target = self
+                .find_clickable_ancestor(text_match)
+                .unwrap_or_else(|| panic!("clickable node for text {text_match:?} not found"));
+            self.core
+                .component_event(target, EventKind::Press, &EventPayload::None);
+            let _ = self.core.commit();
+        }
+    }
+
+    type OptionalViewFactory = Box<dyn FnOnce() -> Option<View>>;
+
+    thread_local! {
+        static TEST_VIEW_FACTORY: RefCell<Option<OptionalViewFactory>> =
+            const { RefCell::new(None) };
+        static TEST_VIEW_PRESENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[component]
+    fn InspectorCardHarness() -> impl IntoElement {
+        let factory = TEST_VIEW_FACTORY
+            .with(|slot| slot.borrow_mut().take())
+            .expect("test view factory populated");
+        match factory() {
+            Some(view_node) => {
+                TEST_VIEW_PRESENT.with(|flag| flag.set(true));
+                view_node
+            }
+            None => {
+                TEST_VIEW_PRESENT.with(|flag| flag.set(false));
+                view()
+            }
+        }
+    }
+
+    fn mount_optional_card(
+        factory: impl FnOnce() -> Option<View> + 'static,
+    ) -> Option<MountedSnapshot> {
+        TEST_VIEW_PRESENT.with(|flag| flag.set(false));
+        TEST_VIEW_FACTORY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(factory));
+        });
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(340.0),
+                height: Points(800.0),
+            },
+        );
+        let root = Root::new::<InspectorCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut parents = HashMap::new();
+        let mut pressable = std::collections::HashSet::new();
+        let mut ordered_texts = Vec::new();
+        for _ in 0..4 {
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        ordered_texts.push((id, text.text.to_string()));
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !TEST_VIEW_PRESENT.with(|flag| flag.get()) {
+            return None;
+        }
+        Some(MountedSnapshot {
+            core,
+            parents,
+            pressable,
+            ordered_texts,
+        })
+    }
+
+    fn mount_items_card(
+        status: &BotStatusSnapshot,
+        bridge: &Arc<BotSpaceBridge>,
+        locale: BotSpaceLocale,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Option<MountedSnapshot> {
+        let status = status.clone();
+        let bridge = bridge.clone();
+        mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let code_family = SharedString::from("monospace");
+            render_bot_items_card(
+                &status,
+                &code_family,
+                theme,
+                &bridge,
+                locale,
+                now_ms,
+                tz_offset_minutes,
+                false,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_waits_card(
+        status: &BotStatusSnapshot,
+        active_session_id: Option<&VibexSessionId>,
+        home_sessions: &[BotHomeSessionSummary],
+        digest: Option<&BotTodayDigest>,
+        bridge: &Arc<BotSpaceBridge>,
+        locale: BotSpaceLocale,
+        now_ms: i64,
+        tz_offset_minutes: i32,
+    ) -> Option<MountedSnapshot> {
+        let status = status.clone();
+        let active_session_id = active_session_id.cloned();
+        let home_sessions = home_sessions.to_vec();
+        let digest = digest.cloned();
+        let bridge = bridge.clone();
+        mount_optional_card(move || {
+            let theme = SpaceTheme::for_mode(false);
+            let pal = bot_palette(status.bot.avatar.tile_color, false);
+            let code_family = SharedString::from("monospace");
+            render_bot_waits_card(
+                &status,
+                active_session_id.as_ref(),
+                &home_sessions,
+                digest.as_ref(),
+                &code_family,
+                pal,
+                theme,
+                &bridge,
+                locale,
+                now_ms,
+                tz_offset_minutes,
+            )
+        })
+    }
+
+    fn make_bot_status(home_sid: VibexSessionId) -> BotStatusSnapshot {
+        let bot = BotRecord {
+            id: BotId::parse("bot_inspector_test").unwrap(),
+            slug: "nova".to_string(),
+            name: "Nova".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(home_sid),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            pending_offers: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: String::new(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            managed_sessions: Vec::new(),
+        }
+    }
+
+    fn make_item(
+        bot_id: &BotId,
+        id: &str,
+        number: u64,
+        title: &str,
+        status: BotItemStatus,
+        updated_at_ms: i64,
+    ) -> BotItem {
+        BotItem {
+            id: BotItemId::parse(id).unwrap(),
+            bot_id: bot_id.clone(),
+            number,
+            title: title.to_string(),
+            summary: None,
+            status,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+        }
+    }
+
+    fn make_wait(
+        bot_id: &BotId,
+        id: &str,
+        session_id: &VibexSessionId,
+        item_id: Option<BotItemId>,
+        kind: BotWaitKind,
+        prompt: &str,
+        due_at_ms: i64,
+    ) -> BotWait {
+        BotWait {
+            id: BotWaitId::parse(id).unwrap(),
+            bot_id: bot_id.clone(),
+            session_id: session_id.clone(),
+            item_id,
+            kind,
+            trigger: serde_json::Value::Null,
+            prompt: prompt.to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms,
+            status: BotWaitStatus::Pending,
+            created_at_ms: due_at_ms - 60_000,
+            updated_at_ms: due_at_ms - 60_000,
+        }
+    }
+
+    fn make_topic(
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        title: &str,
+        is_home: bool,
+    ) -> BotHomeSessionSummary {
+        BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: session_id.clone(),
+            title: title.to_string(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            is_home,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 3,
+            preview: None,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn items_and_waits_cards_split_and_hide_independently_when_empty() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        // Both empty -> both cards hidden.
+        assert!(mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 8 * 60).is_none());
+        assert!(
+            mount_waits_card(
+                &status,
+                Some(&home_sid),
+                &[],
+                None,
+                &bridge,
+                BotSpaceLocale::En,
+                now_ms,
+                8 * 60,
+            )
+            .is_none()
+        );
+
+        // Items only -> Follow-ups renders, Pending watches stays hidden.
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_1",
+            12,
+            "Review rollout checklist",
+            BotItemStatus::Working,
+            now_ms,
+        ));
+        let items_only = mount_items_card(&status, &bridge, BotSpaceLocale::ZhCn, now_ms, 8 * 60)
+            .expect("items card should render when open_items is non-empty");
+        assert!(
+            mount_waits_card(
+                &status,
+                Some(&home_sid),
+                &[],
+                None,
+                &bridge,
+                BotSpaceLocale::ZhCn,
+                now_ms,
+                8 * 60,
+            )
+            .is_none()
+        );
+        let items_texts = items_only.all_texts();
+        assert!(items_texts.iter().any(|t| t == "跟进事项"));
+        assert!(!items_texts.iter().any(|t| t == "挂起监听"));
+
+        // Waits only -> Pending watches renders, Follow-ups stays hidden.
+        status.open_items.clear();
+        status.pending_waits.push(make_wait(
+            &status.bot.id,
+            "bot_wait_1",
+            &home_sid,
+            None,
+            BotWaitKind::CheckBack,
+            "Check CI status",
+            now_ms + 15 * 60_000,
+        ));
+        assert!(mount_items_card(&status, &bridge, BotSpaceLocale::ZhCn, now_ms, 8 * 60).is_none());
+        let waits_only = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .expect("waits card should render when pending_waits is non-empty");
+        let waits_texts = waits_only.all_texts();
+        assert!(waits_texts.iter().any(|t| t == "挂起监听"));
+        assert!(!waits_texts.iter().any(|t| t == "跟进事项"));
+
+        // English headers use deduplicated Follow-ups / Pending watches naming.
+        status.open_items.push(make_item(
+            &status.bot.id,
+            "bot_item_2",
+            5,
+            "Verify telemetry",
+            BotItemStatus::Planned,
+            now_ms,
+        ));
+        let items_en = mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 0)
+            .unwrap()
+            .all_texts();
+        let waits_en = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge,
+            BotSpaceLocale::En,
+            now_ms,
+            0,
+        )
+        .unwrap()
+        .all_texts();
+        assert!(items_en.iter().any(|t| t == "FOLLOW-UPS"));
+        assert!(waits_en.iter().any(|t| t == "PENDING WATCHES"));
+    }
+
+    #[test]
+    fn item_card_displays_item_number_distinct_from_pr_badge_and_opens_pr_url() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let mut status = make_bot_status(home_sid);
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_42",
+            7,
+            "Ship Inspector card split",
+            BotItemStatus::Working,
+            now_ms,
+        );
+        item.linked_pr_refs.push(BotPrRef {
+            repo: "vibex-ai/vibex".to_string(),
+            number: 108,
+            url: Some("https://github.com/vibex-ai/vibex/pull/108".to_string()),
+            state: Some("open".to_string()),
+        });
+        status.open_items.push(item);
+
+        assert_eq!(format_item_number_badge(7), Some("#7".to_string()));
+        assert_eq!(format_item_number_badge(0), None);
+        assert_eq!(format_pr_ref_badge(108), "PR #108");
+
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted =
+            mount_items_card(&status, &bridge, BotSpaceLocale::En, now_ms, 8 * 60).unwrap();
+        let texts = mounted.all_texts();
+        let item_num_pos = texts
+            .iter()
+            .position(|t| t == "#7")
+            .expect("item number #7 rendered");
+        let title_pos = texts
+            .iter()
+            .position(|t| t == "Ship Inspector card split")
+            .expect("item title rendered");
+        let pr_pos = texts
+            .iter()
+            .position(|t| t == "PR #108")
+            .expect("PR #108 badge rendered");
+        assert!(
+            item_num_pos < title_pos,
+            "#7 item number should appear before item title"
+        );
+        assert!(
+            title_pos < pr_pos,
+            "PR #108 badge should appear in metadata badges row after title"
+        );
+
+        mounted.press_text("PR #108");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::OpenExternalUrl(url)) => {
+                assert_eq!(url, "https://github.com/vibex-ai/vibex/pull/108");
+            }
+            other => panic!("expected OpenExternalUrl command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn waits_pin_current_topic_and_surface_topic_jump_due_time_and_linked_item_number() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let active_sid = VibexSessionId::parse("session_topic_active").unwrap();
+        let other_sid = VibexSessionId::parse("session_topic_other").unwrap();
+        let mut status = make_bot_status(home_sid.clone());
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 0, 0)
+            .unwrap()
+            .timestamp_millis(); // 14:00 UTC+8
+
+        let item_active = make_item(
+            &status.bot.id,
+            "bot_item_active",
+            9,
+            "Track PR #128 checks",
+            BotItemStatus::Waiting,
+            now_ms,
+        );
+        let item_digest_id = BotItemId::parse("bot_item_digest").unwrap();
+        status.open_items.push(item_active.clone());
+
+        let digest = BotTodayDigest {
+            bot_id: Some(status.bot.id.clone()),
+            window_hours: 24,
+            generated_at_ms: now_ms,
+            delivered: vec![BotTodayEntry {
+                id: "delivered:1".to_string(),
+                bot_id: status.bot.id.clone(),
+                bot_name: "Nova".to_string(),
+                item_id: Some(item_digest_id.clone()),
+                item_number: Some(15),
+                title: "Merged release fix".to_string(),
+                summary: "Done".to_string(),
+                pr_url: None,
+                session_id: Some(other_sid.clone()),
+                timestamp_ms: now_ms - 1000,
+                is_blocker: false,
+            }],
+            blockers: Vec::new(),
+            forge_highlights: Default::default(),
+        };
+
+        // Other topic wait is due sooner (5m), active topic wait is due later (20m),
+        // home wait is overdue. Current active topic must still pin to index 0!
+        let wait_other = make_wait(
+            &status.bot.id,
+            "bot_wait_other",
+            &other_sid,
+            Some(item_digest_id),
+            BotWaitKind::CheckBack,
+            "Recheck staging deploy",
+            now_ms + 5 * 60_000,
+        );
+        let wait_active = make_wait(
+            &status.bot.id,
+            "bot_wait_active",
+            &active_sid,
+            Some(item_active.id.clone()),
+            BotWaitKind::WatchPr,
+            "Watch PR #128 CI",
+            now_ms + 20 * 60_000,
+        );
+        let wait_home = make_wait(
+            &status.bot.id,
+            "bot_wait_home",
+            &home_sid,
+            None,
+            BotWaitKind::QuotaResume,
+            "Resume after quota reset",
+            now_ms - 5_000,
+        );
+        status.pending_waits = vec![wait_other, wait_active, wait_home];
+
+        let topics = vec![
+            make_topic(&status.bot.id, &home_sid, "Nova Home", true),
+            make_topic(&status.bot.id, &active_sid, "PR Review Thread", false),
+            make_topic(&status.bot.id, &other_sid, "Staging Release", false),
+        ];
+
+        let item_numbers = build_item_number_index(&status, Some(&digest));
+        let rows = build_wait_display_rows(
+            &status.pending_waits,
+            Some(&active_sid),
+            status.bot.home_session_id.as_ref(),
+            &topics,
+            &status.bot.name,
+            &item_numbers,
+            now_ms,
+            8 * 60,
+            BotSpaceLocale::ZhCn,
+        );
+
+        assert_eq!(rows.len(), 3);
+        // Active topic wait is pinned first despite later due_at_ms.
+        assert_eq!(rows[0].wait_id.as_str(), "bot_wait_active");
+        assert!(rows[0].is_current_topic);
+        assert_eq!(rows[0].topic_label, "PR Review Thread");
+        assert_eq!(rows[0].linked_item_number, Some(9));
+        assert_eq!(rows[0].due_label, "20 分钟后 · 14:20");
+
+        // Non-active waits are sorted by due_at_ms ascending (overdue home first, then 5m other).
+        assert_eq!(rows[1].wait_id.as_str(), "bot_wait_home");
+        assert!(!rows[1].is_current_topic);
+        assert_eq!(rows[1].topic_label, "主话题");
+        assert_eq!(rows[1].linked_item_number, None);
+        assert_eq!(rows[1].due_label, "即将触发");
+        assert!(rows[1].is_due_now);
+
+        assert_eq!(rows[2].wait_id.as_str(), "bot_wait_other");
+        assert!(!rows[2].is_current_topic);
+        assert_eq!(rows[2].topic_label, "Staging Release");
+        assert_eq!(rows[2].linked_item_number, Some(15));
+        assert_eq!(rows[2].due_label, "5 分钟后 · 14:05");
+
+        // Mount card and verify rendered metadata + clicking non-current topic badge jumps!
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted = mount_waits_card(
+            &status,
+            Some(&active_sid),
+            &topics,
+            Some(&digest),
+            &bridge,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap();
+        let texts = mounted.all_texts();
+        let active_prompt_pos = texts
+            .iter()
+            .position(|t| t == "Watch PR #128 CI")
+            .expect("active wait rendered");
+        let other_prompt_pos = texts
+            .iter()
+            .position(|t| t == "Recheck staging deploy")
+            .expect("other wait rendered");
+        assert!(
+            active_prompt_pos < other_prompt_pos,
+            "current-topic wait must render before other-topic waits"
+        );
+        assert!(texts.iter().any(|t| t == "#9"));
+        assert!(texts.iter().any(|t| t == "#15"));
+        assert!(texts.iter().any(|t| t == "20 分钟后 · 14:20"));
+        assert!(texts.iter().any(|t| t == "即将触发"));
+
+        assert!(
+            mounted
+                .find_clickable_ancestor("PR Review Thread")
+                .is_none(),
+            "current topic badge should not be clickable"
+        );
+        mounted.press_text("Staging Release");
+        match rx.try_recv().ok() {
+            Some(BotSpaceCommand::SelectBotTopic { bot_id, session_id }) => {
+                assert_eq!(bot_id, status.bot.id);
+                assert_eq!(session_id, other_sid);
+            }
+            other => panic!("expected SelectBotTopic command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_due_label_formats_countdowns_and_dates_with_injected_timezone() {
+        // 2026-12-07 06:00 UTC == 14:00 UTC+8 == 01:00 UTC-5
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(
+            format_wait_due_label_with_offset(now_ms, now_ms, 8 * 60, BotSpaceLocale::En),
+            "Due now"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(now_ms + 30_000, now_ms, 8 * 60, BotSpaceLocale::En),
+            "In <1m"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 30_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "1 分钟内"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 2 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::En
+            ),
+            "In 2h · 16:00"
+        );
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 2 * 3_600_000 + 30 * 60_000,
+                now_ms,
+                -5 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "2 小时 30 分后 · 03:30"
+        );
+        // 30 hours later from 14:00 Dec 7 (UTC+8) -> 20:00 Dec 8 (Tomorrow)
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 30 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::ZhCn
+            ),
+            "明天 20:00"
+        );
+        // 3 days later -> MM-DD HH:MM in local timezone
+        assert_eq!(
+            format_wait_due_label_with_offset(
+                now_ms + 72 * 3_600_000,
+                now_ms,
+                8 * 60,
+                BotSpaceLocale::En
+            ),
+            "12-10 14:00"
+        );
+    }
+
+    #[test]
+    fn snooze_presets_respect_local_timezone_offset_and_localize_labels() {
+        // 2026-12-07 09:30 UTC:
+        // - In UTC+8 (CST): 17:30 local (>= 17:00) -> "In 3 hours" / "3 小时后" + Tomorrow 09:00 CST (01:00 UTC)
+        // - In UTC-5 (EST): 04:30 local (< 17:00)  -> "Today 18:00" / "今天 18:00" (23:00 UTC) + Tomorrow 09:00 EST (14:00 UTC)
+        let now_utc = Utc.with_ymd_and_hms(2026, 12, 7, 9, 30, 0).unwrap();
+        let now_ms = now_utc.timestamp_millis();
+
+        let cst_zh = build_localized_snooze_presets(now_ms, 8 * 60, BotSpaceLocale::ZhCn);
+        assert_eq!(cst_zh[0].key, "in_3h");
+        assert_eq!(cst_zh[0].label, "3 小时后");
+        assert_eq!(cst_zh[0].until_ms, now_ms + 3 * 3_600_000);
+        assert_eq!(cst_zh[1].key, "tomorrow_9");
+        assert_eq!(cst_zh[1].label, "明天 09:00");
+        assert_eq!(
+            cst_zh[1].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 8, 1, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let est_zh = build_localized_snooze_presets(now_ms, -5 * 60, BotSpaceLocale::ZhCn);
+        assert_eq!(est_zh[0].key, "today_18");
+        assert_eq!(est_zh[0].label, "今天 18:00");
+        assert_eq!(
+            est_zh[0].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 7, 23, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+        assert_eq!(est_zh[1].key, "tomorrow_9");
+        assert_eq!(est_zh[1].label, "明天 09:00");
+        assert_eq!(
+            est_zh[1].until_ms,
+            Utc.with_ymd_and_hms(2026, 12, 8, 14, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let est_en = build_localized_snooze_presets(now_ms, -5 * 60, BotSpaceLocale::En);
+        assert_eq!(est_en[0].label, "Today 18:00");
+        assert_eq!(est_en[1].label, "Tomorrow 09:00");
+        assert_eq!(est_en[2].label, "Next Monday 09:00");
+    }
+
+    #[test]
+    fn snooze_quick_buttons_only_appear_for_needs_you_items_and_emit_local_until_ms() {
+        assert!(should_show_item_snooze_actions(BotItemStatus::NeedsYou));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Planned));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Working));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Waiting));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Done));
+        assert!(!should_show_item_snooze_actions(BotItemStatus::Canceled));
+
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 6, 30, 0)
+            .unwrap()
+            .timestamp_millis(); // 14:30 UTC+8 (< 17:00) -> "今天 18:00" (10:00 UTC)
+
+        // Non-NeedsYou items (Planned, Working, Waiting) must NOT render Snooze controls.
+        let mut status_no_snooze = make_bot_status(home_sid.clone());
+        status_no_snooze.open_items = vec![
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_p",
+                1,
+                "Planned task",
+                BotItemStatus::Planned,
+                now_ms,
+            ),
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_w",
+                2,
+                "Working task",
+                BotItemStatus::Working,
+                now_ms,
+            ),
+            make_item(
+                &status_no_snooze.bot.id,
+                "bot_item_wt",
+                3,
+                "Waiting task",
+                BotItemStatus::Waiting,
+                now_ms,
+            ),
+        ];
+        let (bridge_no, _rx_no) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let no_snooze_texts = mount_items_card(
+            &status_no_snooze,
+            &bridge_no,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap()
+        .all_texts();
+        assert!(!no_snooze_texts.iter().any(|t| t == "稍后提醒"));
+        assert!(!no_snooze_texts.iter().any(|t| t == "今天 18:00"));
+        assert!(!no_snooze_texts.iter().any(|t| t == "明天 09:00"));
+
+        // NeedsYou item renders localized Snooze controls and emits local-timezone SnoozeItem.
+        let mut status_needs_you = make_bot_status(home_sid);
+        let needs_you_item = make_item(
+            &status_needs_you.bot.id,
+            "bot_item_ny",
+            4,
+            "Approve schema migration",
+            BotItemStatus::NeedsYou,
+            now_ms,
+        );
+        status_needs_you.open_items.push(needs_you_item.clone());
+        let (bridge_yes, mut rx_yes) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut mounted = mount_items_card(
+            &status_needs_you,
+            &bridge_yes,
+            BotSpaceLocale::ZhCn,
+            now_ms,
+            8 * 60,
+        )
+        .unwrap();
+        let texts = mounted.all_texts();
+        assert!(texts.iter().any(|t| t == "稍后提醒"));
+        assert!(texts.iter().any(|t| t == "今天 18:00"));
+        assert!(texts.iter().any(|t| t == "明天 09:00"));
+
+        mounted.press_text("今天 18:00");
+        match rx_yes.try_recv().ok() {
+            Some(BotSpaceCommand::SnoozeItem {
+                bot_id,
+                item_id,
+                until_ms,
+            }) => {
+                assert_eq!(bot_id, status_needs_you.bot.id);
+                assert_eq!(item_id, needs_you_item.id);
+                // 18:00 UTC+8 == 10:00 UTC (NOT 18:00 UTC!)
+                let expected = Utc
+                    .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+                    .unwrap()
+                    .timestamp_millis();
+                assert_eq!(until_ms, expected);
+            }
+            other => panic!("expected SnoozeItem command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inspector_rejects_non_web_pr_urls_and_unlisted_wait_topic_jumps() {
+        let home_sid = VibexSessionId::parse("session_home").unwrap();
+        let unlisted_sid = VibexSessionId::parse("session_routine_unlisted").unwrap();
+        let now_ms = Utc
+            .with_ymd_and_hms(2026, 12, 7, 10, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+
+        let mut status = make_bot_status(home_sid.clone());
+        let mut item = make_item(
+            &status.bot.id,
+            "bot_item_url",
+            9,
+            "Check links",
+            BotItemStatus::Working,
+            now_ms,
+        );
+        item.linked_pr_refs = vec![
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 0,
+                url: Some("https://github.com/vibex-ai/vibex/pull/0".to_string()),
+                state: Some("open".to_string()),
+            },
+            BotPrRef {
+                repo: "vibex-ai/vibex".to_string(),
+                number: 42,
+                url: Some("file:///etc/passwd".to_string()),
+                state: Some("open".to_string()),
+            },
+        ];
+        status.open_items.push(item);
+
+        let (bridge_items, mut rx_items) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_items =
+            mount_items_card(&status, &bridge_items, BotSpaceLocale::En, now_ms, 0).unwrap();
+        let item_texts = mounted_items.all_texts();
+        assert!(!item_texts.iter().any(|t| t == "PR #0"));
+        assert!(item_texts.iter().any(|t| t == "PR #42"));
+        assert!(mounted_items.find_clickable_ancestor("PR #42").is_none());
+        assert!(rx_items.try_recv().is_err());
+
+        status.pending_waits.push(make_wait(
+            &status.bot.id,
+            "bot_wait_unlisted",
+            &unlisted_sid,
+            None,
+            BotWaitKind::CheckBack,
+            "Follow up background check",
+            now_ms + 300_000,
+        ));
+        let (bridge_waits, _rx_waits) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mounted_waits = mount_waits_card(
+            &status,
+            Some(&home_sid),
+            &[],
+            None,
+            &bridge_waits,
+            BotSpaceLocale::En,
+            now_ms,
+            0,
+        )
+        .unwrap();
+        assert!(mounted_waits.all_texts().iter().any(|t| t == "Topic"));
+        assert!(mounted_waits.find_clickable_ancestor("Topic").is_none());
     }
 }

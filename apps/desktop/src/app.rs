@@ -491,10 +491,10 @@ use crate::sidebar_aggregate::{
     scoped_element_id,
 };
 use crate::sidebar_mirror::{
-    CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
-    SidebarSessionMirror, SidebarWorkspaceMirror, collect_bot_created_session_ids,
-    collect_bot_managed_session_mirrors, fetch_runtime_sidebar_mirror,
-    parse_mirrored_session_state, write_cache_atomic,
+    BotRuntimeMirror, CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry,
+    SidebarProjectMirror, SidebarSessionMirror, SidebarWorkspaceMirror,
+    collect_bot_created_session_ids, collect_bot_managed_session_mirrors, fetch_runtime_bot_mirror,
+    fetch_runtime_sidebar_mirror, parse_mirrored_session_state, write_cache_atomic,
 };
 use crate::sidebar_store::{
     PendingRemoteSidebarMutation, RuntimeSidebarStore, SidebarRuntimeRenderContext,
@@ -2130,7 +2130,30 @@ fn pending_agent_turn_settled_by_snapshot(
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
     ended_normally: Option<bool>,
+    /// Whether an authoritative timeline read confirmed that the session has no
+    /// conversational turn at all (for example, a brand-new empty session).
+    ///
+    /// A partial timeline load (`authoritative_loaded_turn_status -> None`) or
+    /// a failed probe leaves this `false` so the pre-send queue continues to
+    /// treat the revision as unjudged rather than auto-dispatching.
+    confirmed_no_turn: bool,
     explicitly_cancelled: bool,
+}
+
+impl AutoContinueTurnStatus {
+    /// Turn-boundary verdict that the pre-send queue may act on.
+    ///
+    /// - `Some(Some(true))`: latest turn completed normally.
+    /// - `Some(Some(false))`: latest turn stopped abnormally or is incomplete.
+    /// - `Some(None)`: authoritative read confirmed no conversational turn exists.
+    /// - `None`: revision is still unjudged (partial load or failed probe).
+    fn composer_queue_verdict(self) -> Option<Option<bool>> {
+        match self.ended_normally {
+            Some(ended_normally) => Some(Some(ended_normally)),
+            None if self.confirmed_no_turn => Some(None),
+            None => None,
+        }
+    }
 }
 
 struct AutoContinueProbeTask {
@@ -4707,6 +4730,7 @@ fn clear_remembered_workbench_layout(state: &mut DesktopUiStateV1) {
         ..vibex_desktop_model::PreviewUiState::default()
     };
     state.workspace_layouts.clear();
+    state.session_split.clear();
     state.terminal = vibex_desktop_model::TerminalUiState::default();
     state.right_rail = vibex_desktop_model::RightRailUiState::default();
     state.composer.terminal_ids.clear();
@@ -12625,26 +12649,39 @@ fn composer_queue_waits_for_continuation(
     session_state: Option<AgentSessionState>,
     cached_turn_status: Option<Option<bool>>,
 ) -> bool {
-    if !matches!(
-        behavior,
-        ComposerQueueDispatchBehavior::Automatic | ComposerQueueDispatchBehavior::AfterCompletion
-    ) {
-        return false;
-    }
     let Some(state) = session_state else {
         return false;
     };
     if !matches!(state, AgentSessionState::Idle | AgentSessionState::Error) {
         return false;
     }
-    match cached_turn_status {
-        // This session revision has not been probed yet. Wait for the probe
-        // instead of risking an auto-send after an abnormal stop.
-        None => true,
-        // The probe found no conversational turn, so there is nothing to wait for.
-        Some(None) => false,
-        // Only a confirmed normal completion may auto-send.
-        Some(Some(ended_normally)) => !ended_normally,
+    match behavior {
+        ComposerQueueDispatchBehavior::Automatic
+        | ComposerQueueDispatchBehavior::AfterCompletion => match cached_turn_status {
+            // This session revision has not been probed yet. Wait for the probe
+            // instead of risking an auto-send after an abnormal stop.
+            None => true,
+            // An Error session requires continuation even when no
+            // conversational turn could be read; only an Idle session confirmed
+            // to have no conversational turn has nothing to wait for.
+            Some(None) => state == AgentSessionState::Error,
+            // Only a confirmed normal completion may auto-send.
+            Some(Some(ended_normally)) => !ended_normally,
+        },
+        // A due schedule is still an automatic send: when the previous turn
+        // ended in Error (for example, interrupted on restart) or was confirmed
+        // abnormal, wait for the previous turn to recover and finish normally
+        // instead of overtaking it.
+        ComposerQueueDispatchBehavior::Scheduled => match cached_turn_status {
+            Some(Some(true)) => false,
+            Some(Some(false)) => true,
+            None | Some(None) => state == AgentSessionState::Error,
+        },
+        // Explicit user actions bypass the wait because the user manually asked
+        // for this message to go out.
+        ComposerQueueDispatchBehavior::ForceNext
+        | ComposerQueueDispatchBehavior::AfterInterrupt
+        | ComposerQueueDispatchBehavior::ExplicitSend => false,
     }
 }
 
@@ -13367,8 +13404,9 @@ enum PaneHostKey {
     Group(String),
     /// An ad-hoc split opened on the plain session view (Alt-click, "Open in
     /// split", a drop on the view's edge), held in
-    /// [`VibexWorkbench::ad_hoc_pane_layout`]. Its sessions need share no group
-    /// or project. It is local to this window: never synced to mobile or remote
+    /// [`VibexWorkbench::ad_hoc_pane_layout`]. Its sessions need share no
+    /// group, project or Worktree. It is local to this desktop: saved in
+    /// `DesktopUiStateV1::session_split`, never synced to mobile or remote
     /// clients and never written into the sidebar organization.
     AdHoc,
 }
@@ -14607,6 +14645,55 @@ enum OpenInSplitAvailability {
     /// The split in front already has `SESSION_GROUP_PANE_LIMIT` panes. The
     /// gesture is refused in place: the reader stays on the split.
     PaneLimitReached,
+}
+
+/// Whether the ad-hoc split on screen can become a session group, and why not
+/// when it cannot.
+///
+/// A group is single-Worktree — `RemoteSessionGroup.workspace_id` and the
+/// mobile Worktree cards depend on it — so only a split whose every session
+/// shares one Worktree qualifies, even though the split itself may mix them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SaveSplitAsGroupAvailability {
+    /// Every session shares `workspace_id` of `project_id`; `session_ids` are
+    /// the split's sessions in reading order.
+    Available {
+        project_id: String,
+        workspace_id: String,
+        session_ids: Vec<String>,
+    },
+    /// The split holds fewer than two sessions; a group of one is not a
+    /// workspace.
+    TooFewSessions,
+    /// The split's sessions span more than one Worktree.
+    MixedWorktrees,
+    /// One of the split's sessions already belongs to a session group, which
+    /// a session can only do once.
+    AlreadyGrouped,
+}
+
+impl SaveSplitAsGroupAvailability {
+    /// The reason the action is disabled, for its tooltip.
+    fn disabled_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Available { .. } => None,
+            Self::TooFewSessions => Some(locale::text(
+                "Save as group needs at least two sessions in the split.",
+                "至少需要两个会话才能存为会话组。",
+                "至少需要兩個會話才能存為會話組。",
+            )),
+            Self::MixedWorktrees => Some(locale::text(
+                "Save as group needs every pane in one Worktree.",
+                "所有面板都在同一个 Worktree 下时才能存为会话组。",
+                "所有面板都在同一個 Worktree 下時才能存為會話組。",
+            )),
+            Self::AlreadyGrouped => Some(locale::text(
+                "A session in this split already belongs to a session group.",
+                "此分屏中有会话已属于某个会话组。",
+                "此分割中有會話已屬於某個會話組。",
+            )),
+        }
+    }
 }
 
 /// Which tab of which pane a dragged session tab would land next to.
@@ -16235,8 +16322,10 @@ pub struct VibexWorkbench {
     /// pane id alone, opening a second group reused the first group's view,
     /// which kept rendering that group, or nothing once it was dissolved.
     session_group_pane_views: BTreeMap<(PaneHostKey, String), Entity<SessionGroupPaneView>>,
-    /// The ad-hoc split, when one is open. Local to this window and in memory
-    /// only: it is never written to the sidebar organization and never synced.
+    /// The ad-hoc split, when one is open. Local to this desktop: it is never
+    /// written to the sidebar organization and never synced. It is saved per
+    /// runtime authority in `DesktopUiStateV1::session_split` and restored
+    /// once that authority's sessions have loaded.
     ///
     /// It outlives the selection: selecting a session it does not hold leaves
     /// split view, and selecting one it holds brings the split back. It exists
@@ -16279,6 +16368,9 @@ pub struct VibexWorkbench {
     /// draft creates joins that group. A draft is filed under a folder or a
     /// group, never both: the two setters clear each other.
     new_session_group_id: Option<String>,
+    /// The split pane whose "New chat here" opened the draft: the host and the
+    /// pane id. The session the draft creates is placed in that pane.
+    new_session_pane_target: Option<(PaneHostKey, String)>,
     new_session_open: bool,
     new_session_draft_initialized: bool,
     new_session_project_menu_open: bool,
@@ -18726,6 +18818,7 @@ impl VibexWorkbench {
             pending_initial_turn_interrupt_locks: BTreeSet::new(),
             new_session_folder_id: None,
             new_session_group_id: None,
+            new_session_pane_target: None,
             new_session_open: false,
             new_session_draft_initialized: false,
             new_session_project_menu_open: false,
@@ -23786,6 +23879,17 @@ impl VibexWorkbench {
                                     if this.new_session_group_id.as_deref() == Some(local_id) {
                                         this.new_session_group_id = Some(server_id.clone());
                                     }
+                                    if matches!(
+                                        &this.new_session_pane_target,
+                                        Some((PaneHostKey::Group(id), _)) if id == local_id
+                                    ) && let Some((_, pane_id)) =
+                                        this.new_session_pane_target.take()
+                                    {
+                                        this.new_session_pane_target = Some((
+                                            PaneHostKey::Group(server_id.clone()),
+                                            pane_id,
+                                        ));
+                                    }
                                     let local_item =
                                         SidebarOrganizationItem::Group(local_id.to_string());
                                     let server_item =
@@ -23891,6 +23995,19 @@ impl VibexWorkbench {
                                     );
                                 }
                                 this.schedule_sidebar_mirror_flush(cx);
+                                if !this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&task_runtime_id)
+                                    && this
+                                        .sidebar_store
+                                        .take_deferred_snapshot_refresh(&task_runtime_id)
+                                {
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        task_runtime_id,
+                                        authority,
+                                        cx,
+                                    );
+                                }
                                 cx.notify();
                             } else {
                                 this.sidebar_store.set_organization_revision(
@@ -24029,7 +24146,9 @@ impl VibexWorkbench {
                     let is_focal = this.active_remote_runtime_id().as_deref()
                         == Some(task_runtime_id.as_str())
                         && this.ui_state.sidebar.active_authority() == authority;
-                    if let Ok(Ok(snapshot)) = outcome {
+                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                    } else if let Ok(Ok(snapshot)) = outcome {
                         if is_focal {
                             this.apply_remote_sidebar_organization_snapshot(&snapshot);
                             this.acknowledge_remote_actively_viewed_unread(&snapshot, cx);
@@ -24043,9 +24162,6 @@ impl VibexWorkbench {
                         }
                         this.schedule_sidebar_mirror_flush(cx);
                         cx.notify();
-                    }
-                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
-                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                     }
                 });
             },
@@ -24920,6 +25036,19 @@ impl VibexWorkbench {
         // stop that was durably recorded holds them back here too.
         self.auto_continue_paused_turn_session_ids
             .extend(auto_continue_stopped_session_ids);
+        if self.sessions_loaded {
+            self.rehydrate_auto_continue_session_ids();
+            let auto_continue_sessions = self
+                .sessions
+                .iter()
+                .chain(self.delegated_sessions.values())
+                .filter(|session| self.auto_continue_session_ids.contains(session.id.as_str()))
+                .map(|session| session.id.clone())
+                .collect::<Vec<_>>();
+            for session_id in auto_continue_sessions {
+                self.sync_auto_continue_for_session(&session_id, cx);
+            }
+        }
         self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
         self.sidebar_state.pinned_ids = self.ui_state.sidebar.pinned_session_ids.clone();
         self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
@@ -27790,6 +27919,14 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.pending_scoped_new_project_menu = false;
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt == runtime_id)
+        {
+            self.bot_shell.pending_scoped_target = None;
+        }
         if !self
             .runtime_pool
             .state(runtime_id)
@@ -28762,6 +28899,9 @@ impl VibexWorkbench {
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
         let outgoing_id = self.runtime_registry.active_runtime_id().to_string();
+        if outgoing_id != client.runtime_id {
+            self.capture_outgoing_focal_bot_mirror();
+        }
         if outgoing_id != client.runtime_id
             && self.sessions_loaded
             && (!self.workspaces.is_empty() || !self.sessions.is_empty())
@@ -31390,6 +31530,9 @@ impl VibexWorkbench {
     /// Makes the embedded runtime authoritative again. A parked runtime is
     /// reused as-is; only a shell that never started one pays for a boot.
     fn activate_local_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_registry.active_runtime_id() != LOCAL_RUNTIME_ID {
+            self.capture_outgoing_focal_bot_mirror();
+        }
         if self.runtime_registry.active_runtime_id() != LOCAL_RUNTIME_ID
             && self.sessions_loaded
             && (!self.workspaces.is_empty() || !self.sessions.is_empty())
@@ -31513,9 +31656,10 @@ impl VibexWorkbench {
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
-        // The ad-hoc split holds the previous authority's sessions, and it is
-        // in memory only, so it ends with that authority.
-        self.dissolve_ad_hoc_pane_layout();
+        // The ad-hoc split holds the previous authority's sessions. It stays
+        // saved under that authority and comes back when its sessions do.
+        self.park_ad_hoc_pane_layout();
+        self.new_session_pane_target = None;
         self.pending_new_session = None;
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
@@ -31677,6 +31821,14 @@ impl VibexWorkbench {
         if self.runtime_switch_pending.is_some() {
             return;
         }
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt != &id)
+        {
+            self.bot_shell.pending_scoped_target = None;
+        }
         self.close_runtime_manager(cx);
         if self.runtime_registry.active_runtime_id() == id
             && (id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
@@ -31830,6 +31982,15 @@ impl VibexWorkbench {
         self.sidebar_store.remove_runtime(&id);
         if self.sidebar_mirrors.remove(&id) {
             self.schedule_sidebar_mirror_flush(cx);
+        }
+        self.bot_shell.runtime_mirrors.remove(&id);
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt == &id)
+        {
+            self.bot_shell.pending_scoped_target = None;
         }
         self.config_scope.prune_removed_runtime(&id);
         if self.config_bound_runtime_id.as_deref() == Some(id.as_str()) {
@@ -32079,19 +32240,96 @@ impl VibexWorkbench {
             .count()
     }
 
+    /// Toggles the unified multi-instance sidebar layout (`Tabs` <-> `Grouped`)
+    /// shared by both Projects and Bots views.
+    fn toggle_sidebar_multi_instance_layout(&mut self, cx: &mut Context<Self>) {
+        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        if self.is_sidebar_instance_tabs_view_active() {
+            if !in_bot_mode {
+                self.save_current_sidebar_instance_tab_scroll_offset();
+            }
+            self.sidebar_last_rendered_instance_tab_id = None;
+            self.cancel_pending_sidebar_instance_tab_scroll_restore();
+        }
+        self.ui_state.sidebar.multi_instance_layout =
+            self.ui_state.sidebar.multi_instance_layout.toggled();
+        if self.is_sidebar_instance_tabs_view_active() {
+            let active_id = self.runtime_registry.active_runtime_id().to_string();
+            self.sidebar_multi_instance_selected_tab_id = Some(active_id.clone());
+            self.sync_sidebar_batch_mode_on_tab_change(&active_id);
+            self.pending_sidebar_tab_scroll = true;
+            if !in_bot_mode {
+                self.sidebar_last_rendered_instance_tab_id = Some(active_id.clone());
+                self.restore_sidebar_instance_tab_scroll_offset(&active_id);
+            }
+        }
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    /// Trailing toggle button placed beside the top `All instances` switcher to
+    /// switch both Projects and Bots between `Tabs` and `Grouped` layouts.
+    fn render_sidebar_multi_instance_layout_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (icon_path, tip) = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            (
+                "icons/vibex/layers.svg",
+                locale::text(
+                    "Switch to grouped instances",
+                    "切换为实例分组视图",
+                    "切換為執行個體分組檢視",
+                ),
+            )
+        } else {
+            (
+                "icons/vibex/columns-2.svg",
+                locale::text(
+                    "Switch to instance tabs",
+                    "切换为实例标签页视图",
+                    "切換為執行個體分頁檢視",
+                ),
+            )
+        };
+        Button::new("sidebar-multi-instance-layout")
+            .small()
+            .ghost()
+            .compact()
+            .w(px(30.0))
+            .h(px(32.0))
+            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .icon(sidebar_icon(icon_path))
+            .tooltip(tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sidebar_multi_instance_layout(cx);
+            }))
+            .into_any_element()
+    }
+
     /// Top-of-sidebar instance switcher container.
     ///
-    /// Always spans the full sidebar width in both single-host and multi-host
-    /// states; users can open the switcher popover to view or add remote
-    /// instances.
+    /// Spans the full sidebar width in single-host and single-instance scopes,
+    /// and pairs with the unified `Tabs` / `Grouped` multi-instance layout
+    /// toggle on the right when an aggregated scope (`All` / `Online`) is
+    /// active.
     fn render_sidebar_instance_switcher(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let aggregated_scope = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        h_flex()
             .w_full()
-            .child(self.render_runtime_manager_trigger(window, cx))
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_runtime_manager_trigger(window, cx)),
+            )
+            .when(aggregated_scope, |this| {
+                this.child(self.render_sidebar_multi_instance_layout_button(cx))
+            })
             .into_any_element()
     }
 
@@ -34332,6 +34570,7 @@ impl VibexWorkbench {
 
         enum MirrorSignal {
             Snapshot(Box<crate::sidebar_mirror::RuntimeSidebarMirror>),
+            BotMirror(Box<BotRuntimeMirror>),
             Renamed(String),
             Disconnected,
         }
@@ -34347,15 +34586,26 @@ impl VibexWorkbench {
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             let facade = pump_backend.facade();
             let mut current_name = display_name;
-            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                pump_runtime_id.clone(),
-                current_name.clone(),
-                &facade,
-                unix_timestamp_ms(),
-            )
-            .await
+            let (mirror_res, bot_mirror_res) = tokio::join!(
+                fetch_runtime_sidebar_mirror(
+                    pump_runtime_id.clone(),
+                    current_name.clone(),
+                    &facade,
+                    unix_timestamp_ms(),
+                ),
+                fetch_runtime_bot_mirror(&facade),
+            );
+            if let Ok(mirror) = mirror_res
                 && tx
                     .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if let Ok(bot_mirror) = bot_mirror_res
+                && tx
+                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                     .await
                     .is_err()
             {
@@ -34367,6 +34617,7 @@ impl VibexWorkbench {
             };
             let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
             let mut last_refresh = std::time::Instant::now();
+            let mut last_bot_refresh = std::time::Instant::now();
             loop {
                 enum PumpWake {
                     Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
@@ -34413,13 +34664,45 @@ impl VibexWorkbench {
                     PumpWake::Backend(Ok(Some(event)))
                         if backend_event_invalidates_sidebar_mirror(&event) =>
                     {
+                        let refresh_bots = matches!(
+                            event,
+                            BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+                                | BackendEvent::Lagged { .. }
+                        );
                         let elapsed = last_refresh.elapsed();
                         let min_gap = Duration::from_millis(400);
                         if elapsed < min_gap {
                             tokio::time::sleep(min_gap - elapsed).await;
                         }
                         last_refresh = std::time::Instant::now();
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                        if refresh_bots {
+                            last_bot_refresh = last_refresh;
+                            let (mirror_res, bot_mirror_res) = tokio::join!(
+                                fetch_runtime_sidebar_mirror(
+                                    pump_runtime_id.clone(),
+                                    current_name.clone(),
+                                    &facade,
+                                    unix_timestamp_ms(),
+                                ),
+                                fetch_runtime_bot_mirror(&facade),
+                            );
+                            if let Ok(mirror) = mirror_res
+                                && tx
+                                    .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if let Ok(bot_mirror) = bot_mirror_res
+                                && tx
+                                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        } else if let Ok(mirror) = fetch_runtime_sidebar_mirror(
                             pump_runtime_id.clone(),
                             current_name.clone(),
                             &facade,
@@ -34451,15 +34734,47 @@ impl VibexWorkbench {
                             tokio::time::sleep(min_gap - elapsed).await;
                         }
                         last_refresh = std::time::Instant::now();
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
+                        last_bot_refresh = last_refresh;
+                        let (mirror_res, bot_mirror_res) = tokio::join!(
+                            fetch_runtime_sidebar_mirror(
+                                pump_runtime_id.clone(),
+                                current_name.clone(),
+                                &facade,
+                                unix_timestamp_ms(),
+                            ),
+                            fetch_runtime_bot_mirror(&facade),
+                        );
+                        if let Ok(mirror) = mirror_res
                             && tx
                                 .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(bot_mirror) = bot_mirror_res
+                            && tx
+                                .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                    ))) => {
+                        let elapsed = last_bot_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_bot_refresh = std::time::Instant::now();
+                        if let Ok(bot_mirror) = fetch_runtime_bot_mirror(&facade).await
+                            && tx
+                                .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
                                 .is_err()
                         {
@@ -34509,6 +34824,20 @@ impl VibexWorkbench {
                                 }
                                 if outcome.visual_changed {
                                     this.sidebar_store.invalidate_projection(&drain_id);
+                                    cx.notify();
+                                }
+                                true
+                            }
+                            MirrorSignal::BotMirror(bot_mirror) => {
+                                let changed = this
+                                    .bot_shell
+                                    .runtime_mirrors
+                                    .get(&drain_id)
+                                    .is_none_or(|prev| prev != bot_mirror.as_ref());
+                                if changed {
+                                    this.bot_shell
+                                        .runtime_mirrors
+                                        .insert(drain_id.clone(), *bot_mirror);
                                     cx.notify();
                                 }
                                 true
@@ -34952,6 +35281,7 @@ impl VibexWorkbench {
 
         enum LocalPumpSignal {
             Mirror(Box<RuntimeSidebarMirror>),
+            BotMirror(Box<BotRuntimeMirror>),
             UnreadCompleted {
                 session_id: String,
                 watermark: i64,
@@ -34966,15 +35296,26 @@ impl VibexWorkbench {
         let (tx, mut rx) = mpsc::channel::<LocalPumpSignal>(16);
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             let facade = Arc::new(NativeBackend::new(local_runtime.clone())).facade();
-            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                LOCAL_RUNTIME_ID.to_string(),
-                display_name.clone(),
-                &facade,
-                unix_timestamp_ms(),
-            )
-            .await
+            let (mirror_res, bot_mirror_res) = tokio::join!(
+                fetch_runtime_sidebar_mirror(
+                    LOCAL_RUNTIME_ID.to_string(),
+                    display_name.clone(),
+                    &facade,
+                    unix_timestamp_ms(),
+                ),
+                fetch_runtime_bot_mirror(&facade),
+            );
+            if let Ok(mirror) = mirror_res
                 && tx
                     .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if let Ok(bot_mirror) = bot_mirror_res
+                && tx
+                    .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                     .await
                     .is_err()
             {
@@ -35089,7 +35430,10 @@ impl VibexWorkbench {
                         vibex_core::BotEvent::ManagedSessionUpdated { .. }
                         | vibex_core::BotEvent::BotUpdated { .. }
                         | vibex_core::BotEvent::BotCreated { .. }
-                        | vibex_core::BotEvent::BotDeleted { .. },
+                        | vibex_core::BotEvent::BotDeleted { .. }
+                        | vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
                     ))) => {}
                     LocalPumpWake::Bot(Ok(Some(_))) => continue,
                     LocalPumpWake::Bot(Ok(None) | Err(_)) => {
@@ -35103,15 +35447,26 @@ impl VibexWorkbench {
                     tokio::time::sleep(min_gap - elapsed).await;
                 }
                 last_refresh = std::time::Instant::now();
-                if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                    LOCAL_RUNTIME_ID.to_string(),
-                    display_name.clone(),
-                    &facade,
-                    unix_timestamp_ms(),
-                )
-                .await
+                let (mirror_res, bot_mirror_res) = tokio::join!(
+                    fetch_runtime_sidebar_mirror(
+                        LOCAL_RUNTIME_ID.to_string(),
+                        display_name.clone(),
+                        &facade,
+                        unix_timestamp_ms(),
+                    ),
+                    fetch_runtime_bot_mirror(&facade),
+                );
+                if let Ok(mirror) = mirror_res
                     && tx
                         .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if let Ok(bot_mirror) = bot_mirror_res
+                    && tx
+                        .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                         .await
                         .is_err()
                 {
@@ -35142,6 +35497,19 @@ impl VibexWorkbench {
                                 }
                                 if outcome.visual_changed {
                                     this.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
+                                    cx.notify();
+                                }
+                            }
+                            LocalPumpSignal::BotMirror(bot_mirror) => {
+                                let changed = this
+                                    .bot_shell
+                                    .runtime_mirrors
+                                    .get(LOCAL_RUNTIME_ID)
+                                    .is_none_or(|prev| prev != bot_mirror.as_ref());
+                                if changed {
+                                    this.bot_shell
+                                        .runtime_mirrors
+                                        .insert(LOCAL_RUNTIME_ID.to_string(), *bot_mirror);
                                     cx.notify();
                                 }
                             }
@@ -35260,9 +35628,30 @@ impl VibexWorkbench {
         ));
     }
 
+    /// Resolves the currently selected instance tab's `runtime_id` when the
+    /// sidebar is in multi-instance `Tabs` view (`All` / `Online` + `Tabs`).
+    pub(super) fn selected_sidebar_instance_tab_runtime_id(&self) -> Option<String> {
+        if self.runtime_registry.runtimes.is_empty() || !self.is_sidebar_instance_tabs_view_active()
+        {
+            return None;
+        }
+        let visible = self.visible_aggregated_runtime_ids();
+        let active_id = self.runtime_registry.active_runtime_id();
+        self.sidebar_multi_instance_selected_tab_id
+            .as_ref()
+            .filter(|id| visible.iter().any(|v| v == *id))
+            .cloned()
+            .or_else(|| visible.iter().find(|v| v.as_str() == active_id).cloned())
+            .or_else(|| visible.into_iter().next())
+    }
+
     /// Selects an instance tab in `SidebarMultiInstanceLayout::Tabs`, saving
     /// the outgoing tab's scroll offset and optionally restoring the incoming
     /// tab's remembered vertical scroll offset.
+    ///
+    /// When the sidebar is currently in `Bots` mode and the clicked instance is
+    /// already online, also swaps focal authority to that instance so the
+    /// right-hand Bot conversation switches in lockstep with the left sidebar.
     fn select_sidebar_instance_tab(
         &mut self,
         runtime_id: &str,
@@ -35273,6 +35662,12 @@ impl VibexWorkbench {
         if target.is_empty() {
             return;
         }
+        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let should_sync_bot_canvas = in_bot_mode
+            && self.is_sidebar_instance_tabs_view_active()
+            && target != self.runtime_registry.active_runtime_id()
+            && self.runtime_switch_pending.is_none()
+            && (target == LOCAL_RUNTIME_ID || self.runtime_pool.has_online_client(target));
         let current_tab = self
             .sidebar_multi_instance_selected_tab_id
             .as_deref()
@@ -35280,23 +35675,44 @@ impl VibexWorkbench {
         if current_tab == Some(target) {
             self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
             self.pending_sidebar_tab_scroll = true;
+            if should_sync_bot_canvas {
+                self.select_scoped_bot_target(
+                    target.to_string(),
+                    bot_wiring::PendingScopedBotTarget::Default,
+                    cx,
+                );
+                return;
+            }
             cx.notify();
             return;
         }
-        if self.is_sidebar_instance_tabs_view_active() {
+        if self.is_sidebar_instance_tabs_view_active() && !in_bot_mode {
             self.save_current_sidebar_instance_tab_scroll_offset();
         }
         self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
         self.sync_sidebar_batch_mode_on_tab_change(target);
         if self.is_sidebar_instance_tabs_view_active() {
-            self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
-            if restore_scroll {
-                self.restore_sidebar_instance_tab_scroll_offset(target);
-            } else {
+            if in_bot_mode {
+                self.sidebar_last_rendered_instance_tab_id = None;
                 self.cancel_pending_sidebar_instance_tab_scroll_restore();
+            } else {
+                self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
+                if restore_scroll {
+                    self.restore_sidebar_instance_tab_scroll_offset(target);
+                } else {
+                    self.cancel_pending_sidebar_instance_tab_scroll_restore();
+                }
             }
         }
         self.pending_sidebar_tab_scroll = true;
+        if should_sync_bot_canvas {
+            self.select_scoped_bot_target(
+                target.to_string(),
+                bot_wiring::PendingScopedBotTarget::Default,
+                cx,
+            );
+            return;
+        }
         cx.notify();
     }
 
@@ -35424,6 +35840,7 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.pending_scoped_new_project_menu = false;
+        self.bot_shell.pending_scoped_target = None;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
         self.pending_scoped_session_record_history = record_history;
         self.pending_scoped_session_locate = locate_in_sidebar;
@@ -36327,11 +36744,53 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Renders the shared multi-instance horizontal tab strip when an
+    /// aggregated runtime scope (`All` / `Online`) is in `Tabs` layout.
+    ///
+    /// Mounted directly above the `[ Projects | Bots ]` switcher in
+    /// [`Self::render_agent_sidebar_top_nav`] so selecting an instance updates
+    /// both Projects and Bots sidebars together.
+    fn render_sidebar_instance_tabs_strip_if_active(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        if !is_aggregated || !self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            return None;
+        }
+        let model = self.build_aggregated_sidebar_model_for_render();
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let available_ids = self.all_registered_runtime_ids();
+        let selected_tab_id = self
+            .sidebar_multi_instance_selected_tab_id
+            .as_ref()
+            .filter(|id| model.sections.iter().any(|s| s.runtime_id == **id))
+            .cloned()
+            .or_else(|| {
+                model
+                    .sections
+                    .iter()
+                    .find(|s| s.runtime_id == active_id)
+                    .map(|s| s.runtime_id.clone())
+            })
+            .or_else(|| model.sections.first().map(|s| s.runtime_id.clone()));
+        selected_tab_id.as_deref().map(|selected_id| {
+            self.render_aggregated_instance_tabs(
+                &model.sections,
+                selected_id,
+                &active_id,
+                &available_ids,
+                cx,
+            )
+        })
+    }
+
     /// Renders the aggregated sidebar (`All` / `Online` scopes) in either:
     /// - `Grouped`: collapsible, draggable per-instance sections with clean tonal
     ///   host headers and full single-instance tree parity inside each instance.
-    /// - `Tabs`: a pinned, horizontally scrollable instance tab strip right under
-    ///   the Projects toolbar, showing the selected instance's full tree below.
+    /// - `Tabs`: renders the selected instance's full tree under the shared
+    ///   instance tab strip pinned above `[ Projects | Bots ]`.
     ///
     /// Returns `(optional_pinned_tabs_strip, scrollable_list_elements)`.
     fn render_aggregated_sidebar_content(
@@ -36387,15 +36846,9 @@ impl VibexWorkbench {
             self.sidebar_last_rendered_instance_tab_id = None;
         }
 
-        let instance_tabs_strip = selected_tab_id.as_deref().map(|selected_id| {
-            self.render_aggregated_instance_tabs(
-                &model.sections,
-                selected_id,
-                &active_id,
-                &available_ids,
-                cx,
-            )
-        });
+        // The shared horizontal instance tab strip now mounts above
+        // `[ Projects | Bots ]` inside `render_agent_sidebar_top_nav`.
+        let instance_tabs_strip: Option<AnyElement> = None;
 
         // 1. Inline connecting banner (Esc-cancellable)
         if let Some(pending_id) = self.runtime_switch_pending.clone() {
@@ -37282,10 +37735,11 @@ impl VibexWorkbench {
             .min_w_0()
             .items_center()
             .gap_1p5()
+            .mt_2()
             .px_4()
             .pt_2()
-            .pb_1p5()
-            .border_b_1()
+            .pb_0p5()
+            .border_t_1()
             .border_color(cx.theme().sidebar_border.opacity(0.45))
             .overflow_x_scroll()
             .track_scroll(&self.sidebar_instance_tabs_scroll)
@@ -37358,6 +37812,20 @@ impl VibexWorkbench {
             let ctx_entity = weak_self.clone();
             let ctx_rt_id = rt_id.clone();
             let ctx_avail = available_ids.to_vec();
+
+            let unselected_unread_count = if is_selected {
+                0
+            } else {
+                let projects_unread = self.projects_unread_count_for_runtime(&rt_id);
+                let bots_unread = if self.ui_state.bot_sidebar.enabled
+                    && self.ui_state.bot_sidebar.show_unread_badge
+                {
+                    self.bots_unread_count_for_runtime(&rt_id)
+                } else {
+                    0
+                };
+                projects_unread.saturating_add(bots_unread)
+            };
 
             let chip = h_flex()
                 .id(scoped_element_id("agg-tab", &rt_id, "chip"))
@@ -37503,6 +37971,33 @@ impl VibexWorkbench {
                             .font_features(tabular_numerals())
                             .text_color(cx.theme().warning)
                             .child(section.attention_count.to_string()),
+                    )
+                })
+                .when(unselected_unread_count > 0, |this| {
+                    let count_label = if unselected_unread_count > 99 {
+                        "99+".to_string()
+                    } else {
+                        unselected_unread_count.to_string()
+                    };
+                    this.child(
+                        div()
+                            .flex_none()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(cx
+                                .theme()
+                                .success
+                                .opacity(if is_dark { 0.18 } else { 0.15 }))
+                            .text_size(px(10.0))
+                            .font_semibold()
+                            .font_features(tabular_numerals())
+                            .text_color(cx.theme().success)
+                            .child(count_label),
                     )
                 });
 
@@ -38611,36 +39106,7 @@ impl VibexWorkbench {
                             // `restored_auto_continue_session_ids` only knows
                             // about persisted per-session `true` values, so a
                             // project-enabled session must be added here too.
-                            let unresolved_auto_continue = this
-                                .auto_continue_session_ids
-                                .iter()
-                                .filter(|id| this.registered_session(id).is_none())
-                                .cloned()
-                                .collect::<BTreeSet<_>>();
-                            this.auto_continue_session_ids = this
-                                .sessions
-                                .iter()
-                                .chain(this.delegated_sessions.values())
-                                .filter(|session| {
-                                    let delegated =
-                                        this.is_delegated_child_session(session.id.as_str());
-                                    let project_default =
-                                        this.project_auto_continue_enabled(&session.project_id);
-                                    this.ui_state
-                                        .session
-                                        .auto_continue_session_overrides
-                                        .get(session.id.as_str())
-                                        .copied()
-                                        .unwrap_or(!delegated && project_default)
-                                })
-                                .map(|session| session.id.as_str().to_string())
-                                .chain(unresolved_auto_continue)
-                                .collect();
-                            // A persisted pause only applies while the
-                            // auto-continue preference itself is still on.
-                            this.auto_continue_paused_session_ids.retain(|session_id| {
-                                this.auto_continue_session_ids.contains(session_id)
-                            });
+                            this.rehydrate_auto_continue_session_ids();
                             let workspaces = if reconciles_optimistic_project_deletions
                                 || this.optimistically_removed_project_ids.is_empty()
                             {
@@ -38702,7 +39168,26 @@ impl VibexWorkbench {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
                                 this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
+                                this.sidebar_store
+                                    .take_deferred_snapshot_refresh(&overview_runtime_id);
                                 sidebar_installed = true;
+                            } else if !sidebar_installed
+                                && remote_sidebar_organization.is_some()
+                                && this.remote_client.is_some()
+                            {
+                                if this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&overview_runtime_id)
+                                {
+                                    this.sidebar_store
+                                        .mark_deferred_snapshot_refresh(&overview_runtime_id);
+                                } else {
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        overview_runtime_id.clone(),
+                                        authority.clone(),
+                                        cx,
+                                    );
+                                }
                             }
                             // Rows, workspaces and (when flagged) the sidebar
                             // organisation are installed: the revision they
@@ -39446,6 +39931,7 @@ impl VibexWorkbench {
         valid_session_ids.extend(self.pending_session_restore_ids.iter().cloned());
         valid_session_ids.extend(self.auto_continue_session_ids.iter().cloned());
         valid_session_ids.retain(|id| !self.session_hidden_from_sidebar(id));
+        self.restore_ad_hoc_pane_layout();
         self.prune_ad_hoc_pane_layout();
         let mut seen = BTreeSet::new();
         self.sidebar_state
@@ -40292,6 +40778,36 @@ impl VibexWorkbench {
             .copied()
     }
 
+    fn rehydrate_auto_continue_session_ids(&mut self) {
+        let unresolved_auto_continue = self
+            .auto_continue_session_ids
+            .iter()
+            .filter(|id| self.registered_session(id).is_none())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.auto_continue_session_ids = self
+            .sessions
+            .iter()
+            .chain(self.delegated_sessions.values())
+            .filter(|session| {
+                let delegated = self.is_delegated_child_session(session.id.as_str());
+                let project_default = self.project_auto_continue_enabled(&session.project_id);
+                self.ui_state
+                    .session
+                    .auto_continue_session_overrides
+                    .get(session.id.as_str())
+                    .copied()
+                    .unwrap_or(!delegated && project_default)
+            })
+            .map(|session| session.id.as_str().to_string())
+            .chain(unresolved_auto_continue)
+            .collect();
+        // A persisted pause only applies while the auto-continue preference
+        // itself is still on.
+        self.auto_continue_paused_session_ids
+            .retain(|session_id| self.auto_continue_session_ids.contains(session_id));
+    }
+
     fn cache_auto_continue_turn_status(
         &mut self,
         session_id: &VibexSessionId,
@@ -40299,20 +40815,41 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cache_auto_continue_turn_status_with_cancellation(
+        self.cache_auto_continue_turn_status_detailed(
             session_id,
             session_updated_at_ms,
             ended_normally,
+            false,
             false,
             cx,
         )
     }
 
+    #[cfg(test)]
     fn cache_auto_continue_turn_status_with_cancellation(
         &mut self,
         session_id: &VibexSessionId,
         session_updated_at_ms: i64,
         ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cache_auto_continue_turn_status_detailed(
+            session_id,
+            session_updated_at_ms,
+            ended_normally,
+            false,
+            explicitly_cancelled,
+            cx,
+        )
+    }
+
+    fn cache_auto_continue_turn_status_detailed(
+        &mut self,
+        session_id: &VibexSessionId,
+        session_updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        confirmed_no_turn: bool,
         explicitly_cancelled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -40337,13 +40874,15 @@ impl VibexWorkbench {
         // that never arrived. Reselecting the session looked like a fix only
         // because its next load ran before the next probe did.
         let judged_revision = ended_normally.is_some();
+        let confirmed_no_turn = !judged_revision && confirmed_no_turn;
         let keeps_cached_verdict = !judged_revision
+            && !confirmed_no_turn
             && self
                 .auto_continue_turn_statuses
                 .get(session_id.as_str())
                 .is_some_and(|status| {
                     status.session_updated_at_ms == session_updated_at_ms
-                        && status.ended_normally.is_some()
+                        && (status.ended_normally.is_some() || status.confirmed_no_turn)
                 });
         let changed = if keeps_cached_verdict {
             // The verdict already cached for this revision stands, and the sync
@@ -40356,12 +40895,14 @@ impl VibexWorkbench {
                     AutoContinueTurnStatus {
                         session_updated_at_ms,
                         ended_normally,
+                        confirmed_no_turn,
                         explicitly_cancelled,
                     },
                 )
                 .is_none_or(|previous| {
                     previous.session_updated_at_ms != session_updated_at_ms
                         || previous.ended_normally != ended_normally
+                        || previous.confirmed_no_turn != confirmed_no_turn
                         || previous.explicitly_cancelled != explicitly_cancelled
                 })
         };
@@ -40447,6 +40988,7 @@ impl VibexWorkbench {
             let unjudged = matches!(state, AgentSessionState::Idle | AgentSessionState::Error)
                 && self
                     .cached_auto_continue_turn_status(&session_id, revision)
+                    .and_then(AutoContinueTurnStatus::composer_queue_verdict)
                     .is_none();
             if superseded || unjudged {
                 self.mark_composer_queue_for_recheck(&session_id);
@@ -40558,32 +41100,46 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let (ended_normally, explicitly_cancelled) = match outcome {
-                            Ok(Ok(page)) if page.session_id == probe_session_id => (
-                                latest_timeline_turn_ended_normally(&page.items),
-                                latest_timeline_turn_was_explicitly_cancelled(&page.items),
-                            ),
-                            _ => this
-                                .timeline
-                                .session_id
-                                .as_ref()
-                                .filter(|timeline_session_id| {
-                                    *timeline_session_id == &probe_session_id
-                                })
-                                .map(|_| {
+                        let (ended_normally, confirmed_no_turn, explicitly_cancelled) =
+                            match outcome {
+                                Ok(Ok(page)) if page.session_id == probe_session_id => {
+                                    let ended = latest_timeline_turn_ended_normally(&page.items);
+                                    let confirmed_empty = ended.is_none() && !page.has_older;
                                     (
-                                        latest_timeline_turn_ended_normally(&this.timeline.items),
-                                        latest_timeline_turn_was_explicitly_cancelled(
-                                            &this.timeline.items,
-                                        ),
+                                        ended,
+                                        confirmed_empty,
+                                        latest_timeline_turn_was_explicitly_cancelled(&page.items),
                                     )
-                                })
-                                .unwrap_or((None, false)),
-                        };
-                        let changed = this.cache_auto_continue_turn_status_with_cancellation(
+                                }
+                                _ => this
+                                    .timeline
+                                    .session_id
+                                    .as_ref()
+                                    .filter(|timeline_session_id| {
+                                        *timeline_session_id == &probe_session_id
+                                            && !this.timeline.needs_authoritative_refetch
+                                    })
+                                    .map(|_| {
+                                        let ended = latest_timeline_turn_ended_normally(
+                                            &this.timeline.items,
+                                        );
+                                        let confirmed_empty =
+                                            ended.is_none() && !this.timeline_has_older;
+                                        (
+                                            ended,
+                                            confirmed_empty,
+                                            latest_timeline_turn_was_explicitly_cancelled(
+                                                &this.timeline.items,
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or((None, false, false)),
+                            };
+                        let changed = this.cache_auto_continue_turn_status_detailed(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
+                            confirmed_no_turn,
                             explicitly_cancelled,
                             cx,
                         );
@@ -40596,7 +41152,9 @@ impl VibexWorkbench {
                         // probe, and its read can race the turn's own write.
                         // The attempt budget bounds the asking.
                         ended_normally.is_none()
-                            && this.auto_continue_probe_retry_allowed(&probe_session_id)
+                            && (this.auto_continue_probe_retry_allowed(&probe_session_id)
+                                || (!confirmed_no_turn
+                                    && this.composer_queue_probe_retry_allowed(&probe_session_id)))
                     })
                     .unwrap_or(false);
                 if !retry {
@@ -40659,10 +41217,34 @@ impl VibexWorkbench {
         {
             return;
         }
-        if !self.auto_continue_probe_retry_allowed(session_id) {
+        let retry_for_queue = !self
+            .cached_auto_continue_turn_status(session_id, session_updated_at_ms)
+            .is_some_and(|status| status.confirmed_no_turn)
+            && self.composer_queue_probe_retry_allowed(session_id);
+        if !self.auto_continue_probe_retry_allowed(session_id) && !retry_for_queue {
             return;
         }
         self.start_auto_continue_probe(session_id.clone(), session_updated_at_ms, cx);
+    }
+
+    /// Whether a queued message waiting on an unjudged settled turn may retry
+    /// its completion probe within the per-revision attempt budget.
+    fn composer_queue_probe_retry_allowed(&self, session_id: &VibexSessionId) -> bool {
+        self.composer_queue
+            .iter()
+            .any(|message| message.session_id == *session_id)
+            && self
+                .registered_session(session_id.as_str())
+                .is_some_and(|session| {
+                    matches!(
+                        session.state,
+                        AgentSessionState::Idle | AgentSessionState::Error
+                    )
+                })
+            && self
+                .auto_continue_probe_attempts
+                .get(session_id.as_str())
+                .is_none_or(|attempt| attempt.attempts < AUTO_CONTINUE_PROBE_MAX_ATTEMPTS)
     }
 
     /// Whether an attempt that could not judge its revision is worth repeating.
@@ -57090,14 +57672,13 @@ impl VibexWorkbench {
         let session_id = message.session_id.clone();
         let session = self.registered_session(session_id.as_str());
         let session_state = session.map(|session| session.state);
-        let cached_turn_status = session.and_then(|session| {
-            self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
-        });
-        let waits_for_continuation = composer_queue_waits_for_continuation(
-            behavior,
-            session_state,
-            cached_turn_status.map(|status| status.ended_normally),
-        );
+        let cached_turn_verdict = session
+            .and_then(|session| {
+                self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
+            })
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict);
+        let waits_for_continuation =
+            composer_queue_waits_for_continuation(behavior, session_state, cached_turn_verdict);
         if message
             .scheduled_at_ms
             .is_some_and(|at_ms| at_ms > unix_timestamp_ms())
@@ -57117,7 +57698,7 @@ impl VibexWorkbench {
             self.composer_queue.insert(insert_at, message);
             self.enqueue_remote_composer_queue_message(&queued_snapshot, cx);
             self.start_message_schedule_timer(window, cx);
-            if waits_for_continuation && cached_turn_status.is_none() {
+            if waits_for_continuation && cached_turn_verdict.is_none() {
                 // An unobserved revision is not proof of a normal completion:
                 // probe it so a later frame can release the queue once the
                 // latest turn is known. Waiting never pauses the queue — only
@@ -57442,6 +58023,7 @@ impl VibexWorkbench {
         };
         if self
             .cached_auto_continue_turn_status(session_id, session_updated_at_ms)
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict)
             .is_some()
         {
             return true;
@@ -57515,14 +58097,13 @@ impl VibexWorkbench {
         }
         let session = self.registered_session(session_id.as_str());
         let session_state = session.map(|session| session.state);
-        let cached_turn_status = session.and_then(|session| {
-            self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
-        });
-        let waits_for_continuation = composer_queue_waits_for_continuation(
-            behavior,
-            session_state,
-            cached_turn_status.map(|status| status.ended_normally),
-        );
+        let cached_turn_verdict = session
+            .and_then(|session| {
+                self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
+            })
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict);
+        let waits_for_continuation =
+            composer_queue_waits_for_continuation(behavior, session_state, cached_turn_verdict);
         // A deadline is its own instruction: it stays automatic even in Manual
         // queue mode, so the ordinary send-mode gate never applies to it.
         let dispatch_enabled = scheduled_at_ms.is_some()
@@ -57548,12 +58129,17 @@ impl VibexWorkbench {
             && self.composer_queue_fence_blocks(&session_id);
         // An unobserved revision is not proof of a normal completion, so the
         // queue asks for a verdict. When nothing can judge the boundary right
-        // now, the session's own settled state is the best evidence the queue
-        // has: waiting on a verdict that is not coming would strand every
-        // message behind this one.
+        // now, an `Idle` session falls back to its settled state so a missing
+        // probe cannot strand the queue — whereas an `Error` session is already
+        // known to have stopped abnormally and must keep waiting for recovery
+        // or an explicit user send.
+        let probe_pending = waits_for_continuation
+            && cached_turn_verdict.is_none()
+            && self.probe_composer_queue_turn_status(&session_id, cx);
         let waits_for_continuation = waits_for_continuation
-            && !(cached_turn_status.is_none()
-                && !self.probe_composer_queue_turn_status(&session_id, cx));
+            && (cached_turn_verdict.is_some()
+                || probe_pending
+                || session_state == Some(AgentSessionState::Error));
         if !dispatch_enabled
             || self.agent_action_pending
             || self
@@ -57628,7 +58214,7 @@ impl VibexWorkbench {
         } else {
             self.composer_queue_synced_remote_message_ids
                 .remove(&message_id);
-            if self.remote_client.is_some() && !self.remote_authority_dispatches_composer_queue() {
+            if self.remote_client.is_some() {
                 self.enqueue_remote_queue_mutation(
                     vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
                         session_id: session_id.as_str().to_string(),
@@ -58359,6 +58945,17 @@ impl VibexWorkbench {
             .find(|message| message.id == message_id)
         {
             message.scheduled_at_ms = None;
+        }
+        if self.remote_authority_dispatches_composer_queue() {
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                    session_id: session_id.as_str().to_string(),
+                    message_id,
+                },
+                cx,
+            );
+            cx.notify();
+            return;
         }
         if self.agent_session_is_active(&session_id) {
             // The turn in the way has to stop first. The intent remembers
@@ -63098,9 +63695,7 @@ impl VibexWorkbench {
                     this.composer_queue.retain(|queued| queued.id != message_id);
                     this.composer_queue_synced_remote_message_ids
                         .remove(&message_id);
-                    if this.remote_client.is_some()
-                        && !this.remote_authority_dispatches_composer_queue()
-                    {
+                    if this.remote_client.is_some() {
                         this.enqueue_remote_queue_mutation(
                             vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
                                 session_id: session_id.as_str().to_string(),
@@ -63925,10 +64520,11 @@ impl VibexWorkbench {
         // previous draft left behind.
         self.new_session_expanded = false;
         // A draft that is re-opened starts unowned again; only a folder or
-        // group row's new-chat action re-aims it, and it does so after this
-        // call.
+        // group row's new-chat action, or a pane's "New chat here", re-aims
+        // it, and it does so after this call.
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
+        self.new_session_pane_target = None;
         self.sync_agent_streaming_surface_visibility();
         self.new_session_instance_menu_open = false;
         self.new_session_runtime_menu_open = false;
@@ -64017,6 +64613,7 @@ impl VibexWorkbench {
     fn clear_submitted_new_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clear_new_session_message_draft(window, cx);
         self.new_session_draft_initialized = false;
+        self.new_session_pane_target = None;
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
         self.new_session_workspace.reset_after_success();
@@ -64119,6 +64716,7 @@ impl VibexWorkbench {
         self.file_new_session_in_folder(&session_id);
         self.drain_remote_sidebar_mutations(cx);
         self.file_new_session_in_group(&session_id, cx);
+        self.place_new_session_in_pane(&session_id);
         self.reconcile_sidebar_state();
         self.publish_sidebar_invalidation();
         self.optimistic_runtime_selections
@@ -64880,6 +65478,90 @@ impl VibexWorkbench {
         );
     }
 
+    /// Opens the new-session page from an empty pane's "New chat here".
+    ///
+    /// The draft targets the pane's own place: a group pane starts in the
+    /// group's Worktree and joins the group, exactly like the group row's
+    /// new-chat action. An ad-hoc pane has no Worktree of its own, so it
+    /// starts in the Worktree of the session beside it
+    /// ([`PaneLayout::draft_anchor_session`]) — the split holds Worktrees and
+    /// projects side by side, so that is what "here" means. The session the
+    /// draft creates lands in this pane either way.
+    fn open_new_session_in_pane(
+        &mut self,
+        host: &PaneHostKey,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .pane_layout(host)
+            .is_some_and(|layout| layout.tree.contains_pane(pane_id))
+        {
+            return;
+        }
+        match host {
+            PaneHostKey::Group(group_id) => {
+                self.open_new_session_in_group(group_id.clone(), window, cx);
+                if self.new_session_group_id.as_deref() != Some(group_id.as_str()) {
+                    return;
+                }
+            }
+            PaneHostKey::AdHoc => {
+                let target = self
+                    .ad_hoc_pane_layout
+                    .as_ref()
+                    .and_then(|layout| layout.draft_anchor_session(pane_id))
+                    .and_then(|anchor| self.registered_session(&anchor))
+                    .map(|session| {
+                        let workspace_known = self
+                            .workspaces
+                            .iter()
+                            .any(|(_, workspace)| workspace.id == session.workspace_id);
+                        if workspace_known {
+                            NewSessionOpenTarget::Workspace(session.workspace_id.clone())
+                        } else {
+                            NewSessionOpenTarget::Project(session.project_id.clone())
+                        }
+                    });
+                self.open_new_session(target, window, cx);
+            }
+        }
+        self.new_session_pane_target = Some((host.clone(), pane_id.to_string()));
+        cx.notify();
+    }
+
+    /// Puts a session created from a pane's "New chat here" into that pane.
+    ///
+    /// The pane may have gone while the draft was open — the split was merged
+    /// or dissolved, or the group lost it — and then the session simply stays
+    /// where the sidebar places it. A group pane only takes a session that
+    /// joined the group: a draft moved to another Worktree did not.
+    fn place_new_session_in_pane(&mut self, session_id: &VibexSessionId) {
+        let Some((host, pane_id)) = self.new_session_pane_target.take() else {
+            return;
+        };
+        let admissible = match &host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .is_some_and(|group| group.contains(session_id.as_str())),
+            PaneHostKey::AdHoc => self.session_can_join_ad_hoc_split(session_id.as_str()),
+        };
+        if !admissible {
+            return;
+        }
+        let placed = self.pane_layout_mut(&host).is_some_and(|layout| {
+            layout.tree.contains_pane(&pane_id)
+                && layout.add_session_to_pane(&pane_id, session_id.as_str())
+        });
+        if placed {
+            self.commit_pane_layout_change(&host);
+        }
+    }
+
     fn probe_new_session_eligibility(
         &mut self,
         ticket: NewSessionProjectTicket,
@@ -65608,9 +66290,11 @@ impl VibexWorkbench {
                         this.file_new_session_in_folder(&session_id);
                         this.drain_remote_sidebar_mutations(cx);
                         this.file_new_session_in_group(&session_id, cx);
+                        this.place_new_session_in_pane(&session_id);
                         this.reconcile_sidebar_state();
                         this.selected_session_id = Some(session_id.clone());
                         this.sync_session_group_focus(&session_id);
+                        this.sync_selected_session_workspace_scope(cx);
                         this.clear_submitted_new_session_draft(window, cx);
                         this.publish_sidebar_invalidation();
                         this.queue_ui_state();
@@ -71540,13 +72224,25 @@ impl VibexWorkbench {
     ///
     /// In project scope the key is the session's project checkout, so every
     /// session looking at the same files shares one right-hand column; in
-    /// session scope the key is the session itself.
+    /// session scope the key is the session itself; in group scope it is the
+    /// session's group, unless the ad-hoc split is the host showing it.
     fn workspace_state_owner(&self, session: &AgentSession) -> String {
         let scope = self.ui_state.workbench.workspace_state_scope;
         if scope.is_session() {
             return session.id.as_str().to_string();
         }
+        // A session the ad-hoc split holds is shown by the split, not by its
+        // group (see `active_pane_host`), and the split may put Worktrees
+        // side by side. Preview tabs and file-tree paths are relative to one
+        // checkout, so such a session keeps its own Worktree's column.
+        let shown_by_ad_hoc_split = self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+            layout
+                .tree
+                .pane_containing_session(session.id.as_str())
+                .is_some()
+        });
         if scope.is_group()
+            && !shown_by_ad_hoc_split
             && let Some(group_id) = self
                 .ui_state
                 .sidebar
@@ -78598,6 +79294,26 @@ impl VibexWorkbench {
                             this.merge_session_group_panes(&PaneHostKey::AdHoc, cx)
                         })),
                 )
+                .child({
+                    let availability = self.save_split_as_group_availability();
+                    let reason = availability.disabled_reason();
+                    Button::new("title-ad-hoc-split-save-group")
+                        .xsmall()
+                        .ghost()
+                        .compact()
+                        .size(px(24.0))
+                        .px_0()
+                        .icon(sidebar_icon("icons/vibex/layers.svg"))
+                        .tooltip(reason.unwrap_or(locale::text(
+                            "Save as group",
+                            "存为会话组",
+                            "存為會話組",
+                        )))
+                        .disabled(reason.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_ad_hoc_split_as_group(window, cx);
+                        }))
+                })
                 .child(
                     Button::new("title-ad-hoc-split-close-pane")
                         .xsmall()
@@ -80338,7 +81054,7 @@ impl VibexWorkbench {
                         .child(div().flex_1())
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
-                                this.open_create_bot_home(cx);
+                                this.open_create_bot_for_sidebar_target(cx);
                             } else {
                                 this.open_new_session(None, window, cx);
                             }
@@ -80569,14 +81285,25 @@ impl VibexWorkbench {
             .pt_3()
             .child(nav_links)
             .into_any_element();
+        let instance_tabs_strip = self.render_sidebar_instance_tabs_strip_if_active(cx);
+        let has_instance_tabs = instance_tabs_strip.is_some();
         let bot_tabs_visible = self.ui_state.bot_sidebar.enabled;
-        let mode_tabs = bot_tabs_visible.then(|| {
-            div()
+        let mode_tabs = (has_instance_tabs || bot_tabs_visible).then(|| {
+            v_flex()
                 .flex_none()
-                .px_4()
-                .pt_2()
-                .pb_1()
-                .child(self.render_sidebar_mode_tabs(cx))
+                .w_full()
+                .min_w_0()
+                .when_some(instance_tabs_strip, |this, strip| this.child(strip))
+                .when(bot_tabs_visible, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px_4()
+                            .pt(if has_instance_tabs { px(6.0) } else { px(8.0) })
+                            .pb_1()
+                            .child(self.render_sidebar_mode_tabs(cx)),
+                    )
+                })
                 .into_any_element()
         });
         (top_nav, mode_tabs)
@@ -80613,35 +81340,6 @@ impl VibexWorkbench {
             && visible_session_ids
                 .iter()
                 .all(|session_id| self.sidebar_state.selected_ids.contains(session_id));
-        let aggregated_tabs_strip = if is_aggregated && multi_instance_layout.is_tabs() {
-            let model = self.build_aggregated_sidebar_model_for_render();
-            let active_id = self.runtime_registry.active_runtime_id().to_string();
-            let available_ids = self.all_registered_runtime_ids();
-            let selected_tab_id = self
-                .sidebar_multi_instance_selected_tab_id
-                .as_ref()
-                .filter(|id| model.sections.iter().any(|s| s.runtime_id == **id))
-                .cloned()
-                .or_else(|| {
-                    model
-                        .sections
-                        .iter()
-                        .find(|s| s.runtime_id == active_id)
-                        .map(|s| s.runtime_id.clone())
-                })
-                .or_else(|| model.sections.first().map(|s| s.runtime_id.clone()));
-            selected_tab_id.as_deref().map(|selected_id| {
-                self.render_aggregated_instance_tabs(
-                    &model.sections,
-                    selected_id,
-                    &active_id,
-                    &available_ids,
-                    cx,
-                )
-            })
-        } else {
-            None
-        };
         let selected_count = self.sidebar_state.selected_ids.len();
         let group_creation = self.sidebar_group_creation_candidates();
         // The count beside the batch bar describes the rows the column paints:
@@ -80708,68 +81406,6 @@ impl VibexWorkbench {
                         h_flex()
                             .items_center()
                             .gap_1()
-                            .when(is_aggregated, |this| {
-                                let (icon_path, tip) = if multi_instance_layout.is_tabs() {
-                                    (
-                                        "icons/vibex/layers.svg",
-                                        locale::text(
-                                            "Switch to grouped instances",
-                                            "切换为实例分组视图",
-                                            "切換為執行個體分組檢視",
-                                        ),
-                                    )
-                                } else {
-                                    (
-                                        "icons/vibex/columns-2.svg",
-                                        locale::text(
-                                            "Switch to instance tabs",
-                                            "切换为实例标签页视图",
-                                            "切換為執行個體分頁檢視",
-                                        ),
-                                    )
-                                };
-                                this.child(
-                                    Button::new("sidebar-multi-instance-layout")
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .icon(sidebar_icon(icon_path))
-                                        .tooltip(tip)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.is_sidebar_instance_tabs_view_active() {
-                                                this.save_current_sidebar_instance_tab_scroll_offset();
-                                                this.sidebar_last_rendered_instance_tab_id = None;
-                                                this.cancel_pending_sidebar_instance_tab_scroll_restore();
-                                            }
-                                            this.ui_state.sidebar.multi_instance_layout = this
-                                                .ui_state
-                                                .sidebar
-                                                .multi_instance_layout
-                                                .toggled();
-                                            if this.is_sidebar_instance_tabs_view_active() {
-                                                let active_id = this
-                                                    .runtime_registry
-                                                    .active_runtime_id()
-                                                    .to_string();
-                                                this.sidebar_multi_instance_selected_tab_id =
-                                                    Some(active_id.clone());
-                                                this.sync_sidebar_batch_mode_on_tab_change(
-                                                    &active_id,
-                                                );
-                                                this.sidebar_last_rendered_instance_tab_id =
-                                                    Some(active_id.clone());
-                                                this.pending_sidebar_tab_scroll = true;
-                                                this.restore_sidebar_instance_tab_scroll_offset(
-                                                    &active_id,
-                                                );
-                                            }
-                                            this.queue_ui_state();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
                             .child(
                                 Button::new("sidebar-toolbar-more")
                                     .small()
@@ -80869,7 +81505,6 @@ impl VibexWorkbench {
                             }),
                     ),
             )
-            .when_some(aggregated_tabs_strip, |this, strip| this.child(strip))
             .when(self.sidebar_batch_mode, |this| {
                 let clone_batch_rt = batch_runtime_id.clone();
                 this.child(
@@ -83049,11 +83684,11 @@ impl VibexWorkbench {
     ///
     /// A group's layout is part of the user's group: the change is synced to
     /// the runtime, queues a window-state save, and the sidebar's observers
-    /// are told. An ad-hoc layout lives on this window, not in
-    /// `DesktopUiStateV1`, so it is never synced or published and a change to
-    /// it has nothing to save — queueing one would only rewrite the file with
-    /// the state it already holds. It is only settled, which dissolves a split
-    /// that has nothing left to split.
+    /// are told. An ad-hoc layout is local to this desktop: it is settled,
+    /// which dissolves a split that has nothing left to split, and saved
+    /// under the runtime authority on screen in `DesktopUiStateV1::session_split`
+    /// — never synced, never published, and never part of the sidebar
+    /// organization, so it cannot move the sidebar revision.
     fn commit_pane_layout_change(&mut self, host: &PaneHostKey) {
         match host {
             PaneHostKey::Group(group_id) => {
@@ -83061,7 +83696,70 @@ impl VibexWorkbench {
                 self.queue_ui_state();
                 self.publish_sidebar_invalidation();
             }
-            PaneHostKey::AdHoc => self.settle_ad_hoc_pane_layout(),
+            PaneHostKey::AdHoc => {
+                self.settle_ad_hoc_pane_layout();
+                self.store_ad_hoc_pane_layout();
+            }
+        }
+    }
+
+    /// Writes the ad-hoc split on screen into `DesktopUiStateV1::session_split`
+    /// under the active runtime authority, or removes that authority's entry
+    /// once the split is gone. A save is queued only when the stored layout
+    /// actually changed.
+    fn store_ad_hoc_pane_layout(&mut self) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let next = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .filter(|layout| !layout.has_nothing_to_split())
+            .cloned();
+        if self.ui_state.session_split.get(&authority) == next.as_ref() {
+            return;
+        }
+        match next {
+            Some(layout) => {
+                self.ui_state.session_split.insert(authority, layout);
+            }
+            None => {
+                self.ui_state.session_split.remove(&authority);
+            }
+        }
+        self.queue_ui_state();
+    }
+
+    /// Brings back the ad-hoc split saved for the active runtime authority.
+    ///
+    /// It runs once that authority's session list has loaded, so a session
+    /// that no longer exists — deleted, archived, or never seen again — can be
+    /// told apart from one that is still on its way. Panes left with none of
+    /// their sessions are dropped, the layout is held to
+    /// `SESSION_GROUP_PANE_LIMIT`, and a split with nothing left to split is
+    /// forgotten instead of restored. Nothing loads until the split is on
+    /// screen: its panes fetch their timelines when they are painted, exactly
+    /// as a group's do.
+    fn restore_ad_hoc_pane_layout(&mut self) {
+        if !self.sessions_loaded || self.ad_hoc_pane_layout.is_some() {
+            return;
+        }
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        let Some(mut layout) = self.ui_state.session_split.get(&authority).cloned() else {
+            return;
+        };
+        let known: BTreeSet<String> = layout
+            .tree
+            .ordered_session_ids()
+            .into_iter()
+            .filter(|id| self.session_can_join_ad_hoc_split(id))
+            .collect();
+        layout.normalize_persisted();
+        layout.normalize_free(&known);
+        if !layout.has_nothing_to_split() {
+            self.ad_hoc_pane_layout = Some(layout);
+        }
+        self.store_ad_hoc_pane_layout();
+        if let Some(selected) = self.selected_session_id.clone() {
+            self.sync_session_group_focus(&selected);
         }
     }
 
@@ -83104,12 +83802,22 @@ impl VibexWorkbench {
             layout.normalize_free(&known);
         }
         self.settle_ad_hoc_pane_layout();
+        self.store_ad_hoc_pane_layout();
         self.release_group_session_views(&gone);
     }
 
-    /// Drops the ad-hoc split and the pane views it owned. The sessions it held
-    /// stay where they are; only their split goes.
+    /// Drops the ad-hoc split and the pane views it owned, and forgets the
+    /// saved copy. The sessions it held stay where they are; only their split
+    /// goes.
     fn dissolve_ad_hoc_pane_layout(&mut self) {
+        self.park_ad_hoc_pane_layout();
+        self.store_ad_hoc_pane_layout();
+    }
+
+    /// Takes the ad-hoc split off this window and releases its pane views,
+    /// leaving the copy saved under its runtime authority alone. Switching
+    /// authority parks the split this way, and coming back restores it.
+    fn park_ad_hoc_pane_layout(&mut self) {
         let Some(layout) = self.ad_hoc_pane_layout.take() else {
             return;
         };
@@ -83298,6 +84006,7 @@ impl VibexWorkbench {
         };
         if layout.tree.pane_count() <= 1 {
             self.dissolve_ad_hoc_pane_layout();
+            self.sync_selected_session_workspace_scope(cx);
             cx.notify();
             return true;
         }
@@ -83320,7 +84029,129 @@ impl VibexWorkbench {
             && self.selected_session_id.as_ref() != Some(&next)
         {
             self.select_session(next, cx);
+        } else {
+            self.sync_selected_session_workspace_scope(cx);
         }
+        cx.notify();
+        true
+    }
+
+    fn sync_selected_session_workspace_scope(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .selected_session_id
+            .as_ref()
+            .and_then(|id| self.registered_session(id.as_str()))
+            .cloned()
+        else {
+            return;
+        };
+        let state_owner = self.workspace_state_owner(&session);
+        self.switch_workspace_layout_owner(Some(state_owner.clone()), cx);
+        self.ui_state.workbench.selected_workspace_id =
+            Some(session.workspace_id.as_str().to_string());
+        if let Some(backend) = self.backend.clone() {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_workspace(
+                    backend,
+                    session.workspace_id,
+                    std::path::PathBuf::from(session.workspace_root),
+                    Some(state_owner),
+                    cx,
+                )
+            });
+        }
+    }
+
+    /// Whether the ad-hoc split can be saved as a session group. See
+    /// [`SaveSplitAsGroupAvailability`].
+    fn save_split_as_group_availability(&self) -> SaveSplitAsGroupAvailability {
+        let session_ids = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .map(|layout| layout.tree.ordered_session_ids())
+            .unwrap_or_default();
+        if session_ids.len() < 2 {
+            return SaveSplitAsGroupAvailability::TooFewSessions;
+        }
+        let mut scope: Option<(String, String)> = None;
+        for session_id in &session_ids {
+            let Some(session) = self.registered_session(session_id) else {
+                return SaveSplitAsGroupAvailability::MixedWorktrees;
+            };
+            let candidate = (
+                session.project_id.as_str().to_string(),
+                session.workspace_id.as_str().to_string(),
+            );
+            match scope.as_ref() {
+                Some(existing) if *existing != candidate => {
+                    return SaveSplitAsGroupAvailability::MixedWorktrees;
+                }
+                Some(_) => {}
+                None => scope = Some(candidate),
+            }
+        }
+        if session_ids.iter().any(|session_id| {
+            self.ui_state
+                .sidebar
+                .organization
+                .group_of_session(session_id)
+                .is_some()
+        }) {
+            return SaveSplitAsGroupAvailability::AlreadyGrouped;
+        }
+        let Some((project_id, workspace_id)) = scope else {
+            return SaveSplitAsGroupAvailability::TooFewSessions;
+        };
+        SaveSplitAsGroupAvailability::Available {
+            project_id,
+            workspace_id,
+            session_ids,
+        }
+    }
+
+    /// Turns the ad-hoc split on screen into a session group ("Save as
+    /// group").
+    ///
+    /// The group is created through the same path a sidebar selection uses,
+    /// so it is named, placed, synced and offered for renaming exactly like
+    /// one; it then takes the split's arrangement as its own layout. The split
+    /// itself is dissolved and its saved copy forgotten: the group is what
+    /// shows these sessions from now on.
+    fn save_ad_hoc_split_as_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.ad_hoc_split_on_screen() {
+            return false;
+        }
+        let SaveSplitAsGroupAvailability::Available {
+            project_id,
+            workspace_id,
+            session_ids,
+        } = self.save_split_as_group_availability()
+        else {
+            return false;
+        };
+        let Some(layout) = self.ad_hoc_pane_layout.clone() else {
+            return false;
+        };
+        self.create_session_group(&project_id, &workspace_id, &session_ids, window, cx);
+        let Some(group_id) = session_ids.first().and_then(|session_id| {
+            self.ui_state
+                .sidebar
+                .organization
+                .group_of_session(session_id)
+                .map(str::to_string)
+        }) else {
+            return false;
+        };
+        if let Some(group) = self.ui_state.sidebar.organization.group_mut(&group_id) {
+            group.pane_layout = layout;
+            group.normalize();
+        }
+        self.dissolve_ad_hoc_pane_layout();
+        if let Some(selected) = self.selected_session_id.clone() {
+            self.sync_session_group_focus(&selected);
+        }
+        self.commit_pane_layout_change(&PaneHostKey::Group(group_id));
+        self.sync_selected_session_workspace_scope(cx);
         cx.notify();
         true
     }
@@ -84265,12 +85096,14 @@ impl VibexWorkbench {
             Some(session_id) => {
                 self.render_session_group_pane_content(session_id, focused, window, cx)
             }
-            None => div()
+            // An empty pane offers the two ways to fill it: drop a session on
+            // it, or start one here in the pane's own place.
+            None => v_flex()
                 .flex_1()
                 .min_h_0()
-                .flex()
                 .items_center()
                 .justify_center()
+                .gap_2()
                 .px_3()
                 .text_xs()
                 .text_center()
@@ -84280,6 +85113,24 @@ impl VibexWorkbench {
                     "将会话拖到这里",
                     "將會話拖到這裡",
                 ))
+                .child(
+                    Button::new(format!("session-group-pane-new-chat-{pane_id}"))
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label(locale::text(
+                            "New chat here",
+                            "在这里新建会话",
+                            "在這裡建立會話",
+                        ))
+                        .on_click(cx.listener({
+                            let host = host.clone();
+                            let pane_id = pane_id.clone();
+                            move |this, _, window, cx| {
+                                this.open_new_session_in_pane(&host, &pane_id, window, cx);
+                            }
+                        })),
+                )
                 .into_any_element(),
         };
 
@@ -84832,7 +85683,16 @@ impl VibexWorkbench {
         if layout.maximized_pane_id.is_some() {
             layout.maximized_pane_id = Some(pane_id);
         }
-        if host != PaneHostKey::AdHoc {
+        self.save_pane_focus_change(&host);
+    }
+
+    /// Saves a focus change on a host's layout. A group's is saved with the
+    /// window state. The ad-hoc split's is not: a restored split takes its
+    /// focus from the selected session (`restore_ad_hoc_pane_layout`), so a
+    /// click between its panes stays disk-free. Neither is a layout edit, so
+    /// nothing is synced or published.
+    fn save_pane_focus_change(&mut self, host: &PaneHostKey) {
+        if host.group_id().is_some() {
             self.queue_ui_state();
         }
     }
@@ -84867,8 +85727,8 @@ impl VibexWorkbench {
         let changed = self
             .pane_layout_mut(host)
             .is_some_and(|layout| layout.focus_pane(pane_id));
-        if changed && *host != PaneHostKey::AdHoc {
-            self.queue_ui_state();
+        if changed {
+            self.save_pane_focus_change(host);
         }
         if changed && let Some(session_id) = active.as_deref() {
             self.request_session_group_pane_keyboard(session_id);
@@ -84903,8 +85763,8 @@ impl VibexWorkbench {
         let changed = self.pane_layout_mut(host).is_some_and(|layout| {
             layout.focus_pane(pane_id) | layout.tree.focus_session(pane_id, session_id)
         });
-        if changed && *host != PaneHostKey::AdHoc {
-            self.queue_ui_state();
+        if changed {
+            self.save_pane_focus_change(host);
         }
         if changed {
             self.request_session_group_pane_keyboard(session_id);
@@ -84954,6 +85814,9 @@ impl VibexWorkbench {
         self.session_group_pane_drop_target = None;
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
         changed
@@ -85278,6 +86141,9 @@ impl VibexWorkbench {
         self.session_group_pane_drop_target = None;
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
     }
@@ -85303,6 +86169,9 @@ impl VibexWorkbench {
         };
         if changed {
             self.commit_pane_layout_change(host);
+            if matches!(host, PaneHostKey::AdHoc) {
+                self.sync_selected_session_workspace_scope(cx);
+            }
         }
         cx.notify();
     }
@@ -88462,10 +89331,53 @@ impl VibexWorkbench {
 
     /// Total unseen final replies across non-Bot project sessions, backing the
     /// `Projects` sidebar mode tab unread pill.
+    ///
+    /// - Single scope: active runtime's project unread count.
+    /// - Multi-instance `Tabs` view: only the currently selected instance tab's
+    ///   project unread count (unselected tabs carry their own unread pill).
+    /// - Multi-instance `Grouped` view: aggregated across all visible runtimes.
     pub(super) fn projects_unread_count(&self) -> usize {
         let active_id = self.runtime_registry.active_runtime_id();
-        let count_mirror_unread = |rt_id: &str, exclude_session_id: Option<&str>| -> usize {
-            let Some(mirror) = self.sidebar_mirrors.get(rt_id) else {
+        let scope = &self.ui_state.sidebar.runtime_scope;
+        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
+            return self.projects_unread_count_for_runtime(active_id);
+        }
+        if let Some(selected_rt) = self.selected_sidebar_instance_tab_runtime_id() {
+            return self.projects_unread_count_for_runtime(&selected_rt);
+        }
+
+        let online_only = matches!(scope, SidebarRuntimeScope::Online);
+        let mut total = self.projects_unread_count_for_runtime(active_id);
+
+        if active_id != LOCAL_RUNTIME_ID {
+            total += self.projects_unread_count_for_runtime(LOCAL_RUNTIME_ID);
+        }
+        for rt in &self.runtime_registry.runtimes {
+            if rt.id == active_id {
+                continue;
+            }
+            if online_only
+                && !self.runtime_pool.has_online_client(&rt.id)
+                && !self
+                    .remote_client
+                    .as_ref()
+                    .is_some_and(|client| client.runtime_id == rt.id)
+            {
+                continue;
+            }
+            total += self.projects_unread_count_for_runtime(&rt.id);
+        }
+
+        total
+    }
+
+    /// Unseen final replies across non-Bot project sessions for a single
+    /// runtime instance, excluding sessions actively running, waiting, or
+    /// failed.
+    fn projects_unread_count_for_runtime(&self, rt_id: &str) -> usize {
+        let active_id = self.runtime_registry.active_runtime_id();
+        let count_mirror_unread = |target_id: &str, exclude_session_id: Option<&str>| -> usize {
+            let Some(mirror) = self.sidebar_mirrors.get(target_id) else {
                 return 0;
             };
             let Some(org) = mirror.organization.as_ref() else {
@@ -88492,70 +89404,44 @@ impl VibexWorkbench {
                 .count()
         };
 
-        let focal_unread: usize =
-            if !self.sessions_loaded && self.unread_agent_completion_session_ids.is_empty() {
-                let pending_focus = self
-                    .pending_scoped_session_focus
-                    .as_ref()
-                    .filter(|(rt_id, _)| rt_id == active_id)
-                    .map(|(_, session_id)| session_id.as_str());
-                count_mirror_unread(active_id, pending_focus)
-            } else {
-                self.unread_agent_completion_session_ids
-                    .iter()
-                    .filter(|session_id| {
-                        let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
-                            return true;
-                        };
-                        if self.is_bot_session(&id) {
-                            return false;
-                        }
-                        if let Some(session) = self.registered_session(id.as_str()) {
-                            return session_belongs_on_sidebar(session)
-                                && !session_display_state_suppresses_unread(
-                                    self.sidebar_session_row_state(session),
-                                );
-                        }
-                        true
-                    })
-                    .map(|session_id| {
-                        self.unread_agent_message_counts
-                            .get(session_id)
-                            .copied()
-                            .unwrap_or(1)
-                            .max(1)
-                    })
-                    .sum()
-            };
-
-        let scope = &self.ui_state.sidebar.runtime_scope;
-        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
-            return focal_unread;
+        if rt_id != active_id {
+            return count_mirror_unread(rt_id, None);
         }
 
-        let online_only = matches!(scope, SidebarRuntimeScope::Online);
-        let mut mirrored_unread = 0usize;
-
-        if active_id != LOCAL_RUNTIME_ID {
-            mirrored_unread += count_mirror_unread(LOCAL_RUNTIME_ID, None);
+        if !self.sessions_loaded && self.unread_agent_completion_session_ids.is_empty() {
+            let pending_focus = self
+                .pending_scoped_session_focus
+                .as_ref()
+                .filter(|(pending_rt, _)| pending_rt == active_id)
+                .map(|(_, session_id)| session_id.as_str());
+            count_mirror_unread(active_id, pending_focus)
+        } else {
+            self.unread_agent_completion_session_ids
+                .iter()
+                .filter(|session_id| {
+                    let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
+                        return true;
+                    };
+                    if self.is_bot_session(&id) {
+                        return false;
+                    }
+                    if let Some(session) = self.registered_session(id.as_str()) {
+                        return session_belongs_on_sidebar(session)
+                            && !session_display_state_suppresses_unread(
+                                self.sidebar_session_row_state(session),
+                            );
+                    }
+                    true
+                })
+                .map(|session_id| {
+                    self.unread_agent_message_counts
+                        .get(session_id)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1)
+                })
+                .sum()
         }
-        for rt in &self.runtime_registry.runtimes {
-            if rt.id == active_id {
-                continue;
-            }
-            if online_only
-                && !self.runtime_pool.has_online_client(&rt.id)
-                && !self
-                    .remote_client
-                    .as_ref()
-                    .is_some_and(|client| client.runtime_id == rt.id)
-            {
-                continue;
-            }
-            mirrored_unread += count_mirror_unread(&rt.id, None);
-        }
-
-        focal_unread + mirrored_unread
     }
 
     /// Raises the unread mark for terminal turns that ended unseen.
@@ -159756,17 +160642,60 @@ mod tests {
             Some(AgentSessionState::Error),
             Some(Some(true)),
         ));
-        // A probe that found no conversational turn has nothing to wait for.
+        // A probe that found no conversational turn has nothing to wait for on
+        // an Idle session, while an Error session still requires continuation.
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::Automatic,
             Some(AgentSessionState::Idle),
             Some(None),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Automatic,
+            Some(AgentSessionState::Error),
+            Some(None),
+        ));
+        // A due schedule still waits behind an interrupted/errored or confirmed
+        // abnormal turn, while a settled Idle session dispatches as before.
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            None,
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            Some(None),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            Some(Some(false)),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            Some(Some(false)),
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            None,
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            Some(Some(true)),
         ));
         // Explicit actions bypass the wait.
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::ForceNext,
             Some(AgentSessionState::Error),
             None,
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::ForceNext,
+            Some(AgentSessionState::Error),
+            Some(Some(false)),
         ));
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::AfterInterrupt,
@@ -168090,8 +169019,8 @@ mod tests {
             "SettingsSection::Workbench",
             "SettingsSection::Session",
             "SettingsSection::Archived",
-            "SettingsSection::HelperAi",
             "SettingsSection::Bot",
+            "SettingsSection::HelperAi",
             "SettingsSection::RepoHub",
             "SettingsSection::Terminal",
             "SettingsSection::Browser",
@@ -182092,6 +183021,127 @@ mod route_picker_tests {
     }
 
     #[test]
+    fn remote_manual_send_and_steer_sync_queue_removal_with_authority() {
+        let source = include_str!("app.rs");
+
+        // Clicking the pre-send queue's Send button (`steer_composer_queue_message`)
+        // on a remote authority that owns queue dispatch must delegate via
+        // `SendQueuedSendNow` rather than dispatching locally and leaving the
+        // remote authority's queue untouched.
+        let steer = source
+            .split_once("    fn steer_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn toggle_composer_queue_send_mode("))
+            .map(|(body, _)| body)
+            .expect("steer_composer_queue_message should remain inspectable");
+        assert!(steer.contains("if self.remote_authority_dispatches_composer_queue()"));
+        assert!(steer.contains("RemoteSidebarOrganizationMutation::SendQueuedSendNow"));
+
+        // Any path that locally pops and dispatches or natively steers a queued
+        // message while driving a remote runtime must always enqueue
+        // `RemoveQueuedSend` — never gating it on `!remote_authority_dispatches_composer_queue()`.
+        let explicit_dispatch = source
+            .split_once("    fn dispatch_explicit_queue_message(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Whether the pre-send queue is still waiting")
+            })
+            .map(|(body, _)| body)
+            .expect("dispatch_explicit_queue_message should remain inspectable");
+        assert!(explicit_dispatch.contains("if self.remote_client.is_some() {"));
+        assert!(explicit_dispatch.contains("RemoteSidebarOrganizationMutation::RemoveQueuedSend"));
+        assert!(!explicit_dispatch.contains("!self.remote_authority_dispatches_composer_queue()"));
+
+        let native_steer = source
+            .split_once("    fn native_steer_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn continue_session("))
+            .map(|(body, _)| body)
+            .expect("native_steer_composer_queue_message should remain inspectable");
+        assert!(native_steer.contains("if this.remote_client.is_some() {"));
+        assert!(native_steer.contains("RemoteSidebarOrganizationMutation::RemoveQueuedSend"));
+        assert!(!native_steer.contains("!this.remote_authority_dispatches_composer_queue()"));
+
+        // If an overview refresh fetches a newer remote sidebar snapshot while a
+        // sidebar mutation (such as `SendQueuedSendNow`) is in flight, it must
+        // schedule a follow-up refresh rather than dropping the post-dispatch
+        // queue update on the floor.
+        let overview = source
+            .split_once("    fn load_agent_overview(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_runtime_catalog("))
+            .map(|(body, _)| body)
+            .expect("load_agent_overview should remain inspectable");
+        assert!(overview.contains("mark_deferred_snapshot_refresh"));
+
+        let drain = source
+            .split_once("    fn drain_runtime_sidebar_mutations(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn refresh_runtime_sidebar_organization_snapshot(")
+            })
+            .map(|(body, _)| body)
+            .expect("drain_runtime_sidebar_mutations should remain inspectable");
+        assert!(drain.contains("take_deferred_snapshot_refresh"));
+    }
+
+    #[gpui::test]
+    fn remote_empty_queue_snapshot_clears_last_dispatched_queued_message(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let session = VibexSessionId::parse("session_remote_single_queued").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+
+        workbench.update(cx, |this, cx| {
+            this.activate_sidebar_authority("server:remote-single", cx);
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 7,
+                session_id: session.clone(),
+                desired_runtime: runtime,
+                text: "send me manually".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-single".to_string(),
+            });
+            this.composer_queue_synced_remote_message_ids.insert(7);
+            this.composer_queue_serial = 7;
+
+            // Once the remote authority dispatches the sole queued message and
+            // publishes an empty queue snapshot, the local queue must become
+            // empty so the pre-send queue surface disappears completely.
+            let empty_snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 44,
+                queued_sends: Vec::new(),
+                ..Default::default()
+            };
+            this.apply_remote_sidebar_organization_snapshot(&empty_snapshot);
+
+            assert!(
+                this.composer_queue.is_empty(),
+                "dispatched last remote queued message must disappear from the pre-send queue"
+            );
+            assert!(this.composer_queue_synced_remote_message_ids.is_empty());
+        });
+    }
+
+    #[test]
     fn optimistic_user_message_confirms_remote_inlined_and_summary_image_attachments() {
         let user_item = |session_id: &VibexSessionId,
                          sequence: i64,
@@ -185147,5 +186197,121 @@ mod route_picker_tests {
         assert!(menu.contains("SidebarTopNavMoveAction::ResetDefault"));
         assert!(menu.contains("if item == SidebarTopNavItem::RepoHub"));
         assert!(menu.contains("set_repo_hub_sidebar_disabled(true, cx)"));
+    }
+
+    #[test]
+    fn unified_multi_instance_switcher_controls_both_projects_and_bots() {
+        let source = include_str!("app.rs");
+
+        // 1. The Tabs/Grouped layout toggle sits beside the top `All instances`
+        //    row rather than inside the Projects-only toolbar.
+        let switcher = source
+            .split_once("    fn render_sidebar_instance_switcher(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_trigger("))
+            .map(|(body, _)| body)
+            .expect("render_sidebar_instance_switcher should remain inspectable");
+        assert!(
+            switcher.contains("self.render_sidebar_multi_instance_layout_button(cx)"),
+            "multi-instance layout toggle must sit on the right of the top All instances row"
+        );
+
+        let header = source
+            .split_once("    fn render_agent_sidebar_header(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_session_list("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar_header should remain inspectable");
+        assert!(
+            !header.contains("sidebar-multi-instance-layout"),
+            "Projects toolbar must no longer own the multi-instance layout toggle"
+        );
+        assert!(
+            !header.contains("render_aggregated_instance_tabs("),
+            "Projects header must no longer mount the instance tabs strip below Projects"
+        );
+
+        // 2. In Tabs mode, the shared instance tabs strip mounts directly above
+        //    the `[ Projects | Bots ]` switcher inside `render_agent_sidebar_top_nav`.
+        let top_nav = source
+            .split_once("    fn render_agent_sidebar_top_nav(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_sidebar_header("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar_top_nav should remain inspectable");
+        let strip_pos = top_nav
+            .find("self.render_sidebar_instance_tabs_strip_if_active(cx)")
+            .expect("top nav must build the shared instance tabs strip");
+        let mode_tabs_pos = top_nav
+            .find("self.render_sidebar_mode_tabs(cx)")
+            .expect("top nav must still render the Projects | Bots mode tabs");
+        assert!(
+            strip_pos < mode_tabs_pos,
+            "instance tabs strip must appear above the Projects | Bots mode tabs"
+        );
+        assert!(
+            top_nav.contains("this.open_create_bot_for_sidebar_target(cx);"),
+            "New Bot top-nav button must target the selected instance tab in Bots mode"
+        );
+
+        // 3. Background pumps keep Bot mirrors synchronized for both remote and
+        //    parked local runtimes.
+        let remote_pump = source
+            .split_once("    fn ensure_pooled_sidebar_pump(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn schedule_sidebar_mirror_flush("))
+            .map(|(body, _)| body)
+            .expect("ensure_pooled_sidebar_pump should remain inspectable");
+        assert!(remote_pump.contains("fetch_runtime_bot_mirror(&facade)"));
+        assert!(remote_pump.contains(".runtime_mirrors"));
+
+        let local_pump = source
+            .split_once("    fn ensure_local_background_sidebar_pump(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Switches the sidebar view scope"))
+            .map(|(body, _)| body)
+            .expect("ensure_local_background_sidebar_pump should remain inspectable");
+        assert!(local_pump.contains("fetch_runtime_bot_mirror(&facade)"));
+        assert!(local_pump.contains(".runtime_mirrors"));
+
+        // 4. In Tabs + Bots mode, clicking another online instance tab syncs
+        //    the right-hand Bot conversation pane. Unread badges on Projects &
+        //    Bots tabs scope to the selected instance while unselected instance
+        //    tabs surface their own unread pill.
+        let select_tab_fn = source
+            .split_once("    fn select_sidebar_instance_tab(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Keeps the selected instance tab"))
+            .map(|(body, _)| body)
+            .expect("select_sidebar_instance_tab should remain inspectable");
+        assert!(
+            select_tab_fn.contains("bot_wiring::PendingScopedBotTarget::Default"),
+            "clicking another online instance tab in Bots mode must switch the right-hand Bot conversation"
+        );
+
+        let tabs_fn = source
+            .split_once("    fn render_aggregated_instance_tabs(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Renders the body of one instance"))
+            .map(|(body, _)| body)
+            .expect("render_aggregated_instance_tabs should remain inspectable");
+        assert!(
+            tabs_fn.contains("unselected_unread_count"),
+            "unselected instance tabs must render their unread session pill"
+        );
+
+        let projects_unread_fn = source
+            .split_once("    pub(super) fn projects_unread_count(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Raises the unread mark"))
+            .map(|(body, _)| body)
+            .expect("projects_unread_count should remain inspectable");
+        assert!(
+            projects_unread_fn.contains("self.selected_sidebar_instance_tab_runtime_id()"),
+            "projects_unread_count must scope to the selected instance tab in Tabs view"
+        );
+
+        let bot_wiring = include_str!("bot_wiring.rs");
+        let bots_unread_fn = bot_wiring
+            .split_once("    pub(super) fn bots_mode_tab_unread_count(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Selects a Bot, direct Topic"))
+            .map(|(body, _)| body)
+            .expect("bots_mode_tab_unread_count should remain inspectable");
+        assert!(
+            bots_unread_fn.contains("self.selected_sidebar_instance_tab_runtime_id()"),
+            "bots_mode_tab_unread_count must scope to the selected instance tab in Tabs view"
+        );
     }
 }

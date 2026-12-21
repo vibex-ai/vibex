@@ -22,6 +22,7 @@ mod bot_avatar;
 mod discovery;
 mod forge;
 mod host;
+mod management;
 mod migration;
 mod pairing;
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
@@ -35,6 +36,7 @@ mod session;
 mod settings;
 mod sidebar;
 pub mod theme_gen;
+mod usage;
 
 use std::{rc::Rc, time::Duration};
 

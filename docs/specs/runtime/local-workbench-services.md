@@ -259,6 +259,8 @@ GitHistoryAuthor { name, email }
 - Push target only supplies remote or branch -> `Validation/git_push_target_incomplete`.
 - Push without upstream while detached -> `Conflict/git_push_detached_head`.
 - Push without upstream and without `origin` -> `Conflict/git_push_no_origin`.
+- Push rejected because remote contains newer commits (`fetch first` / `non-fast-forward`) -> `Conflict/git_push_rejected_non_fast_forward` with branch/upstream/stderr diagnostics.
+- Push rejected because the configured upstream branch name differs from the current branch under `push.default=simple` -> `Conflict/git_push_upstream_mismatch` with branch/remote/upstream/upstream_branch/stderr diagnostics.
 - Git command failure after validation -> `Process/git_command_failed` with
   bounded redacted stderr diagnostics.
 
