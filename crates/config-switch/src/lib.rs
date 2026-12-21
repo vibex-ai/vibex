@@ -5376,7 +5376,7 @@ fn executable_basename_matches(command: &str, candidate: &str) -> bool {
         if command_name.eq_ignore_ascii_case(candidate_name) {
             return true;
         }
-        let strip_win_ext = |name: &str| {
+        fn strip_win_ext(name: &str) -> &str {
             let lower = name.to_ascii_lowercase();
             for ext in [".exe", ".cmd", ".bat", ".ps1"] {
                 if lower.ends_with(ext) {
@@ -5384,7 +5384,7 @@ fn executable_basename_matches(command: &str, candidate: &str) -> bool {
                 }
             }
             name
-        };
+        }
         strip_win_ext(command_name).eq_ignore_ascii_case(strip_win_ext(candidate_name))
     }
     #[cfg(not(windows))]
