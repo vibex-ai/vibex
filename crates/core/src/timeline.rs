@@ -633,6 +633,14 @@ fn one_sided_patch(old_text: &str, new_text: &str) -> String {
     patch
 }
 
+/// The event metadata key naming the Claude Code subagent (its `Agent`/`Task`
+/// tool call) that made a report.
+pub const CLAUDE_PARENT_TOOL_USE_ID_META_KEY: &str = "claude_parent_tool_use_id";
+
+/// Event metadata a collapsed (summary-depth) row still carries: the keys that
+/// say where the row belongs rather than what it holds.
+const SUMMARY_META_KEYS: [&str; 1] = [CLAUDE_PARENT_TOOL_USE_ID_META_KEY];
+
 const RAW_EVENT_TEXT_LIMIT: usize = 4_096;
 const RAW_EVENT_SUMMARY_LIMIT: usize = 512;
 const RAW_EVENT_ITEM_LIMIT: usize = 16;
@@ -871,18 +879,25 @@ impl AgentEventRawExtension {
 
     /// Whether this extension holds anything only an opened activity renders.
     pub fn carries_tool_detail(&self) -> bool {
-        !self.content_blocks.is_empty() || self.raw_output.is_some() || !self.meta.is_empty()
+        !self.content_blocks.is_empty()
+            || self.raw_output.is_some()
+            || self
+                .meta
+                .keys()
+                .any(|key| !SUMMARY_META_KEYS.contains(&key.as_str()))
     }
 
     /// Keeps the invocation and its locations, drops the opened-activity parts.
     ///
     /// `raw_input` and `locations` are what a collapsed activity row uses to
     /// name its action and target; `content_blocks`, `raw_output`, and `meta`
-    /// are only read after a reader expands the activity.
+    /// are only read after a reader expands the activity. The metadata in
+    /// [`SUMMARY_META_KEYS`] is kept: it places the row, not its detail.
     pub fn into_summary(mut self) -> Self {
         self.content_blocks.clear();
         self.raw_output = None;
-        self.meta.clear();
+        self.meta
+            .retain(|key, _| SUMMARY_META_KEYS.contains(&key.as_str()));
         self
     }
 

@@ -503,6 +503,27 @@ pub(crate) const PARENT_SESSION_ENV_KEYS: &[&str] = &[
     "CLAUDE_AGENT_SDK_VERSION",
 ];
 
+/// The `claude-agent-acp` variable that picks the SDK's thinking display mode.
+const CLAUDE_THINKING_DISPLAY_ENV: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+const CLAUDE_THINKING_DISPLAY_SUMMARIZED: &str = "summarized";
+
+/// Whether no one has chosen a Claude thinking display mode for this launch:
+/// not the Profile overlay, not an explicit unset, not the user's environment.
+fn claude_thinking_display_unset(
+    env_overlays: &[(String, String)],
+    env_unsets: &[String],
+    user_environment_has: impl Fn(&str) -> bool,
+) -> bool {
+    let key = CLAUDE_THINKING_DISPLAY_ENV;
+    !env_overlays
+        .iter()
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        && !env_unsets
+            .iter()
+            .any(|unset| unset.eq_ignore_ascii_case(key))
+        && !user_environment_has(key)
+}
+
 /// Extra environment injected into short-lived probe processes so ACP CLIs do
 /// not open interactive login browsers while Vibex lists models.
 pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
@@ -17590,6 +17611,22 @@ impl AcpRuntimeClient {
             // Prefer the user's installed `zcode` CLI on PATH / login-shell
             // PATH, falling back to ZCode Desktop's bundled CLI when absent.
             command.env("ZCODE_BIN", zcode_bin);
+        }
+        if agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
+            && claude_thinking_display_unset(&env_overlays, env_unsets, |key| {
+                std::env::var_os(key).is_some()
+                    || vibex_config_switch::host_shell_env_var(key).is_some()
+            })
+        {
+            // Recent Claude models send empty thinking blocks unless a display
+            // mode is asked for. The adapter reads this variable into the SDK's
+            // `thinking.display` and keeps the user's `MAX_THINKING_TOKENS`, so
+            // asking for summaries changes what is shown, not how much Claude
+            // thinks. A value the user set anywhere wins.
+            command.env(
+                CLAUDE_THINKING_DISPLAY_ENV,
+                CLAUDE_THINKING_DISPLAY_SUMMARIZED,
+            );
         }
         // Retained for the filesystem host: an agent's native state home is
         // only knowable from the overlay it was launched with.
