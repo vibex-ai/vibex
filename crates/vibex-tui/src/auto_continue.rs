@@ -172,6 +172,25 @@ impl AutoContinue {
         self.countdowns.contains_key(session_id.as_str())
     }
 
+    /// Whether this session's current revision already has a probe in flight.
+    pub fn is_probing(&self, session_id: &VibexSessionId, updated_at_ms: i64) -> bool {
+        self.probes
+            .get(session_id.as_str())
+            .is_some_and(|(revision, _)| *revision == updated_at_ms)
+    }
+
+    /// The latest cached turn verdict for `(session_id, updated_at_ms)`, if any.
+    pub fn turn_status(
+        &self,
+        session_id: &VibexSessionId,
+        updated_at_ms: i64,
+    ) -> Option<TurnStatus> {
+        self.statuses
+            .get(session_id.as_str())
+            .filter(|status| status.updated_at_ms == updated_at_ms)
+            .copied()
+    }
+
     /// Any countdown at all, which is what keeps the interface repainting its
     /// seconds.
     pub fn any_counting_down(&self) -> bool {

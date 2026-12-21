@@ -6666,13 +6666,35 @@ impl VibexUseService {
                 state: None,
             });
         }
+        let mut question_options: Vec<String> = Vec::new();
+        if let Some(raw_options) = arguments
+            .get("questionOptions")
+            .and_then(serde_json::Value::as_array)
+        {
+            for value in raw_options {
+                if question_options.len() >= 4 {
+                    break;
+                }
+                let Some(raw) = value.as_str() else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let clamped: String = trimmed.chars().take(120).collect();
+                if !question_options.iter().any(|existing| existing == &clamped) {
+                    question_options.push(clamped);
+                }
+            }
+        }
         let question = optional_string(arguments, "questionPrompt", 1024).map(|prompt| {
             vibex_core::BotItemQuestion {
                 prompt,
                 detail: optional_string(arguments, "questionDetail", 2048),
                 worker_session_id: None,
                 approval_request_id: None,
-                options: Vec::new(),
+                options: question_options,
             }
         });
         let item = bots.upsert_item(

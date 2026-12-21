@@ -1267,6 +1267,7 @@ fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut 
             AutoContinueTurnStatus {
                 session_updated_at_ms: 1,
                 ended_normally: Some(true),
+                confirmed_no_turn: false,
                 explicitly_cancelled: false,
             },
         );
@@ -1441,6 +1442,7 @@ async fn auto_continue_does_not_settle_a_revision_without_a_verdict(cx: &mut Tes
             AutoContinueTurnStatus {
                 session_updated_at_ms: unfinished.updated_at_ms,
                 ended_normally: None,
+                confirmed_no_turn: false,
                 explicitly_cancelled: false,
             },
         );
@@ -3666,7 +3668,7 @@ fn timeline_row(
 #[gpui::test]
 fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut TestAppContext) {
     let (workbench, cx, _) = fixture(cx, 1);
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
             let session_id = session(0).id.clone();
             let revision = session(0).updated_at_ms;
@@ -3684,9 +3686,23 @@ fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut T
             assert_eq!(authoritative_loaded_turn_status(&items), None);
             workbench.cache_auto_continue_turn_status(&session_id, revision, None, cx);
             workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
-            // The unjudged revision is what the shell's real queue does with
-            // `None`: it waits, and the head must still leave once the
-            // authority's probe answers normally.
+            // An unjudged timeline load must NOT look like a confirmed-empty
+            // session: automatic dispatch waits and probes instead of firing.
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "an unjudged loaded page must not release a queued auto-send"
+            );
+            assert_eq!(
+                workbench.composer_queue.len(),
+                1,
+                "queued message must remain held until a normal completion verdict arrives"
+            );
+            // The head leaves once the authority's probe answers normally.
             workbench.cache_auto_continue_turn_status(&session_id, revision, Some(true), cx);
             assert!(
                 workbench
@@ -3694,6 +3710,211 @@ fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut T
                     .is_some_and(|status| status.ended_normally == Some(true)),
                 "a normal completion is the only verdict the queue may act on"
             );
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "a confirmed normal completion releases the queued auto-send"
+            );
+            assert!(workbench.composer_queue.is_empty());
+        });
+    });
+}
+
+/// After Vibex exits mid-turn and restarts, `recover_interrupted_sessions`
+/// leaves the session in `Error` with an interrupted-turn error item. A
+/// restored pre-send queue entry must NOT auto-dispatch — even after the
+/// startup timeline load caches an unjudged `None`, even if the probe budget is
+/// exhausted, and even for a due scheduled entry. Instead, auto-continue
+/// recovers the interrupted turn first, and the queued entry only auto-sends
+/// once that recovered turn finishes normally (or when the user manually sends
+/// it).
+#[gpui::test]
+fn interrupted_session_on_restart_recovers_before_dispatching_restored_queue(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+    let restart_revision = session(0).updated_at_ms + 50;
+    let now = unix_timestamp_ms();
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            // Simulate restart recovery: the running turn was interrupted when
+            // Vibex exited and is now in `Error`.
+            let mut interrupted = session(0);
+            interrupted.state = AgentSessionState::Error;
+            interrupted.updated_at_ms = restart_revision;
+            workbench.upsert_session_snapshot(interrupted);
+            workbench
+                .auto_continue_session_ids
+                .insert(session_id.as_str().to_string());
+
+            // 1. Startup timeline load sees the interrupted Error item and
+            // caches an unjudged `None` via `authoritative_loaded_turn_status`.
+            let interrupted_items = vec![
+                timeline_row(
+                    &session_id,
+                    1,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "finish previous work".into(),
+                        attachments: Vec::new(),
+                        ..Default::default()
+                    }),
+                ),
+                timeline_row(
+                    &session_id,
+                    2,
+                    TimelineSource::Provider,
+                    TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                        code: "agent_turn_recovered_after_restart".into(),
+                        message: "Agent session was interrupted before the provider turn completed"
+                            .into(),
+                        recoverable: true,
+                    }),
+                ),
+            ];
+            assert_eq!(authoritative_loaded_turn_status(&interrupted_items), None);
+            workbench.cache_auto_continue_turn_status(&session_id, restart_revision, None, cx);
+
+            // Restore an ordinary queued message: must NOT auto-send.
+            workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "restored queued message must not auto-send after startup load on an interrupted session"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 2. Even if probe attempts are exhausted on an Error session, it
+            // must still refuse to auto-dispatch.
+            workbench.auto_continue_probe_tasks.remove(session_id.as_str());
+            workbench.auto_continue_probe_attempts.insert(
+                session_id.to_string(),
+                AutoContinueProbeAttempt {
+                    session_updated_at_ms: restart_revision,
+                    attempted_at: Instant::now() - AUTO_CONTINUE_PROBE_RETRY_BACKOFF,
+                    attempts: AUTO_CONTINUE_PROBE_MAX_ATTEMPTS,
+                },
+            );
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "an Error session with no obtainable probe verdict must still hold its queued message"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 3. A due scheduled message on the interrupted Error session also
+            // waits behind recovery rather than overtaking it.
+            workbench.composer_queue =
+                vec![head_queue_message(2, &session_id, Some(now - 1_000))];
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "a due scheduled message must wait for an interrupted Error session to recover"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 4. Authoritative probe confirms the interrupted turn did not end
+            // normally -> auto-continue arms its recovery countdown while the
+            // queued message remains held.
+            workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                restart_revision,
+                Some(false),
+                false,
+                cx,
+            );
+            assert!(
+                workbench
+                    .auto_continue_countdowns
+                    .contains_key(session_id.as_str()),
+                "auto-continue must arm recovery for the interrupted turn instead of being preempted"
+            );
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::AfterCompletion,
+                    window,
+                    cx,
+                ),
+                "queued message stays held while the interrupted turn is waiting to recover"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 5. The interrupted turn resumes (`Running`) and completes
+            // normally (`Idle`, `ended_normally == Some(true)`).
+            let mut running = session(0);
+            running.state = AgentSessionState::Running;
+            running.updated_at_ms = restart_revision + 10;
+            workbench.upsert_session_snapshot(running);
+            assert!(!workbench.maybe_dispatch_next_composer_queue_message(
+                None,
+                ComposerQueueDispatchBehavior::Automatic,
+                window,
+                cx,
+            ));
+
+            let mut recovered = session(0);
+            recovered.state = AgentSessionState::Idle;
+            recovered.updated_at_ms = restart_revision + 20;
+            workbench.upsert_session_snapshot(recovered);
+            workbench.cache_auto_continue_turn_status(
+                &session_id,
+                restart_revision + 20,
+                Some(true),
+                cx,
+            );
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::AfterCompletion,
+                    window,
+                    cx,
+                ),
+                "queued message auto-dispatches once the recovered turn completes normally"
+            );
+            assert!(workbench.composer_queue.is_empty());
+
+            // 6. Manual user send (`ForceNext`) still sends immediately even on
+            // an interrupted Error session.
+            let mut interrupted_again = session(0);
+            interrupted_again.state = AgentSessionState::Error;
+            interrupted_again.updated_at_ms = restart_revision + 30;
+            workbench.upsert_session_snapshot(interrupted_again);
+            workbench.cache_auto_continue_turn_status(
+                &session_id,
+                restart_revision + 30,
+                Some(false),
+                cx,
+            );
+            workbench.composer_queue = vec![head_queue_message(3, &session_id, None)];
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    Some(&session_id),
+                    ComposerQueueDispatchBehavior::ForceNext,
+                    window,
+                    cx,
+                ),
+                "manual user send must still dispatch on an interrupted session"
+            );
+            assert!(workbench.composer_queue.is_empty());
         });
     });
 }
@@ -3860,6 +4081,7 @@ fn an_authoritative_overview_read_wakes_a_waiting_auto_send(cx: &mut TestAppCont
                 AutoContinueTurnStatus {
                     session_updated_at_ms: session(0).updated_at_ms,
                     ended_normally: Some(false),
+                    confirmed_no_turn: false,
                     explicitly_cancelled: false,
                 },
             );
@@ -6712,7 +6934,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     //    while exit animations are still active.
     workbench.update(cx, |workbench, cx| {
         workbench.ad_hoc_pane_layout = None;
-        workbench.ui_state.developer.vibex_bot_beta = true;
         workbench.enter_bot_mode(cx);
         workbench.ui_state.workbench.sidebar_visible = true;
         workbench.sidebar_hover_preview_open = false;
@@ -6860,7 +7081,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     for tab in ["management", "usage", "forge"] {
         workbench.update(cx, |workbench, cx| {
             workbench.new_session_open = false;
-            workbench.ui_state.developer.repo_hub_beta = true;
             workbench.ui_state.workbench.active_tab = tab.to_string();
             cx.notify();
         });

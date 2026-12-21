@@ -1,5 +1,10 @@
 //! Mobile Repo Hub (Forge) controller bridging `ForgeBackend` (over `WebRemoteBackend`)
 //! and `vibex_ui` shared projections to the native mobile UI (`vibex_mobile_ui::screens::forge`).
+//!
+//! Mobile Repo Hub exposes 4 tabs (`PR`, `Issues`, `Actions`, `Automation`):
+//! - `PR`, `Issues`, and `Actions` are strictly read-only views.
+//! - `Automation` provides Repo Steward status monitoring, pause/resume,
+//!   pending approval actions, policy presets/rules, and audit history.
 
 use std::{
     cell::{Cell, RefCell},
@@ -12,52 +17,45 @@ use nsh_core::prelude::*;
 use vibex_backend::{BotBackend, ForgeBackend};
 use vibex_core::{
     AutomationRuleMode, BindRepoStewardInput, BotRecord, BotTemplateId, BranchForgeStatus,
-    CancelCiRunInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState,
-    CheckRollupState, CiRunListQuery, CiTriageAction, CreateBotRequest, CreateChangeRequestInput,
-    CreateIssueInput, DispatchIssueToBotInput, ForgeAutomationRun, ForgeCapabilities,
-    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow,
-    IssueListQuery, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupStatus,
-    MergeMethod, PostCommentInput, RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding,
-    RerunCiInput, ReviewEvent, SubmitReviewInput, TriageCiRunInput, WorkspaceId,
+    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestState, CheckRollupState,
+    CiRunListQuery, CreateBotRequest, ForgeAutomationRun, ForgeCapabilities, ForgeDiffFile,
+    ForgeIssueDetail, ForgeRepoRef, ForgeStewardWorkflow, IssueListQuery,
+    MergeCleanupDecisionInput, MergeCleanupStatus, RepoAutomationPolicy, RepoStewardBinding,
+    WorkspaceId,
 };
 use vibex_mobile_ui::{
     copy,
     screens::forge::{
         ForgeBranchCardView, ForgeCheckRowView, ForgeCiRowView, ForgeCommentRowView,
-        ForgeDetailKind, ForgeDiffFileRowView, ForgeHost, ForgeIssueDetailView, ForgeIssueRowView,
-        ForgeMergeMethodView, ForgePrDetailView, ForgePrRowView, ForgeReleaseRowView,
-        ForgeReviewEventView, ForgeReviewThreadView, ForgeStateFilter, ForgeStewardBotOptionView,
-        ForgeStewardOfferRowView, ForgeStewardRuleRowView, ForgeStewardRunRowView,
-        ForgeStewardStateView, ForgeStewardWorkflowRowView, ForgeTabView, ForgeTone,
-        ForgeWorkspaceOptionView,
+        ForgeDetailKind, ForgeDiffFileRowView, ForgeFailedLogView, ForgeHost, ForgeIssueDetailView,
+        ForgeIssueRowView, ForgePrDetailView, ForgePrRowView, ForgeReviewThreadView,
+        ForgeStateFilter, ForgeStewardBotOptionView, ForgeStewardOfferRowView,
+        ForgeStewardRuleRowView, ForgeStewardRunRowView, ForgeStewardStateView,
+        ForgeStewardWorkflowRowView, ForgeTabView, ForgeTone, ForgeWorkspaceOptionView,
     },
 };
 use vibex_ui::{
     BranchForgeCardAction, ForgeStatusTone, RepoHubCornerStatus, RepoHubTab, StewardPendingOffer,
     StewardPolicyPreset, StewardPolicyRuleKey, StewardRuleGroup, automation_event_kind_label,
     automation_policy_decision_label, automation_rule_mode_label, automation_run_status_label,
-    automation_run_status_tone, build_fix_ci_prompt, build_work_on_issue_prompt,
-    compute_repo_hub_corner_status, extract_repo_steward_pending_offers, format_micro_usd,
-    next_automation_rule_mode, parse_automation_entity_target, project_branch_forge_card,
-    project_steward_health, project_steward_status, steward_offer_kind_label,
-    steward_offer_kind_tone, steward_workflow_sort_rank, steward_workflow_stage_label,
-    steward_workflow_stage_step, steward_workflow_stage_tone, visible_repo_hub_tabs,
+    automation_run_status_tone, compute_repo_hub_corner_status,
+    extract_repo_steward_pending_offers, format_micro_usd, next_automation_rule_mode,
+    parse_automation_entity_target, project_branch_forge_card, project_steward_health,
+    project_steward_status, steward_offer_kind_label, steward_offer_kind_tone,
+    steward_workflow_sort_rank, steward_workflow_stage_label, steward_workflow_stage_step,
+    steward_workflow_stage_tone, visible_repo_hub_tabs,
 };
 
 use crate::session::detach;
 
 const MOBILE_PAGE_LIMIT: u32 = 20;
 const MOBILE_LOG_TAIL_CAP_BYTES: usize = 32_768;
-
-/// Callback invoked when the user triggers an Agent prompt workflow from Repo Hub
-/// (e.g. `Fix CI` or `Work on Issue`).
-pub(crate) type StartForgePromptCallback = Rc<dyn Fn(String, String)>;
+const MOBILE_DIFF_PREVIEW_MAX_LINES: usize = 120;
 
 /// Callbacks supplied by `SessionService` when projecting a `ForgeHost`.
 pub(crate) struct ForgeNavigationCallbacks {
     pub(crate) resolve_workspace: Rc<dyn Fn() -> Option<WorkspaceId>>,
     pub(crate) list_workspaces: Rc<dyn Fn() -> Vec<ForgeWorkspaceOptionView>>,
-    pub(crate) on_start_prompt: StartForgePromptCallback,
     pub(crate) on_open_session: Rc<dyn Fn(String)>,
 }
 
@@ -93,7 +91,7 @@ pub(crate) struct ForgeController {
     backend: Arc<dyn ForgeBackend>,
     bot_backend: Arc<dyn BotBackend>,
     alive: Rc<Cell<bool>>,
-    op_seq: Rc<Cell<u64>>,
+    log_seq: Rc<Cell<u64>>,
     feature_enabled: Signal<bool>,
     open: Signal<bool>,
     corner_status_tone: Signal<Option<ForgeTone>>,
@@ -114,19 +112,10 @@ pub(crate) struct ForgeController {
     prs: Signal<Vec<ForgePrRowView>>,
     issues: Signal<Vec<ForgeIssueRowView>>,
     ci_runs: Signal<Vec<ForgeCiRowView>>,
-    releases: Signal<Vec<ForgeReleaseRowView>>,
     steward: Signal<ForgeStewardStateView>,
     detail: Signal<ForgeDetailKind>,
-    failed_log_tail: Signal<Option<SharedString>>,
+    failed_log: Signal<Option<ForgeFailedLogView>>,
     branch_card: Signal<Option<ForgeBranchCardView>>,
-    comment_draft: Signal<String>,
-    create_pr_title: Signal<String>,
-    create_pr_body: Signal<String>,
-    create_pr_base: Signal<String>,
-    create_pr_head: Signal<String>,
-    create_pr_draft: Signal<bool>,
-    create_issue_title: Signal<String>,
-    create_issue_body: Signal<String>,
     cache: Rc<RefCell<ForgeCache>>,
 }
 
@@ -140,7 +129,7 @@ impl ForgeController {
             backend,
             bot_backend,
             alive,
-            op_seq: Rc::new(Cell::new(1)),
+            log_seq: Rc::new(Cell::new(0)),
             feature_enabled: signal(false),
             open: signal(false),
             corner_status_tone: signal(None),
@@ -153,13 +142,7 @@ impl ForgeController {
             has_more: signal(false),
             error: signal(None),
             notice: signal(None),
-            available_tabs: signal(vec![
-                ForgeTabView::PullRequests,
-                ForgeTabView::Issues,
-                ForgeTabView::CiRuns,
-                ForgeTabView::Releases,
-                ForgeTabView::Automation,
-            ]),
+            available_tabs: signal(ForgeTabView::ALL.to_vec()),
             active_tab: signal(ForgeTabView::PullRequests),
             state_filter: signal(ForgeStateFilter::Open),
             search_query: signal(String::new()),
@@ -167,19 +150,10 @@ impl ForgeController {
             prs: signal(Vec::new()),
             issues: signal(Vec::new()),
             ci_runs: signal(Vec::new()),
-            releases: signal(Vec::new()),
             steward: signal(ForgeStewardStateView::default()),
             detail: signal(ForgeDetailKind::None),
-            failed_log_tail: signal(None),
+            failed_log: signal(None),
             branch_card: signal(None),
-            comment_draft: signal(String::new()),
-            create_pr_title: signal(String::new()),
-            create_pr_body: signal(String::new()),
-            create_pr_base: signal("main".to_string()),
-            create_pr_head: signal(String::new()),
-            create_pr_draft: signal(false),
-            create_issue_title: signal(String::new()),
-            create_issue_body: signal(String::new()),
             cache: Rc::new(RefCell::new(ForgeCache::default())),
         }
     }
@@ -203,12 +177,6 @@ impl ForgeController {
         cache.workspace_id = Some(workspace_id);
     }
 
-    fn next_idempotency_key(&self, op: &str) -> String {
-        let n = self.op_seq.get();
-        self.op_seq.set(n.saturating_add(1));
-        format!("mobile-forge:{op}:{n}")
-    }
-
     fn update_corner_status(&self, branch: Option<&BranchForgeStatus>, review_requested: bool) {
         let has_failing_ci = branch
             .and_then(|s| s.active_pr.as_ref())
@@ -225,12 +193,12 @@ impl ForgeController {
         self.corner_status_tone.set(tone);
     }
 
-    /// Returns whether Desktop's `developer.repo_hub_beta` feature toggle is enabled.
+    /// Returns whether the host currently has Repo Hub enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
     }
 
-    /// Mirrors Desktop's `developer.repo_hub_beta` feature toggle.
+    /// Mirrors the host's Repo Hub availability.
     /// When disabled, all mobile Repo Hub surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
         let was_enabled = self.feature_enabled.get_untracked();
@@ -241,6 +209,7 @@ impl ForgeController {
         if !enabled {
             self.open.set(false);
             self.detail.set(ForgeDetailKind::None);
+            self.close_failed_log();
             self.corner_status_tone.set(None);
             self.branch_card.set(None);
             self.busy.set(false);
@@ -262,6 +231,7 @@ impl ForgeController {
         self.feature_enabled.set(false);
         self.open.set(false);
         self.detail.set(ForgeDetailKind::None);
+        self.close_failed_log();
         self.corner_status_tone.set(None);
         self.repo_label.set(None);
         self.workspaces.set(Vec::new());
@@ -275,9 +245,7 @@ impl ForgeController {
         self.prs.set(Vec::new());
         self.issues.set(Vec::new());
         self.ci_runs.set(Vec::new());
-        self.releases.set(Vec::new());
         self.steward.set(ForgeStewardStateView::default());
-        self.failed_log_tail.set(None);
         self.branch_card.set(None);
         *self.cache.borrow_mut() = ForgeCache::default();
     }
@@ -307,17 +275,47 @@ impl ForgeController {
     fn apply_branch_status(&self, status: BranchForgeStatus) {
         let locale = copy::language().locale();
         let projected = project_branch_forge_card(&status, locale);
+        // Adapt desktop card actions to mobile's read-only PR/CI viewing model.
+        let (primary_label, primary_action, secondary_label, secondary_action) =
+            match projected.primary_action {
+                BranchForgeCardAction::CreateChangeRequest => (
+                    copy::text("Open Repo Hub", "打开仓库中心", "開啟倉庫中心").to_string(),
+                    BranchForgeCardAction::OpenRepoHub,
+                    None,
+                    None,
+                ),
+                BranchForgeCardAction::FixCiWithAgent { pr_number } => (
+                    copy::text("Inspect Checks", "查看检查", "檢視檢查").to_string(),
+                    BranchForgeCardAction::OpenChangeRequest { pr_number },
+                    None,
+                    None,
+                ),
+                BranchForgeCardAction::ConfirmMerge { pr_number, .. } => (
+                    copy::fill(
+                        "View PR #{number}",
+                        "查看 PR #{number}",
+                        "查看 PR #{number}",
+                        &[("number", pr_number.to_string())],
+                    ),
+                    BranchForgeCardAction::OpenChangeRequest { pr_number },
+                    None,
+                    None,
+                ),
+                other => (
+                    projected.primary_label,
+                    other,
+                    projected.secondary_label,
+                    projected.secondary_action,
+                ),
+            };
         let card = ForgeBranchCardView {
             title: projected.title,
             subtitle: projected.subtitle,
             tone: map_tone(projected.tone),
             primary_action_id: "primary".to_string(),
-            primary_label: projected.primary_label,
-            secondary_action_id: projected
-                .secondary_action
-                .as_ref()
-                .map(|_| "secondary".to_string()),
-            secondary_label: projected.secondary_label,
+            primary_label,
+            secondary_action_id: secondary_action.as_ref().map(|_| "secondary".to_string()),
+            secondary_label,
         };
         if let Some(repo) = status.repo.as_ref() {
             self.repo_label.set(Some(repo.full_name().into()));
@@ -330,9 +328,6 @@ impl ForgeController {
                 }
                 self.available_tabs.set(tabs);
             }
-        }
-        if !status.branch.is_empty() {
-            self.create_pr_head.set(status.branch.clone());
         }
         self.stale.set(status.stale);
         if let Some(readiness) = status.readiness.as_ref() {
@@ -353,8 +348,8 @@ impl ForgeController {
             let mut cache = self.cache.borrow_mut();
             cache.repo = status.repo.clone();
             cache.capabilities = status.capabilities.clone();
-            cache.primary_branch_action = Some(projected.primary_action);
-            cache.secondary_branch_action = projected.secondary_action;
+            cache.primary_branch_action = Some(primary_action);
+            cache.secondary_branch_action = secondary_action;
             cache.branch_status = Some(status);
         }
         self.branch_card.set(Some(card));
@@ -369,6 +364,7 @@ impl ForgeController {
         }
         self.error.set(None);
         self.notice.set(None);
+        self.close_failed_log();
         self.detail.set(ForgeDetailKind::None);
         self.open.set(true);
         self.refresh_active_tab();
@@ -380,39 +376,13 @@ impl ForgeController {
         self.readiness_notice.set(None);
         self.error.set(None);
         self.notice.set(None);
+        self.close_failed_log();
         self.detail.set(ForgeDetailKind::None);
         self.prs.set(Vec::new());
         self.issues.set(Vec::new());
         self.ci_runs.set(Vec::new());
-        self.releases.set(Vec::new());
         self.steward.set(ForgeStewardStateView::default());
         self.refresh_active_tab();
-    }
-
-    pub(crate) fn open_create_pr(&self, workspace_id: Option<WorkspaceId>) {
-        if !self.is_feature_enabled() {
-            return;
-        }
-        if let Some(ws) = workspace_id {
-            self.set_active_workspace(ws);
-        }
-        self.error.set(None);
-        self.notice.set(None);
-        self.open.set(true);
-        self.detail.set(ForgeDetailKind::CreatePr);
-    }
-
-    pub(crate) fn open_create_issue(&self, workspace_id: Option<WorkspaceId>) {
-        if !self.is_feature_enabled() {
-            return;
-        }
-        if let Some(ws) = workspace_id {
-            self.set_active_workspace(ws);
-        }
-        self.error.set(None);
-        self.notice.set(None);
-        self.open.set(true);
-        self.detail.set(ForgeDetailKind::CreateIssue);
     }
 
     pub(crate) fn refresh_active_tab(&self) {
@@ -427,12 +397,76 @@ impl ForgeController {
                 ForgeTabView::PullRequests => cache.pr_next_cursor.clone(),
                 ForgeTabView::Issues => cache.issue_next_cursor.clone(),
                 ForgeTabView::CiRuns => cache.ci_next_cursor.clone(),
-                ForgeTabView::Releases | ForgeTabView::Automation => None,
+                ForgeTabView::Automation => None,
             }
         };
         if cursor.is_some() {
             self.load_active_tab_page(cursor, true);
         }
+    }
+
+    fn close_failed_log(&self) {
+        let next = self.log_seq.get().wrapping_add(1);
+        self.log_seq.set(next);
+        self.failed_log.set(None);
+    }
+
+    fn load_failed_log(&self, run_id: u64, title: String) {
+        let req_seq = self.log_seq.get().wrapping_add(1);
+        self.log_seq.set(req_seq);
+        self.failed_log.set(Some(ForgeFailedLogView {
+            run_id,
+            title: title.clone(),
+            loading: true,
+            content: None,
+            error: None,
+        }));
+
+        let ws_id = self.cache.borrow().workspace_id.clone();
+        let repo = self.cache.borrow().repo.clone();
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            let res = crate::runtime::handle()
+                .spawn(async move {
+                    backend
+                        .get_failed_log_tail(ws_id, repo, run_id, MOBILE_LOG_TAIL_CAP_BYTES)
+                        .await
+                })
+                .await;
+            if !ctrl.alive.get() || ctrl.log_seq.get() != req_seq {
+                return;
+            }
+            match res {
+                Ok(Ok(tail)) => {
+                    ctrl.failed_log.set(Some(ForgeFailedLogView {
+                        run_id,
+                        title,
+                        loading: false,
+                        content: Some(tail.content),
+                        error: None,
+                    }));
+                }
+                Ok(Err(err)) => {
+                    ctrl.failed_log.set(Some(ForgeFailedLogView {
+                        run_id,
+                        title,
+                        loading: false,
+                        content: None,
+                        error: Some(err.message),
+                    }));
+                }
+                Err(err) => {
+                    ctrl.failed_log.set(Some(ForgeFailedLogView {
+                        run_id,
+                        title,
+                        loading: false,
+                        content: None,
+                        error: Some(err.to_string()),
+                    }));
+                }
+            }
+        });
     }
 
     fn load_active_tab_page(&self, cursor: Option<String>, append: bool) {
@@ -463,7 +497,6 @@ impl ForgeController {
         self.busy.set(true);
         self.error.set(None);
         if !append {
-            self.failed_log_tail.set(None);
             self.has_more.set(false);
         }
 
@@ -484,6 +517,9 @@ impl ForgeController {
                 if let Ok(Ok((readiness, caps, discovered_repo))) = probe {
                     let tabs = map_visible_tabs(&caps);
                     if !tabs.is_empty() {
+                        if !tabs.contains(&ctrl.active_tab.get_untracked()) {
+                            ctrl.active_tab.set(tabs[0]);
+                        }
                         ctrl.available_tabs.set(tabs);
                     }
                     if !readiness.is_ready() {
@@ -532,21 +568,28 @@ impl ForgeController {
                             let mapped: Vec<ForgePrRowView> = page
                                 .items
                                 .into_iter()
-                                .map(|pr| ForgePrRowView {
-                                    number: pr.number,
-                                    title: pr.title,
-                                    author: pr.author_login,
-                                    head_branch: pr.head_ref,
-                                    base_branch: pr.base_ref,
-                                    state_label: pr_state_label(pr.state).to_string(),
-                                    state_tone: pr_state_tone(pr.state),
-                                    check_label: check_state_label(pr.check_rollup).to_string(),
-                                    check_tone: check_state_tone(pr.check_rollup),
-                                    review_label: pr.review_decision,
-                                    additions: pr.additions,
-                                    deletions: pr.deletions,
-                                    is_draft: pr.state == ChangeRequestState::Draft,
-                                    head_sha: pr.head_sha,
+                                .map(|pr| {
+                                    let (review_label, review_tone) =
+                                        format_review_decision(pr.review_decision.as_deref());
+                                    ForgePrRowView {
+                                        number: pr.number,
+                                        title: pr.title,
+                                        author: pr.author_login,
+                                        head_branch: pr.head_ref,
+                                        base_branch: pr.base_ref,
+                                        state_label: pr_state_label(pr.state).to_string(),
+                                        state_tone: pr_state_tone(pr.state),
+                                        check_label: check_state_label_opt(pr.check_rollup),
+                                        check_tone: check_state_tone(pr.check_rollup),
+                                        review_label,
+                                        review_tone,
+                                        additions: pr.additions,
+                                        deletions: pr.deletions,
+                                        comments_count: pr.comment_count,
+                                        updated_at: format_timestamp_ms(pr.updated_at_ms),
+                                        is_draft: pr.state == ChangeRequestState::Draft,
+                                        head_sha: pr.head_sha,
+                                    }
                                 })
                                 .collect();
                             if append {
@@ -562,9 +605,7 @@ impl ForgeController {
                             }
                             let review_req = ctrl.prs.with_untracked(|rows| {
                                 rows.iter().any(|r| {
-                                    r.review_label
-                                        .as_deref()
-                                        .is_some_and(|d| d.eq_ignore_ascii_case("REVIEW_REQUIRED"))
+                                    matches!(r.review_tone, ForgeTone::Warning | ForgeTone::Danger)
                                 })
                             });
                             let branch_status = ctrl.cache.borrow().branch_status.clone();
@@ -625,6 +666,7 @@ impl ForgeController {
                                         labels: issue.labels,
                                         comments_count: issue.comment_count,
                                         linked_session_count: issue.linked_session_ids.len(),
+                                        updated_at: format_timestamp_ms(issue.updated_at_ms),
                                     }
                                 })
                                 .collect();
@@ -671,11 +713,16 @@ impl ForgeController {
                                 .map(|run| ForgeCiRowView {
                                     run_id: run.run_id,
                                     workflow_name: run.workflow_name,
+                                    display_title: run.display_title,
                                     head_branch: run.head_branch,
+                                    event: run.event,
                                     status_label: check_state_label(run.status).to_string(),
                                     tone: check_state_tone(run.status),
+                                    updated_at: format_timestamp_ms(run.updated_at_ms),
+                                    html_url: run.html_url,
                                     is_failing: run.status == CheckRollupState::Failing,
                                     is_pending: run.status == CheckRollupState::Pending,
+                                    is_passing: run.status == CheckRollupState::Passing,
                                 })
                                 .collect();
                             if append {
@@ -689,40 +736,6 @@ impl ForgeController {
                             } else {
                                 ctrl.ci_runs.set(mapped);
                             }
-                        }
-                        Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
-                        Err(err) => ctrl.error.set(Some(err.to_string().into())),
-                    }
-                }
-                ForgeTabView::Releases => {
-                    ctrl.has_more.set(false);
-                    let res = crate::runtime::handle()
-                        .spawn(async move {
-                            backend
-                                .list_releases(Some(ws_id), effective_repo, MOBILE_PAGE_LIMIT)
-                                .await
-                        })
-                        .await;
-                    if !ctrl.alive.get() {
-                        return;
-                    }
-                    ctrl.busy.set(false);
-                    match res {
-                        Ok(Ok(items)) => {
-                            ctrl.releases.set(
-                                items
-                                    .into_iter()
-                                    .map(|r| ForgeReleaseRowView {
-                                        tag_name: r.tag_name,
-                                        name: r.name,
-                                        is_prerelease: r.is_prerelease,
-                                        published_at: r
-                                            .published_at_ms
-                                            .map(format_timestamp_ms)
-                                            .unwrap_or_default(),
-                                    })
-                                    .collect(),
-                            );
                         }
                         Ok(Err(err)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
@@ -898,13 +911,9 @@ impl ForgeController {
                         .map(|(idx, rule)| {
                             let mode = rule.mode(&b.policy);
                             let group_label = match rule.group() {
-                                StewardRuleGroup::Issues => {
-                                    copy::text("Issues", "议题", "議題").to_string()
-                                }
-                                StewardRuleGroup::PullRequests => {
-                                    copy::text("Pull Requests", "合并请求", "合併請求").to_string()
-                                }
-                                StewardRuleGroup::Ci => "CI".to_string(),
+                                StewardRuleGroup::Issues => "Issues".to_string(),
+                                StewardRuleGroup::PullRequests => "PR".to_string(),
+                                StewardRuleGroup::Ci => "Actions".to_string(),
                             };
                             let mode_tone = match mode {
                                 AutomationRuleMode::Off => ForgeTone::Neutral,
@@ -1335,9 +1344,9 @@ impl ForgeController {
                     ctrl.cache.borrow_mut().steward_binding = binding;
                     ctrl.notice.set(Some(
                         if enabled {
-                            copy::text("Repo Steward resumed", "仓库管家已恢复", "倉庫管家已恢復")
+                            copy::text("Automation resumed", "自动化已恢复", "自動化已恢復")
                         } else {
-                            copy::text("Repo Steward paused", "仓库管家已暂停", "倉庫管家已暫停")
+                            copy::text("Automation paused", "自动化已暂停", "自動化已暫停")
                         }
                         .into(),
                     ));
@@ -1451,7 +1460,7 @@ impl ForgeController {
         self.open.set(true);
         self.busy.set(true);
         self.error.set(None);
-        self.failed_log_tail.set(None);
+        self.close_failed_log();
 
         let ctrl = self.clone();
         let backend = self.backend.clone();
@@ -1516,8 +1525,10 @@ impl ForgeController {
     fn open_issue_detail(&self, number: u64) {
         let ws_id = self.cache.borrow().workspace_id.clone();
         let repo = self.cache.borrow().repo.clone();
+        self.open.set(true);
         self.busy.set(true);
         self.error.set(None);
+        self.close_failed_log();
 
         let ctrl = self.clone();
         let backend = self.backend.clone();
@@ -1547,6 +1558,8 @@ impl ForgeController {
                         } else {
                             ForgeTone::Neutral
                         },
+                        updated_at: format_timestamp_ms(detail.summary.updated_at_ms),
+                        html_url: detail.summary.html_url.clone(),
                         labels: detail.summary.labels.clone(),
                         comments: detail
                             .comments
@@ -1558,7 +1571,6 @@ impl ForgeController {
                                 created_at: format_timestamp_ms(c.created_at_ms),
                             })
                             .collect(),
-                        linked_session_count: detail.summary.linked_session_ids.len(),
                         linked_session_ids: detail.summary.linked_session_ids.clone(),
                         linked_pr_numbers: detail.summary.linked_pr_numbers.clone(),
                         linked_bot_item_ids: detail.summary.linked_bot_item_ids.clone(),
@@ -1580,7 +1592,6 @@ impl ForgeController {
         let ForgeNavigationCallbacks {
             resolve_workspace,
             list_workspaces,
-            on_start_prompt,
             on_open_session,
         } = callbacks;
         ForgeHost {
@@ -1604,19 +1615,10 @@ impl ForgeController {
             prs: self.prs,
             issues: self.issues,
             ci_runs: self.ci_runs,
-            releases: self.releases,
             steward: self.steward,
             detail: self.detail,
-            failed_log_tail: self.failed_log_tail,
+            failed_log: self.failed_log,
             branch_card: self.branch_card,
-            comment_draft: self.comment_draft,
-            create_pr_title: self.create_pr_title,
-            create_pr_body: self.create_pr_body,
-            create_pr_base: self.create_pr_base,
-            create_pr_head: self.create_pr_head,
-            create_pr_draft: self.create_pr_draft,
-            create_issue_title: self.create_issue_title,
-            create_issue_body: self.create_issue_body,
             on_open: {
                 let ctrl = self.clone();
                 let resolve_workspace = resolve_workspace.clone();
@@ -1629,6 +1631,7 @@ impl ForgeController {
             on_close: {
                 let ctrl = self.clone();
                 Rc::new(move || {
+                    ctrl.close_failed_log();
                     ctrl.detail.set(ForgeDetailKind::None);
                     ctrl.open.set(false);
                 })
@@ -1641,17 +1644,21 @@ impl ForgeController {
                     match ctrl.detail.get_untracked() {
                         ForgeDetailKind::Pr(pr) => ctrl.open_pr_detail(pr.number),
                         ForgeDetailKind::Issue(issue) => ctrl.open_issue_detail(issue.number),
-                        ForgeDetailKind::ConfirmMerge { pr_number, .. }
-                        | ForgeDetailKind::SubmitReview { pr_number, .. } => {
-                            ctrl.open_pr_detail(pr_number);
-                        }
-                        _ => ctrl.refresh_active_tab(),
+                        ForgeDetailKind::None => ctrl.refresh_active_tab(),
                     }
                 })
             },
             on_load_more: {
                 let ctrl = self.clone();
                 Rc::new(move || ctrl.load_more_active_tab())
+            },
+            on_clear_error: {
+                let ctrl = self.clone();
+                Rc::new(move || ctrl.error.set(None))
+            },
+            on_clear_notice: {
+                let ctrl = self.clone();
+                Rc::new(move || ctrl.notice.set(None))
             },
             on_select_workspace: {
                 let ctrl = self.clone();
@@ -1664,6 +1671,13 @@ impl ForgeController {
             on_select_tab: {
                 let ctrl = self.clone();
                 Rc::new(move |tab| {
+                    ctrl.error.set(None);
+                    ctrl.notice.set(None);
+                    if tab == ForgeTabView::Issues
+                        && ctrl.state_filter.get_untracked() == ForgeStateFilter::Merged
+                    {
+                        ctrl.state_filter.set(ForgeStateFilter::Open);
+                    }
                     ctrl.active_tab.set(tab);
                     ctrl.refresh_active_tab();
                 })
@@ -1699,6 +1713,7 @@ impl ForgeController {
                 let ctrl = self.clone();
                 let on_open_session = on_open_session.clone();
                 Rc::new(move |session_id| {
+                    ctrl.close_failed_log();
                     ctrl.open.set(false);
                     on_open_session(session_id);
                 })
@@ -1706,740 +1721,22 @@ impl ForgeController {
             on_back_detail: {
                 let ctrl = self.clone();
                 Rc::new(move || {
-                    let current = ctrl.detail.get_untracked();
-                    match current {
-                        ForgeDetailKind::ConfirmMerge { .. }
-                        | ForgeDetailKind::SubmitReview { .. } => {
-                            let restored = {
-                                let cache = ctrl.cache.borrow();
-                                cache
-                                    .active_pr_detail
-                                    .as_ref()
-                                    .map(|d| build_pr_detail_view(d, &cache.active_pr_files))
-                            };
-                            if let Some(view) = restored {
-                                ctrl.detail.set(ForgeDetailKind::Pr(Box::new(view)));
-                            } else {
-                                ctrl.detail.set(ForgeDetailKind::None);
-                            }
-                        }
-                        _ => {
-                            ctrl.failed_log_tail.set(None);
-                            ctrl.detail.set(ForgeDetailKind::None);
-                        }
-                    }
-                })
-            },
-            on_open_create_pr: {
-                let ctrl = self.clone();
-                let resolve_workspace = resolve_workspace.clone();
-                let list_workspaces = list_workspaces.clone();
-                Rc::new(move || {
-                    ctrl.workspaces.set(list_workspaces());
-                    ctrl.open_create_pr(resolve_workspace());
-                })
-            },
-            on_submit_create_pr: {
-                let ctrl = self.clone();
-                let resolve_workspace = resolve_workspace.clone();
-                Rc::new(move || {
-                    let Some(ws_id) = ctrl
-                        .cache
-                        .borrow()
-                        .workspace_id
-                        .clone()
-                        .or_else(|| resolve_workspace())
-                    else {
-                        return;
-                    };
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        ctrl.error.set(Some(
-                            copy::text(
-                                "Repository metadata is not loaded yet.",
-                                "仓库信息尚未加载完成。",
-                                "儲存庫資訊尚未載入完成。",
-                            )
-                            .into(),
-                        ));
-                        return;
-                    };
-                    let title = ctrl.create_pr_title.get_untracked().trim().to_string();
-                    if title.is_empty() {
-                        return;
-                    }
-                    let input = CreateChangeRequestInput {
-                        workspace_id: ws_id,
-                        repo,
-                        title,
-                        body: ctrl.create_pr_body.get_untracked(),
-                        head_ref: ctrl.create_pr_head.get_untracked().trim().to_string(),
-                        base_ref: ctrl.create_pr_base.get_untracked().trim().to_string(),
-                        draft: ctrl.create_pr_draft.get_untracked(),
-                        reviewers: Vec::new(),
-                        labels: Vec::new(),
-                        session_id: None,
-                        linked_issue_number: None,
-                    };
-                    let key = ctrl.next_idempotency_key("create_pr");
-                    ctrl.busy.set(true);
-                    ctrl.error.set(None);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.create_change_request(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(receipt)) => {
-                                ctrl_clone.create_pr_title.set(String::new());
-                                ctrl_clone.create_pr_body.set(String::new());
-                                ctrl_clone.notice.set(Some(
-                                    copy::text(
-                                        "Pull request created",
-                                        "合并请求已创建",
-                                        "合併請求已建立",
-                                    )
-                                    .into(),
-                                ));
-                                if let Some(num) = receipt.entity_number {
-                                    ctrl_clone.open_pr_detail(num);
-                                } else {
-                                    ctrl_clone.detail.set(ForgeDetailKind::None);
-                                    ctrl_clone.refresh_active_tab();
-                                }
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_open_create_issue: {
-                let ctrl = self.clone();
-                let resolve_workspace = resolve_workspace.clone();
-                let list_workspaces = list_workspaces.clone();
-                Rc::new(move || {
-                    ctrl.workspaces.set(list_workspaces());
-                    ctrl.open_create_issue(resolve_workspace());
-                })
-            },
-            on_submit_create_issue: {
-                let ctrl = self.clone();
-                Rc::new(move || {
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        ctrl.error.set(Some(
-                            copy::text(
-                                "Repository metadata is not loaded yet.",
-                                "仓库信息尚未加载完成。",
-                                "儲存庫資訊尚未載入完成。",
-                            )
-                            .into(),
-                        ));
-                        return;
-                    };
-                    let title = ctrl.create_issue_title.get_untracked().trim().to_string();
-                    if title.is_empty() {
-                        return;
-                    }
-                    let input = CreateIssueInput {
-                        repo,
-                        title,
-                        body: ctrl.create_issue_body.get_untracked(),
-                        labels: Vec::new(),
-                        assignees: Vec::new(),
-                        session_id: None,
-                    };
-                    let key = ctrl.next_idempotency_key("create_issue");
-                    ctrl.busy.set(true);
-                    ctrl.error.set(None);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.create_issue(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(receipt)) => {
-                                ctrl_clone.create_issue_title.set(String::new());
-                                ctrl_clone.create_issue_body.set(String::new());
-                                ctrl_clone.notice.set(Some(
-                                    copy::text("Issue created", "议题已创建", "議題已建立").into(),
-                                ));
-                                if let Some(num) = receipt.entity_number {
-                                    ctrl_clone.open_issue_detail(num);
-                                } else {
-                                    ctrl_clone.detail.set(ForgeDetailKind::None);
-                                    ctrl_clone.refresh_active_tab();
-                                }
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_post_comment: {
-                let ctrl = self.clone();
-                Rc::new(move |is_pr, number| {
-                    let body = ctrl.comment_draft.get_untracked().trim().to_string();
-                    if body.is_empty() {
-                        return;
-                    }
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        return;
-                    };
-                    let input = PostCommentInput {
-                        repo,
-                        entity_kind: if is_pr {
-                            ForgeEntityKind::Pr
-                        } else {
-                            ForgeEntityKind::Issue
-                        },
-                        entity_number: number,
-                        body,
-                    };
-                    let key = ctrl.next_idempotency_key("comment");
-                    ctrl.busy.set(true);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.post_comment(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => {
-                                ctrl_clone.comment_draft.set(String::new());
-                                ctrl_clone.notice.set(Some(
-                                    copy::text("Comment posted", "评论已发送", "評論已傳送").into(),
-                                ));
-                                if is_pr {
-                                    ctrl_clone.open_pr_detail(number);
-                                } else {
-                                    ctrl_clone.open_issue_detail(number);
-                                }
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_open_submit_review: {
-                let ctrl = self.clone();
-                Rc::new(move |pr_number, title, can_approve| {
-                    ctrl.error.set(None);
-                    ctrl.detail.set(ForgeDetailKind::SubmitReview {
-                        pr_number,
-                        title,
-                        can_approve,
-                    });
-                })
-            },
-            on_submit_review: {
-                let ctrl = self.clone();
-                Rc::new(move |pr_number, event_view, body| {
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        return;
-                    };
-                    let event = match event_view {
-                        ForgeReviewEventView::Comment => ReviewEvent::Comment,
-                        ForgeReviewEventView::Approve => ReviewEvent::Approve,
-                        ForgeReviewEventView::RequestChanges => ReviewEvent::RequestChanges,
-                    };
-                    let input = SubmitReviewInput {
-                        repo,
-                        pr_number,
-                        event,
-                        body,
-                        human_confirmed: true,
-                        include_local_drafts: true,
-                    };
-                    let key = ctrl.next_idempotency_key("review");
-                    ctrl.busy.set(true);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.submit_review(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => {
-                                ctrl_clone.notice.set(Some(
-                                    copy::text("Review submitted", "评审已提交", "評審已提交")
-                                        .into(),
-                                ));
-                                ctrl_clone.open_pr_detail(pr_number);
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_open_confirm_merge: {
-                let ctrl = self.clone();
-                Rc::new(move |pr_number, title, head_sha| {
-                    ctrl.error.set(None);
-                    ctrl.detail.set(ForgeDetailKind::ConfirmMerge {
-                        pr_number,
-                        title,
-                        head_sha,
-                    });
-                })
-            },
-            on_merge_pr: {
-                let ctrl = self.clone();
-                Rc::new(move |pr_number, head_sha, method_view, delete_branch| {
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        return;
-                    };
-                    let method = match method_view {
-                        ForgeMergeMethodView::Merge => MergeMethod::Merge,
-                        ForgeMergeMethodView::Squash => MergeMethod::Squash,
-                        ForgeMergeMethodView::Rebase => MergeMethod::Rebase,
-                    };
-                    let input = MergeChangeRequestInput {
-                        repo,
-                        pr_number,
-                        expected_head_sha: head_sha,
-                        method,
-                        delete_branch,
-                        commit_title: None,
-                        commit_message: None,
-                    };
-                    let key = ctrl.next_idempotency_key("merge");
-                    ctrl.busy.set(true);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.merge_change_request(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => {
-                                ctrl_clone.notice.set(Some(
-                                    copy::text(
-                                        "Pull request merged",
-                                        "合并请求已合并",
-                                        "合併請求已合併",
-                                    )
-                                    .into(),
-                                ));
-                                ctrl_clone.open_pr_detail(pr_number);
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_quote_comment: {
-                let ctrl = self.clone();
-                let on_start_prompt = on_start_prompt.clone();
-                Rc::new(move |author, body| {
-                    let pr_num = ctrl
-                        .cache
-                        .borrow()
-                        .active_pr_detail
-                        .as_ref()
-                        .map(|d| d.summary.number)
-                        .unwrap_or(0);
-                    let title = if pr_num > 0 {
-                        format!("Address PR #{pr_num} review comment")
-                    } else {
-                        "Address review comment".to_string()
-                    };
-                    let prompt = format!(
-                        "Address this PR review comment from @{author}:\n\n> {}\n",
-                        body.replace('\n', "\n> ")
-                    );
-                    ctrl.open.set(false);
-                    on_start_prompt(title, prompt);
-                })
-            },
-            on_toggle_file_viewed: {
-                let ctrl = self.clone();
-                Rc::new(move |pr_number, file_path, viewed| {
-                    let (repo_key, head_sha) = {
-                        let cache = ctrl.cache.borrow();
-                        let Some(detail) = cache.active_pr_detail.as_ref() else {
-                            return;
-                        };
-                        (
-                            detail.summary.repo.repo_key(),
-                            detail.summary.head_sha.clone(),
-                        )
-                    };
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    let file_path_for_rpc = file_path.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move {
-                                backend
-                                    .set_file_viewed(
-                                        repo_key,
-                                        pr_number,
-                                        head_sha,
-                                        file_path_for_rpc,
-                                        viewed,
-                                    )
-                                    .await
-                            })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        if matches!(res, Ok(Ok(()))) {
-                            let updated_view = {
-                                let mut cache = ctrl_clone.cache.borrow_mut();
-                                for file in &mut cache.active_pr_files {
-                                    if file.path == file_path {
-                                        file.viewed = viewed;
-                                    }
-                                }
-                                cache
-                                    .active_pr_detail
-                                    .as_ref()
-                                    .map(|d| build_pr_detail_view(d, &cache.active_pr_files))
-                            };
-                            if let Some(view) = updated_view {
-                                ctrl_clone.detail.set(ForgeDetailKind::Pr(Box::new(view)));
-                            }
-                        }
-                    });
+                    ctrl.close_failed_log();
+                    ctrl.detail.set(ForgeDetailKind::None);
                 })
             },
             on_load_failed_log: {
                 let ctrl = self.clone();
-                Rc::new(move |run_id| {
-                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
-                    let repo = ctrl.cache.borrow().repo.clone();
-                    ctrl.busy.set(true);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move {
-                                backend
-                                    .get_failed_log_tail(
-                                        ws_id,
-                                        repo,
-                                        run_id,
-                                        MOBILE_LOG_TAIL_CAP_BYTES,
-                                    )
-                                    .await
-                            })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(tail)) => {
-                                ctrl_clone.failed_log_tail.set(Some(tail.content.into()))
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
+                Rc::new(move |run_id, title| ctrl.load_failed_log(run_id, title))
             },
-            on_rerun_ci: {
+            on_close_failed_log: {
                 let ctrl = self.clone();
-                Rc::new(move |run_id| {
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        ctrl.error.set(Some(
-                            copy::text(
-                                "Repository metadata is not loaded yet.",
-                                "仓库信息尚未加载完成。",
-                                "儲存庫資訊尚未載入完成。",
-                            )
-                            .into(),
-                        ));
-                        return;
-                    };
-                    let input = RerunCiInput {
-                        repo,
-                        run_id,
-                        failed_only: true,
-                    };
-                    let key = ctrl.next_idempotency_key("rerun_ci");
-                    ctrl.busy.set(true);
-                    ctrl.error.set(None);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.rerun_ci(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => {
-                                ctrl_clone.notice.set(Some(
-                                    copy::text(
-                                        "CI rerun requested",
-                                        "已请求重新运行 CI",
-                                        "已請求重新執行 CI",
-                                    )
-                                    .into(),
-                                ));
-                                match ctrl_clone.detail.get_untracked() {
-                                    ForgeDetailKind::Pr(pr) => ctrl_clone.open_pr_detail(pr.number),
-                                    _ => ctrl_clone.refresh_active_tab(),
-                                }
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_triage_ci: {
-                let ctrl = self.clone();
-                Rc::new(move |run_id| {
-                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
-                    let repo = ctrl.cache.borrow().repo.clone();
-                    let row = ctrl
-                        .ci_runs
-                        .get_untracked()
-                        .into_iter()
-                        .find(|r| r.run_id == run_id);
-                    let input = TriageCiRunInput {
-                        workspace_id: ws_id,
-                        repo,
-                        run_id,
-                        branch: row.as_ref().map(|r| r.head_branch.clone()),
-                        head_sha: None,
-                        workflow_name: row.as_ref().map(|r| r.workflow_name.clone()),
-                        pr_number: None,
-                        event_name: None,
-                        auto_execute: true,
-                    };
-                    ctrl.busy.set(true);
-                    ctrl.error.set(None);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.triage_ci_run(input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(outcome)) => {
-                                ctrl_clone.notice.set(Some(outcome.summary.into()));
-                                if outcome.action_taken == CiTriageAction::AutoReranFlake {
-                                    ctrl_clone.refresh_active_tab();
-                                }
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_cancel_ci: {
-                let ctrl = self.clone();
-                Rc::new(move |run_id| {
-                    let Some(repo) = ctrl.cache.borrow().repo.clone() else {
-                        ctrl.error.set(Some(
-                            copy::text(
-                                "Repository metadata is not loaded yet.",
-                                "仓库信息尚未加载完成。",
-                                "儲存庫資訊尚未載入完成。",
-                            )
-                            .into(),
-                        ));
-                        return;
-                    };
-                    let input = CancelCiRunInput { repo, run_id };
-                    let key = ctrl.next_idempotency_key("cancel_ci");
-                    ctrl.busy.set(true);
-                    ctrl.error.set(None);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.cancel_ci_run(key, input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => {
-                                ctrl_clone.notice.set(Some(
-                                    copy::text(
-                                        "CI run cancellation requested",
-                                        "已请求取消运行中的 CI",
-                                        "已請求取消執行中的 CI",
-                                    )
-                                    .into(),
-                                ));
-                                ctrl_clone.refresh_active_tab();
-                            }
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
-            },
-            on_fix_ci: {
-                let ctrl = self.clone();
-                let on_start_prompt = on_start_prompt.clone();
-                Rc::new(move |pr_number| {
-                    let ws_id = ctrl.cache.borrow().workspace_id.clone();
-                    let repo = ctrl.cache.borrow().repo.clone();
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    let on_start_prompt = on_start_prompt.clone();
-                    detach(async move {
-                        let detail_res = {
-                            let backend = backend.clone();
-                            let ws_id = ws_id.clone();
-                            let repo = repo.clone();
-                            crate::runtime::handle()
-                                .spawn(async move {
-                                    backend
-                                        .get_change_request_detail(ws_id, repo, pr_number)
-                                        .await
-                                })
-                                .await
-                        };
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        let Ok(Ok(detail)) = detail_res else {
-                            return;
-                        };
-                        let failed_run_id = detail
-                            .checks
-                            .iter()
-                            .find(|c| c.status == CheckRollupState::Failing)
-                            .and_then(|c| c.run_id);
-                        let tail = if let Some(run_id) = failed_run_id {
-                            let backend = backend.clone();
-                            let repo = Some(detail.summary.repo.clone());
-                            crate::runtime::handle()
-                                .spawn(async move {
-                                    backend
-                                        .get_failed_log_tail(
-                                            ws_id,
-                                            repo,
-                                            run_id,
-                                            MOBILE_LOG_TAIL_CAP_BYTES,
-                                        )
-                                        .await
-                                })
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                        } else {
-                            None
-                        };
-                        let fallback_tail = RedactedLogTail {
-                            repo: detail.summary.repo.clone(),
-                            run_id: failed_run_id.unwrap_or(0),
-                            failure_categories: Vec::new(),
-                            content: String::new(),
-                            truncated: false,
-                            redacted_secrets_count: 0,
-                        };
-                        let prompt = build_fix_ci_prompt(
-                            &detail.summary,
-                            tail.as_ref().unwrap_or(&fallback_tail),
-                        );
-                        ctrl_clone.open.set(false);
-                        on_start_prompt(format!("Fix CI PR #{}", detail.summary.number), prompt);
-                    });
-                })
-            },
-            on_work_on_issue: {
-                let ctrl = self.clone();
-                let on_start_prompt = on_start_prompt.clone();
-                Rc::new(move |_issue_number| {
-                    let issue = ctrl.cache.borrow().active_issue_detail.clone();
-                    if let Some(detail) = issue {
-                        let prompt = build_work_on_issue_prompt(&detail.summary, &detail.body);
-                        ctrl.open.set(false);
-                        on_start_prompt(
-                            format!("Issue #{}: {}", detail.summary.number, detail.summary.title),
-                            prompt,
-                        );
-                    }
-                })
-            },
-            on_handoff_issue_to_bot: {
-                let ctrl = self.clone();
-                let resolve_workspace = resolve_workspace.clone();
-                Rc::new(move |issue_number| {
-                    let (ws_id, repo) = {
-                        let cache = ctrl.cache.borrow();
-                        let ws = cache.workspace_id.clone().or_else(|| resolve_workspace());
-                        (ws, cache.repo.clone())
-                    };
-                    let (Some(workspace_id), Some(repo)) = (ws_id, repo) else {
-                        return;
-                    };
-                    let input = DispatchIssueToBotInput {
-                        workspace_id,
-                        repo,
-                        issue_number,
-                        bot_id: None,
-                        instruction: None,
-                    };
-                    ctrl.busy.set(true);
-                    let ctrl_clone = ctrl.clone();
-                    let backend = ctrl.backend.clone();
-                    detach(async move {
-                        let res = crate::runtime::handle()
-                            .spawn(async move { backend.dispatch_issue_to_bot(input).await })
-                            .await;
-                        if !ctrl_clone.alive.get() {
-                            return;
-                        }
-                        ctrl_clone.busy.set(false);
-                        match res {
-                            Ok(Ok(_)) => ctrl_clone.notice.set(Some(
-                                copy::text("Handed off to Bot", "已交由助手处理", "已交由助手處理")
-                                    .into(),
-                            )),
-                            Ok(Err(err)) => ctrl_clone.error.set(Some(err.message.into())),
-                            Err(err) => ctrl_clone.error.set(Some(err.to_string().into())),
-                        }
-                    });
-                })
+                Rc::new(move || ctrl.close_failed_log())
             },
             on_branch_card_action: {
                 let ctrl = self.clone();
                 let resolve_workspace = resolve_workspace.clone();
-                let on_start_prompt = on_start_prompt.clone();
+                let list_workspaces = list_workspaces.clone();
                 Rc::new(move |slot| {
                     let action = {
                         let cache = ctrl.cache.borrow();
@@ -2454,75 +1751,16 @@ impl ForgeController {
                     };
                     match action {
                         BranchForgeCardAction::OpenSetupGuide
-                        | BranchForgeCardAction::OpenRepoHub => {
+                        | BranchForgeCardAction::OpenRepoHub
+                        | BranchForgeCardAction::CreateChangeRequest => {
+                            ctrl.workspaces.set(list_workspaces());
                             ctrl.open_repo_hub(resolve_workspace());
                         }
-                        BranchForgeCardAction::CreateChangeRequest => {
-                            ctrl.open_create_pr(resolve_workspace());
-                        }
                         BranchForgeCardAction::OpenChangeRequest { pr_number }
-                        | BranchForgeCardAction::ConfirmMerge { pr_number, .. } => {
+                        | BranchForgeCardAction::ConfirmMerge { pr_number, .. }
+                        | BranchForgeCardAction::FixCiWithAgent { pr_number } => {
+                            ctrl.workspaces.set(list_workspaces());
                             ctrl.open_pr_detail(pr_number);
-                        }
-                        BranchForgeCardAction::FixCiWithAgent { pr_number } => {
-                            let ws_id = ctrl.cache.borrow().workspace_id.clone();
-                            let repo = ctrl.cache.borrow().repo.clone();
-                            let ctrl_clone = ctrl.clone();
-                            let backend = ctrl.backend.clone();
-                            let on_start_prompt = on_start_prompt.clone();
-                            detach(async move {
-                                let Ok(Ok((detail, log_tail))) = crate::runtime::handle()
-                                    .spawn(async move {
-                                        let detail = backend
-                                            .get_change_request_detail(
-                                                ws_id.clone(),
-                                                repo.clone(),
-                                                pr_number,
-                                            )
-                                            .await?;
-                                        let failed_run_id = detail
-                                            .checks
-                                            .iter()
-                                            .find(|c| {
-                                                c.status == vibex_core::CheckRollupState::Failing
-                                            })
-                                            .and_then(|c| c.run_id);
-                                        let log_tail = if let Some(run_id) = failed_run_id {
-                                            backend
-                                                .get_failed_log_tail(
-                                                    ws_id,
-                                                    Some(detail.summary.repo.clone()),
-                                                    run_id,
-                                                    MOBILE_LOG_TAIL_CAP_BYTES,
-                                                )
-                                                .await
-                                                .ok()
-                                        } else {
-                                            None
-                                        };
-                                        Ok::<_, vibex_backend::BackendError>((detail, log_tail))
-                                    })
-                                    .await
-                                else {
-                                    return;
-                                };
-                                if !ctrl_clone.alive.get() {
-                                    return;
-                                }
-                                let tail = log_tail.unwrap_or_else(|| RedactedLogTail {
-                                    repo: detail.summary.repo.clone(),
-                                    run_id: 0,
-                                    failure_categories: Vec::new(),
-                                    content: String::new(),
-                                    truncated: false,
-                                    redacted_secrets_count: 0,
-                                });
-                                let prompt = build_fix_ci_prompt(&detail.summary, &tail);
-                                on_start_prompt(
-                                    format!("Fix CI PR #{}", detail.summary.number),
-                                    prompt,
-                                );
-                            });
                         }
                         action @ (BranchForgeCardAction::CleanupWorktree { .. }
                         | BranchForgeCardAction::KeepWorktree { .. }) => {
@@ -2604,8 +1842,6 @@ fn build_pr_detail_view(
     detail: &ChangeRequestDetail,
     files: &[ForgeDiffFile],
 ) -> ForgePrDetailView {
-    let is_open = detail.summary.state == ChangeRequestState::Open;
-    let is_draft = detail.summary.state == ChangeRequestState::Draft;
     let mut sorted_checks: Vec<_> = detail.checks.iter().collect();
     sorted_checks.sort_by_key(|c| match c.status {
         CheckRollupState::Failing => 0_u8,
@@ -2613,6 +1849,8 @@ fn build_pr_detail_view(
         CheckRollupState::Passing => 2_u8,
         _ => 3_u8,
     });
+    let (review_label, review_tone) =
+        format_review_decision(detail.summary.review_decision.as_deref());
     ForgePrDetailView {
         number: detail.summary.number,
         title: detail.summary.title.clone(),
@@ -2620,17 +1858,24 @@ fn build_pr_detail_view(
         body: detail.body.clone(),
         state_label: pr_state_label(detail.summary.state).to_string(),
         state_tone: pr_state_tone(detail.summary.state),
+        check_label: check_state_label_opt(detail.summary.check_rollup),
+        check_tone: check_state_tone(detail.summary.check_rollup),
+        review_label,
+        review_tone,
         head_branch: detail.summary.head_ref.clone(),
         base_branch: detail.summary.base_ref.clone(),
         head_sha: detail.summary.head_sha.clone(),
-        is_draft,
-        is_failing_ci: detail.summary.check_rollup == CheckRollupState::Failing,
-        can_merge: is_open && !is_draft,
-        can_approve: is_open,
+        additions: detail.summary.additions,
+        deletions: detail.summary.deletions,
+        changed_files: detail.summary.changed_files,
+        updated_at: format_timestamp_ms(detail.summary.updated_at_ms),
+        html_url: detail.summary.html_url.clone(),
+        labels: detail.labels.clone(),
         checks: sorted_checks
             .into_iter()
             .map(|c| ForgeCheckRowView {
                 name: c.name.clone(),
+                workflow_name: c.workflow_name.clone(),
                 status_label: check_state_label(c.status).to_string(),
                 tone: check_state_tone(c.status),
                 run_id: c.run_id,
@@ -2674,10 +1919,12 @@ fn build_pr_detail_view(
                 additions: f.additions,
                 deletions: f.deletions,
                 viewed: f.viewed,
-                patch_preview: f
-                    .patch
-                    .as_deref()
-                    .map(|p| p.lines().take(40).collect::<Vec<_>>().join("\n")),
+                patch_preview: f.patch.as_deref().map(|p| {
+                    p.lines()
+                        .take(MOBILE_DIFF_PREVIEW_MAX_LINES)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }),
             })
             .collect(),
         linked_session_ids: detail.summary.linked_session_ids.clone(),
@@ -2701,9 +1948,8 @@ fn map_visible_tabs(caps: &ForgeCapabilities) -> Vec<ForgeTabView> {
             RepoHubTab::ChangeRequests => Some(ForgeTabView::PullRequests),
             RepoHubTab::Issues => Some(ForgeTabView::Issues),
             RepoHubTab::CiRuns => Some(ForgeTabView::CiRuns),
-            RepoHubTab::Releases => Some(ForgeTabView::Releases),
             RepoHubTab::Automation => Some(ForgeTabView::Automation),
-            RepoHubTab::Projects => None,
+            RepoHubTab::Releases | RepoHubTab::Projects => None,
         })
         .collect()
 }
@@ -2711,10 +1957,35 @@ fn map_visible_tabs(caps: &ForgeCapabilities) -> Vec<ForgeTabView> {
 fn map_tone(tone: ForgeStatusTone) -> ForgeTone {
     match tone {
         ForgeStatusTone::Neutral => ForgeTone::Neutral,
-        ForgeStatusTone::Info | ForgeStatusTone::Merged => ForgeTone::Accent,
+        ForgeStatusTone::Info => ForgeTone::Accent,
+        ForgeStatusTone::Merged => ForgeTone::Merged,
         ForgeStatusTone::Success => ForgeTone::Success,
         ForgeStatusTone::Warning => ForgeTone::Warning,
         ForgeStatusTone::Danger => ForgeTone::Danger,
+    }
+}
+
+fn format_review_decision(raw: Option<&str>) -> (Option<String>, ForgeTone) {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, ForgeTone::Neutral);
+    };
+    if value.eq_ignore_ascii_case("APPROVED") {
+        (
+            Some(copy::text("Approved", "已批准", "已批准").to_string()),
+            ForgeTone::Success,
+        )
+    } else if value.eq_ignore_ascii_case("CHANGES_REQUESTED") {
+        (
+            Some(copy::text("Changes Req", "要求修改", "要求修改").to_string()),
+            ForgeTone::Danger,
+        )
+    } else if value.eq_ignore_ascii_case("REVIEW_REQUIRED") {
+        (
+            Some(copy::text("Needs Review", "待评审", "待評審").to_string()),
+            ForgeTone::Warning,
+        )
+    } else {
+        (Some(value.to_string()), ForgeTone::Neutral)
     }
 }
 
@@ -2731,7 +2002,7 @@ fn pr_state_tone(state: ChangeRequestState) -> ForgeTone {
     match state {
         ChangeRequestState::Open => ForgeTone::Success,
         ChangeRequestState::Draft => ForgeTone::Neutral,
-        ChangeRequestState::Merged => ForgeTone::Accent,
+        ChangeRequestState::Merged => ForgeTone::Merged,
         ChangeRequestState::Closed => ForgeTone::Danger,
     }
 }
@@ -2740,16 +2011,81 @@ fn check_state_label(state: CheckRollupState) -> &'static str {
     match state {
         CheckRollupState::Passing => copy::text("Passing", "通过", "通過"),
         CheckRollupState::Failing => copy::text("Failing", "失败", "失敗"),
-        CheckRollupState::Pending => copy::text("Pending", "运行中", "執行中"),
-        _ => copy::text("None", "无检查", "無檢查"),
+        CheckRollupState::Pending => copy::text("Running", "运行中", "執行中"),
+        CheckRollupState::Cancelled => copy::text("Cancelled", "已取消", "已取消"),
+        CheckRollupState::None => copy::text("None", "无检查", "無檢查"),
+    }
+}
+
+fn check_state_label_opt(state: CheckRollupState) -> Option<String> {
+    match state {
+        CheckRollupState::None => None,
+        other => Some(check_state_label(other).to_string()),
     }
 }
 
 fn check_state_tone(state: CheckRollupState) -> ForgeTone {
     match state {
         CheckRollupState::Passing => ForgeTone::Success,
-        CheckRollupState::Failing => ForgeTone::Danger,
+        CheckRollupState::Failing | CheckRollupState::Cancelled => ForgeTone::Danger,
         CheckRollupState::Pending => ForgeTone::Warning,
-        _ => ForgeTone::Neutral,
+        CheckRollupState::None => ForgeTone::Neutral,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::ForgeKind;
+
+    #[test]
+    fn map_visible_tabs_restricts_mobile_to_four_tabs() {
+        let caps = ForgeCapabilities {
+            kind: ForgeKind::GitHub,
+            pull_requests: true,
+            issues: true,
+            ci_runs: true,
+            releases: true,
+            project_boards: true,
+            draft_review_threads: true,
+            merge_methods: Vec::new(),
+            change_request_singular: "Pull Request".to_string(),
+            change_request_plural: "Pull Requests".to_string(),
+            change_request_short: "PR".to_string(),
+            ci_label: "Actions".to_string(),
+        };
+        assert_eq!(
+            map_visible_tabs(&caps),
+            vec![
+                ForgeTabView::PullRequests,
+                ForgeTabView::Issues,
+                ForgeTabView::CiRuns,
+                ForgeTabView::Automation,
+            ]
+        );
+    }
+
+    #[test]
+    fn format_review_decision_maps_known_values_to_semantic_tones() {
+        let previous = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+
+        let (label, tone) = format_review_decision(Some("APPROVED"));
+        assert_eq!(label.as_deref(), Some("Approved"));
+        assert_eq!(tone, ForgeTone::Success);
+
+        let (label, tone) = format_review_decision(Some("CHANGES_REQUESTED"));
+        assert_eq!(label.as_deref(), Some("Changes Req"));
+        assert_eq!(tone, ForgeTone::Danger);
+
+        let (label, tone) = format_review_decision(Some("REVIEW_REQUIRED"));
+        assert_eq!(label.as_deref(), Some("Needs Review"));
+        assert_eq!(tone, ForgeTone::Warning);
+
+        let (label, tone) = format_review_decision(None);
+        assert!(label.is_none());
+        assert_eq!(tone, ForgeTone::Neutral);
+
+        copy::set_preference(previous);
     }
 }

@@ -64,6 +64,11 @@ fn next_control_key(prefix: &str, suffix: &str) -> Arc<str> {
     }
 }
 
+fn stable_control_key(prefix: &str, id: &str) -> Arc<str> {
+    let scope = CONTROL_KEY_SCOPE.with(Cell::get);
+    Arc::from(format!("settings:s{scope}:{prefix}:id:{id}"))
+}
+
 fn record_switch_toggle(key: Arc<str>, prev_checked: bool) {
     LAST_TOGGLED_SWITCH.with(|slot| {
         *slot.borrow_mut() = Some((key, prev_checked, Instant::now()));
@@ -567,6 +572,109 @@ pub fn ghost_btn(
     .into_element()
 }
 
+/// Borderless elevated tooltip card passed to `.tooltip(...)`.
+pub fn tonal_tooltip(message: impl Into<String>, theme: SettingsTheme) -> View {
+    view()
+        .max_w(px(300.0))
+        .px(px(9.0))
+        .py(px(6.0))
+        .rounded(px(8.0))
+        .bg(theme.surface_elevated)
+        .shadow_md()
+        .child(
+            text(message.into())
+                .text_size(px(11.0))
+                .text_color(theme.fg),
+        )
+}
+
+/// Low-emphasis destructive button: quiet muted text at rest, soft danger wash
+/// and danger text on hover so device lists stay calm.
+pub fn quiet_danger_btn(
+    label: impl Into<String>,
+    icon: Option<ImageSrc>,
+    disabled: bool,
+    height_px: f32,
+    theme: SettingsTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover_bg = with_alpha(theme.danger, if theme.dark { 0.16 } else { 0.11 });
+    let rest_fg = theme.fg_muted;
+    let danger_fg = theme.danger;
+
+    let mut btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(height_px))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .bg(rgba(0x00000000))
+        .text_color(rest_fg)
+        .opacity(if disabled { 0.42 } else { 1.0 })
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).text_color(danger_fg))
+        .active(|s| s.scale(0.97).opacity(0.84));
+
+    if let Some(ic) = icon {
+        btn = btn.child(svg(ic).size(px(13.0)).flex_shrink_0());
+    }
+
+    btn.child(
+        text(label.into())
+            .text_size(px(12.0))
+            .font_weight(FontWeight::NORMAL)
+            .truncate(),
+    )
+    .into_element()
+}
+
+/// Compact destructive icon button with optional borderless tooltip.
+pub fn quiet_danger_icon_btn(
+    icon: ImageSrc,
+    size_px: f32,
+    icon_px: f32,
+    disabled: bool,
+    tooltip: Option<&str>,
+    theme: SettingsTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let hover_bg = with_alpha(theme.danger, if theme.dark { 0.16 } else { 0.11 });
+    let rest_fg = theme.fg_muted;
+    let danger_fg = theme.danger;
+
+    let btn = button()
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(size_px))
+        .rounded(px(7.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000000))
+        .text_color(rest_fg)
+        .opacity(if disabled { 0.42 } else { 1.0 })
+        .transition_all()
+        .duration(110.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg).text_color(danger_fg))
+        .active(|s| s.scale(0.94).opacity(0.84))
+        .child(svg(icon).size(px(icon_px)).flex_shrink_0());
+
+    if let Some(tip) = tooltip {
+        btn.tooltip(tonal_tooltip(tip, theme)).into_element()
+    } else {
+        btn.into_element()
+    }
+}
+
 pub fn icon_btn(
     icon: ImageSrc,
     size_px: f32,
@@ -576,8 +684,22 @@ pub fn icon_btn(
     theme: SettingsTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    icon_btn_with_tooltip(icon, size_px, icon_px, fg, disabled, None, theme, on_press)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn icon_btn_with_tooltip(
+    icon: ImageSrc,
+    size_px: f32,
+    icon_px: f32,
+    fg: Hsla,
+    disabled: bool,
+    tooltip: Option<&str>,
+    theme: SettingsTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
     let hover = theme.surface_hover;
-    button()
+    let btn = button()
         .disabled(disabled)
         .on_press(on_press)
         .size(px(size_px))
@@ -592,8 +714,13 @@ pub fn icon_btn(
         .ease_bezier(0.2, 0.0, 0.0, 1.0)
         .hover(move |s| s.bg(hover))
         .active(|s| s.scale(0.94).opacity(0.84))
-        .child(svg(icon).size(px(icon_px)).flex_shrink_0().text_color(fg))
-        .into_element()
+        .child(svg(icon).size(px(icon_px)).flex_shrink_0().text_color(fg));
+
+    if let Some(tip) = tooltip {
+        btn.tooltip(tonal_tooltip(tip, theme)).into_element()
+    } else {
+        btn.into_element()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -607,6 +734,30 @@ pub fn toggle_switch(
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
     let sw_key = next_control_key("sw", "");
+    toggle_switch_with_key(sw_key, checked, disabled, theme, on_toggle)
+}
+
+/// Toggle switch keyed by a stable domain identifier (e.g. device id) rather
+/// than render position, so reordering or refreshing a dynamic list never
+/// attaches a slide animation to the wrong row.
+pub fn toggle_switch_keyed(
+    domain_key: &str,
+    checked: bool,
+    disabled: bool,
+    theme: SettingsTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
+    let sw_key = stable_control_key("sw", domain_key);
+    toggle_switch_with_key(sw_key, checked, disabled, theme, on_toggle)
+}
+
+fn toggle_switch_with_key(
+    sw_key: Arc<str>,
+    checked: bool,
+    disabled: bool,
+    theme: SettingsTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
     let slide_delta_x = take_switch_slide_delta(&sw_key, checked);
     let track_bg = if checked {
         theme.primary

@@ -1,16 +1,19 @@
-//! Floating Bot Companion Pill MVP for Vibex Bot Live Co-Pilot.
+//! Floating Bot Mascot Live Co-Pilot Companion for Vibex Bot.
 //!
-//! Designed strictly per `docs/specs/surfaces/bot-live-copilot.md` §3 and the
-//! GPUI Kit Design Guides:
+//! Designed strictly per `docs/specs/surfaces/bot-live-copilot.md` §3, the
+//! floating Bot Chat header mascot silhouette, and the GPUI Kit Design Guides:
 //! - Semantic `SpaceTheme` tokens + Bot `tile_color` identity (zero raw hex literals);
-//! - State communicated by three cues (status dot + localized label + 3D volumetric avatar);
-//! - Collapsed Pill shows the 30 fps 3D Bot avatar whose `GazeTarget` tracks the
-//!   user's pointer, Bot name + live phase phrase, and 3 always-visible controls
-//!   (Mic toggle, Pause/Resume, Expand/Collapse);
-//! - Expanded Drawer reveals the 3-mode segmented control (`Guide` / `Co-op` /
-//!   `Show me`), inline anti-spoof Confirm Pill (when pending), bounded live
-//!   transcript strip, hybrid text composer, conditional linked Worker strip,
-//!   and footer capture scope + `End co-pilot` action;
+//! - Stage 1 (Compact Floating Mascot): frameless 68 px 3D volumetric Bot mascot
+//!   tracking the user's pointer with a tucked dynamic nameplate pill beneath it
+//!   showing live phase effects (animated soundwave while listening, speaking
+//!   equalizer, acting scan wave, connecting shimmer, paused sleepy state);
+//! - Stage 2 (Hover Quick-Action Bar): hovering the Bot mascot or nameplate
+//!   drops a floating action capsule directly underneath with Recording/Mute,
+//!   Pause/Resume, and More controls (also reachable by clicking the nameplate);
+//! - Stage 3 (Expanded "More" Drawer): clicking More expands the full Live
+//!   Co-Pilot control card underneath (3-mode segmented control, Confirm Gate,
+//!   Demonstrate recorder, live transcript, hybrid text composer, capture scope,
+//!   and End co-pilot);
 //! - Zero trailing ellipses (`…` / `...`) on any command button or label.
 
 use std::sync::{Arc, Mutex};
@@ -25,19 +28,194 @@ use vibex_core::{
 };
 use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget};
 
-use crate::avatar::{bot_avatar_live_passive_motion, use_avatar_clock};
+use crate::avatar::{AvatarLiveClock, bot_avatar_live_passive_motion, use_avatar_clock};
 use crate::bridge::{BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette};
 use crate::icons;
 use crate::theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha};
 
-/// Collapsed companion capsule geometry (logical px, scaling cleanly with font zoom).
-pub const PILL_COLLAPSED_WIDTH_PX: f32 = 276.0;
-pub const PILL_COLLAPSED_HEIGHT_PX: f32 = 54.0;
-/// Expanded companion drawer geometry (logical px).
-pub const PILL_EXPANDED_WIDTH_PX: f32 = 336.0;
-pub const PILL_EXPANDED_HEIGHT_PX: f32 = 372.0;
+/// Stage 1 (idle floating Bot mascot + dynamic status nameplate) geometry.
+/// Shares width with Stage 2 so revealing the hover action bar causes zero
+/// horizontal displacement or hover-leave flicker.
+pub const PILL_COLLAPSED_WIDTH_PX: f32 = 248.0;
+pub const PILL_COLLAPSED_HEIGHT_PX: f32 = 122.0;
+/// Stage 2 (mascot + nameplate + hover quick-action bar) height (logical px).
+pub const PILL_HOVER_HEIGHT_PX: f32 = 178.0;
+/// Stage 3 (expanded "More" drawer) geometry (logical px).
+pub const PILL_EXPANDED_WIDTH_PX: f32 = 352.0;
+pub const PILL_EXPANDED_HEIGHT_PX: f32 = 486.0;
+/// Top transparent breathing room & drag hitbox aligned to the 68 px 3D Bot mascot.
+pub const PILL_MASCOT_TOP_PAD_PX: f32 = 8.0;
+pub const PILL_MASCOT_DRAG_WIDTH_PX: f32 = 72.0;
+pub const PILL_MASCOT_DRAG_HEIGHT_PX: f32 = 68.0;
+/// Docked side-edge peeking tab footprint (logical px, including shadow margin).
+pub const PILL_DOCK_SIDE_WIDTH_PX: f32 = 68.0;
+pub const PILL_DOCK_SIDE_HEIGHT_PX: f32 = 68.0;
+/// Docked top-edge peeking pill footprint (logical px, including shadow margin).
+pub const PILL_DOCK_TOP_WIDTH_PX: f32 = 188.0;
+pub const PILL_DOCK_TOP_HEIGHT_PX: f32 = 48.0;
+/// Pointer movement threshold (logical px) distinguishing a click from a drag.
+pub const PILL_DRAG_THRESHOLD_PX: f32 = 5.0;
+/// Screen-edge proximity threshold (logical px) triggering automatic edge snap & collapse.
+pub const PILL_EDGE_SNAP_THRESHOLD_PX: f32 = 28.0;
 /// Maximum transcript entries kept in the companion drawer buffer.
 pub const PILL_MAX_TRANSCRIPT_LINES: usize = 24;
+
+/// Screen edge the floating Bot companion is currently snapped & collapsed against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotLiveDockEdge {
+    #[default]
+    None,
+    Left,
+    Right,
+    Top,
+}
+
+/// Computes the active interactive/hit-test rectangle `(x, y, width, height)` in
+/// local companion-box coordinates (`0..PILL_EXPANDED_WIDTH_PX × 0..PILL_EXPANDED_HEIGHT_PX`),
+/// or `None` when the full expanded surface should receive input.
+pub fn compute_pill_active_region(
+    docked_edge: BotLiveDockEdge,
+    hovered: bool,
+    expanded: bool,
+    dragging: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    if expanded {
+        return None;
+    }
+    if dragging {
+        let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
+        return Some((left, 0.0, PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX));
+    }
+    match (docked_edge, hovered) {
+        (BotLiveDockEdge::Left, false) => {
+            Some((0.0, 0.0, PILL_DOCK_SIDE_WIDTH_PX, PILL_DOCK_SIDE_HEIGHT_PX))
+        }
+        (BotLiveDockEdge::Right, false) => Some((
+            PILL_EXPANDED_WIDTH_PX - PILL_DOCK_SIDE_WIDTH_PX,
+            0.0,
+            PILL_DOCK_SIDE_WIDTH_PX,
+            PILL_DOCK_SIDE_HEIGHT_PX,
+        )),
+        (BotLiveDockEdge::Top, false) => {
+            let left = (PILL_EXPANDED_WIDTH_PX - PILL_DOCK_TOP_WIDTH_PX) * 0.5;
+            Some((left, 0.0, PILL_DOCK_TOP_WIDTH_PX, PILL_DOCK_TOP_HEIGHT_PX))
+        }
+        (BotLiveDockEdge::Left, true) => Some((
+            0.0,
+            0.0,
+            PILL_COLLAPSED_WIDTH_PX + 20.0,
+            PILL_HOVER_HEIGHT_PX,
+        )),
+        (BotLiveDockEdge::Right, true) => {
+            let bar_w = PILL_COLLAPSED_WIDTH_PX + 20.0;
+            Some((
+                PILL_EXPANDED_WIDTH_PX - bar_w,
+                0.0,
+                bar_w,
+                PILL_HOVER_HEIGHT_PX,
+            ))
+        }
+        (BotLiveDockEdge::None | BotLiveDockEdge::Top, true) => {
+            let bar_w = PILL_COLLAPSED_WIDTH_PX + 12.0;
+            let left = (PILL_EXPANDED_WIDTH_PX - bar_w) * 0.5;
+            Some((left, 0.0, bar_w, PILL_HOVER_HEIGHT_PX))
+        }
+        (BotLiveDockEdge::None, false) => {
+            let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
+            Some((left, 0.0, PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX))
+        }
+    }
+}
+
+/// Computes the mascot / docked-handle drag hitbox `(x, y, width, height)` inside
+/// a container of width `container_w` so dragging and hover align pixel-perfectly
+/// with the rendered Bot mascot or edge peeking tab.
+pub fn compute_mascot_drag_rect(
+    container_w: f32,
+    docked_edge: BotLiveDockEdge,
+    hovered: bool,
+    expanded: bool,
+    dragging: bool,
+) -> (f32, f32, f32, f32) {
+    if !hovered && !expanded && !dragging {
+        match docked_edge {
+            BotLiveDockEdge::Left => return (0.0, PILL_MASCOT_TOP_PAD_PX, 58.0, 48.0),
+            BotLiveDockEdge::Right => {
+                return (
+                    (container_w - 58.0).max(0.0),
+                    PILL_MASCOT_TOP_PAD_PX,
+                    58.0,
+                    48.0,
+                );
+            }
+            BotLiveDockEdge::Top => {
+                let w = 168.0;
+                return (((container_w - w) * 0.5).max(0.0), 0.0, w, 36.0);
+            }
+            BotLiveDockEdge::None => {}
+        }
+    }
+
+    // Side-docked hover unfolds into a 236 px column inset 10 px from the docked edge.
+    if hovered && !expanded && !dragging {
+        match docked_edge {
+            BotLiveDockEdge::Left => {
+                let center_x = 10.0 + 236.0 * 0.5;
+                return (
+                    center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5,
+                    PILL_MASCOT_TOP_PAD_PX,
+                    PILL_MASCOT_DRAG_WIDTH_PX,
+                    PILL_MASCOT_DRAG_HEIGHT_PX,
+                );
+            }
+            BotLiveDockEdge::Right => {
+                let center_x = container_w - 10.0 - 236.0 * 0.5;
+                return (
+                    (center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5).max(0.0),
+                    PILL_MASCOT_TOP_PAD_PX,
+                    PILL_MASCOT_DRAG_WIDTH_PX,
+                    PILL_MASCOT_DRAG_HEIGHT_PX,
+                );
+            }
+            BotLiveDockEdge::None | BotLiveDockEdge::Top => {}
+        }
+    }
+
+    let left = ((container_w - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5).max(0.0);
+    (
+        left,
+        PILL_MASCOT_TOP_PAD_PX,
+        PILL_MASCOT_DRAG_WIDTH_PX,
+        PILL_MASCOT_DRAG_HEIGHT_PX,
+    )
+}
+
+/// Evaluates whether the released mascot rectangle `(left, top, width, height)` is
+/// within [`PILL_EDGE_SNAP_THRESHOLD_PX`] of the monitor work area's Left, Right,
+/// or Top edges.
+pub fn resolve_dock_edge_snap(
+    mascot_left: f32,
+    mascot_top: f32,
+    mascot_w: f32,
+    work_left: f32,
+    work_top: f32,
+    work_right: f32,
+    threshold: f32,
+) -> BotLiveDockEdge {
+    let dist_left = mascot_left - work_left;
+    let dist_right = work_right - (mascot_left + mascot_w);
+    let dist_top = mascot_top - work_top;
+
+    if dist_left <= threshold && dist_left <= dist_right {
+        BotLiveDockEdge::Left
+    } else if dist_right <= threshold {
+        BotLiveDockEdge::Right
+    } else if dist_top <= threshold {
+        BotLiveDockEdge::Top
+    } else {
+        BotLiveDockEdge::None
+    }
+}
 
 /// One bounded live transcript line rendered inside the expanded companion drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +238,14 @@ pub struct BotLivePillSnapshot {
     pub avatar: BotAvatar,
     pub live: Option<BotLiveCoPilotSnapshot>,
     pub transcript: Vec<BotLivePillTranscriptLine>,
+    /// True while the Stage 2 quick-action bar is revealed beneath the nameplate.
+    pub hovered: bool,
+    /// True while the Stage 3 full "More" control drawer is expanded.
     pub expanded: bool,
+    /// Screen edge the companion is snapped & collapsed against, if any.
+    pub docked_edge: BotLiveDockEdge,
+    /// True while the owner is actively dragging the floating Bot mascot.
+    pub dragging: bool,
     pub status_error: Option<String>,
     /// Normalized pointer gaze vector (`-1.0..=1.0`, `-1.0..=1.0`) derived from
     /// `DeicticPointerContext` so the 3D Bot avatar tracks where the owner points.
@@ -79,7 +264,10 @@ impl Default for BotLivePillSnapshot {
             avatar: BotAvatar::default(),
             live: None,
             transcript: Vec::new(),
+            hovered: false,
             expanded: false,
+            docked_edge: BotLiveDockEdge::None,
+            dragging: false,
             status_error: None,
             pointer_gaze: None,
         }
@@ -130,6 +318,8 @@ impl BotLivePillSnapshot {
 /// which forwards every mutation strictly through `BackendFacade::bot()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotLivePillCommand {
+    SetHovered(bool),
+    ToggleHoverBar,
     SetExpanded(bool),
     ToggleMute(bool),
     SetMode(BotLiveCoPilotMode),
@@ -289,16 +479,6 @@ pub fn pointer_to_gaze(point: (f64, f64), viewport: (f64, f64)) -> GazeTarget {
     GazeTarget { x: nx, y: ny }
 }
 
-fn phase_dot_color(phase: BotLiveCoPilotPhase, theme: SpaceTheme) -> Hsla {
-    match phase {
-        BotLiveCoPilotPhase::Listening => theme.success,
-        BotLiveCoPilotPhase::Watching | BotLiveCoPilotPhase::Connecting => theme.warning,
-        BotLiveCoPilotPhase::Acting | BotLiveCoPilotPhase::Guide => theme.primary,
-        BotLiveCoPilotPhase::AwaitingConfirm => theme.danger,
-        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped => theme.fg_muted,
-    }
-}
-
 fn mode_label(mode: BotLiveCoPilotMode, locale: BotSpaceLocale) -> &'static str {
     match mode {
         BotLiveCoPilotMode::Guide => locale.tr("Guide", "只指不点", "只指不點"),
@@ -317,7 +497,186 @@ fn capture_scope_label(scope: BotLiveCaptureScope, locale: BotSpaceLocale) -> &'
     }
 }
 
-/// Embedded Native Shell root for the frameless Floating Bot Companion Pill window.
+/// Renders an isolated 30 fps live phase effect (soundwave equalizer, speaking
+/// cadence bars, acting scan wave, connecting shimmer, or calm paused dot)
+/// inside the Bot nameplate pill without re-rendering the outer control tree.
+fn render_live_status_effect(
+    phase: BotLiveCoPilotPhase,
+    speaking: bool,
+    muted: bool,
+    has_error: bool,
+    accent: Hsla,
+    theme: SpaceTheme,
+    clock: AvatarLiveClock,
+) -> AnyElement {
+    if has_error {
+        return view()
+            .size(px(7.0))
+            .rounded_full()
+            .bg(theme.danger)
+            .flex_shrink_0()
+            .into_element();
+    }
+
+    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
+        return svg(icons::mic_off())
+            .size(px(12.0))
+            .text_color(theme.danger)
+            .flex_shrink_0()
+            .into_element();
+    }
+
+    if matches!(
+        phase,
+        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+    ) {
+        return view()
+            .size(px(6.5))
+            .rounded_full()
+            .bg(theme.fg_muted)
+            .flex_shrink_0()
+            .into_element();
+    }
+
+    dynamic(move || {
+        let reduced = crate::effective_reduce_motion();
+        let t = if reduced { 0.0 } else { clock.time_secs() };
+
+        match phase {
+            BotLiveCoPilotPhase::Listening if speaking => {
+                // 5-bar symmetric speaking equalizer in Bot accent color.
+                let base_profile = [0.45_f32, 0.80, 1.0, 0.80, 0.45];
+                let freqs = [8.2_f32, 9.6, 7.4, 10.1, 8.7];
+                let phases = [0.0_f32, 1.1, 2.3, 3.4, 4.5];
+                let mut row = view()
+                    .h(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(1.8))
+                    .flex_shrink_0();
+                for i in 0..5 {
+                    let wave = if reduced {
+                        base_profile[i]
+                    } else {
+                        let osc = 0.5 + 0.5 * (t * freqs[i] + phases[i]).sin();
+                        (0.28 + 0.72 * osc) * base_profile[i]
+                    };
+                    let bar_h = 3.5 + 10.0 * wave;
+                    row = row.child(view().w(px(2.2)).h(px(bar_h)).rounded_full().bg(accent));
+                }
+                row.into_element()
+            }
+            BotLiveCoPilotPhase::Listening => {
+                // 4-bar organic listening soundwave in semantic success green.
+                let static_h = [5.5_f32, 11.0, 8.0, 4.5];
+                let freqs = [5.4_f32, 6.9, 6.0, 4.8];
+                let phases = [0.2_f32, 1.7, 3.1, 4.4];
+                let mut row = view()
+                    .h(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0();
+                for i in 0..4 {
+                    let bar_h = if reduced {
+                        static_h[i]
+                    } else {
+                        let osc = 0.5 + 0.5 * (t * freqs[i] + phases[i]).sin();
+                        4.0 + 8.5 * osc
+                    };
+                    row = row.child(
+                        view()
+                            .w(px(2.4))
+                            .h(px(bar_h))
+                            .rounded_full()
+                            .bg(theme.success),
+                    );
+                }
+                row.into_element()
+            }
+            BotLiveCoPilotPhase::Acting => {
+                // 4-bar directional scan wave indicating active desktop execution.
+                let mut row = view()
+                    .h(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .flex_shrink_0();
+                for i in 0..4 {
+                    let osc = if reduced {
+                        0.55
+                    } else {
+                        0.5 + 0.5 * (t * 7.2 - (i as f32) * 0.95).sin()
+                    };
+                    let bar_h = 4.0 + 8.0 * osc;
+                    row = row.child(
+                        view()
+                            .w(px(2.4))
+                            .h(px(bar_h))
+                            .rounded_full()
+                            .bg(with_alpha(accent, 0.55 + 0.45 * osc)),
+                    );
+                }
+                row.into_element()
+            }
+            BotLiveCoPilotPhase::Connecting => {
+                // 3-dot traveling pulse wave while handshaking with live cortex.
+                let mut row = view()
+                    .h(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.5))
+                    .flex_shrink_0();
+                for i in 0..3 {
+                    let osc = if reduced {
+                        0.7
+                    } else {
+                        0.5 + 0.5 * (t * 5.2 - (i as f32) * 1.1).sin()
+                    };
+                    row = row.child(
+                        view()
+                            .size(px(3.8 + 1.4 * osc))
+                            .rounded_full()
+                            .bg(with_alpha(theme.warning, 0.40 + 0.60 * osc)),
+                    );
+                }
+                row.into_element()
+            }
+            BotLiveCoPilotPhase::Watching
+            | BotLiveCoPilotPhase::Guide
+            | BotLiveCoPilotPhase::AwaitingConfirm => {
+                let color = match phase {
+                    BotLiveCoPilotPhase::Watching => theme.warning,
+                    BotLiveCoPilotPhase::Guide => accent,
+                    _ => theme.danger,
+                };
+                let osc = if reduced {
+                    0.65
+                } else {
+                    0.5 + 0.5 * (t * 4.4).sin()
+                };
+                view()
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(with_alpha(color, 0.14 + 0.18 * osc))
+                    .child(view().size(px(6.0)).rounded_full().bg(color))
+                    .into_element()
+            }
+            BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped => view()
+                .size(px(6.5))
+                .rounded_full()
+                .bg(theme.fg_muted)
+                .flex_shrink_0()
+                .into_element(),
+        }
+    })
+    .into_element()
+}
+
+/// Embedded Native Shell root for the frameless Floating Bot Mascot Live Co-Pilot window.
 #[component]
 pub fn BotLivePillRoot() -> impl IntoElement {
     let bridge: Arc<BotLivePillBridge> = engine_context::<Arc<BotLivePillBridge>>()
@@ -364,9 +723,24 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 phase,
                 BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
             );
-            let (expr, motion_state, mood, status_label) =
+            let has_error = snap
+                .status_error
+                .as_ref()
+                .is_some_and(|e| !e.trim().is_empty());
+            let (expr, motion_state, mood, _status_label) =
                 live_phase_presentation(phase, speaking, locale);
-            let dot_color = phase_dot_color(phase, theme);
+            let nameplate_border = if has_error
+                || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
+                || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+            {
+                with_alpha(theme.danger, 0.36)
+            } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !muted && !speaking {
+                with_alpha(theme.success, 0.30)
+            } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
+                with_alpha(pal.accent, 0.36)
+            } else {
+                theme.border_subtle
+            };
 
             let gaze = snap
                 .pointer_gaze
@@ -376,47 +750,251 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .map(|ptr| pointer_to_gaze(ptr.point, (1920.0, 1080.0)))
                 });
 
-            let surface_radius = if snap.expanded { px(16.0) } else { px(999.0) };
-
-            let mut container = view()
-                .size_full()
-                .rounded(surface_radius)
-                .bg(with_alpha(theme.surface_elevated, 0.96))
-                .border(px(1.0))
-                .border_color(theme.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .flex_col();
+            let show_quick_bar = (snap.hovered || snap.expanded) && !snap.dragging;
+            let show_more_drawer = snap.expanded && !snap.dragging;
+            let is_tucked =
+                snap.docked_edge != BotLiveDockEdge::None && !show_quick_bar && !snap.dragging;
 
             // -----------------------------------------------------------------
-            // 1. Collapsed Companion Pill Header Row (always visible)
+            // 0. Edge-Docked Collapsed Silhouettes (Left / Right / Top)
             // -----------------------------------------------------------------
-            let mut dot = view()
-                .size(px(7.0))
-                .rounded_full()
-                .bg(dot_color)
-                .flex_shrink_0();
-            if matches!(
-                phase,
-                BotLiveCoPilotPhase::Listening | BotLiveCoPilotPhase::Acting
-            ) && !crate::effective_reduce_motion()
-            {
-                dot = dot.animate_pulse();
+            if is_tucked {
+                let accent_bar_color = if has_error
+                    || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
+                    || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+                {
+                    theme.danger
+                } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking {
+                    theme.success
+                } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
+                    pal.accent
+                } else if matches!(
+                    phase,
+                    BotLiveCoPilotPhase::Connecting | BotLiveCoPilotPhase::Watching
+                ) {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                };
+
+                let b_enter = bridge.clone();
+                let b_leave = bridge.clone();
+                let b_press = bridge.clone();
+
+                match snap.docked_edge {
+                    BotLiveDockEdge::Left => {
+                        let tab = button()
+                            .on_press(move || b_press.send(BotLivePillCommand::ToggleHoverBar))
+                            .on_mouse_enter(move |_ev: &MouseEvent| {
+                                b_enter.send(BotLivePillCommand::SetHovered(true));
+                            })
+                            .on_mouse_leave(move |_ev: &MouseEvent| {
+                                b_leave.send(BotLivePillCommand::SetHovered(false));
+                            })
+                            .mt(px(PILL_MASCOT_TOP_PAD_PX))
+                            .w(px(56.0))
+                            .h(px(46.0))
+                            .pr(px(6.0))
+                            .rounded_tr(px(23.0))
+                            .rounded_br(px(23.0))
+                            .bg(with_alpha(theme.surface_elevated, 0.96))
+                            .border(px(1.0))
+                            .border_color(nameplate_border)
+                            .shadow_md()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .w(px(3.0))
+                                    .h(px(20.0))
+                                    .rounded_tr(px(2.0))
+                                    .rounded_br(px(2.0))
+                                    .bg(accent_bar_color),
+                            )
+                            .child(bot_avatar_live_passive_motion(
+                                snap.bot_id.as_str(),
+                                &snap.avatar,
+                                expr,
+                                motion_state,
+                                mood,
+                                Some(GazeTarget { x: 0.48, y: 0.0 }),
+                                32.0,
+                                theme.dark,
+                                false,
+                                avatar_clock,
+                            ))
+                            .child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_bar_color)
+                                    .flex_shrink_0(),
+                            );
+                        return view()
+                            .size_full()
+                            .flex_col()
+                            .items_start()
+                            .child(tab)
+                            .into_element();
+                    }
+                    BotLiveDockEdge::Right => {
+                        let tab = button()
+                            .on_press(move || b_press.send(BotLivePillCommand::ToggleHoverBar))
+                            .on_mouse_enter(move |_ev: &MouseEvent| {
+                                b_enter.send(BotLivePillCommand::SetHovered(true));
+                            })
+                            .on_mouse_leave(move |_ev: &MouseEvent| {
+                                b_leave.send(BotLivePillCommand::SetHovered(false));
+                            })
+                            .mt(px(PILL_MASCOT_TOP_PAD_PX))
+                            .w(px(56.0))
+                            .h(px(46.0))
+                            .pl(px(6.0))
+                            .rounded_tl(px(23.0))
+                            .rounded_bl(px(23.0))
+                            .bg(with_alpha(theme.surface_elevated, 0.96))
+                            .border(px(1.0))
+                            .border_color(nameplate_border)
+                            .shadow_md()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_bar_color)
+                                    .flex_shrink_0(),
+                            )
+                            .child(bot_avatar_live_passive_motion(
+                                snap.bot_id.as_str(),
+                                &snap.avatar,
+                                expr,
+                                motion_state,
+                                mood,
+                                Some(GazeTarget { x: -0.48, y: 0.0 }),
+                                32.0,
+                                theme.dark,
+                                false,
+                                avatar_clock,
+                            ))
+                            .child(
+                                view()
+                                    .w(px(3.0))
+                                    .h(px(20.0))
+                                    .rounded_tl(px(2.0))
+                                    .rounded_bl(px(2.0))
+                                    .bg(accent_bar_color),
+                            );
+                        return view()
+                            .size_full()
+                            .flex_col()
+                            .items_end()
+                            .child(tab)
+                            .into_element();
+                    }
+                    BotLiveDockEdge::Top => {
+                        let top_pill = button()
+                            .on_press(move || b_press.send(BotLivePillCommand::ToggleHoverBar))
+                            .on_mouse_enter(move |_ev: &MouseEvent| {
+                                b_enter.send(BotLivePillCommand::SetHovered(true));
+                            })
+                            .on_mouse_leave(move |_ev: &MouseEvent| {
+                                b_leave.send(BotLivePillCommand::SetHovered(false));
+                            })
+                            .h(px(34.0))
+                            .max_w(px(172.0))
+                            .px(px(12.0))
+                            .rounded_bl(px(16.0))
+                            .rounded_br(px(16.0))
+                            .bg(with_alpha(theme.surface_elevated, 0.96))
+                            .border(px(1.0))
+                            .border_color(nameplate_border)
+                            .shadow_md()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .child(bot_avatar_live_passive_motion(
+                                snap.bot_id.as_str(),
+                                &snap.avatar,
+                                expr,
+                                motion_state,
+                                mood,
+                                Some(GazeTarget { x: 0.0, y: 0.42 }),
+                                24.0,
+                                theme.dark,
+                                false,
+                                avatar_clock,
+                            ))
+                            .child(render_live_status_effect(
+                                phase,
+                                speaking,
+                                muted,
+                                has_error,
+                                pal.accent,
+                                theme,
+                                avatar_clock,
+                            ))
+                            .child(
+                                text(snap.bot_name.clone())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            );
+                        return view()
+                            .size_full()
+                            .flex_col()
+                            .items_center()
+                            .child(top_pill)
+                            .into_element();
+                    }
+                    BotLiveDockEdge::None => {}
+                }
             }
 
-            let bridge_mute = bridge.clone();
-            let bridge_pause = bridge.clone();
-            let bridge_expand = bridge.clone();
-            let next_expanded = !snap.expanded;
+            let side_hover_only = show_quick_bar
+                && !show_more_drawer
+                && matches!(
+                    snap.docked_edge,
+                    BotLiveDockEdge::Left | BotLiveDockEdge::Right
+                );
 
-            let header_row = view()
-                .w_full()
-                .h(px(PILL_COLLAPSED_HEIGHT_PX))
-                .px(px(10.0))
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                // Leading: 3D Volumetric Bot Avatar tracking user pointer
+            let mut root_col = view()
+                .size_full()
+                .pt(px(PILL_MASCOT_TOP_PAD_PX))
+                .pb(px(14.0))
+                .flex_col();
+
+            root_col = if side_hover_only && snap.docked_edge == BotLiveDockEdge::Left {
+                root_col.items_start()
+            } else if side_hover_only && snap.docked_edge == BotLiveDockEdge::Right {
+                root_col.items_end()
+            } else {
+                root_col.px(px(14.0)).items_center()
+            };
+
+            // -----------------------------------------------------------------
+            // 1. Floating 68 px 3D Bot Mascot + Tucked Dynamic Status Nameplate
+            //    (Matches Bot Chat's top floating Bot mascot silhouette)
+            // -----------------------------------------------------------------
+            let mascot_scale = if snap.dragging {
+                1.06_f32
+            } else if snap.hovered {
+                1.04_f32
+            } else {
+                1.0_f32
+            };
+            let mascot = view()
+                .flex_shrink_0()
+                .scale(mascot_scale)
+                .transition_all()
+                .duration(150.0)
+                .ease_out()
                 .child(bot_avatar_live_passive_motion(
                     snap.bot_id.as_str(),
                     &snap.avatar,
@@ -424,161 +1002,328 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     motion_state,
                     mood,
                     gaze,
-                    34.0,
+                    68.0,
                     theme.dark,
-                    matches!(phase, BotLiveCoPilotPhase::Acting),
+                    matches!(phase, BotLiveCoPilotPhase::Acting) || speaking,
+                    avatar_clock,
+                ));
+
+            let bridge_nameplate_enter = bridge.clone();
+            let bridge_nameplate_leave = bridge.clone();
+            let bridge_nameplate_press = bridge.clone();
+            let nameplate = button()
+                .on_press(move || {
+                    bridge_nameplate_press.send(BotLivePillCommand::ToggleHoverBar);
+                })
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    bridge_nameplate_enter.send(BotLivePillCommand::SetHovered(true));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    bridge_nameplate_leave.send(BotLivePillCommand::SetHovered(false));
+                })
+                .mt(px(-7.0))
+                .z_index(2)
+                .h(px(28.0))
+                .max_w(px(216.0))
+                .px(px(12.0))
+                .rounded_full()
+                .bg(with_alpha(theme.surface_elevated, 0.96))
+                .border(px(1.0))
+                .border_color(nameplate_border)
+                .shadow_md()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .transition_all()
+                .duration(140.0)
+                .ease_out()
+                .hover(move |s| s.bg(theme.surface_elevated))
+                .child(render_live_status_effect(
+                    phase,
+                    speaking,
+                    muted,
+                    has_error,
+                    pal.accent,
+                    theme,
                     avatar_clock,
                 ))
-                // Center: 2-line compact identity + status phrase (click toggles drawer)
                 .child(
-                    button()
-                        .on_press(move || {
-                            bridge_expand.send(BotLivePillCommand::SetExpanded(next_expanded));
-                        })
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .flex_col()
-                        .items_start()
-                        .justify_center()
-                        .gap(px(1.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(dot)
-                                .child(
-                                    text(snap.bot_name.clone())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.fg)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(
-                            text(status_label)
-                                .text_size(px(11.0))
-                                .text_color(theme.fg_muted)
-                                .truncate(),
-                        ),
-                )
-                // Trailing: 3 always-visible icon buttons (Mic, Pause/Resume, Expand)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .flex_shrink_0()
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    bridge_mute.send(BotLivePillCommand::ToggleMute(!muted));
-                                })
-                                .size(px(28.0))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .bg(if muted {
-                                    with_alpha(theme.danger, 0.14)
-                                } else {
-                                    theme.surface_subtle
-                                })
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    svg(if muted {
-                                        icons::mic_off()
-                                    } else {
-                                        icons::mic()
-                                    })
-                                    .size(px(14.0))
-                                    .text_color(if muted {
-                                        theme.danger
-                                    } else {
-                                        theme.fg_secondary
-                                    }),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .on_press(move || {
-                                    if is_paused_or_stopped {
-                                        bridge_pause.send(BotLivePillCommand::Resume);
-                                    } else {
-                                        bridge_pause.send(BotLivePillCommand::Pause);
-                                    }
-                                })
-                                .size(px(28.0))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .bg(if is_paused_or_stopped {
-                                    pal.soft_tint
-                                } else {
-                                    theme.surface_subtle
-                                })
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    svg(if is_paused_or_stopped {
-                                        icons::play()
-                                    } else {
-                                        icons::pause()
-                                    })
-                                    .size(px(13.0))
-                                    .text_color(
-                                        if is_paused_or_stopped {
-                                            pal.accent
-                                        } else {
-                                            theme.fg_secondary
-                                        },
-                                    ),
-                                ),
-                        )
-                        .child({
-                            let bridge_toggle = bridge.clone();
-                            button()
-                                .on_press(move || {
-                                    bridge_toggle
-                                        .send(BotLivePillCommand::SetExpanded(next_expanded));
-                                })
-                                .size(px(28.0))
-                                .rounded_full()
-                                .items_center()
-                                .justify_center()
-                                .bg(theme.surface_subtle)
-                                .hover(move |s| s.bg(theme.surface_hover))
-                                .child(
-                                    svg(if snap.expanded {
-                                        icons::chevron_up()
-                                    } else {
-                                        icons::chevron_down()
-                                    })
-                                    .size(px(14.0))
-                                    .text_color(theme.fg_secondary),
-                                )
-                        }),
+                    text(snap.bot_name.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg)
+                        .truncate(),
                 );
 
-            container = container.child(header_row);
-
-            if !snap.expanded {
-                return container.into_element();
+            if !show_quick_bar {
+                return root_col.child(mascot).child(nameplate).into_element();
             }
 
             // -----------------------------------------------------------------
-            // 2. Expanded Companion Drawer
+            // 2. Stage 2: Hover Quick-Action Bar (Listening / Pause / More)
             // -----------------------------------------------------------------
+            let bridge_bar_enter = bridge.clone();
+            let bridge_bar_leave = bridge.clone();
+            let bridge_mute = bridge.clone();
+            let bridge_pause = bridge.clone();
+            let bridge_more = bridge.clone();
+            let next_expanded = !snap.expanded;
+
+            let quick_bar = view()
+                .mt(px(8.0))
+                .h(px(38.0))
+                .px(px(6.0))
+                .rounded_full()
+                .bg(with_alpha(theme.surface_elevated, 0.97))
+                .border(px(1.0))
+                .border_color(theme.border)
+                .shadow_lg()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    bridge_bar_enter.send(BotLivePillCommand::SetHovered(true));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    bridge_bar_leave.send(BotLivePillCommand::SetHovered(false));
+                })
+                // 2a. Listening / Mute toggle
+                .child(
+                    button()
+                        .on_press(move || {
+                            bridge_mute.send(BotLivePillCommand::ToggleMute(!muted));
+                        })
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .bg(if muted {
+                            with_alpha(theme.danger, 0.14)
+                        } else {
+                            with_alpha(theme.success, 0.13)
+                        })
+                        .hover(move |s| {
+                            s.bg(if muted {
+                                with_alpha(theme.danger, 0.22)
+                            } else {
+                                with_alpha(theme.success, 0.21)
+                            })
+                        })
+                        .child(
+                            svg(if muted {
+                                icons::mic_off()
+                            } else {
+                                icons::mic()
+                            })
+                            .size(px(13.0))
+                            .text_color(if muted {
+                                theme.danger
+                            } else {
+                                theme.success
+                            }),
+                        )
+                        .child(
+                            text(if muted {
+                                locale.tr("Muted", "静音", "靜音")
+                            } else {
+                                locale.tr("Listen", "倾听", "傾聽")
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if muted {
+                                theme.danger
+                            } else {
+                                theme.success
+                            }),
+                        ),
+                )
+                // 2b. Pause / Resume toggle
+                .child(
+                    button()
+                        .on_press(move || {
+                            if is_paused_or_stopped {
+                                bridge_pause.send(BotLivePillCommand::Resume);
+                            } else {
+                                bridge_pause.send(BotLivePillCommand::Pause);
+                            }
+                        })
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .bg(if is_paused_or_stopped {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            svg(if is_paused_or_stopped {
+                                icons::play()
+                            } else {
+                                icons::pause()
+                            })
+                            .size(px(12.0))
+                            .text_color(if is_paused_or_stopped {
+                                pal.accent
+                            } else {
+                                theme.fg_secondary
+                            }),
+                        )
+                        .child(
+                            text(if is_paused_or_stopped {
+                                locale.tr("Resume", "继续", "繼續")
+                            } else {
+                                locale.tr("Pause", "暂停", "暫停")
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_paused_or_stopped {
+                                pal.accent
+                            } else {
+                                theme.fg_secondary
+                            }),
+                        ),
+                )
+                // 2c. More / Collapse drawer toggle
+                .child(
+                    button()
+                        .on_press(move || {
+                            bridge_more.send(BotLivePillCommand::SetExpanded(next_expanded));
+                        })
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.0))
+                        .bg(if snap.expanded {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(if snap.expanded {
+                                locale.tr("Less", "收起", "收合")
+                            } else {
+                                locale.tr("More", "更多", "更多")
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if snap.expanded {
+                                pal.accent
+                            } else {
+                                theme.fg_secondary
+                            }),
+                        )
+                        .child(
+                            svg(if snap.expanded {
+                                icons::chevron_up()
+                            } else {
+                                icons::chevron_down()
+                            })
+                            .size(px(12.5))
+                            .text_color(if snap.expanded {
+                                pal.accent
+                            } else {
+                                theme.fg_secondary
+                            }),
+                        ),
+                );
+
+            if !show_more_drawer {
+                if side_hover_only {
+                    let b_side_enter = bridge.clone();
+                    let b_side_leave = bridge.clone();
+                    let mut side_zone = view()
+                        .w(px(246.0))
+                        .flex_col()
+                        .on_mouse_enter(move |_ev: &MouseEvent| {
+                            b_side_enter.send(BotLivePillCommand::SetHovered(true));
+                        })
+                        .on_mouse_leave(move |_ev: &MouseEvent| {
+                            b_side_leave.send(BotLivePillCommand::SetHovered(false));
+                        });
+                    side_zone = if snap.docked_edge == BotLiveDockEdge::Left {
+                        side_zone.pl(px(10.0)).items_start()
+                    } else {
+                        side_zone.pr(px(10.0)).items_end()
+                    };
+                    side_zone = side_zone.child(
+                        view()
+                            .w(px(236.0))
+                            .flex_col()
+                            .items_center()
+                            .child(mascot)
+                            .child(nameplate)
+                            .child(quick_bar),
+                    );
+                    return root_col.child(side_zone).into_element();
+                }
+                if snap.docked_edge == BotLiveDockEdge::Top {
+                    let b_top_enter = bridge.clone();
+                    let b_top_leave = bridge.clone();
+                    let top_zone = view()
+                        .w(px(248.0))
+                        .flex_col()
+                        .items_center()
+                        .on_mouse_enter(move |_ev: &MouseEvent| {
+                            b_top_enter.send(BotLivePillCommand::SetHovered(true));
+                        })
+                        .on_mouse_leave(move |_ev: &MouseEvent| {
+                            b_top_leave.send(BotLivePillCommand::SetHovered(false));
+                        })
+                        .child(mascot)
+                        .child(nameplate)
+                        .child(quick_bar);
+                    return root_col.child(top_zone).into_element();
+                }
+                return root_col
+                    .child(mascot)
+                    .child(nameplate)
+                    .child(quick_bar)
+                    .into_element();
+            }
+
+            root_col = root_col.child(mascot).child(nameplate).child(quick_bar);
+
+            // -----------------------------------------------------------------
+            // 3. Stage 3: Expanded "More" Operations Drawer Card
+            // -----------------------------------------------------------------
+            let bridge_drawer_enter = bridge.clone();
+            let bridge_drawer_leave = bridge.clone();
             let mut body = view()
+                .mt(px(8.0))
                 .flex_1()
                 .min_h(px(0.0))
                 .w_full()
-                .px(px(12.0))
-                .pb(px(10.0))
-                .pt(px(8.0))
-                .border_t(px(1.0))
-                .border_color(theme.border_subtle)
+                .p(px(12.0))
+                .rounded(px(16.0))
+                .bg(with_alpha(theme.surface_elevated, 0.97))
+                .border(px(1.0))
+                .border_color(theme.border)
+                .shadow_lg()
+                .overflow_hidden()
                 .flex_col()
-                .gap(px(10.0));
+                .gap(px(10.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    bridge_drawer_enter.send(BotLivePillCommand::SetHovered(true));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    bridge_drawer_leave.send(BotLivePillCommand::SetHovered(false));
+                });
 
             // 2a. 3-Mode Segmented Control (`Guide` | `Co-op` | `Show me`)
             let modes = [
@@ -1162,7 +1907,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 );
             body = body.child(footer);
 
-            container.child(body).into_element()
+            root_col.child(body).into_element()
         }))
 }
 
@@ -1423,6 +2168,57 @@ mod tests {
                 assert!(!lbl.is_empty());
                 assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
             }
+        }
+    }
+
+    #[test]
+    fn dock_edge_snap_and_active_regions_align_with_mascot_handles() {
+        assert_eq!(
+            resolve_dock_edge_snap(10.0, 200.0, 68.0, 0.0, 0.0, 1920.0, 28.0),
+            BotLiveDockEdge::Left
+        );
+        assert_eq!(
+            resolve_dock_edge_snap(1830.0, 200.0, 68.0, 0.0, 0.0, 1920.0, 28.0),
+            BotLiveDockEdge::Right
+        );
+        assert_eq!(
+            resolve_dock_edge_snap(900.0, 12.0, 68.0, 0.0, 0.0, 1920.0, 28.0),
+            BotLiveDockEdge::Top
+        );
+        assert_eq!(
+            resolve_dock_edge_snap(900.0, 300.0, 68.0, 0.0, 0.0, 1920.0, 28.0),
+            BotLiveDockEdge::None
+        );
+
+        for edge in [
+            BotLiveDockEdge::None,
+            BotLiveDockEdge::Left,
+            BotLiveDockEdge::Right,
+            BotLiveDockEdge::Top,
+        ] {
+            for hovered in [false, true] {
+                let region = compute_pill_active_region(edge, hovered, false, false)
+                    .expect("non-expanded region should be bounded");
+                let handle =
+                    compute_mascot_drag_rect(PILL_EXPANDED_WIDTH_PX, edge, hovered, false, false);
+                assert!(
+                    handle.0 >= region.0,
+                    "handle left inside region for {edge:?}"
+                );
+                assert!(
+                    handle.0 + handle.2 <= region.0 + region.2,
+                    "handle right inside region for {edge:?}"
+                );
+                assert!(
+                    handle.1 >= region.1,
+                    "handle top inside region for {edge:?}"
+                );
+                assert!(
+                    handle.1 + handle.3 <= region.1 + region.3,
+                    "handle bottom inside region for {edge:?}"
+                );
+            }
+            assert!(compute_pill_active_region(edge, true, true, false).is_none());
         }
     }
 }

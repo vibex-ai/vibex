@@ -2463,19 +2463,6 @@ pub struct DeveloperUiState {
     /// entry becomes unconditional again.
     #[serde(default)]
     pub im_channels_beta: bool,
-    /// Whether the Vibex Bot beta surface is exposed in the left sidebar.
-    ///
-    /// Vibex Bot is still evolving, so the `Projects | Bots` sidebar tab
-    /// switcher and Bot workspace entry points stay hidden until this is on.
-    /// Temporary: it goes away once Vibex Bot graduates from beta.
-    #[serde(default)]
-    pub vibex_bot_beta: bool,
-    /// Whether the Repo Hub beta surface is exposed on desktop and mobile.
-    ///
-    /// Repo Hub is still in beta, so its desktop and mobile entry points stay
-    /// hidden until this is turned on.
-    #[serde(default)]
-    pub repo_hub_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -4570,45 +4557,38 @@ mod tests {
         let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.developer.show_fps_monitor);
 
-        // A state file written before the beta switches existed has no
-        // `imChannelsBeta`, `vibexBotBeta`, or `repoHubBeta`, so the entries
-        // they gate stay hidden rather than appearing for everyone on the
-        // upgrade.
+        // A state file written before the IM channels beta switch existed has
+        // no `imChannelsBeta`, so the entry it gates stays hidden rather than
+        // appearing for everyone on the upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
-        dev_obj.remove("vibexBotBeta");
-        dev_obj.remove("repoHubBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
-        assert!(!before_beta.developer.vibex_bot_beta);
-        assert!(!before_beta.developer.repo_hub_beta);
 
-        // The HUD's placement used to be persisted as `fpsMonitorPlacement`,
-        // and the SSH remote runtime used to be gated by a stored
-        // `sshRemoteRuntime`. The workbench places the HUD itself now, and the
-        // remote runtime is always on, so a state file that still carries
-        // either retired key has to keep loading rather than failing whole.
+        // Retired developer flags (`fpsMonitorPlacement`, `sshRemoteRuntime`,
+        // `vibexBotBeta`, `repoHubBeta`) are no longer stored preferences:
+        // Vibex Bot and Repo Hub graduated from beta and are enabled by
+        // default, so older state files carrying any of these keys must keep
+        // loading cleanly without re-serializing them.
         let mut stored: serde_json::Value =
             serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         stored["developer"]["showFpsMonitor"] = serde_json::json!(true);
         stored["developer"]["fpsMonitorPlacement"] =
             serde_json::json!({ "top": 240.0, "right": 96.0 });
         stored["developer"]["sshRemoteRuntime"] = serde_json::json!(true);
+        stored["developer"]["vibexBotBeta"] = serde_json::json!(false);
+        stored["developer"]["repoHubBeta"] = serde_json::json!(false);
         let loaded: DesktopUiStateV1 = serde_json::from_value(stored).unwrap();
         assert!(loaded.developer.show_fps_monitor);
 
         let mut state = DesktopUiStateV1::default();
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
-        state.developer.vibex_bot_beta = true;
-        state.developer.repo_hub_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
-        assert_eq!(serialized["vibexBotBeta"], serde_json::json!(true));
-        assert_eq!(serialized["repoHubBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -4617,12 +4597,18 @@ mod tests {
             serialized.get("sshRemoteRuntime").is_none(),
             "the SSH remote runtime is no longer a stored preference"
         );
+        assert!(
+            serialized.get("vibexBotBeta").is_none(),
+            "Vibex Bot graduated from beta and is no longer a stored developer flag"
+        );
+        assert!(
+            serialized.get("repoHubBeta").is_none(),
+            "Repo Hub graduated from beta and is no longer a stored developer flag"
+        );
         let round_trip: DesktopUiStateV1 =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
-        assert!(round_trip.developer.vibex_bot_beta);
-        assert!(round_trip.developer.repo_hub_beta);
     }
 
     #[test]
@@ -6820,22 +6806,24 @@ mod tests {
             vibex_core::BotLiveCoPilotMode::Guide
         );
 
-        let mut cfg = vibex_core::BotLiveCoPilotConfig::default();
-        cfg.backend = Some(vibex_core::BotLiveBackendSelection::Composed {
-            brain_source: vibex_core::BotLiveBrainSource::Gateway {
-                model: "claude-sonnet-4-5".to_string(),
-            },
-            stt: vibex_core::BotLiveSttConfig::LocalLoopback {
-                base_url: "http://127.0.0.1:8178".to_string(),
-                language: Some("zh".to_string()),
-            },
-            tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
-        });
-        cfg.default_mode = vibex_core::BotLiveCoPilotMode::Demonstrate;
-        cfg.default_capture_scope = vibex_core::BotLiveCaptureScope::VirtualDesktop;
-        cfg.speak_replies = false;
-        cfg.pointer_copilot_enabled = true;
-        cfg.idle_timeout_secs = 99_999; // exceeds max; must clamp
+        let cfg = vibex_core::BotLiveCoPilotConfig {
+            backend: Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source: vibex_core::BotLiveBrainSource::Gateway {
+                    model: "claude-sonnet-4-5".to_string(),
+                },
+                stt: vibex_core::BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: Some("zh".to_string()),
+                },
+                tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
+            }),
+            default_mode: vibex_core::BotLiveCoPilotMode::Demonstrate,
+            default_capture_scope: vibex_core::BotLiveCaptureScope::VirtualDesktop,
+            speak_replies: false,
+            pointer_copilot_enabled: true,
+            idle_timeout_secs: 99_999, // exceeds max; must clamp
+            ..Default::default()
+        };
 
         state.set_bot_live_config(&bot_id, cfg);
         state.bot_live_configs.insert(

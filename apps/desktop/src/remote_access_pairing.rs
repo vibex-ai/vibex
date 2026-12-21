@@ -3518,7 +3518,7 @@ fn method_short_label(method: RemoteConnectivityMethod) -> &'static str {
     }
 }
 
-fn permission_label(permission: RemoteDevicePermissionLevel) -> &'static str {
+pub(crate) fn permission_label(permission: RemoteDevicePermissionLevel) -> &'static str {
     match permission {
         RemoteDevicePermissionLevel::ReadOnly => locale::text("Read only", "只读", "唯讀"),
         RemoteDevicePermissionLevel::ApproveOnly => {
@@ -3534,21 +3534,21 @@ fn permission_label(permission: RemoteDevicePermissionLevel) -> &'static str {
 ///
 /// Device ids are compared as their stored text so the set can be held without
 /// cloning a [`DeviceId`] per row on every poll.
-fn connected_device_keys(device_ids: Vec<DeviceId>) -> BTreeSet<String> {
+pub(crate) fn connected_device_keys(device_ids: Vec<DeviceId>) -> BTreeSet<String> {
     device_ids
         .into_iter()
         .map(|device_id| device_id.as_str().to_string())
         .collect()
 }
 
-fn phone_device_map(devices: Vec<PhoneDeviceInfo>) -> BTreeMap<String, PhoneDeviceInfo> {
+pub(crate) fn phone_device_map(devices: Vec<PhoneDeviceInfo>) -> BTreeMap<String, PhoneDeviceInfo> {
     devices
         .into_iter()
         .map(|info| (info.device_id.clone(), info))
         .collect()
 }
 
-fn paired_device_phone_control(
+pub(crate) fn paired_device_phone_control(
     display_name: &str,
     revoked: bool,
     phone_info: Option<&PhoneDeviceInfo>,
@@ -3628,7 +3628,7 @@ fn device_status_color(status: RemoteDeviceStatus) -> ColorName {
 /// The "when" half of a device row: last connection while the grant is live,
 /// revocation time once it is gone, and an explicit empty state before the
 /// device has ever connected.
-fn device_activity_label(device: &RemoteDeviceDetail) -> String {
+pub(crate) fn device_activity_label(device: &RemoteDeviceDetail) -> String {
     match device.status {
         RemoteDeviceStatus::Revoked => match device.revoked_at_ms {
             Some(at) => format!(
