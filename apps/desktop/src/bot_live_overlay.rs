@@ -310,6 +310,84 @@ pub fn configure_frameless_transparent_window(window: &Window) {
     }
 }
 
+/// Resizes a floating frameless companion window while preserving its
+/// horizontal center (`x_center`) and top edge (`y`), preventing the floating
+/// Bot mascot from jumping left/right when expanding or collapsing the drawer.
+///
+/// Dispatched on the UI foreground executor on Windows so `SetWindowPos` runs
+/// cleanly outside any active GPUI `App` borrow (avoiding `WM_SIZE` re-entrancy)
+/// and clamps horizontally within the current monitor's work area.
+pub fn resize_floating_window_centered(
+    window: &mut Window,
+    target_w: f32,
+    target_h: f32,
+    cx: &gpui::App,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd_raw = win32.hwnd.get() as usize;
+            let scale = window.scale_factor();
+            cx.foreground_executor()
+                .spawn(async move {
+                    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let mut rect = RECT::default();
+                    // SAFETY: runs on the Win32 UI thread with a valid HWND.
+                    unsafe {
+                        if GetWindowRect(hwnd, &mut rect).is_err() {
+                            return;
+                        }
+                        let old_w = rect.right - rect.left;
+                        let new_w = (target_w * scale).round().max(1.0) as i32;
+                        let new_h = (target_h * scale).round().max(1.0) as i32;
+                        let mut new_x = rect.left + (old_w - new_w) / 2;
+
+                        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                            let work = mi.rcWork;
+                            let max_x = (work.right - new_w).max(work.left);
+                            new_x = new_x.clamp(work.left, max_x);
+                        }
+
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            new_x,
+                            rect.top,
+                            new_w,
+                            new_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                })
+                .detach();
+            return;
+        }
+        window.resize(size(px(target_w), px(target_h)));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cx;
+        window.resize(size(px(target_w), px(target_h)));
+    }
+}
+
 /// Applies or clears OS-level click-through transparency on the overlay window.
 pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]

@@ -12,7 +12,7 @@ use futures_util::StreamExt as _;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, WindowControlArea, div, px, size,
+    Window, WindowControlArea, div, px,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -195,15 +195,15 @@ impl BotLivePillSurface {
         cx.notify();
     }
 
-    fn sync_window_size(&self, window: &mut Window) {
-        let target = if self.snapshot.expanded {
-            size(px(PILL_EXPANDED_WIDTH_PX), px(PILL_EXPANDED_HEIGHT_PX))
+    fn sync_window_size(&self, window: &mut Window, cx: &Context<Self>) {
+        let (target_w, target_h) = if self.snapshot.expanded {
+            (PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX)
         } else if self.snapshot.hovered {
-            size(px(PILL_COLLAPSED_WIDTH_PX), px(PILL_HOVER_HEIGHT_PX))
+            (PILL_COLLAPSED_WIDTH_PX, PILL_HOVER_HEIGHT_PX)
         } else {
-            size(px(PILL_COLLAPSED_WIDTH_PX), px(PILL_COLLAPSED_HEIGHT_PX))
+            (PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX)
         };
-        window.resize(target);
+        crate::bot_live_overlay::resize_floating_window_centered(window, target_w, target_h, cx);
     }
 
     fn set_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,7 +214,7 @@ impl BotLivePillSurface {
         } else if !self.mascot_hovered && !self.content_hovered {
             self.snapshot.hovered = false;
         }
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -223,7 +223,7 @@ impl BotLivePillSurface {
             self.hover_leave_task = None;
             if !self.snapshot.hovered {
                 self.snapshot.hovered = true;
-                self.sync_window_size(window);
+                self.sync_window_size(window, cx);
                 self.push_snapshot(cx);
             }
             return;
@@ -246,7 +246,7 @@ impl BotLivePillSurface {
                     && this.snapshot.hovered
                 {
                     this.snapshot.hovered = false;
-                    this.sync_window_size(window);
+                    this.sync_window_size(window, cx);
                     this.push_snapshot(cx);
                 }
             });
@@ -265,7 +265,7 @@ impl BotLivePillSurface {
             return;
         }
         self.snapshot.hovered = !self.snapshot.hovered;
-        self.sync_window_size(window);
+        self.sync_window_size(window, cx);
         self.push_snapshot(cx);
     }
 
@@ -595,7 +595,7 @@ impl BotLivePillSurface {
             } else if self.snapshot.hovered {
                 self.hover_leave_task = None;
                 self.snapshot.hovered = false;
-                self.sync_window_size(window);
+                self.sync_window_size(window, cx);
                 self.push_snapshot(cx);
             }
             return;

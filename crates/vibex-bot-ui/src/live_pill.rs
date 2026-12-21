@@ -324,38 +324,6 @@ fn capture_scope_label(scope: BotLiveCaptureScope, locale: BotSpaceLocale) -> &'
     }
 }
 
-/// Compact status word displayed inside the floating Bot nameplate badge.
-pub fn live_nameplate_status_label(
-    phase: BotLiveCoPilotPhase,
-    speaking: bool,
-    muted: bool,
-    has_error: bool,
-    locale: BotSpaceLocale,
-) -> &'static str {
-    if has_error {
-        return locale.tr("Attention", "需要检查", "需要檢查");
-    }
-    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
-        return locale.tr("Muted", "已静音", "已靜音");
-    }
-    match phase {
-        BotLiveCoPilotPhase::Connecting => locale.tr("Connecting", "连接中", "連線中"),
-        BotLiveCoPilotPhase::Listening => {
-            if speaking {
-                locale.tr("Speaking", "回应中", "回應中")
-            } else {
-                locale.tr("Listening", "倾听中", "傾聽中")
-            }
-        }
-        BotLiveCoPilotPhase::Watching => locale.tr("Watching", "看你操作", "看你操作"),
-        BotLiveCoPilotPhase::Acting => locale.tr("Acting", "协同中", "協同中"),
-        BotLiveCoPilotPhase::Guide => locale.tr("Guiding", "指引中", "指引中"),
-        BotLiveCoPilotPhase::AwaitingConfirm => locale.tr("Confirm", "待确认", "待確認"),
-        BotLiveCoPilotPhase::Paused => locale.tr("Paused", "已暂停", "已暫停"),
-        BotLiveCoPilotPhase::Stopped => locale.tr("Stopped", "已急停", "已急停"),
-    }
-}
-
 /// Renders an isolated 30 fps live phase effect (soundwave equalizer, speaking
 /// cadence bars, acting scan wave, connecting shimmer, or calm paused dot)
 /// inside the Bot nameplate pill without re-rendering the outer control tree.
@@ -588,42 +556,18 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .is_some_and(|e| !e.trim().is_empty());
             let (expr, motion_state, mood, _status_label) =
                 live_phase_presentation(phase, speaking, locale);
-            let compact_status =
-                live_nameplate_status_label(phase, speaking, muted, has_error, locale);
-            let is_muted_listening =
-                matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted;
-            let status_tint = if has_error
-                || is_muted_listening
+            let nameplate_border = if has_error
                 || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
+                || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
             {
-                theme.danger
-            } else if (matches!(phase, BotLiveCoPilotPhase::Listening) && speaking)
-                || matches!(
-                    phase,
-                    BotLiveCoPilotPhase::Acting | BotLiveCoPilotPhase::Guide
-                )
-            {
-                pal.accent
-            } else if matches!(phase, BotLiveCoPilotPhase::Listening) {
-                theme.success
-            } else if matches!(
-                phase,
-                BotLiveCoPilotPhase::Connecting | BotLiveCoPilotPhase::Watching
-            ) {
-                theme.warning
+                with_alpha(theme.danger, 0.36)
+            } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !muted && !speaking {
+                with_alpha(theme.success, 0.30)
+            } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
+                with_alpha(pal.accent, 0.36)
             } else {
-                theme.fg_muted
+                theme.border_subtle
             };
-            let nameplate_border =
-                if has_error || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm) {
-                    with_alpha(theme.danger, 0.36)
-                } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !muted && !speaking {
-                    with_alpha(theme.success, 0.30)
-                } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
-                    with_alpha(pal.accent, 0.36)
-                } else {
-                    theme.border_subtle
-                };
 
             let gaze = snap
                 .pointer_gaze
@@ -715,14 +659,6 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.fg)
                         .truncate(),
-                )
-                .child(text("·").text_size(px(11.0)).text_color(theme.fg_muted))
-                .child(
-                    text(compact_status)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_tint)
-                        .truncate(),
                 );
 
             root_col = root_col.child(mascot).child(nameplate);
@@ -761,7 +697,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .on_mouse_leave(move |_ev: &MouseEvent| {
                     bridge_bar_leave.send(BotLivePillCommand::SetHovered(false));
                 })
-                // 2a. Recording / Mute toggle
+                // 2a. Listening / Mute toggle
                 .child(
                     button()
                         .on_press(move || {
@@ -803,7 +739,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             text(if muted {
                                 locale.tr("Muted", "静音", "靜音")
                             } else {
-                                locale.tr("Mic", "录音", "錄音")
+                                locale.tr("Listen", "倾听", "傾聽")
                             })
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
@@ -1718,17 +1654,6 @@ mod tests {
                     assert!(!label.is_empty());
                     assert!(!label.ends_with('…'), "trailing ellipsis in `{label}`");
                     assert!(!label.ends_with("..."), "trailing dots in `{label}`");
-
-                    for muted in [false, true] {
-                        for has_error in [false, true] {
-                            let badge = live_nameplate_status_label(
-                                phase, speaking, muted, has_error, locale,
-                            );
-                            assert!(!badge.is_empty());
-                            assert!(!badge.ends_with('…'), "trailing ellipsis in `{badge}`");
-                            assert!(!badge.ends_with("..."), "trailing dots in `{badge}`");
-                        }
-                    }
                 }
             }
             for mode in [
