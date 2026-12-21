@@ -275,6 +275,9 @@ const ACP_PERMISSION_TEXT_LIMIT: usize = 32 * 1024;
 const ACP_ACTIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 const ACP_ACTIVE_TOOL_CALL_LIMIT: usize = 32;
 const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
+/// How many finished tool-call ids an attachment remembers, to recognise late
+/// updates for them. See `AcpAttachmentShared::completed_tool_calls`.
+const ACP_COMPLETED_TOOL_CALL_MEMORY: usize = 256;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -3873,6 +3876,15 @@ struct AcpAttachmentShared {
     /// `session_config_not_converged`.
     last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
+    /// Ids of tool calls that already completed or failed, newest last,
+    /// bounded by [`ACP_COMPLETED_TOOL_CALL_MEMORY`]. Kept across turns.
+    ///
+    /// The Claude adapter sends a status-less `tool_call_update` from its
+    /// PostToolUse hook after every tool result. By then the call has left
+    /// `tool_calls`, so without this memory the update rebuilt a nameless
+    /// "Started" snapshot under the same correlation id and overwrote the
+    /// finished row.
+    completed_tool_calls: VecDeque<String>,
     compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
@@ -7729,12 +7741,16 @@ impl AcpSessionAttachment {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
+        if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update) {
+            return Vec::new();
+        }
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
         let mut snapshot = snapshot.clone();
         if completed {
             state.tool_calls.remove(&tool_call_id);
+            remember_completed_tool_call(&mut state, &tool_call_id);
         }
         if status == ToolCallStatus::Started
             && let Some(turn) = state.active_turn.as_mut()
@@ -7809,6 +7825,43 @@ impl AcpSessionAttachment {
         }
         events
     }
+}
+
+/// Whether `update` is a status-less follow-up for a call that already
+/// finished, such as the Claude adapter's PostToolUse hook update.
+///
+/// Such an update must not reopen the call: the snapshot is gone, so merging
+/// it would start a new, nameless one in `Started` state under the same id.
+/// An update that carries a status is still applied, as before.
+fn is_late_update_for_finished_tool_call(
+    state: &AcpAttachmentShared,
+    kind: &str,
+    tool_call_id: &str,
+    update: &Value,
+) -> bool {
+    kind == "tool_call_update"
+        && update.get("status").is_none_or(Value::is_null)
+        && !state.tool_calls.contains_key(tool_call_id)
+        && state
+            .completed_tool_calls
+            .iter()
+            .any(|completed| completed == tool_call_id)
+}
+
+fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
+    if state
+        .completed_tool_calls
+        .iter()
+        .any(|completed| completed == tool_call_id)
+    {
+        return;
+    }
+    if state.completed_tool_calls.len() >= ACP_COMPLETED_TOOL_CALL_MEMORY {
+        state.completed_tool_calls.pop_front();
+    }
+    state
+        .completed_tool_calls
+        .push_back(tool_call_id.to_string());
 }
 
 fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
@@ -34218,6 +34271,85 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 
         let bash = json!({ "kind": "execute", "rawInput": { "command": "ls" } });
         assert_eq!(permission_diff_text(Some(&bash)), None);
+    }
+
+    /// The Claude adapter's PostToolUse hook sends a status-less
+    /// `tool_call_update` after the result. It must not reopen the finished
+    /// call as a nameless running row.
+    #[test]
+    fn late_hook_update_does_not_reopen_a_finished_tool_call() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_1".to_string();
+        let started = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending"
+        });
+        let finished = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed"
+        });
+        let hook = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolName": "Edit", "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            assert!(!is_late_update_for_finished_tool_call(
+                &state, kind, &id, update
+            ));
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, _) = merge_tool_call_snapshot(snapshot, kind, update);
+            if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                state.tool_calls.remove(&id);
+                remember_completed_tool_call(&mut state, &id);
+            }
+        }
+        assert!(state.tool_calls.is_empty());
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        // A different call, or an update that states a status, is applied.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            "toolu_2",
+            &hook
+        ));
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &finished
+        ));
+        // A fresh `tool_call` with the same id is a new call, not a late update.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call",
+            &id,
+            &started
+        ));
+
+        // The memory is bounded and keeps the newest ids.
+        for index in 0..(ACP_COMPLETED_TOOL_CALL_MEMORY + 10) {
+            remember_completed_tool_call(&mut state, &format!("toolu_x{index}"));
+        }
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
     }
 
     /// A fork carries the same session `_meta` as `session/new`, merged with
