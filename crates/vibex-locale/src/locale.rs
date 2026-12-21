@@ -886,4 +886,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paired_phone_settings_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Allow Agents to control paired phones on an isolated virtual screen.",
+            "No paired phones yet. Connect a phone to enable phone control.",
+            "Paired mobile devices and per-device phone control switches",
+            "Paired phones",
+            "Paired phones are managed by the local runtime. Switch to the local runtime to view them and change phone control access.",
+            "Paired phones could not be read.",
+            "Phone control access could not be updated.",
+        ];
+        for key in [
+            "Connect a device",
+            "Connected now",
+            "Loading",
+            "Online",
+            "Phone control",
+            "Refresh",
+        ] {
+            assert!(
+                crate::locale_copy::row_for(key).is_some(),
+                "missing locale_copy row for shared paired phone key {key:?}"
+            );
+        }
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for paired phone key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+            }
+        }
+    }
 }
