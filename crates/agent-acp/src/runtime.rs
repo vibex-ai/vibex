@@ -283,6 +283,13 @@ const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
 /// How many finished tool-call ids an attachment remembers, to recognise late
 /// updates for them. See `AcpAttachmentShared::completed_tool_calls`.
 const ACP_COMPLETED_TOOL_CALL_MEMORY: usize = 256;
+/// How many finished Claude calls with a diff an attachment keeps whole, so
+/// the final patch of their late PostToolUse update still reaches the row.
+/// See `AcpAttachmentShared::finished_patch_calls`.
+const ACP_FINISHED_PATCH_CALL_MEMORY: usize = 16;
+/// The longest output a kept finished call holds on to. Edit and Write
+/// report a line; anything longer is already in the stored full detail.
+const ACP_FINISHED_PATCH_OUTPUT_LIMIT: usize = 16 * 1024;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -3911,6 +3918,14 @@ struct ToolCallSnapshot {
     started: bool,
 }
 
+/// A finished tool call kept for its late final patch.
+struct FinishedPatchCall {
+    tool_call_id: String,
+    status: ToolCallStatus,
+    snapshot: ToolCallSnapshot,
+    raw_output: Option<AgentEventRawOutput>,
+}
+
 #[derive(Default)]
 struct AcpAttachmentShared {
     active_turn: Option<ActiveTurn>,
@@ -3968,6 +3983,14 @@ struct AcpAttachmentShared {
     /// "Started" snapshot under the same correlation id and overwrote the
     /// finished row.
     completed_tool_calls: VecDeque<String>,
+    /// Finished Claude calls that reported a diff, newest last, bounded by
+    /// [`ACP_FINISHED_PATCH_CALL_MEMORY`].
+    ///
+    /// Claude Code's final patch of an Edit or Write arrives in that late
+    /// PostToolUse update. The update itself must not reopen or rename the
+    /// row, so the finished call is re-sent whole with the final diff in
+    /// place of the one built from the input.
+    finished_patch_calls: VecDeque<FinishedPatchCall>,
     compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
@@ -8080,9 +8103,22 @@ impl AcpSessionAttachment {
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
-        if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update)
-            || (!state.tool_calls.contains_key(&tool_call_id) && is_terminal_only_update(update))
-        {
+        if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update) {
+            let Some(finished) = apply_late_final_patch(&mut state, &tool_call_id, update) else {
+                return Vec::new();
+            };
+            drop(state);
+            let process = self.process();
+            return normalize_tool_call_snapshot(
+                process.event_enricher,
+                &process.compatibility_identity,
+                tool_call_id,
+                finished.status,
+                finished.snapshot,
+                finished.raw_output,
+            );
+        }
+        if !state.tool_calls.contains_key(&tool_call_id) && is_terminal_only_update(update) {
             return Vec::new();
         }
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
@@ -8138,6 +8174,18 @@ impl AcpSessionAttachment {
                     cached.meta.insert("description".to_string(), bounded);
                 }
             }
+        }
+        if completed
+            && process.event_enricher == AgentEventEnricherKind::Claude
+            && let Ok(mut state) = self.state.lock()
+        {
+            retain_finished_patch_call(
+                &mut state,
+                &tool_call_id,
+                status,
+                &snapshot,
+                raw_output.as_ref(),
+            );
         }
         let events = normalize_tool_call_snapshot(
             process.event_enricher,
@@ -8200,6 +8248,87 @@ fn is_late_update_for_finished_tool_call(
             .completed_tool_calls
             .iter()
             .any(|completed| completed == tool_call_id)
+}
+
+fn content_has_diff(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("diff")),
+        Some(item) => item.get("type").and_then(Value::as_str) == Some("diff"),
+        None => false,
+    }
+}
+
+/// Keeps a finished call that reported a diff, so its late final patch can
+/// still be applied. Calls without a diff have no patch to wait for.
+fn retain_finished_patch_call(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    status: ToolCallStatus,
+    snapshot: &ToolCallSnapshot,
+    raw_output: Option<&AgentEventRawOutput>,
+) {
+    if !content_has_diff(snapshot.content.as_ref()) {
+        return;
+    }
+    state
+        .finished_patch_calls
+        .retain(|kept| kept.tool_call_id != tool_call_id);
+    if state.finished_patch_calls.len() >= ACP_FINISHED_PATCH_CALL_MEMORY {
+        state.finished_patch_calls.pop_front();
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.terminal_output.clear();
+    snapshot.raw_output_state = None;
+    if snapshot
+        .full_raw_output
+        .as_ref()
+        .is_some_and(|text| text.len() > ACP_FINISHED_PATCH_OUTPUT_LIMIT)
+    {
+        // The stored full detail already holds it; a later update folds over
+        // that rather than replacing it.
+        snapshot.full_raw_output = None;
+    }
+    state.finished_patch_calls.push_back(FinishedPatchCall {
+        tool_call_id: tool_call_id.to_string(),
+        status,
+        snapshot,
+        raw_output: raw_output.cloned(),
+    });
+}
+
+/// The finished call with the late update's final diff in place of the one
+/// built from the input, or `None` when the update carries no diff or the
+/// call is no longer kept. Status, title and output stay those of the
+/// finished call.
+fn apply_late_final_patch(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    update: &Value,
+) -> Option<FinishedPatchCall> {
+    let content = update
+        .get("content")
+        .filter(|content| content_has_diff(Some(content)))?;
+    let kept = state
+        .finished_patch_calls
+        .iter_mut()
+        .find(|kept| kept.tool_call_id == tool_call_id)?;
+    kept.snapshot.content = Some(content.clone());
+    if let Some(locations) = update.get("locations") {
+        kept.snapshot.locations = crate::parse_event_locations(Some(locations));
+    }
+    if let Some(meta) = update.get("_meta").or_else(|| update.get("meta")) {
+        for (key, value) in crate::parse_event_meta(Some(meta)) {
+            kept.snapshot.meta.insert(key, value);
+        }
+    }
+    Some(FinishedPatchCall {
+        tool_call_id: kept.tool_call_id.clone(),
+        status: kept.status,
+        snapshot: kept.snapshot.clone(),
+        raw_output: kept.raw_output.clone(),
+    })
 }
 
 fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
@@ -32088,6 +32217,123 @@ mod tests {
             detail.raw_input.as_deref(),
             "the full input wins over the row's cut one"
         );
+    }
+
+    /// Claude Code's final patch of an Edit arrives in the status-less
+    /// PostToolUse update after the call finished. The row keeps its status,
+    /// title and output, and the final diff replaces the one built from the
+    /// input.
+    #[test]
+    fn a_late_final_patch_reaches_the_finished_row_without_reopening_it() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_edit".to_string();
+        let started = json!({
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending",
+            "content": [{ "type": "diff", "path": "src/lib.rs", "oldText": "one", "newText": "uno" }]
+        });
+        let finished = json!({
+            "toolCallId": id,
+            "status": "completed",
+            "rawOutput": "The file src/lib.rs has been updated."
+        });
+        let mut finished_status = ToolCallStatus::Started;
+        let mut finished_output = None;
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
+            if status == ToolCallStatus::Completed {
+                let snapshot = state.tool_calls.remove(&id).unwrap();
+                remember_completed_tool_call(&mut state, &id);
+                retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+                finished_status = status;
+                finished_output = raw_output;
+            }
+        }
+        assert_eq!(finished_status, ToolCallStatus::Completed);
+        assert!(finished_output.is_some());
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [
+                { "type": "diff", "path": "src/lib.rs", "oldText": "a\none", "newText": "a\nuno" },
+                { "type": "diff", "path": "src/lib.rs", "oldText": "two", "newText": "dos" }
+            ],
+            "locations": [{ "path": "src/lib.rs", "line": 2 }],
+            "_meta": { "claudeCode": { "toolName": "Edit" } }
+        });
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        let late = apply_late_final_patch(&mut state, &id, &hook).expect("the call is kept");
+        assert_eq!(late.status, ToolCallStatus::Completed);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        let call = tool_call_of(&events);
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        assert_eq!(call.summary, "Edit `src/lib.rs`");
+        let detail = call
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the final diffs are kept");
+        let new_texts: Vec<&str> = detail
+            .diffs
+            .iter()
+            .map(|diff| diff.new_text.as_str())
+            .collect();
+        assert_eq!(new_texts, ["a\nuno", "dos"]);
+
+        // An update without a diff, or for a call that reported none, adds
+        // nothing and stays dropped.
+        let marker_only = json!({
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        assert!(apply_late_final_patch(&mut state, &id, &marker_only).is_none());
+        let mut plain = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut plain,
+            "tool_call",
+            &json!({ "toolCallId": "toolu_read", "title": "Read", "kind": "read", "status": "completed" }),
+        );
+        retain_finished_patch_call(
+            &mut state,
+            "toolu_read",
+            ToolCallStatus::Completed,
+            &plain,
+            None,
+        );
+        assert!(apply_late_final_patch(&mut state, "toolu_read", &hook).is_none());
+
+        // The memory is bounded and keeps the newest calls.
+        let mut kept = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(&mut kept, "tool_call", &started);
+        for index in 0..(ACP_FINISHED_PATCH_CALL_MEMORY + 4) {
+            retain_finished_patch_call(
+                &mut state,
+                &format!("toolu_e{index}"),
+                ToolCallStatus::Completed,
+                &kept,
+                None,
+            );
+        }
+        assert_eq!(
+            state.finished_patch_calls.len(),
+            ACP_FINISHED_PATCH_CALL_MEMORY
+        );
+        assert!(apply_late_final_patch(&mut state, &id, &hook).is_none());
     }
 
     #[test]
