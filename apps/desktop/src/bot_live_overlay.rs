@@ -310,81 +310,55 @@ pub fn configure_frameless_transparent_window(window: &Window) {
     }
 }
 
-/// Resizes a floating frameless companion window while preserving its
-/// horizontal center (`x_center`) and top edge (`y`), preventing the floating
-/// Bot mascot from jumping left/right when expanding or collapsing the drawer.
+/// Shapes the interactive hit-test & clip region of a fixed-size floating
+/// companion window on Windows without ever calling `SetWindowPos` / `WM_SIZE`
+/// / `IDXGISwapChain1::ResizeBuffers`, eliminating the 1-frame DirectComposition
+/// flash when toggling between Idle, Hover, and Expanded drawer stages.
 ///
-/// Dispatched on the UI foreground executor on Windows so `SetWindowPos` runs
-/// cleanly outside any active GPUI `App` borrow (avoiding `WM_SIZE` re-entrancy)
-/// and clamps horizontally within the current monitor's work area.
-pub fn resize_floating_window_centered(
-    window: &mut Window,
-    target_w: f32,
-    target_h: f32,
-    cx: &gpui::App,
+/// Pass `Some((x, y, width, height))` in logical pixels to restrict clicks to
+/// the active floating silhouette (making the surrounding transparent wings
+/// cross-process click-through to desktop apps underneath), or `None` to expose
+/// the full window bounds.
+pub fn set_floating_window_active_region(
+    window: &Window,
+    logical_rect: Option<(f32, f32, f32, f32)>,
 ) {
     #[cfg(target_os = "windows")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::Graphics::Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-        };
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
 
         if let Ok(handle) = HasWindowHandle::window_handle(window)
             && let RawWindowHandle::Win32(win32) = handle.as_raw()
         {
-            let hwnd_raw = win32.hwnd.get() as usize;
+            let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
             let scale = window.scale_factor();
-            cx.foreground_executor()
-                .spawn(async move {
-                    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-                    let mut rect = RECT::default();
-                    // SAFETY: runs on the Win32 UI thread with a valid HWND.
-                    unsafe {
-                        if GetWindowRect(hwnd, &mut rect).is_err() {
-                            return;
+            // SAFETY: valid HWND borrowed from the active GPUI window. On success
+            // `SetWindowRgn` takes ownership of the `HRGN`; on failure we free it.
+            unsafe {
+                match logical_rect {
+                    Some((x, y, w, h)) => {
+                        let x1 = (x * scale).floor() as i32;
+                        let y1 = (y * scale).floor() as i32;
+                        let x2 = ((x + w) * scale).ceil() as i32;
+                        let y2 = ((y + h) * scale).ceil() as i32;
+                        let region = CreateRectRgn(x1, y1, x2, y2);
+                        if SetWindowRgn(hwnd, Some(region), false) == 0 {
+                            let _ = DeleteObject(region.into());
                         }
-                        let old_w = rect.right - rect.left;
-                        let new_w = (target_w * scale).round().max(1.0) as i32;
-                        let new_h = (target_h * scale).round().max(1.0) as i32;
-                        let mut new_x = rect.left + (old_w - new_w) / 2;
-
-                        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                            let work = mi.rcWork;
-                            let max_x = (work.right - new_w).max(work.left);
-                            new_x = new_x.clamp(work.left, max_x);
-                        }
-
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            new_x,
-                            rect.top,
-                            new_w,
-                            new_h,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
                     }
-                })
-                .detach();
-            return;
+                    None => {
+                        let _ = SetWindowRgn(hwnd, None, false);
+                    }
+                }
+            }
         }
-        window.resize(size(px(target_w), px(target_h)));
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = cx;
-        window.resize(size(px(target_w), px(target_h)));
+        let _ = (window, logical_rect);
     }
 }
 

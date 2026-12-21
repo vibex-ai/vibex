@@ -6067,6 +6067,15 @@ impl VibexWorkbench {
         initial_error: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // On Windows, allocate the companion HWND once at expanded size and
+        // shape its interactive region via `SetWindowRgn` so toggling Hover /
+        // More never triggers `WM_SIZE` / DirectComposition `ResizeBuffers` flash.
+        #[cfg(target_os = "windows")]
+        let initial_size = gpui::size(
+            gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
+            gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+        );
+        #[cfg(not(target_os = "windows"))]
         let initial_size = if initial_error.is_some() {
             gpui::size(
                 gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
