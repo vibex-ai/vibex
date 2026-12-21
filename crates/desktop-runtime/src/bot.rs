@@ -5216,6 +5216,11 @@ impl BotService {
                 .map(|q| q.prompt.clone())
                 .or_else(|| item.summary.clone())
                 .unwrap_or_else(|| "Needs your decision".to_string());
+            let options = item
+                .question
+                .as_ref()
+                .map(|q| q.options.clone())
+                .unwrap_or_default();
             entries.push(BotNeedsYouEntry {
                 id: card_id,
                 bot_id: bot.id.clone(),
@@ -5229,6 +5234,7 @@ impl BotService {
                     .and_then(|q| q.worker_session_id.clone()),
                 title: format!("#{} {}", item.number, item.title),
                 detail,
+                options,
                 approval_request_id: item
                     .question
                     .as_ref()
@@ -5272,6 +5278,7 @@ impl BotService {
                     worker_session_id: worker_sid.clone(),
                     title: req.title.clone(),
                     detail: format!("Approval required ({:?})", req.risk_category),
+                    options: Vec::new(),
                     approval_request_id: Some(req.id.as_str().to_string()),
                     source_instance_id: None,
                     source_instance_label: None,
@@ -5326,6 +5333,7 @@ impl BotService {
                 worker_session_id: Some(approval.remote_session_id.clone()),
                 title,
                 detail,
+                options: Vec::new(),
                 approval_request_id: Some(approval.local_approval_id.clone()),
                 source_instance_id: Some(approval.instance_id.clone()),
                 source_instance_label: Some(instance_label),
@@ -5509,9 +5517,19 @@ impl BotService {
                     ),
                 ));
             }
+            let prev_status = existing.status;
+            let question_changed = existing.question != question;
             existing.title = title;
             existing.summary = summary;
             existing.status = status;
+            let entering_or_updated_needs_you = status == BotItemStatus::NeedsYou
+                && (prev_status != BotItemStatus::NeedsYou || question_changed);
+            let leaving_needs_you =
+                prev_status == BotItemStatus::NeedsYou && status != BotItemStatus::NeedsYou;
+            if entering_or_updated_needs_you || leaving_needs_you {
+                existing.dismissed_at_ms = None;
+                existing.snoozed_until_ms = None;
+            }
             if origin_session_id.is_some() {
                 existing.origin_session_id = origin_session_id;
             }
@@ -7043,6 +7061,7 @@ impl BotService {
             };
             return Err(VibexError::conflict("bot_item_close_guard_blocked", detail));
         }
+        let prev_status = item.status;
         item.status = status;
         if let Some(text) = summary {
             let trimmed = text.trim();
@@ -7052,8 +7071,11 @@ impl BotService {
                 Some(trimmed.to_string())
             };
         }
-        if matches!(status, BotItemStatus::Done | BotItemStatus::Canceled) {
+        if matches!(status, BotItemStatus::Done | BotItemStatus::Canceled)
+            || (prev_status == BotItemStatus::NeedsYou && status != BotItemStatus::NeedsYou)
+        {
             item.snoozed_until_ms = None;
+            item.dismissed_at_ms = None;
             item.question = None;
         }
         item.updated_at_ms = unix_timestamp_ms();

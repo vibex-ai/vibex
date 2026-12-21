@@ -1223,6 +1223,13 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         item_id: BotItemId,
     },
+    ReplyNeedsYouItem {
+        bot_id: BotId,
+        item_id: BotItemId,
+        session_id: VibexSessionId,
+        item_title: String,
+        reply_text: String,
+    },
     ResolvePermission {
         bot_id: BotId,
         session_id: VibexSessionId,

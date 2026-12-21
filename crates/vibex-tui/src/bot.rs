@@ -318,6 +318,7 @@ pub fn collect_needs_you_entries_from_statuses(
                 worker_session_id: None,
                 title: offer.title.clone(),
                 detail,
+                options: Vec::new(),
                 approval_request_id: None,
                 source_instance_id: None,
                 source_instance_label: None,
@@ -397,6 +398,13 @@ pub fn render_tui_needs_you_overlay_for_locale(
                 lines.push(Line::from(Span::styled(
                     format!("    {}", entry.detail),
                     Style::default().fg(Color::DarkGray),
+                )));
+            }
+            if !entry.options.is_empty() {
+                let prefix_label = locale.text("Options: ", "选项：", "選項：");
+                lines.push(Line::from(Span::styled(
+                    format!("    {prefix_label}{}", entry.options.join(" | ")),
+                    Style::default().fg(Color::Cyan),
                 )));
             }
         }
@@ -575,6 +583,7 @@ mod tests {
             worker_session_id: None,
             title: title.to_string(),
             detail: "Waiting on owner decision.".to_string(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,

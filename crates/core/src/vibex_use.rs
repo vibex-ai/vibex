@@ -2391,7 +2391,13 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "prNumber": { "type": "integer", "minimum": 1 },
                 "prUrl": string("Optional pull request URL."),
                 "questionPrompt": string("Blocking question shown to the user when status='needs_you'."),
-                "questionDetail": string("Optional extra context for the blocking question.")
+                "questionDetail": string("Optional extra context for the blocking question."),
+                "questionOptions": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": { "type": "string" },
+                    "description": "Optional 2-4 concise one-click reply options shown when status='needs_you' (for example ['Plan A', 'Plan B'] or ['Rebase and push', 'Hold for now'])."
+                }
             },
             "required": ["title", "status"]
         }),

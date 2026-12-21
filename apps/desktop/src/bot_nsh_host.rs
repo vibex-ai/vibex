@@ -1936,6 +1936,31 @@ impl VibexWorkbench {
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
             }
+            BotSpaceCommand::ReplyNeedsYouItem {
+                bot_id,
+                item_id,
+                session_id,
+                item_title,
+                reply_text,
+            } => {
+                let formatted = format!("> {item_title}\n{reply_text}");
+                self.update_bot_item_status_from_ui(
+                    bot_id.clone(),
+                    item_id,
+                    vibex_core::BotItemStatus::Working,
+                    cx,
+                );
+                self.dispatch_direct_bot_nsh_message(
+                    bot_id,
+                    Some(session_id),
+                    formatted,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    cx,
+                );
+            }
             BotSpaceCommand::ResolvePermission {
                 bot_id,
                 session_id,

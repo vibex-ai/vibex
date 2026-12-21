@@ -5323,6 +5323,7 @@ fn BotShell() -> impl IntoElement {
             avatar_svg: None,
             title: "Approve release push".to_owned(),
             detail: "Worker wants to push tag v0.1.15".to_owned(),
+            options: Vec::new(),
             target_session_id: "one".to_owned(),
             can_approve: true,
             can_snooze: true,

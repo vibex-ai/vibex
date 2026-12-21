@@ -1965,12 +1965,14 @@ impl VibexWorkbench {
                 } else {
                     self.bot_shell.space_target = None;
                 }
-            } else if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone()
-                && let Some(active_sid) = self.bot_shell.active_session_id_for_bot(&bot_id)
-                && (self.selected_session_id.as_ref() != Some(&active_sid)
-                    || self.view_session_id.as_ref() != Some(&active_sid))
-            {
-                self.select_session(active_sid, cx);
+            } else if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
+                if let Some(active_sid) = self.bot_shell.active_session_id_for_bot(&bot_id)
+                    && (self.selected_session_id.as_ref() != Some(&active_sid)
+                        || self.view_session_id.as_ref() != Some(&active_sid))
+                {
+                    self.select_session(active_sid, cx);
+                }
+                self.auto_mark_visible_needs_you_read(&bot_id, cx);
             }
         } else {
             // Never allow a Bot home session to remain selected in Projects mode
@@ -4431,6 +4433,7 @@ impl VibexWorkbench {
         } else {
             self.bot_shell.unread_bot_counts.remove(&bot_id);
         }
+        self.auto_mark_visible_needs_you_read(&bot_id, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
     }
@@ -4481,6 +4484,7 @@ impl VibexWorkbench {
         if let Some(host) = self.bot_shell.nsh_host.as_ref() {
             host.bridge.clear_active_bubble_selection();
         }
+        let bot_id_for_read = bot_id.clone();
         if switching_bot {
             self.bot_shell.selected_home_sessions = self
                 .bot_shell
@@ -4498,6 +4502,7 @@ impl VibexWorkbench {
         {
             self.select_session(session_id, cx);
         }
+        self.auto_mark_visible_needs_you_read(&bot_id_for_read, cx);
         self.notify_sidebar_surface(cx);
         cx.notify();
     }
@@ -5162,11 +5167,51 @@ impl VibexWorkbench {
             .insert(suppression_key, task);
     }
 
+    fn auto_mark_visible_needs_you_read(&mut self, bot_id: &BotId, cx: &mut Context<Self>) {
+        if !self.bot_shell.bot_mode {
+            return;
+        }
+        let unread_keys: Vec<String> = self
+            .bot_shell
+            .statuses
+            .iter()
+            .find(|s| &s.bot.id == bot_id)
+            .map(|status| {
+                status
+                    .needs_you
+                    .iter()
+                    .filter(|entry| entry.unread)
+                    .map(|entry| entry.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in unread_keys {
+            self.mark_bot_inbox_state_inner(
+                bot_id.clone(),
+                key,
+                BotInboxMarkState::Read,
+                false,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn mark_bot_inbox_state_from_ui(
         &mut self,
         bot_id: BotId,
         item_key: String,
         state: BotInboxMarkState,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_bot_inbox_state_inner(bot_id, item_key, state, true, cx);
+    }
+
+    fn mark_bot_inbox_state_inner(
+        &mut self,
+        bot_id: BotId,
+        item_key: String,
+        state: BotInboxMarkState,
+        clear_error: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.backend.clone() else {
@@ -5181,7 +5226,9 @@ impl VibexWorkbench {
             BotInboxMarkState::Read => OptimisticCardEffect::SetInboxUnread { unread: false },
             BotInboxMarkState::Unread => OptimisticCardEffect::SetInboxUnread { unread: true },
         };
-        self.bot_shell.action_error = None;
+        if clear_error {
+            self.bot_shell.action_error = None;
+        }
         self.begin_optimistic_bot_card_action(suppression_key.clone(), effect);
         cx.notify();
 
@@ -6473,6 +6520,7 @@ mod tests {
             worker_session_id: None,
             title: "Run cargo test".to_string(),
             detail: "Approval required".to_string(),
+            options: Vec::new(),
             approval_request_id: Some(request_id.to_string()),
             source_instance_id: None,
             source_instance_label: None,
@@ -6496,6 +6544,7 @@ mod tests {
             worker_session_id: None,
             title: "#7 Confirm deployment target".to_string(),
             detail: "Needs your decision".to_string(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,

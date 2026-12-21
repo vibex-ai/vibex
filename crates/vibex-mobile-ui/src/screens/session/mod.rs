@@ -1178,6 +1178,7 @@ impl BotSessionHost {
                 on_refresh: noop.clone(),
                 on_open: noop_str.clone(),
                 on_approve: noop_str.clone(),
+                on_reply_option: None,
                 on_snooze: noop_str.clone(),
                 on_snooze_until: None,
                 on_dismiss: noop_str,
