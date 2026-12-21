@@ -90,6 +90,7 @@ use vibex_core::{
     RemoteAgentImportSessionCloneBundleRequest, RemoteAgentImportSessionCloneBundleResponse,
     RemoteAgentInterruptRequest, RemoteAgentInterruptResponse, RemoteAgentLogoutAuthContextRequest,
     RemoteAgentMessageSubmissionRequest, RemoteAgentMessageSubmissionResponse,
+    RemoteAgentNativeSteeringSupportedRequest, RemoteAgentNativeSteeringSupportedResponse,
     RemoteAgentProxyMcpAppBridgeRequest, RemoteAgentProxyMcpAppBridgeResponse,
     RemoteAgentReadUiSurfaceHtmlRequest, RemoteAgentReadUiSurfaceHtmlResponse,
     RemoteAgentReadUiSurfaceSnapshotRequest, RemoteAgentReadUiSurfaceSnapshotResponse,
@@ -106,7 +107,8 @@ use vibex_core::{
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListRequest,
     RemoteAgentSessionListResponse, RemoteAgentSetDesiredRuntimeRequest,
     RemoteAgentSetDesiredRuntimeResponse, RemoteAgentSetUiSurfacePinnedRequest,
-    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSubmitUiSurfaceRequest,
+    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSteerMessageRequest,
+    RemoteAgentSteerMessageResponse, RemoteAgentSubmitUiSurfaceRequest,
     RemoteAgentSubmitUiSurfaceResponse, RemoteAgentTimelineDisplaySettingsRequest,
     RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchRequest,
     RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchRequest,
@@ -2321,6 +2323,55 @@ impl AgentBackend for WebRemoteBackend {
                 )
                 .await?;
             Ok(decode::<RemoteAgentInterruptResponse>(value)?.interrupted)
+        })
+    }
+
+    fn native_steering_supported(&self, session_id: VibexSessionId) -> BackendFuture<'_, bool> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::NativeSteeringSupported(
+                RemoteAgentNativeSteeringSupportedRequest {
+                    auth: this.auth(),
+                    session_id,
+                },
+            );
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentNativeSteeringSupportedResponse>(value)?.supported)
+        })
+    }
+
+    fn steer_message(
+        &self,
+        request: MutationRequest<vibex_core::SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, vibex_core::SteerAgentMessageResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let key = Self::mutation_key(&request);
+            let mut request_payload = request.payload;
+            inline_local_image_attachments(&mut request_payload.attachments).await;
+            let payload = RemoteAgentRequest::SteerMessage(RemoteAgentSteerMessageRequest {
+                auth: this.auth(),
+                request: request_payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    Some(request.request_id),
+                    Some((&key, request.expected_revision.as_deref(), None)),
+                    vibex_core::RemoteTimeoutClass::Interactive,
+                )
+                .await?;
+            Ok(decode::<RemoteAgentSteerMessageResponse>(value)?.result)
         })
     }
 

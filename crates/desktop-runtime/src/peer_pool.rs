@@ -24,9 +24,9 @@ use vibex_core::{
     CreateAgentSessionRequest, DiscoverablePeerBotSummary, FetchTimelineRequest,
     PeerCollaborationStatusResponse, PeerInstanceSummary, PeerWorkspaceSummary, PermissionRequest,
     PermissionRequestStatus, REMOTE_CAPABILITY_BOT_EVENTS_V1, RemoteBotAction, RequestId,
-    ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog, TimelineItem,
-    TimelinePage, TimelinePayload, VibexError, VibexResult, VibexSessionId,
-    normalize_peer_instance_id,
+    ResolvePermissionRequest, SendAgentMessageRequest, SessionRuntimeOptionCatalog,
+    SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem, TimelinePage, TimelinePayload,
+    VibexError, VibexResult, VibexSessionId, normalize_peer_instance_id,
 };
 use vibex_db::{
     BotRemoteApprovalRepository, BotRemoteDelegationRepository, PeerInstanceRepository,
@@ -93,6 +93,21 @@ pub trait PeerRuntimeClient: Send + Sync {
         request: SendAgentMessageRequest,
         idempotency_key: Option<String>,
     ) -> PeerFuture<'_, Vec<TimelineItem>>;
+    fn native_steering_supported(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    fn steer_message(
+        &self,
+        _request: SteerAgentMessageRequest,
+        _idempotency_key: Option<String>,
+    ) -> PeerFuture<'_, SteerAgentMessageResult> {
+        Box::pin(async {
+            Err(VibexError::capability(
+                "provider_steering_unsupported",
+                "remote peer does not support native steering",
+            ))
+        })
+    }
     fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage>;
     fn interrupt(&self, session_id: VibexSessionId) -> PeerFuture<'_, bool>;
     fn resolve_permission(&self, request: ResolvePermissionRequest)
@@ -1230,6 +1245,10 @@ mod tests {
     struct MockPeerState {
         online: AtomicBool,
         create_calls: AtomicUsize,
+        supports_native_steering: AtomicBool,
+        steer_calls: AtomicUsize,
+        interrupt_calls: AtomicUsize,
+        send_calls: AtomicUsize,
         sessions: Mutex<HashMap<VibexSessionId, AgentSession>>,
         timelines: Mutex<HashMap<VibexSessionId, Vec<TimelineItem>>>,
         resolved_permissions: Mutex<Vec<ResolvePermissionRequest>>,
@@ -1368,6 +1387,7 @@ mod tests {
             request: SendAgentMessageRequest,
             _idempotency_key: Option<String>,
         ) -> PeerFuture<'_, Vec<TimelineItem>> {
+            self.state.send_calls.fetch_add(1, Ordering::AcqRel);
             let mut timelines = self.state.timelines.lock().unwrap();
             let items = timelines.entry(request.session_id.clone()).or_default();
             let seq = (items.len() as i64) + 1;
@@ -1380,6 +1400,45 @@ mod tests {
             );
             items.push(item.clone());
             Box::pin(async move { Ok(vec![item]) })
+        }
+
+        fn native_steering_supported(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            let supported = self.state.supports_native_steering.load(Ordering::Acquire);
+            Box::pin(async move { Ok(supported) })
+        }
+
+        fn steer_message(
+            &self,
+            request: SteerAgentMessageRequest,
+            _idempotency_key: Option<String>,
+        ) -> PeerFuture<'_, SteerAgentMessageResult> {
+            let supported = self.state.supports_native_steering.load(Ordering::Acquire);
+            if !supported {
+                return Box::pin(async move {
+                    Err(VibexError::capability(
+                        "provider_steering_unsupported",
+                        "mock peer does not support native steering",
+                    ))
+                });
+            }
+            self.state.steer_calls.fetch_add(1, Ordering::AcqRel);
+            let mut timelines = self.state.timelines.lock().unwrap();
+            let items = timelines.entry(request.session_id.clone()).or_default();
+            let seq = (items.len() as i64) + 1;
+            let item = mock_agent_item(
+                request.session_id,
+                seq,
+                format!("Steered remote work: {}", request.text),
+                false,
+                1_700_000_000_100 + seq,
+            );
+            items.push(item.clone());
+            Box::pin(async move {
+                Ok(SteerAgentMessageResult {
+                    outcome: vibex_core::SteerMessageOutcome::Injected,
+                    items: vec![item],
+                })
+            })
         }
 
         fn fetch_timeline(&self, request: FetchTimelineRequest) -> PeerFuture<'_, TimelinePage> {
@@ -1416,6 +1475,7 @@ mod tests {
         }
 
         fn interrupt(&self, _session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+            self.state.interrupt_calls.fetch_add(1, Ordering::AcqRel);
             Box::pin(async move { Ok(true) })
         }
 
@@ -1540,6 +1600,10 @@ mod tests {
         let mock_state = Arc::new(MockPeerState {
             online: AtomicBool::new(true),
             create_calls: AtomicUsize::new(0),
+            supports_native_steering: AtomicBool::new(true),
+            steer_calls: AtomicUsize::new(0),
+            interrupt_calls: AtomicUsize::new(0),
+            send_calls: AtomicUsize::new(0),
             sessions: Mutex::new(HashMap::new()),
             timelines: Mutex::new(HashMap::new()),
             resolved_permissions: Mutex::new(Vec::new()),
@@ -1708,6 +1772,99 @@ mod tests {
         assert!(
             !read["items"].as_array().unwrap().is_empty(),
             "vibex_read_session should return remote timeline items"
+        );
+
+        // 5b. Remote vibex_get_session exposes supportsNativeSteering and remote
+        //     vibex_send_message supports steer, steer_or_interrupt fallback, interrupt_and_send,
+        //     and idempotent replay without double-steering or double-interrupting.
+        let remote_info = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": session_ref }),
+            )
+            .await
+            .expect("remote get_session");
+        assert_eq!(remote_info["supportsNativeSteering"], true);
+
+        let remote_steer_args = serde_json::json!({
+            "idempotencyKey": "remote-steer-1",
+            "sessionRef": session_ref,
+            "text": "focus on fp8 kernel",
+            "delivery": "steer",
+        });
+        let remote_steered = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::SendMessage,
+                remote_steer_args.clone(),
+            )
+            .await
+            .expect("remote native steer");
+        assert_eq!(remote_steered["status"], "steered");
+        assert_eq!(remote_steered["delivery"], "steer");
+        assert_eq!(mock_state.steer_calls.load(Ordering::Acquire), 1);
+
+        // Idempotent replay does not double-steer.
+        let remote_steered_replay = use_svc
+            .call(actor.clone(), VibexUseTool::SendMessage, remote_steer_args)
+            .await
+            .expect("remote native steer replay");
+        assert_eq!(remote_steered_replay["replayed"], true);
+        assert_eq!(mock_state.steer_calls.load(Ordering::Acquire), 1);
+
+        // Disable remote native steering: get_session reflects false, steer_or_interrupt
+        // falls back to interrupt + send, and replay does not double-interrupt.
+        mock_state
+            .supports_native_steering
+            .store(false, Ordering::Release);
+        let remote_info_off = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::GetSession,
+                serde_json::json!({ "sessionRef": session_ref }),
+            )
+            .await
+            .expect("remote get_session off");
+        assert_eq!(remote_info_off["supportsNativeSteering"], false);
+
+        let remote_fallback_args = serde_json::json!({
+            "idempotencyKey": "remote-fallback-1",
+            "sessionRef": session_ref,
+            "text": "switch to bf16 benchmark",
+            "delivery": "steer_or_interrupt",
+        });
+        let send_before = mock_state.send_calls.load(Ordering::Acquire);
+        let remote_fallback = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::SendMessage,
+                remote_fallback_args.clone(),
+            )
+            .await
+            .expect("remote steer_or_interrupt fallback");
+        assert_eq!(remote_fallback["status"], "enqueued");
+        assert_eq!(remote_fallback["delivery"], "interrupt_and_send");
+        assert_eq!(remote_fallback["interrupted"], true);
+        assert_eq!(mock_state.interrupt_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            mock_state.send_calls.load(Ordering::Acquire),
+            send_before + 1
+        );
+
+        let remote_fallback_replay = use_svc
+            .call(
+                actor.clone(),
+                VibexUseTool::SendMessage,
+                remote_fallback_args,
+            )
+            .await
+            .expect("remote fallback replay");
+        assert_eq!(remote_fallback_replay["replayed"], true);
+        assert_eq!(mock_state.interrupt_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            mock_state.send_calls.load(Ordering::Acquire),
+            send_before + 1
         );
 
         // 6. Remote PermissionRequested live event bubbles into Bot `Needs you` queue.

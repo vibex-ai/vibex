@@ -25,10 +25,11 @@ use vibex_core::{
     RemoteAgentDownloadSessionCloneArtifactChunkResponse, RemoteAgentExecuteCommandResponse,
     RemoteAgentExportSessionCloneBundleResponse, RemoteAgentForkSessionResponse,
     RemoteAgentImportSessionCloneBundleResponse, RemoteAgentInterruptResponse,
-    RemoteAgentMessageSubmissionResponse, RemoteAgentProjectionCapabilityResponse,
-    RemoteAgentProjectionPreviewResponse, RemoteAgentProxyMcpAppBridgeResponse,
-    RemoteAgentReadUiSurfaceHtmlResponse, RemoteAgentReadUiSurfaceSnapshotResponse,
-    RemoteAgentRenameSessionResponse, RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
+    RemoteAgentMessageSubmissionResponse, RemoteAgentNativeSteeringSupportedResponse,
+    RemoteAgentProjectionCapabilityResponse, RemoteAgentProjectionPreviewResponse,
+    RemoteAgentProxyMcpAppBridgeResponse, RemoteAgentReadUiSurfaceHtmlResponse,
+    RemoteAgentReadUiSurfaceSnapshotResponse, RemoteAgentRenameSessionResponse,
+    RemoteAgentReplaceUserMessageResponse, RemoteAgentRequest,
     RemoteAgentResolveElicitationResponse, RemoteAgentResolvePermissionResponse,
     RemoteAgentRestartTerminalSessionResponse, RemoteAgentRuntimeEventsResponse,
     RemoteAgentRuntimeOptionsResponse, RemoteAgentRuntimeProbeCancelResponse,
@@ -38,15 +39,15 @@ use vibex_core::{
     RemoteAgentSendMessageResponse, RemoteAgentSessionActionResponse,
     RemoteAgentSessionDetailResponse, RemoteAgentSessionListResponse,
     RemoteAgentSessionTokenUsageResponse, RemoteAgentSetDesiredRuntimeResponse,
-    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSubmitUiSurfaceResponse,
-    RemoteAgentSubscriptionQuotaListResponse, RemoteAgentSubscriptionQuotaResponse,
-    RemoteAgentTimelineCursor, RemoteAgentTimelineDisplaySettingsResponse,
-    RemoteAgentTimelineFetchResponse, RemoteAgentTimelineItemFetchResponse,
-    RemoteAgentTurnIndexFetchResponse, RemoteAgentUnarchiveSessionResponse,
-    RemoteAgentUploadSessionCloneArtifactChunkResponse, RemoteAgentUsageStatisticsResponse,
-    RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
-    RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary, RemoteClaimPairingCodeRequest,
-    RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
+    RemoteAgentSetUiSurfacePinnedResponse, RemoteAgentSteerMessageResponse,
+    RemoteAgentSubmitUiSurfaceResponse, RemoteAgentSubscriptionQuotaListResponse,
+    RemoteAgentSubscriptionQuotaResponse, RemoteAgentTimelineCursor,
+    RemoteAgentTimelineDisplaySettingsResponse, RemoteAgentTimelineFetchResponse,
+    RemoteAgentTimelineItemFetchResponse, RemoteAgentTurnIndexFetchResponse,
+    RemoteAgentUnarchiveSessionResponse, RemoteAgentUploadSessionCloneArtifactChunkResponse,
+    RemoteAgentUsageStatisticsResponse, RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord,
+    RemoteAuditTargetKind, RemoteAuthContext, RemoteAuthProof, RemoteCapabilitySummary,
+    RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse, RemoteCreatePairingCodeRequest,
     RemoteCreatePairingCodeResponse, RemoteDeepLinkResolution, RemoteDeepLinkResolutionStatus,
     RemoteDeleteDeviceRequest, RemoteDeviceDetail, RemoteDevicePermissionLevel, RemoteDeviceRole,
     RemoteDeviceStatus, RemoteFileCopyResponse, RemoteFileCreateDirectoryResponse,
@@ -7340,6 +7341,44 @@ async fn dispatch_agent_request(
             )?;
             let appended_items = result?;
             serde_json::to_value(RemoteAgentSendMessageResponse { appended_items })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::NativeSteeringSupported(request) => {
+            let _auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let supported = manager
+                .native_steering_supported(&request.session_id)
+                .await?;
+            serde_json::to_value(RemoteAgentNativeSteeringSupportedResponse { supported })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::SteerMessage(request) => {
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let session_id = request.request.session_id.clone();
+            let result = manager.steer_message(request.request).await;
+            audit_agent_mutation(
+                &manager,
+                Some(auth.device_id),
+                RemoteAuditTargetKind::AgentSession,
+                session_id.as_str(),
+                "Agent message steering",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = result?;
+            serde_json::to_value(RemoteAgentSteerMessageResponse { result })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::ContinueTurn(request) => {

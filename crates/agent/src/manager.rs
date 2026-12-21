@@ -7301,7 +7301,13 @@ impl AgentManager {
         }
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        let provider_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let provider_steer_text = match request.prompt_context.as_deref() {
+            Some(context) if !context.trim().is_empty() => {
+                format!("{}\n\n{base_provider_text}", context.trim())
+            }
+            _ => base_provider_text,
+        };
         let outcome = provider
             .steer_turn(
                 ProviderSessionHandle {
@@ -7331,7 +7337,7 @@ impl AgentManager {
                 text: request.text.clone(),
                 attachments: request.attachments.clone(),
                 delivery: UserMessageDelivery::Steer,
-                provenance: vibex_core::MessageProvenance::HumanInput,
+                provenance: request.provenance.clone(),
                 mentions: Vec::new(),
             }),
             request.correlation_id.as_ref(),
@@ -16464,11 +16470,203 @@ mod tests {
                 text: "focus on the failing test".to_string(),
                 attachments: Vec::new(),
                 correlation_id: None,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
             })
             .await
             .unwrap();
         assert_eq!(result.outcome, SteerMessageOutcome::PromptRequired);
         assert!(result.items.is_empty());
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn steer_message_propagates_provenance_and_prompt_context() {
+        use std::sync::Mutex as StdMutex;
+
+        struct SteerCapturingProvider {
+            captured_texts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for SteerCapturingProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "steer-capture")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("binding is pre-seeded")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                _request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                unreachable!("not invoked in steer test")
+            }
+
+            async fn native_steering_supported(&self, _binding: &ProviderBinding) -> bool {
+                true
+            }
+
+            async fn steer_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderSteerRequest,
+            ) -> VibexResult<ProviderSteerOutcome> {
+                self.captured_texts.lock().unwrap().push(request.text);
+                Ok(ProviderSteerOutcome::Injected)
+            }
+        }
+
+        let db_path = temp_db_path("steer-provenance-context");
+        let workspace_root = temp_workspace_path("steer-provenance-context");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let agent_id = AgentId::parse("steer-capture-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("steer-capture-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+
+        let (session, parent_session) = {
+            let mut conn = manager.open_migrated().unwrap();
+            ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+            let (project, workspace) =
+                WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                    .unwrap();
+            let parent = insert_session(
+                &conn,
+                "parent",
+                &project.id,
+                &workspace.id,
+                &workspace.root_path,
+                agent_id.clone(),
+                AgentSessionState::Idle,
+            );
+            let child = insert_session(
+                &conn,
+                "steer target",
+                &project.id,
+                &workspace.id,
+                &workspace.root_path,
+                agent_id.clone(),
+                AgentSessionState::Running,
+            );
+            let selection = SessionRuntimeSelection::provider(
+                agent_id.clone(),
+                provider_profile_id,
+                "steer-capture-model",
+            );
+            let mut runtime_config = SessionRuntimeConfigState {
+                preferred_model: selection.model_id().map(str::to_string),
+                effective_model: selection.model_id().map(str::to_string),
+                ..SessionRuntimeConfigState::default()
+            };
+            runtime_config.mark_generation_if_converged(0);
+            let now = unix_timestamp_ms();
+            let binding = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: child.id.clone(),
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: adapter_id.clone(),
+                adapter_version: "1.0.0".to_string(),
+                adapter_compatibility_identity: "steer-capture-acp@1".to_string(),
+                native_session_id: Some("native-steer-capture".to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: None,
+                process_spawn_fingerprint: "steer-capture-test".to_string(),
+                session_runtime_config_state: runtime_config,
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 0,
+                last_summary_sequence: 0,
+                context_bridge_version: 0,
+                activation_generation: 0,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            AgentSessionRuntimeRepository::initialize_runtime_selection(
+                &mut conn, &binding, &selection,
+            )
+            .unwrap();
+            (child, parent)
+        };
+
+        let captured_texts = Arc::new(StdMutex::new(Vec::new()));
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                Arc::new(SteerCapturingProvider {
+                    captured_texts: captured_texts.clone(),
+                }),
+            )
+            .unwrap();
+
+        let delegated_provenance = vibex_core::MessageProvenance::DelegatedInput {
+            actor_session_ref: vibex_core::VibexUseRef::session(&parent_session.id),
+            task_ref: None,
+            operation_ref: vibex_core::VibexUseRef::operation(&vibex_core::VibexOperationId::new()),
+            actor_bot_id: None,
+            actor_bot_name: Some("CoordinatorBot".to_string()),
+        };
+
+        let result = manager
+            .steer_message(SteerAgentMessageRequest {
+                session_id: session.id.clone(),
+                text: "pivot to regression test".to_string(),
+                attachments: Vec::new(),
+                correlation_id: None,
+                prompt_context: Some("AUTHORITY CONTEXT: keep patch minimal".to_string()),
+                provenance: delegated_provenance.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, SteerMessageOutcome::Injected);
+        assert_eq!(result.items.len(), 1);
+        match &result.items[0].payload {
+            TimelinePayload::UserMessage(payload) => {
+                assert_eq!(payload.text, "pivot to regression test");
+                assert_eq!(payload.delivery, UserMessageDelivery::Steer);
+                assert_eq!(payload.provenance, delegated_provenance);
+            }
+            other => panic!("expected UserMessage payload, got {other:?}"),
+        }
+        let sent = captured_texts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            "AUTHORITY CONTEXT: keep patch minimal\n\npivot to regression test"
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);

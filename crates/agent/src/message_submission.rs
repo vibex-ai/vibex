@@ -554,7 +554,16 @@ impl MessageSubmissionCoordinator {
         self: &Arc<Self>,
         request: SendAgentMessageRequest,
     ) -> VibexResult<MessageSubmissionId> {
-        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, None)
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, None, false)
+    }
+
+    /// Persists a prioritized message ahead of any currently queued non-terminal
+    /// submissions for the same session.
+    pub fn prepare_prioritized_submission(
+        self: &Arc<Self>,
+        request: SendAgentMessageRequest,
+    ) -> VibexResult<MessageSubmissionId> {
+        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, None, true)
     }
 
     /// Persists a message with an explicit runtime switch policy before its
@@ -564,7 +573,7 @@ impl MessageSubmissionCoordinator {
         request: SendAgentMessageRequest,
         required_runtime_policy: RuntimeSwitchPolicy,
     ) -> VibexResult<MessageSubmissionId> {
-        self.prepare_submission_inner(request, required_runtime_policy, None)
+        self.prepare_submission_inner(request, required_runtime_policy, None, false)
     }
 
     /// Persists explicitly selected human mentions and their read grants in
@@ -585,7 +594,12 @@ impl MessageSubmissionCoordinator {
         {
             request.provenance = vibex_core::MessageProvenance::HumanInput;
         }
-        self.prepare_submission_inner(request, RuntimeSwitchPolicy::Automatic, Some(granted_by))
+        self.prepare_submission_inner(
+            request,
+            RuntimeSwitchPolicy::Automatic,
+            Some(granted_by),
+            false,
+        )
     }
 
     fn prepare_submission_inner(
@@ -593,6 +607,7 @@ impl MessageSubmissionCoordinator {
         mut request: SendAgentMessageRequest,
         required_runtime_policy: RuntimeSwitchPolicy,
         granted_by: Option<&str>,
+        prioritized: bool,
     ) -> VibexResult<MessageSubmissionId> {
         request.message_idempotency_key = request.message_idempotency_key.trim().to_string();
         if request.text.trim().is_empty() && request.attachments.is_empty() {
@@ -623,6 +638,14 @@ impl MessageSubmissionCoordinator {
                     &request,
                     granted_by,
                 )?,
+                None if prioritized => {
+                    MessageSubmissionRepository::enqueue_prioritized_with_policy(
+                        &mut conn,
+                        proposed_id.clone(),
+                        &request,
+                        required_runtime_policy,
+                    )?
+                }
                 None => MessageSubmissionRepository::enqueue_with_policy(
                     &mut conn,
                     proposed_id.clone(),
@@ -2138,7 +2161,7 @@ impl MessageSubmissionCoordinator {
     }
 
     /// Wakes every waiter parked in [`Self::wait_for_terminal`].
-    pub(crate) fn notify_progress(&self) {
+    pub fn notify_progress(&self) {
         self.publish_progress();
     }
 

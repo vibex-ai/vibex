@@ -18,8 +18,8 @@ use vibex_core::{
     AgentSession, BotEvent, CreateAgentSessionRequest, ErrorCategory, FetchTimelineRequest,
     PeerInstanceRecord, PeerInstanceSummary, PeerWorkspaceSummary, RelayPeerId, RelayRoomId,
     RemoteAuthProof, RemoteClientType, ResolvePermissionRequest, SendAgentMessageRequest,
-    SessionRuntimeOptionCatalog, TimelineItem, TimelinePage, VibexError, VibexSessionId,
-    normalize_peer_instance_id, unix_timestamp_ms,
+    SessionRuntimeOptionCatalog, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
+    TimelinePage, VibexError, VibexSessionId, normalize_peer_instance_id, unix_timestamp_ms,
 };
 use vibex_db::{PeerInstanceRepository, open_database};
 use vibex_desktop_runtime::{
@@ -308,6 +308,32 @@ impl PeerRuntimeClient for ServerPeerClient {
                 mutation = mutation.with_idempotency_key(key);
             }
             AgentBackend::send_message(backend.as_ref(), mutation)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn native_steering_supported(&self, session_id: VibexSessionId) -> PeerFuture<'_, bool> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            AgentBackend::native_steering_supported(backend.as_ref(), session_id)
+                .await
+                .map_err(backend_error_to_vibex)
+        })
+    }
+
+    fn steer_message(
+        &self,
+        request: SteerAgentMessageRequest,
+        idempotency_key: Option<String>,
+    ) -> PeerFuture<'_, SteerAgentMessageResult> {
+        let backend = Arc::clone(&self.backend);
+        Box::pin(async move {
+            let mut mutation = MutationRequest::new(request);
+            if let Some(key) = idempotency_key {
+                mutation = mutation.with_idempotency_key(key);
+            }
+            AgentBackend::steer_message(backend.as_ref(), mutation)
                 .await
                 .map_err(backend_error_to_vibex)
         })

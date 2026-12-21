@@ -7945,6 +7945,7 @@ fn mutation_requires_idempotency(kind: &str) -> bool {
             | "cancel_runtime_switch"
             | "send_message"
             | "send_message_with_mentions"
+            | "steer_message"
             | "set_session_access"
             | "delegate_session"
             | "control_team_task"
