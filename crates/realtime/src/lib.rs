@@ -29,7 +29,8 @@ pub mod wire;
 pub use audio::{
     AudioBackend, AudioProcessor, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE_HZ, EchoGate,
     EchoGateConfig, EchoGateDecision, NullAudioBackend, PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey,
-    VoiceDeviceState, encode_pcm16_wav, pcm16_mean_square_power, pcm16_rms, resample_pcm16_mono,
+    VoiceDeviceState, decode_pcm16_wav_to_24k, encode_pcm16_wav, pcm16_mean_square_power,
+    pcm16_rms, resample_pcm16_mono,
 };
 pub use audio_system::{
     AudioCommandSpec, SystemAudioBackend, SystemAudioProbe, compute_recovery_backoff,
@@ -41,7 +42,8 @@ pub use backend::{
 };
 pub use composed::{
     ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
-    ComposedTtsEndpoint, LocalVadConfig, validate_loopback_base_url,
+    ComposedTtsEndpoint, LocalVadConfig, synthesize_system_native_tts_24k,
+    validate_loopback_base_url,
 };
 pub use demo::{DemoRecorder, DemoReplayStep};
 pub use error::{RealtimeError, RealtimeResult};
@@ -462,5 +464,222 @@ mod tests {
             .unwrap();
         assert_eq!(interrupted, LiveCortexEvent::Interrupted);
         backend.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_realtime_rotates_seamlessly_on_gemini_go_away_without_dropping_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let connections = Arc::new(AtomicUsize::new(0));
+        let received_after_rotate = Arc::new(Mutex::new(Vec::<String>::new()));
+        let conn_srv = Arc::clone(&connections);
+        let recv_srv = Arc::clone(&received_after_rotate);
+
+        let app = Router::new().route(
+            "/gemini-rotate",
+            get(move |ws: WebSocketUpgrade| {
+                let conn_srv = Arc::clone(&conn_srv);
+                let recv_srv = Arc::clone(&recv_srv);
+                async move {
+                    ws.on_upgrade(move |mut socket: WebSocket| async move {
+                        let conn_idx = conn_srv.fetch_add(1, Ordering::AcqRel);
+                        // Wait for setup frame.
+                        if let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await {
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    json!({ "setupComplete": {} }).to_string().into(),
+                                ))
+                                .await;
+                        }
+                        if conn_idx == 0 {
+                            // First connection emits Gemini `goAway` and closes cleanly.
+                            let _ = socket
+                                .send(AxumWsMessage::Text(
+                                    json!({ "goAway": { "timeLeft": "0s" } }).to_string().into(),
+                                ))
+                                .await;
+                            let _ = socket.send(AxumWsMessage::Close(None)).await;
+                            return;
+                        }
+                        // Second connection receives continuity handoff + caller's next turn.
+                        while let Some(Ok(AxumWsMessage::Text(text))) = socket.recv().await {
+                            let s = text.to_string();
+                            recv_srv.lock().unwrap().push(s.clone());
+                            if s.contains("after-rotation-ping") {
+                                let _ = socket
+                                    .send(AxumWsMessage::Text(
+                                        json!({
+                                            "serverContent": {
+                                                "modelTurn": {
+                                                    "parts": [{ "text": "rotated-pong" }]
+                                                },
+                                                "turnComplete": true
+                                            }
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut backend = NativeRealtimeBackend::new(
+            NativeRealtimeConfig::new(format!("ws://{addr}/gemini-rotate")),
+            Box::new(GeminiLiveWire::new("gemini-2.5-flash-native-audio")),
+        );
+        let mut events = backend.start(sample_init()).await.unwrap();
+
+        // Wait for SessionRotating notice from connection #1.
+        let rotated_ev = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            rotated_ev,
+            LiveCortexEvent::SessionRotating { .. }
+        ));
+
+        // Wait until connection #2 completes setup automatically.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if connections.load(Ordering::Acquire) >= 2
+                    && !received_after_rotate.lock().unwrap().is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("rotated second connection established with continuity handoff");
+
+        // Send a new turn over the exact same backend & stream!
+        backend
+            .send_text("after-rotation-ping".to_string())
+            .await
+            .unwrap();
+        let mut saw_pong = false;
+        for _ in 0..4 {
+            if let Ok(Some(LiveCortexEvent::OutputTextDelta { text, .. })) =
+                tokio::time::timeout(Duration::from_secs(3), events.recv()).await
+                && text.contains("rotated-pong")
+            {
+                saw_pong = true;
+                break;
+            }
+        }
+        assert!(saw_pong, "rotated session must continue serving turns");
+        assert!(
+            received_after_rotate
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("Session rotated seamlessly")),
+            "continuity handoff prompt must be sent on rotated connection"
+        );
+
+        backend.close().await.unwrap();
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn composed_backend_synthesizes_system_native_tts_to_24k_pcm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-system-tts-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("sample.wav");
+        let sample_wav = encode_pcm16_wav(&vec![1_234i16; 320], 16_000);
+        std::fs::write(&wav_path, &sample_wav).unwrap();
+
+        let tts_script = dir.join("fake-native-tts.sh");
+        std::fs::write(
+            &tts_script,
+            format!("#!/bin/sh\ncat '{}'\n", wav_path.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tts_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Hello native voice." }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut backend = ComposedStreamingBackend::new(ComposedBackendConfig {
+            brain: ComposedBrainEndpoint {
+                base_url: format!("http://{addr}"),
+                model: "test-vision".to_string(),
+                bearer_token: None,
+                via_model_gateway: true,
+                timeout: Duration::from_secs(5),
+            },
+            stt: ComposedSttEndpoint {
+                base_url: format!("http://{addr}"),
+                model: "whisper-1".to_string(),
+                language: None,
+                bearer_token: None,
+                local_loopback_only: true,
+                timeout: Duration::from_secs(5),
+            },
+            tts: ComposedTtsEndpoint::SystemNative {
+                voice: Some("default".to_string()),
+                timeout: Duration::from_secs(5),
+                command_override: Some((tts_script, Vec::new())),
+            },
+            vad: LocalVadConfig::default(),
+        })
+        .unwrap();
+
+        let mut events = backend.start(sample_init()).await.unwrap();
+        backend.send_text("Speak aloud".to_string()).await.unwrap();
+
+        let mut audio_samples = 0usize;
+        for _ in 0..5 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await
+            {
+                match ev {
+                    LiveCortexEvent::AudioOut24k(pcm) => {
+                        audio_samples += pcm.len();
+                        assert_eq!(pcm[0], 1_234);
+                    }
+                    LiveCortexEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            audio_samples, 480,
+            "16k 320-sample WAV resamples to 480 samples at 24k"
+        );
+
+        backend.close().await.unwrap();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

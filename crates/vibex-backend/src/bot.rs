@@ -473,6 +473,10 @@ pub trait BotBackend: BackendBound {
         })
     }
 
+    fn set_bot_live_confirm_hover(&self, _hovered: bool) -> BackendFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn ingest_bot_live_pointer_click(&self, _x: f64, _y: f64) -> BackendFuture<'_, ()> {
         Box::pin(async {
             Err(BackendError::unsupported(

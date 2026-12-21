@@ -57,10 +57,10 @@ use vibex_realtime::{
     InstantLocalCommand, LiveCortexBackend, LiveCortexEvent, LiveCortexInit, LiveToolCall,
     LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
     NativeRealtimeConfig, NullAudioBackend, NullInputMonitor, NullScreenFrameSource,
-    PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, RawRgbFrame, SceneFence, ScreenFrameSource,
-    SyntheticActionTracker, SystemAudioBackend, SystemInputMonitor, decode_computer_screenshot,
-    is_spoken_hard_stop_phrase, live_copilot_tool_defs, parse_instant_local_command,
-    probe_system_audio, wire_for_protocol,
+    PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, PointerOverlayState, RawRgbFrame, SceneFence,
+    ScreenFrameSource, SyntheticActionTracker, SystemAudioBackend, SystemInputMonitor,
+    decode_computer_screenshot, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
+    parse_instant_local_command, probe_system_audio, wire_for_protocol,
 };
 
 use crate::{BotHandle, ComputerRuntime, ProviderHandle};
@@ -130,6 +130,7 @@ struct LiveSessionState {
     speaking: bool,
     muted: bool,
     speak_replies: bool,
+    pointer_copilot_enabled: bool,
     active_app_id: Option<String>,
     active_window_id: Option<String>,
     latest_frame_fingerprint: Option<u64>,
@@ -514,6 +515,8 @@ impl BotLiveCoPilotRuntime {
             .home_session_id
             .clone()
             .unwrap_or_else(VibexSessionId::new);
+        let speak_replies = request.speak_replies.unwrap_or(true);
+        let pointer_copilot_enabled = request.pointer_copilot_enabled.unwrap_or(true);
         let capabilities_note =
             (!capabilities.notes.is_empty()).then(|| capabilities.notes.join(" "));
         let assembled = BotPromptBuilder::assemble_live_copilot(
@@ -531,8 +534,8 @@ impl BotLiveCoPilotRuntime {
             &LiveCoPilotPromptOptions {
                 mode,
                 capture_scope,
-                speak_replies: true,
-                pointer_copilot_enabled: true,
+                speak_replies,
+                pointer_copilot_enabled,
                 capabilities_note,
             },
         );
@@ -541,7 +544,7 @@ impl BotLiveCoPilotRuntime {
             instructions: assembled.full,
             tools: live_copilot_tool_defs(),
             voice: None,
-            speak_replies: true,
+            speak_replies,
             language_hint: None,
         };
         let mut event_stream = backend.start(init).await.map_err(VibexError::from)?;
@@ -573,7 +576,8 @@ impl BotLiveCoPilotRuntime {
             active_tool_task: None,
             speaking: false,
             muted: false,
-            speak_replies: true,
+            speak_replies,
+            pointer_copilot_enabled,
             active_app_id: None,
             active_window_id: None,
             latest_frame_fingerprint: None,
@@ -681,14 +685,80 @@ impl BotLiveCoPilotRuntime {
             let runtime_input = Arc::clone(self);
             let state_input = Arc::clone(&state);
             let input_task = tokio::spawn(async move {
+                let mut last_preview_emit_ms: i64 = 0;
                 while let Some(ev) = monitor_rx.recv().await {
                     match ev {
                         InputMonitorEvent::HostSignal(signal) => {
                             let _ = runtime_input.ingest_host_input(signal).await;
                         }
-                        InputMonitorEvent::CircleDragProgress { .. } => {}
+                        InputMonitorEvent::CircleModifierChanged { alt_held, .. } => {
+                            let meta = {
+                                let st = state_input.lock().await;
+                                let active = alt_held
+                                    && st.pointer_copilot_enabled
+                                    && !matches!(
+                                        st.floor.phase(),
+                                        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                                    );
+                                (st.session_id.clone(), st.bot_id.clone(), active)
+                            };
+                            runtime_input.emit_event(
+                                &meta.0,
+                                &meta.1,
+                                BotLiveCoPilotEventKind::CircleModifierChanged { active: meta.2 },
+                            );
+                            if !meta.2 {
+                                runtime_input.emit_event(
+                                    &meta.0,
+                                    &meta.1,
+                                    BotLiveCoPilotEventKind::CircleDragPreview { rect: None },
+                                );
+                            }
+                        }
+                        InputMonitorEvent::CircleDragProgress { rect, timestamp_ms } => {
+                            if timestamp_ms.saturating_sub(last_preview_emit_ms) < 33 {
+                                continue;
+                            }
+                            let meta = {
+                                let st = state_input.lock().await;
+                                (
+                                    st.pointer_copilot_enabled
+                                        && !matches!(
+                                            st.floor.phase(),
+                                            BotLiveCoPilotPhase::Paused
+                                                | BotLiveCoPilotPhase::Stopped
+                                        ),
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                )
+                            };
+                            if meta.0 {
+                                last_preview_emit_ms = timestamp_ms;
+                                runtime_input.emit_event(
+                                    &meta.1,
+                                    &meta.2,
+                                    BotLiveCoPilotEventKind::CircleDragPreview { rect: Some(rect) },
+                                );
+                            }
+                        }
                         InputMonitorEvent::CircleDragFinished { rect, timestamp_ms } => {
-                            let _ = runtime_input.ingest_circle_region(rect, timestamp_ms).await;
+                            let (enabled, sid, bid) = {
+                                let st = state_input.lock().await;
+                                (
+                                    st.pointer_copilot_enabled,
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                )
+                            };
+                            runtime_input.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::CircleDragPreview { rect: None },
+                            );
+                            if enabled {
+                                let _ =
+                                    runtime_input.ingest_circle_region(rect, timestamp_ms).await;
+                            }
                         }
                         InputMonitorEvent::MonitorDegraded { reason } => {
                             let (sid, bid, updated_caps) = {
@@ -741,12 +811,18 @@ impl BotLiveCoPilotRuntime {
                         } else {
                             let active_interaction = st.speaking
                                 || st.floor.phase() == BotLiveCoPilotPhase::Acting
-                                || st.pointer.is_recently_active(now_ms, 2_000);
+                                || (st.pointer_copilot_enabled
+                                    && st.pointer.is_recently_active(now_ms, 2_000));
+                            let overlay = if st.pointer_copilot_enabled {
+                                st.pointer.overlay_state(now_ms)
+                            } else {
+                                PointerOverlayState::default()
+                            };
                             Some((
                                 st.capture_scope,
                                 st.active_app_id.clone(),
                                 st.active_window_id.clone(),
-                                st.pointer.overlay_state(now_ms),
+                                overlay,
                                 active_interaction,
                             ))
                         }
@@ -1120,24 +1196,28 @@ impl BotLiveCoPilotRuntime {
         let (reaction, hit_probe_request, phase_event, demo_key_event) = {
             let mut st = state_arc.lock().await;
             let reaction = st.floor.on_host_input(signal);
-            let hit_probe = match signal {
-                HostInputSignal::PointerMove {
-                    point,
-                    timestamp_ms,
-                    is_synthetic: false,
-                } => st
-                    .pointer
-                    .record_move(point, timestamp_ms)
-                    .map(|pt| (BotLivePointerGesture::Dwell, pt, timestamp_ms)),
-                HostInputSignal::PointerClick {
-                    point,
-                    timestamp_ms,
-                    is_synthetic: false,
-                } => {
-                    st.pointer.record_click(point, timestamp_ms);
-                    Some((BotLivePointerGesture::Click, point, timestamp_ms))
+            let hit_probe = if st.pointer_copilot_enabled {
+                match signal {
+                    HostInputSignal::PointerMove {
+                        point,
+                        timestamp_ms,
+                        is_synthetic: false,
+                    } => st
+                        .pointer
+                        .record_move(point, timestamp_ms)
+                        .map(|pt| (BotLivePointerGesture::Dwell, pt, timestamp_ms)),
+                    HostInputSignal::PointerClick {
+                        point,
+                        timestamp_ms,
+                        is_synthetic: false,
+                    } => {
+                        st.pointer.record_click(point, timestamp_ms);
+                        Some((BotLivePointerGesture::Click, point, timestamp_ms))
+                    }
+                    _ => None,
                 }
-                _ => None,
+            } else {
+                None
             };
             let demo_key = match signal {
                 HostInputSignal::KeyPress {
@@ -1872,6 +1952,17 @@ impl BotLiveCoPilotRuntime {
         Ok(resolution)
     }
 
+    /// Pauses or resumes the active Target-Anchored confirmation TTL clock while
+    /// the owner's physical pointer hovers over the Confirm Pill.
+    pub async fn set_confirm_hover_paused(&self, hovered: bool) -> VibexResult<()> {
+        let (state_arc, _) = self.require_active().await?;
+        let now_ms = unix_timestamp_ms();
+        let mut st = state_arc.lock().await;
+        st.confirm_gate.set_hover_paused(hovered, now_ms);
+        st.last_activity_at_ms = now_ms;
+        Ok(())
+    }
+
     /// Cleanly stops the active Live Co-Pilot session, releases the single-Bot lease,
     /// and archives one bounded redacted summary into the Bot's home session timeline.
     pub async fn stop_session(&self, reason: &str) -> VibexResult<Option<BotLiveSummary>> {
@@ -1963,6 +2054,10 @@ impl BotLiveCoPilotRuntime {
                 self.resolve_confirm(&request_id, approved, source, false)
                     .await?,
             )),
+            RemoteBotAction::LiveCoPilotSetConfirmHover { hovered } => {
+                self.set_confirm_hover_paused(hovered).await?;
+                Ok(Value::Null)
+            }
             RemoteBotAction::LiveCoPilotIngestPointerClick { x, y } => {
                 let _ = self
                     .ingest_host_input(HostInputSignal::PointerClick {
@@ -2487,7 +2582,22 @@ impl BotLiveCoPilotRuntime {
                     },
                 );
             }
-            LiveCortexEvent::Usage(_) | LiveCortexEvent::SessionRotating { .. } => {}
+            LiveCortexEvent::SessionRotating { reason, .. } => {
+                let mut st = state_arc.lock().await;
+                st.last_activity_at_ms = now_ms;
+                self.emit_event(
+                    &st.session_id,
+                    &st.bot_id,
+                    BotLiveCoPilotEventKind::TranscriptDelta {
+                        role: BotLiveTranscriptRole::System,
+                        text: format!(
+                            "Refreshing live session connection ({reason}); context preserved."
+                        ),
+                        is_final: true,
+                    },
+                );
+            }
+            LiveCortexEvent::Usage(_) => {}
         }
     }
 
@@ -3518,9 +3628,12 @@ impl BotLiveCoPilotRuntime {
                 };
 
                 let tts_endpoint = match tts {
-                    BotLiveTtsConfig::Off | BotLiveTtsConfig::SystemNative { .. } => {
-                        ComposedTtsEndpoint::Off
-                    }
+                    BotLiveTtsConfig::Off => ComposedTtsEndpoint::Off,
+                    BotLiveTtsConfig::SystemNative { voice } => ComposedTtsEndpoint::SystemNative {
+                        voice: voice.clone(),
+                        timeout: DEFAULT_HTTP_TURN_TIMEOUT,
+                        command_override: None,
+                    },
                     BotLiveTtsConfig::LocalLoopback { base_url, voice } => {
                         ComposedTtsEndpoint::OpenAiCompat {
                             base_url: base_url.clone(),
@@ -4203,6 +4316,8 @@ mod tests {
                     capture_scope: None,
                     backend: None,
                     idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -4220,6 +4335,8 @@ mod tests {
                     capture_scope: None,
                     backend: None,
                     idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -4242,6 +4359,8 @@ mod tests {
                     capture_scope: None,
                     backend: None,
                     idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: true,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -4338,6 +4457,8 @@ mod tests {
                     capture_scope: None,
                     backend: None,
                     idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(mock),
@@ -4461,6 +4582,8 @@ mod tests {
                     capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
                     backend: None,
                     idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(mock_backend),

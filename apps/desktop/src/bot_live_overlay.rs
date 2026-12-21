@@ -390,6 +390,8 @@ pub struct BotLiveOverlaySurface {
     bot_color: BotAvatarColor,
     phase: BotLiveCoPilotPhase,
     overlay_shapes: Vec<BotLiveOverlayShape>,
+    circle_modifier_active: bool,
+    circle_drag_preview: Option<ComputerRect>,
     circle_feedback: Option<CircleFeedbackState>,
     pending_confirm: Option<BotLiveConfirmRequest>,
     confirm_hovered: bool,
@@ -468,6 +470,8 @@ impl BotLiveOverlaySurface {
                 .as_ref()
                 .map(|s| s.overlay_shapes.clone())
                 .unwrap_or_default(),
+            circle_modifier_active: false,
+            circle_drag_preview: None,
             circle_feedback: None,
             pending_confirm: initial_confirm,
             confirm_hovered: false,
@@ -481,11 +485,18 @@ impl BotLiveOverlaySurface {
     }
 
     fn sync_click_through(&mut self, window: &Window) {
-        let want_click_through = self.pending_confirm.is_none();
+        let want_click_through = self.pending_confirm.is_none() && !self.circle_modifier_active;
         if want_click_through != self.click_through_active {
             self.click_through_active = want_click_through;
             apply_overlay_click_through(window, want_click_through);
         }
+    }
+
+    fn sync_confirm_hover(&self, hovered: bool) {
+        let backend = self.backend.clone();
+        self.tokio.spawn(async move {
+            let _ = backend.bot().set_bot_live_confirm_hover(hovered).await;
+        });
     }
 
     fn apply_live_event(
@@ -500,11 +511,27 @@ impl BotLiveOverlaySurface {
         match event.kind {
             BotLiveCoPilotEventKind::PhaseChanged { phase, .. } => {
                 self.phase = phase;
+                if matches!(
+                    phase,
+                    BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                ) {
+                    self.circle_modifier_active = false;
+                    self.circle_drag_preview = None;
+                }
                 if phase == BotLiveCoPilotPhase::Stopped {
                     self.overlay_shapes.clear();
                     self.pending_confirm = None;
                     self.circle_feedback = None;
                 }
+            }
+            BotLiveCoPilotEventKind::CircleModifierChanged { active } => {
+                self.circle_modifier_active = active;
+                if !active {
+                    self.circle_drag_preview = None;
+                }
+            }
+            BotLiveCoPilotEventKind::CircleDragPreview { rect } => {
+                self.circle_drag_preview = rect;
             }
             BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } => {
                 self.overlay_shapes = shapes;
@@ -513,6 +540,7 @@ impl BotLiveOverlaySurface {
                 if context.gesture == BotLivePointerGesture::CircleRegion
                     && let Some(rect) = context.bounds
                 {
+                    self.circle_drag_preview = None;
                     self.circle_feedback = Some(CircleFeedbackState {
                         rect,
                         created_at: Instant::now(),
@@ -534,6 +562,8 @@ impl BotLiveOverlaySurface {
                 self.phase = BotLiveCoPilotPhase::Stopped;
                 self.overlay_shapes.clear();
                 self.pending_confirm = None;
+                self.circle_modifier_active = false;
+                self.circle_drag_preview = None;
                 self.circle_feedback = None;
                 cx.emit(BotLiveOverlaySurfaceEvent::Closed);
             }
@@ -721,7 +751,9 @@ impl Render for BotLiveOverlaySurface {
         };
 
         let shapes = self.overlay_shapes.clone();
-        let circle_rect = self.circle_feedback.as_ref().map(|c| c.rect);
+        let circle_rect = self
+            .circle_drag_preview
+            .or_else(|| self.circle_feedback.as_ref().map(|c| c.rect));
         let draw_shapes = shapes.clone();
         let paint_accent = accent;
 
@@ -793,9 +825,26 @@ impl Render for BotLiveOverlaySurface {
         let mut root = div()
             .relative()
             .size_full()
+            .when(self.circle_modifier_active, |el| el.cursor_crosshair())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .child(vector_layer);
+
+        if let Some(preview_rect) = self.circle_drag_preview {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(preview_rect.x as f32))
+                    .top(px((preview_rect.y - 24.0).max(4.0) as f32))
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(accent)
+                    .text_xs()
+                    .text_color(theme.primary_foreground)
+                    .child(locale.tr("Circle to Bot", "圈选发给 Bot", "圈選發給 Bot")),
+            );
+        }
 
         // Text / badge primitives for Guide annotations (`Box` labels, `Step` badges, `Label` tags)
         for shape in &shapes {
@@ -992,6 +1041,7 @@ impl Render for BotLiveOverlaySurface {
                         } else {
                             this.confirm_paused_remaining_ms = None;
                         }
+                        this.sync_confirm_hover(*hovered);
                         cx.notify();
                     }))
                     .child(

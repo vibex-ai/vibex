@@ -2,6 +2,8 @@
 //! STT + any vision-capable model via Vibex `Model Gateway` or Provider Profile
 //! + optional TTS, implementing the exact same [`LiveCortexBackend`] contract.
 
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,10 +12,13 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
+use tracing::debug;
 use url::Url;
 use vibex_core::BOT_LIVE_GATEWAY_AGENT;
 
-use crate::audio::{CAPTURE_SAMPLE_RATE_HZ, EchoGate, encode_pcm16_wav, pcm16_rms};
+use crate::audio::{
+    CAPTURE_SAMPLE_RATE_HZ, EchoGate, decode_pcm16_wav_to_24k, encode_pcm16_wav, pcm16_rms,
+};
 use crate::backend::{
     EncodedVisualFrame, LiveCortexBackend, LiveCortexEvent, LiveCortexEventStream, LiveCortexInit,
     LiveCortexTier, LiveCortexUsage, LiveToolCall, LiveToolResult,
@@ -80,6 +85,14 @@ pub struct ComposedSttEndpoint {
 pub enum ComposedTtsEndpoint {
     #[default]
     Off,
+    /// Uses the host OS native speech synthesizer (`say` on macOS, `espeak-ng`/`espeak`/`pico2wave`
+    /// on Linux, PowerShell `System.Speech` on Windows) decoded to 24 kHz mono PCM16.
+    SystemNative {
+        voice: Option<String>,
+        timeout: Duration,
+        /// Optional custom executable producing a RIFF/WAV stream on stdout (for tests/overrides).
+        command_override: Option<(PathBuf, Vec<String>)>,
+    },
     OpenAiCompat {
         base_url: String,
         model: String,
@@ -712,57 +725,236 @@ async fn maybe_synthesize_tts(
     text: &str,
     event_tx: &mpsc::Sender<LiveCortexEvent>,
 ) {
-    let ComposedTtsEndpoint::OpenAiCompat {
-        base_url,
-        model,
-        voice,
-        bearer_token,
-        local_loopback_only,
-        timeout,
-    } = tts_cfg
-    else {
-        return;
-    };
-    if *local_loopback_only && validate_loopback_base_url(base_url).is_err() {
-        return;
-    }
-    let mut builder = reqwest::Client::builder()
-        .timeout(*timeout)
-        .user_agent(BOT_LIVE_GATEWAY_AGENT);
-    if *local_loopback_only {
-        builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-    }
-    let Ok(client) = builder.build() else {
-        return;
-    };
-    let url = format!("{}/v1/audio/speech", base_url.trim_end_matches('/'));
-    let mut req = client.post(url).json(&json!({
-        "model": model,
-        "voice": voice,
-        "input": text,
-        "response_format": "pcm",
-    }));
-    if let Some(token) = bearer_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        req = req.bearer_auth(token);
-    }
-    if let Ok(resp) = req.send().await
-        && resp.status().is_success()
-        && let Ok(bytes) = resp.bytes().await
-    {
-        let pcm: Vec<i16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| i16::from_le_bytes(c))
-            .collect();
-        if !pcm.is_empty() {
-            let _ = event_tx.send(LiveCortexEvent::AudioOut24k(pcm)).await;
+    match tts_cfg {
+        ComposedTtsEndpoint::Off => {}
+        ComposedTtsEndpoint::SystemNative {
+            voice,
+            timeout,
+            command_override,
+        } => {
+            let pcm = if let Some((program, args)) = command_override {
+                run_wav_stdout_command(program, args, *timeout).await
+            } else {
+                synthesize_system_native_tts_24k(text, voice.as_deref(), *timeout).await
+            };
+            if let Some(pcm) = pcm
+                && !pcm.is_empty()
+            {
+                let _ = event_tx.send(LiveCortexEvent::AudioOut24k(pcm)).await;
+            }
         }
+        ComposedTtsEndpoint::OpenAiCompat {
+            base_url,
+            model,
+            voice,
+            bearer_token,
+            local_loopback_only,
+            timeout,
+        } => {
+            if *local_loopback_only && validate_loopback_base_url(base_url).is_err() {
+                return;
+            }
+            let mut builder = reqwest::Client::builder()
+                .timeout(*timeout)
+                .user_agent(BOT_LIVE_GATEWAY_AGENT);
+            if *local_loopback_only {
+                builder = builder
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none());
+            }
+            let Ok(client) = builder.build() else {
+                return;
+            };
+            let url = format!("{}/v1/audio/speech", base_url.trim_end_matches('/'));
+            let mut req = client.post(url).json(&json!({
+                "model": model,
+                "voice": voice,
+                "input": text,
+                "response_format": "pcm",
+            }));
+            if let Some(token) = bearer_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                req = req.bearer_auth(token);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await
+            {
+                let pcm: Vec<i16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| i16::from_le_bytes(c))
+                    .collect();
+                if !pcm.is_empty() {
+                    let _ = event_tx.send(LiveCortexEvent::AudioOut24k(pcm)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn run_wav_stdout_command(
+    program: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+) -> Option<Vec<i16>> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    decode_pcm16_wav_to_24k(&output.stdout)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+async fn run_wav_file_command(
+    program: &std::path::Path,
+    args: &[String],
+    out_path: &std::path::Path,
+    timeout: Duration,
+) -> Option<Vec<i16>> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(timeout, cmd.status())
+        .await
+        .ok()?
+        .ok()?;
+    let bytes = if status.success() {
+        tokio::fs::read(out_path).await.ok()
+    } else {
+        None
+    };
+    let _ = tokio::fs::remove_file(out_path).await;
+    bytes.and_then(|wav| decode_pcm16_wav_to_24k(&wav))
+}
+
+fn find_tts_binary(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Synthesizes `text` using the host OS native speech synthesizer and returns
+/// 24 kHz mono PCM16 samples, degrading silently to `None` if unavailable.
+pub async fn synthesize_system_native_tts_24k(
+    text: &str,
+    voice: Option<&str>,
+    timeout: Duration,
+) -> Option<Vec<i16>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean_voice = voice.map(str::trim).filter(|v| {
+        !v.is_empty() && v.len() <= 64 && !v.contains(['\'', '"', '`', '$', ';', '\n'])
+    });
+
+    #[cfg(target_os = "macos")]
+    {
+        let say_bin = find_tts_binary("say")?;
+        let out_path = std::env::temp_dir().join(format!(
+            "vibex-native-tts-{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut args = vec![
+            "-o".to_string(),
+            out_path.to_string_lossy().into_owned(),
+            "--file-format=WAVE".to_string(),
+            "--data-format=LEI16@24000".to_string(),
+        ];
+        if let Some(v) = clean_voice {
+            args.push("-v".to_string());
+            args.push(v.to_string());
+        }
+        args.push(trimmed.to_string());
+        run_wav_file_command(&say_bin, &args, &out_path, timeout).await
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(bin) = find_tts_binary("espeak-ng").or_else(|| find_tts_binary("espeak")) {
+            let mut args = vec!["--stdout".to_string()];
+            if let Some(v) = clean_voice {
+                args.push("-v".to_string());
+                args.push(v.to_string());
+            }
+            args.push(trimmed.to_string());
+            return run_wav_stdout_command(&bin, &args, timeout).await;
+        }
+        if let Some(bin) = find_tts_binary("pico2wave") {
+            let out_path = std::env::temp_dir().join(format!(
+                "vibex-native-tts-{}.wav",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let args = vec![
+                "-w".to_string(),
+                out_path.to_string_lossy().into_owned(),
+                trimmed.to_string(),
+            ];
+            return run_wav_file_command(&bin, &args, &out_path, timeout).await;
+        }
+        debug!("no Linux native TTS binary (espeak-ng/espeak/pico2wave) found on PATH");
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps_bin = find_tts_binary("powershell.exe").or_else(|| find_tts_binary("pwsh.exe"))?;
+        let out_path = std::env::temp_dir().join(format!(
+            "vibex-native-tts-{}.wav",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let escaped_text = trimmed.replace('\'', "''");
+        let escaped_path = out_path.to_string_lossy().replace('\'', "''");
+        let voice_stmt = clean_voice
+            .map(|v| {
+                format!(
+                    "try {{ $s.SelectVoice('{}') }} catch {{}}; ",
+                    v.replace('\'', "''")
+                )
+            })
+            .unwrap_or_default();
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; \
+             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             {voice_stmt}\
+             $s.SetOutputToWaveFile('{escaped_path}'); \
+             $s.Speak('{escaped_text}'); \
+             $s.Dispose();"
+        );
+        let args = vec![
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            script,
+        ];
+        run_wav_file_command(&ps_bin, &args, &out_path, timeout).await
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (clean_voice, timeout);
+        None
     }
 }

@@ -1707,6 +1707,7 @@ impl BotHandle {
             | RemoteBotAction::LiveCoPilotResume
             | RemoteBotAction::LiveCoPilotHardStop { .. }
             | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
             | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
             | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
             | RemoteBotAction::LiveCoPilotReplayDemo

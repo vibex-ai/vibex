@@ -2545,6 +2545,10 @@ pub enum RemoteBotAction {
         approved: bool,
         source: crate::BotLiveConfirmSource,
     },
+    /// Pauses or resumes the active Target-Anchored confirmation TTL clock on hover.
+    LiveCoPilotSetConfirmHover {
+        hovered: bool,
+    },
     /// Forwards a human tap/click coordinate from a preview surface to Live Co-Pilot.
     LiveCoPilotIngestPointerClick {
         x: f64,

@@ -7609,6 +7609,18 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn set_bot_live_confirm_hover(&self, hovered: bool) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .set_confirm_hover_paused(hovered)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
     fn ingest_bot_live_pointer_click(&self, x: f64, y: f64) -> BackendFuture<'_, ()> {
         let runtime = self.runtime.clone();
         Box::pin(async move {
@@ -8547,6 +8559,8 @@ mod tests {
                     model: "mock-live".to_string(),
                 }),
                 idle_timeout_secs: None,
+                speak_replies: None,
+                pointer_copilot_enabled: None,
                 force_handover: false,
             })
             .await

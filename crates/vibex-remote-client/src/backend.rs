@@ -10769,7 +10769,10 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetCaptureScope { capture_scope })
     }
 
-    fn set_bot_live_muted(&self, muted: bool) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+    fn set_bot_live_muted(
+        &self,
+        muted: bool,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
         self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetMuted { muted })
     }
 
@@ -10798,6 +10801,16 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             request_id,
             approved,
             source,
+        })
+    }
+
+    fn set_bot_live_confirm_hover(&self, hovered: bool) -> BackendFuture<'_, ()> {
+        let fut = self.bot_rpc::<serde_json::Value>(
+            vibex_core::RemoteBotAction::LiveCoPilotSetConfirmHover { hovered },
+        );
+        Box::pin(async move {
+            let _ = fut.await?;
+            Ok(())
         })
     }
 

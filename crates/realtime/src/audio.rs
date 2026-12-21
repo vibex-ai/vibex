@@ -333,6 +333,81 @@ pub fn encode_pcm16_wav(samples: &[i16], sample_rate_hz: u32) -> Vec<u8> {
     wav
 }
 
+/// Decodes an in-memory RIFF/WAVE PCM16LE buffer (mono or stereo) into
+/// canonical 24 kHz mono PCM16 samples suitable for [`LiveCortexEvent::AudioOut24k`].
+pub fn decode_pcm16_wav_to_24k(wav: &[u8]) -> Option<Vec<i16>> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut sample_rate: Option<u32> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut pcm_bytes: Option<&[u8]> = None;
+
+    while offset + 8 <= wav.len() {
+        let chunk_id = &wav[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(wav.len());
+        if chunk_id == b"fmt " && data_end.saturating_sub(data_start) >= 16 {
+            let f = &wav[data_start..data_end];
+            audio_format = Some(u16::from_le_bytes([f[0], f[1]]));
+            channels = Some(u16::from_le_bytes([f[2], f[3]]));
+            sample_rate = Some(u32::from_le_bytes([f[4], f[5], f[6], f[7]]));
+            bits_per_sample = Some(u16::from_le_bytes([f[14], f[15]]));
+        } else if chunk_id == b"data" {
+            pcm_bytes = Some(&wav[data_start..data_end]);
+            break;
+        }
+        // RIFF chunks are word-aligned (padded to even byte boundary).
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        offset = data_start.saturating_add(padded);
+    }
+
+    let (1, Some(ch @ (1 | 2)), Some(hz), Some(16), Some(raw)) = (
+        audio_format?,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        pcm_bytes,
+    ) else {
+        return None;
+    };
+    if hz == 0 || raw.len() < 2 {
+        return None;
+    }
+
+    let mono: Vec<i16> = if ch == 1 {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair))
+            .collect()
+    } else {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&quad| {
+                let l = i32::from(i16::from_le_bytes([quad[0], quad[1]]));
+                let r = i32::from(i16::from_le_bytes([quad[2], quad[3]]));
+                ((l + r) / 2) as i16
+            })
+            .collect()
+    };
+
+    if mono.is_empty() {
+        return None;
+    }
+    Some(resample_pcm16_mono(&mono, hz, PLAYBACK_SAMPLE_RATE_HZ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +462,10 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 320 * 2);
+
+        let decoded_24k = decode_pcm16_wav_to_24k(&wav).expect("valid wav decoded");
+        assert_eq!(decoded_24k.len(), 480);
+        assert_eq!(decoded_24k[0], 1_000);
+        assert!(decode_pcm16_wav_to_24k(b"not-a-wav").is_none());
     }
 }

@@ -75,6 +75,8 @@ async fn remote_v2_bot_live_actions_execute_and_emit_live_events() {
                     model: "mock-live".to_string(),
                 }),
                 idle_timeout_secs: None,
+                speak_replies: None,
+                pointer_copilot_enabled: None,
                 force_handover: false,
             },
         )))

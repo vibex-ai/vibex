@@ -5554,6 +5554,8 @@ impl VibexWorkbench {
             .ui_state
             .bot_live_config_for(&bot.id, bot.autonomy_preset);
         let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
+        let speak_replies = saved_cfg.speak_replies;
+        let pointer_copilot_enabled = saved_cfg.pointer_copilot_enabled;
         let backend_selection = saved_cfg
             .backend
             .or_else(|| self.default_bot_live_backend_selection(&bot));
@@ -5563,6 +5565,8 @@ impl VibexWorkbench {
             capture_scope: Some(saved_cfg.default_capture_scope),
             backend: backend_selection,
             idle_timeout_secs: Some(idle_timeout_secs),
+            speak_replies: Some(speak_replies),
+            pointer_copilot_enabled: Some(pointer_copilot_enabled),
             force_handover,
         };
 

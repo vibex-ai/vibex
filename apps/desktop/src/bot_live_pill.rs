@@ -244,6 +244,8 @@ impl BotLivePillSurface {
                     live.latest_pointer = Some(context);
                 }
             }
+            BotLiveCoPilotEventKind::CircleModifierChanged { .. }
+            | BotLiveCoPilotEventKind::CircleDragPreview { .. } => {}
             BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes } => {
                 if let Some(live) = self.snapshot.live.as_mut() {
                     live.seq = event.seq;

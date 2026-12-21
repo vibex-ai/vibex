@@ -38,6 +38,9 @@ pub const CIRCLE_MIN_EDGE_PX: f64 = 12.0;
 pub enum InputMonitorEvent {
     /// Physical or synthetic host pointer/keyboard signal for [`crate::FloorController`].
     HostSignal(HostInputSignal),
+    /// `Alt/Option` circle modifier pressed or released (lets the overlay briefly
+    /// intercept clicks while `Alt/Option` is held so underlying apps are not clicked).
+    CircleModifierChanged { alt_held: bool, timestamp_ms: i64 },
     /// Live drag preview while holding `Alt/Option` + primary button.
     CircleDragProgress {
         rect: ComputerRect,
@@ -363,6 +366,17 @@ impl SimulatedInputHandle {
     pub fn send_circle_finished(&self, rect: ComputerRect, timestamp_ms: i64) -> bool {
         self.send(InputMonitorEvent::CircleDragFinished { rect, timestamp_ms })
     }
+
+    pub fn send_circle_progress(&self, rect: ComputerRect, timestamp_ms: i64) -> bool {
+        self.send(InputMonitorEvent::CircleDragProgress { rect, timestamp_ms })
+    }
+
+    pub fn send_circle_modifier(&self, alt_held: bool, timestamp_ms: i64) -> bool {
+        self.send(InputMonitorEvent::CircleModifierChanged {
+            alt_held,
+            timestamp_ms,
+        })
+    }
 }
 
 impl SimulatedInputMonitor {
@@ -466,6 +480,10 @@ impl MacosEventDispatcher {
             Self::CG_EVENT_FLAGS_CHANGED => {
                 if alt_now != self.alt_held {
                     self.alt_held = alt_now;
+                    out.push(InputMonitorEvent::CircleModifierChanged {
+                        alt_held: alt_now,
+                        timestamp_ms,
+                    });
                     if let Some(ev) = self.recognizer.on_modifier_change(alt_now, timestamp_ms) {
                         out.push(ev);
                     }
@@ -647,8 +665,12 @@ impl Win32EventDispatcher {
 
         match msg {
             Self::WM_KEYDOWN | Self::WM_SYSKEYDOWN => {
-                if is_alt && !injected {
+                if is_alt && !injected && !self.alt_held {
                     self.alt_held = true;
+                    out.push(InputMonitorEvent::CircleModifierChanged {
+                        alt_held: true,
+                        timestamp_ms,
+                    });
                     if let Some(ev) = self.recognizer.on_modifier_change(true, timestamp_ms) {
                         out.push(ev);
                     }
@@ -662,7 +684,13 @@ impl Win32EventDispatcher {
                 out.push(InputMonitorEvent::HostSignal(sig));
             }
             Self::WM_KEYUP | Self::WM_SYSKEYUP if is_alt && !injected => {
-                self.alt_held = false;
+                if self.alt_held {
+                    self.alt_held = false;
+                    out.push(InputMonitorEvent::CircleModifierChanged {
+                        alt_held: false,
+                        timestamp_ms,
+                    });
+                }
                 if let Some(ev) = self.recognizer.on_modifier_change(false, timestamp_ms) {
                     out.push(ev);
                 }
@@ -856,12 +884,16 @@ mod linux_impl {
                 let code = detail_str.trim().parse::<u32>().ok();
                 match (kind, code) {
                     (Xi2EventKind::KeyPress, Some(code)) => {
-                        if matches!(code, 64 | 108) {
+                        if matches!(code, 64 | 108) && !self.alt_held {
+                            self.alt_held = true;
+                            out.push(InputMonitorEvent::CircleModifierChanged {
+                                alt_held: true,
+                                timestamp_ms,
+                            });
                             if let Some(ev) = self.recognizer.on_modifier_change(true, timestamp_ms)
                             {
                                 out.push(ev);
                             }
-                            self.alt_held = true;
                         }
                         let sig = synthetic.classify_signal(HostInputSignal::KeyPress {
                             is_escape: code == 9,
@@ -872,7 +904,13 @@ mod linux_impl {
                     }
                     (Xi2EventKind::KeyRelease, Some(code)) => {
                         if matches!(code, 64 | 108) {
-                            self.alt_held = false;
+                            if self.alt_held {
+                                self.alt_held = false;
+                                out.push(InputMonitorEvent::CircleModifierChanged {
+                                    alt_held: false,
+                                    timestamp_ms,
+                                });
+                            }
                             if let Some(ev) =
                                 self.recognizer.on_modifier_change(false, timestamp_ms)
                             {

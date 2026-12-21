@@ -469,6 +469,12 @@ pub struct StartBotLiveCoPilotRequest {
     /// Optional inactivity timeout override (seconds, clamped to `30..=1800`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u32>,
+    /// Whether the Bot should speak replies aloud via TTS/audio output (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak_replies: Option<bool>,
+    /// Whether human mouse dwell/click/circle pointer grounding & overlay compositing are enabled (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_copilot_enabled: Option<bool>,
     /// When `true`, atomically ends and archives any currently active Bot's live session
     /// before claiming the desktop write lease for `bot_id`.
     #[serde(default)]
@@ -636,6 +642,13 @@ pub enum BotLiveCoPilotEventKind {
     },
     PointerAnchorUpdated {
         context: DeicticPointerContext,
+    },
+    CircleModifierChanged {
+        active: bool,
+    },
+    CircleDragPreview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<ComputerRect>,
     },
     OverlayShapesUpdated {
         shapes: Vec<BotLiveOverlayShape>,

@@ -91,6 +91,8 @@ async fn m3_change_gated_frame_pump_pointer_compositing_and_demonstrate_replay_f
                 capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
                 backend: None,
                 idle_timeout_secs: None,
+                speak_replies: None,
+                pointer_copilot_enabled: None,
                 force_handover: false,
             },
             Box::new(mock_backend),
