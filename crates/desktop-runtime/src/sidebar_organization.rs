@@ -1247,9 +1247,8 @@ impl SidebarOrganizationBridge {
         if let Some(ui_state_path) = &self.ui_state_path
             && let Ok(loaded) = UiStateStore::new(ui_state_path).load_read_only()
         {
-            snapshot.vibex_bot_enabled =
-                loaded.state.developer.vibex_bot_beta && loaded.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = loaded.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = loaded.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
         }
         Ok(snapshot)
     }

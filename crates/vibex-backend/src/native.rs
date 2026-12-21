@@ -1536,9 +1536,8 @@ impl SidebarBackend for NativeBackend {
             let state = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
-            snapshot.vibex_bot_enabled =
-                state.state.developer.vibex_bot_beta && state.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = state.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = state.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
             Ok(snapshot)
         })
     }
@@ -1802,9 +1801,8 @@ impl SidebarBackend for NativeBackend {
             let saved = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
-            snapshot.vibex_bot_enabled =
-                saved.state.developer.vibex_bot_beta && saved.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = saved.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = saved.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
             Ok(snapshot)
         })
     }

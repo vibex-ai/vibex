@@ -289,12 +289,12 @@ impl BotController {
         self.chat_banner
     }
 
-    /// Returns whether Desktop's `developer.vibex_bot_beta` feature toggle is enabled.
+    /// Returns whether the host currently has Vibex Bot enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
     }
 
-    /// Mirrors Desktop's `developer.vibex_bot_beta` feature toggle.
+    /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
     /// When disabled, all mobile Bot surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
         let was_enabled = self.feature_enabled.get_untracked();

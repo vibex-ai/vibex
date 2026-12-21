@@ -225,12 +225,12 @@ impl ForgeController {
         self.corner_status_tone.set(tone);
     }
 
-    /// Returns whether Desktop's `developer.repo_hub_beta` feature toggle is enabled.
+    /// Returns whether the host currently has Repo Hub enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
     }
 
-    /// Mirrors Desktop's `developer.repo_hub_beta` feature toggle.
+    /// Mirrors the host's Repo Hub availability.
     /// When disabled, all mobile Repo Hub surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
         let was_enabled = self.feature_enabled.get_untracked();

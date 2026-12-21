@@ -525,7 +525,7 @@ impl VibexWorkbench {
     }
 
     /// Stops and tears down the embedded NSH Bot Space views (used when
-    /// disabling `vibex_bot_beta` or refreshing system fonts).
+    /// disabling Bot workspace or refreshing system fonts).
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
             // Preserve any synchronous draft edits cached in the bridge before
@@ -1343,7 +1343,7 @@ impl VibexWorkbench {
 
     /// Opens the Create Bot studio home page inside the Bots workbench.
     pub(super) fn open_create_bot_home(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta || !self.ui_state.bot_sidebar.enabled {
+        if !self.ui_state.bot_sidebar.enabled {
             return;
         }
         self.dismiss_sidebar_for_navigation();

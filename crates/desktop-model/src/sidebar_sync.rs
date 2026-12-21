@@ -478,8 +478,8 @@ impl SidebarOrganizationView {
                     scheduled_at_ms: send.scheduled_at_ms,
                 })
                 .collect(),
-            vibex_bot_enabled: false,
-            repo_hub_enabled: false,
+            vibex_bot_enabled: true,
+            repo_hub_enabled: true,
             side_chat_session_ids: self.side_chat_session_ids.iter().cloned().collect(),
         }
     }

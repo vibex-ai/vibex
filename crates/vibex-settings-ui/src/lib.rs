@@ -117,17 +117,12 @@ fn use_bridge_snapshot() -> (Arc<SettingsBridge>, Signal<SettingsSnapshot>) {
 fn section_visible(section: SettingsSection, visibility: SettingsSearchVisibility) -> bool {
     match section {
         SettingsSection::Channels => visibility.im_channels,
-        SettingsSection::Bot => visibility.vibex_bot,
-        SettingsSection::RepoHub => visibility.repo_hub,
         _ => true,
     }
 }
 
 fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
-    if (snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta)
-        || (snap.active_section == SettingsSection::Bot && !snap.developer.vibex_bot_beta)
-        || (snap.active_section == SettingsSection::RepoHub && !snap.developer.repo_hub_beta)
-    {
+    if snap.active_section == SettingsSection::Channels && !snap.developer.im_channels_beta {
         SettingsSection::General
     } else {
         snap.active_section
@@ -1745,42 +1740,26 @@ mod tests {
             "IM Channels should surface in search when beta is enabled"
         );
 
-        let bot_off = search_candidates_for_query_with_visibility(
+        // Bot and Repo Hub graduated from beta and always appear in search
+        // even when IM Channels beta is off.
+        let bot_default = search_candidates_for_query_with_visibility(
             "Bot inspector width",
             SettingsLocale::En,
-            SettingsSearchVisibility::default(),
-        );
-        assert!(bot_off.is_empty());
-        let bot_on = search_candidates_for_query_with_visibility(
-            "Bot inspector width",
-            SettingsLocale::En,
-            SettingsSearchVisibility {
-                vibex_bot: true,
-                ..Default::default()
-            },
-        );
-        assert!(bot_on.iter().any(|c| c.section == SettingsSection::Bot));
-
-        let repo_off = search_candidates_for_query_with_visibility(
-            "仓库中心",
-            SettingsLocale::ZhCn,
             SettingsSearchVisibility::default(),
         );
         assert!(
-            !repo_off
+            bot_default
                 .iter()
-                .any(|c| c.section == SettingsSection::RepoHub)
+                .any(|c| c.section == SettingsSection::Bot)
         );
-        let repo_on = search_candidates_for_query_with_visibility(
+
+        let repo_default = search_candidates_for_query_with_visibility(
             "仓库中心",
             SettingsLocale::ZhCn,
-            SettingsSearchVisibility {
-                repo_hub: true,
-                ..Default::default()
-            },
+            SettingsSearchVisibility::default(),
         );
         assert!(
-            repo_on
+            repo_default
                 .iter()
                 .any(|c| c.section == SettingsSection::RepoHub)
         );

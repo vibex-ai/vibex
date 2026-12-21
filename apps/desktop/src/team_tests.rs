@@ -6712,7 +6712,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     //    while exit animations are still active.
     workbench.update(cx, |workbench, cx| {
         workbench.ad_hoc_pane_layout = None;
-        workbench.ui_state.developer.vibex_bot_beta = true;
         workbench.enter_bot_mode(cx);
         workbench.ui_state.workbench.sidebar_visible = true;
         workbench.sidebar_hover_preview_open = false;
@@ -6860,7 +6859,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     for tab in ["management", "usage", "forge"] {
         workbench.update(cx, |workbench, cx| {
             workbench.new_session_open = false;
-            workbench.ui_state.developer.repo_hub_beta = true;
             workbench.ui_state.workbench.active_tab = tab.to_string();
             cx.notify();
         });
