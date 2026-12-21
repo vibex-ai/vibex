@@ -65659,6 +65659,38 @@ impl VibexWorkbench {
             self.runtime_catalog.as_ref(),
             self.composer_runtime_selection_for(ComposerTarget::NewSession, cx),
         ) else {
+            if let Some(agent) = self
+                .new_session_agent_id
+                .as_ref()
+                .and_then(|agent_id| self.agent_snapshot(agent_id))
+            {
+                let effective_transport = effective_new_session_transport(
+                    self.ui_state
+                        .session
+                        .remembered_new_session_transport(Some(&agent.id)),
+                    Some(&agent.id),
+                );
+                if effective_transport.is_terminal()
+                    && is_new_session_agent_available(&agent)
+                    && vibex_core::terminal_session_support(&agent.id).is_supported()
+                {
+                    if self.ui_state.session.new_session_transport != effective_transport {
+                        self.ui_state.session.new_session_transport = effective_transport;
+                    }
+                    self.ui_state.session.remember_new_session_transport(
+                        Some(&agent.id),
+                        NewSessionTransport::Terminal,
+                    );
+                    self.queue_ui_state();
+                    self.submit_new_terminal_session(&agent.id, window, cx);
+                    return;
+                }
+                if is_new_session_agent_missing_managed_runtime(&agent) {
+                    self.new_session_error = Some(new_session_agent_missing_runtime_notice(&agent));
+                    cx.notify();
+                    return;
+                }
+            }
             self.new_session_error = Some("No available Agent runtime is configured".into());
             cx.notify();
             return;
@@ -74541,8 +74573,63 @@ impl VibexWorkbench {
         let resolved_locale = locale::current_locale();
         let locale = resolved_locale.shared();
         let click_agent_id = agent_id.clone();
+        let downloading = is_new_session_agent_downloading(&agent);
+        let missing_managed_runtime = is_new_session_agent_missing_managed_runtime(&agent);
 
-        let (trigger_button, aria_label) = if summary.needs_sign_in {
+        let (trigger_button, aria_label) = if downloading {
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .ghost()
+                .h(px(28.0))
+                .px_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().success))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(locale.text("Installing", "正在安装", "正在安裝")),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_agent_auth_management(click_agent_id.clone(), cx);
+                }));
+            (
+                button,
+                locale.text(
+                    "Managed runtime is installing",
+                    "托管运行时正在安装",
+                    "託管執行階段正在安裝",
+                ),
+            )
+        } else if missing_managed_runtime {
+            let action_label = new_session_agent_missing_runtime_action_label(&agent, locale);
+            let button = Button::new("new-session-readiness-trigger")
+                .xsmall()
+                .outline()
+                .h(px(28.0))
+                .px_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().size(px(6.0)).rounded_full().bg(cx.theme().warning))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().warning)
+                                .child(action_label),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.install_new_session_managed_agent(click_agent_id.clone(), cx);
+                }));
+            (button, action_label)
+        } else if summary.needs_sign_in {
             let button = Button::new("new-session-readiness-trigger")
                 .xsmall()
                 .outline()
@@ -74827,7 +74914,42 @@ impl VibexWorkbench {
                             None
                         };
 
-                    let body = if summary.needs_sign_in {
+                    let hover_downloading = is_new_session_agent_downloading(&agent);
+                    let hover_missing_runtime =
+                        is_new_session_agent_missing_managed_runtime(&agent);
+                    let body = if hover_downloading {
+                        Some(
+                            div()
+                                .w_full()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.muted.opacity(0.28))
+                                .border_1()
+                                .border_color(theme.border.opacity(0.55))
+                                .text_size(px(11.5))
+                                .text_color(theme.muted_foreground)
+                                .child(locale.text(
+                                    "Installing Vibex-managed runtime. You can start chatting as soon as it finishes.",
+                                    "正在安装 Vibex 托管运行时，安装完成后即可开始对话。",
+                                    "正在安裝 Vibex 託管執行階段，安裝完成後即可開始對話。",
+                                ))
+                                .into_any_element(),
+                        )
+                    } else if hover_missing_runtime {
+                        Some(
+                            div()
+                                .w_full()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(theme.warning.opacity(0.10))
+                                .border_1()
+                                .border_color(theme.warning.opacity(0.28))
+                                .text_size(px(11.5))
+                                .text_color(theme.warning)
+                                .child(new_session_agent_missing_runtime_notice(&agent))
+                                .into_any_element(),
+                        )
+                    } else if summary.needs_sign_in {
                         Some(
                             div()
                                 .w_full()
@@ -74932,7 +75054,27 @@ impl VibexWorkbench {
                         None
                     };
 
-                    let footer_note = if summary.needs_sign_in {
+                    let footer_note = if hover_downloading {
+                        locale
+                            .text("Installing", "正在安装", "正在安裝")
+                            .to_string()
+                    } else if hover_missing_runtime {
+                        if vibex_core::builtin_agent_launch_class(&agent.id)
+                            == vibex_core::AgentLaunchClass::AdapterBridgedCli
+                        {
+                            locale
+                                .text("Adapter required", "需要适配器", "需要適配器")
+                                .to_string()
+                        } else {
+                            locale
+                                .text(
+                                    "Managed runtime required",
+                                    "需要托管运行时",
+                                    "需要託管執行階段",
+                                )
+                                .to_string()
+                        }
+                    } else if summary.needs_sign_in {
                         locale
                             .text("Authentication required", "需要认证", "需要認證")
                             .to_string()
@@ -74948,22 +75090,33 @@ impl VibexWorkbench {
 
                     let manage_button = {
                         let base = Button::new("new-session-readiness-manage").xsmall();
-                        let styled = if summary.needs_sign_in {
-                            base.outline()
-                                .label(locale.text("Sign in", "去登录", "前往登入"))
+                        if hover_missing_runtime {
+                            let label =
+                                new_session_agent_missing_runtime_action_label(&agent, locale);
+                            base.outline().label(label).on_click(move |_, _, cx| {
+                                let agent_id = manage_agent_id.clone();
+                                let _ = manage_app.update(cx, |this, cx| {
+                                    this.install_new_session_managed_agent(agent_id, cx);
+                                });
+                            })
                         } else {
-                            base.ghost().compact().label(locale.text(
-                                "Account & runtime",
-                                "账号与来源",
-                                "帳號與來源",
-                            ))
-                        };
-                        styled.on_click(move |_, _, cx| {
-                            let agent_id = manage_agent_id.clone();
-                            let _ = manage_app.update(cx, |this, cx| {
-                                this.open_agent_auth_management(agent_id, cx);
-                            });
-                        })
+                            let styled = if summary.needs_sign_in {
+                                base.outline()
+                                    .label(locale.text("Sign in", "去登录", "前往登入"))
+                            } else {
+                                base.ghost().compact().label(locale.text(
+                                    "Account & runtime",
+                                    "账号与来源",
+                                    "帳號與來源",
+                                ))
+                            };
+                            styled.on_click(move |_, _, cx| {
+                                let agent_id = manage_agent_id.clone();
+                                let _ = manage_app.update(cx, |this, cx| {
+                                    this.open_agent_auth_management(agent_id, cx);
+                                });
+                            })
+                        }
                     };
 
                     v_flex()
@@ -75017,6 +75170,79 @@ impl VibexWorkbench {
         self.management_view.update(cx, |management, cx| {
             management.request_local_agent_discovery(cx);
         });
+    }
+
+    /// Installs the Vibex-managed ACP adapter or runtime directly from the
+    /// new-session page while preserving the Agent's `AgentProgramPreference`
+    /// (so local `claude`/`codex` CLIs bridge cleanly once the adapter lands).
+    fn install_new_session_managed_agent(&mut self, agent_id: AgentId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            self.new_session_error = Some("Local backend is not ready".into());
+            cx.notify();
+            return;
+        };
+        let install_key = agent_id.as_str().to_string();
+        if !self
+            .onboarding
+            .installing_agent_ids
+            .insert(install_key.clone())
+        {
+            return;
+        }
+        if let Some(agent) = self
+            .agent_snapshots
+            .iter_mut()
+            .find(|agent| agent.id == agent_id)
+        {
+            agent.managed_install.status = AgentManagedInstallStatus::Installing;
+        }
+        self.new_session_error = None;
+        self.watch_new_session_agent_downloads(cx);
+        cx.notify();
+
+        let authority_generation = self.authority_generation;
+        let parsed_agent_id = agent_id.clone();
+        let job = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .management()
+                .install_managed_agent(MutationRequest::new(parsed_agent_id.clone()))
+                .await
+                .map_err(remote_error_into_vibex)?;
+            backend
+                .management()
+                .refresh_agent_snapshot(vibex_core::AgentRefreshSnapshotRequest {
+                    agent_id: parsed_agent_id,
+                    cwd_scope: None,
+                })
+                .await
+                .map_err(remote_error_into_vibex)?;
+            Ok::<(), vibex_core::VibexError>(())
+        });
+        let entity = cx.weak_entity();
+        let task = cx.spawn(async move |_, cx: &mut gpui::AsyncApp| {
+            let outcome = job.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.onboarding.installing_agent_ids.remove(&install_key);
+                this.onboarding.agent_install_tasks.remove(&install_key);
+                if this.authority_generation != authority_generation {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        this.new_session_error = Some(error.to_string());
+                    }
+                    Err(error) => {
+                        this.new_session_error = Some(error.to_string());
+                    }
+                }
+                this.load_agent_configured_catalog(cx);
+                cx.notify();
+            });
+        });
+        self.onboarding
+            .agent_install_tasks
+            .insert(agent_id.as_str().to_string(), task);
     }
 
     fn sync_management_pairing_context(&mut self, cx: &mut Context<Self>) {
@@ -94436,14 +94662,27 @@ impl VibexWorkbench {
         // its create button dead: the press is the only way to hear that the
         // Agent is still arriving, so the button stays live and the submit
         // path answers with the download hint.
-        let selected_agent_downloading = self
+        let selected_agent_snapshot = self
             .new_session_agent_id
             .as_ref()
-            .and_then(|agent_id| self.agent_snapshot(agent_id))
-            .is_some_and(|agent| is_new_session_agent_downloading(&agent));
+            .and_then(|agent_id| self.agent_snapshot(agent_id));
+        let selected_agent_downloading = selected_agent_snapshot
+            .as_ref()
+            .is_some_and(is_new_session_agent_downloading);
+        let selected_agent_terminal_ready = terminal_transport
+            && selected_agent_snapshot.as_ref().is_some_and(|agent| {
+                is_new_session_agent_available(agent)
+                    && vibex_core::terminal_session_support(&agent.id).is_supported()
+            });
+        let selected_agent_missing_runtime = selected_agent_snapshot
+            .as_ref()
+            .is_some_and(is_new_session_agent_missing_managed_runtime);
         let can_create = matches!(self.runtime_status, RuntimeStatus::Ready)
             && has_agent_choices
-            && (self.new_session_runtime_selection.is_some() || selected_agent_downloading)
+            && (self.new_session_runtime_selection.is_some()
+                || selected_agent_downloading
+                || selected_agent_terminal_ready
+                || selected_agent_missing_runtime)
             && worktree_form_valid
             && self.new_session_draft_has_content(cx)
             && !self.agent_action_pending
@@ -122736,6 +122975,73 @@ fn new_session_agent_downloading_notice(agent_label: &str) -> String {
         "{agent} 正在下載。請進入配置中心查看下載進度，下載完成後即可建立會話。",
     )
     .replace("{agent}", agent_label)
+}
+
+/// Whether this Agent has a local CLI on disk (so discovery marks it
+/// `installed`), is not currently downloading, yet cannot start ACP sessions
+/// until its Vibex-managed ACP adapter or runtime is installed.
+fn is_new_session_agent_missing_managed_runtime(agent: &AgentSnapshotEntry) -> bool {
+    is_new_session_agent_choice(agent)
+        && agent.installed
+        && !is_new_session_agent_downloading(agent)
+        && agent.managed_install.managed
+        && !agent.managed_install.has_usable_installation()
+        && agent.runtime_status == vibex_core::AgentRuntimeStatus::Unavailable
+        && matches!(
+            agent.resolved_origin,
+            Some(vibex_core::ResolvedAgentProgramOrigin::Unavailable { .. })
+        )
+}
+
+fn new_session_agent_missing_runtime_action_label(
+    agent: &AgentSnapshotEntry,
+    locale: vibex_ui::locale::Locale,
+) -> &'static str {
+    if vibex_core::builtin_agent_launch_class(&agent.id)
+        == vibex_core::AgentLaunchClass::AdapterBridgedCli
+    {
+        locale.text("Install Adapter", "安装适配器", "安裝適配器")
+    } else {
+        locale.text("Install Runtime", "安装运行时", "安裝執行階段")
+    }
+}
+
+fn new_session_agent_missing_runtime_notice(agent: &AgentSnapshotEntry) -> String {
+    let is_bridged = vibex_core::builtin_agent_launch_class(&agent.id)
+        == vibex_core::AgentLaunchClass::AdapterBridgedCli;
+    let supports_terminal = vibex_core::terminal_session_support(&agent.id).is_supported();
+    if is_bridged && supports_terminal {
+        locale::text(
+            "{agent} CLI was detected locally, but its ACP adapter is not installed yet. Click Install Adapter below, or switch to Native Terminal mode.",
+            "已检测到本机 {agent} CLI，但尚未安装 ACP 适配器。请点击下方「安装适配器」，或切换为原生终端模式。",
+            "已偵測到本機 {agent} CLI，但尚未安裝 ACP 適配器。請點擊下方「安裝適配器」，或切換為原生終端模式。",
+        )
+        .replace("{agent}", &agent.label)
+    } else if is_bridged {
+        locale::text(
+            "{agent} CLI was detected locally, but its ACP adapter is not installed yet. Click Install Adapter below to finish setup.",
+            "已检测到本机 {agent} CLI，但尚未安装 ACP 适配器。请点击下方「安装适配器」完成安装。",
+            "已偵測到本機 {agent} CLI，但尚未安裝 ACP 適配器。請點擊下方「安裝適配器」完成安裝。",
+        )
+        .replace("{agent}", &agent.label)
+    } else if let Some(vibex_core::ResolvedAgentProgramOrigin::Unavailable { reason }) =
+        agent.resolved_origin.as_ref()
+    {
+        locale::text(
+            "{agent} cannot start yet ({reason}). Click Install Runtime below to install the Vibex-managed runtime.",
+            "{agent} 暂无法启动（{reason}）。请点击下方「安装运行时」安装 Vibex 托管版本。",
+            "{agent} 暫無法啟動（{reason}）。請點擊下方「安裝執行階段」安裝 Vibex 託管版本。",
+        )
+        .replace("{agent}", &agent.label)
+        .replace("{reason}", reason)
+    } else {
+        locale::text(
+            "{agent} needs its Vibex-managed runtime installed before starting an ACP session. Click Install Runtime below.",
+            "{agent} 需要先安装 Vibex 托管运行时才能启动会话。请点击下方「安装运行时」。",
+            "{agent} 需要先安裝 Vibex 託管執行階段才能啟動工作階段。請點擊下方「安裝執行階段」。",
+        )
+        .replace("{agent}", &agent.label)
+    }
 }
 
 /// Resolves a composer trigger through the authority.
@@ -179181,6 +179487,68 @@ mod route_picker_tests {
                 && panel.contains("open_management_and_discover_agents"),
             "new-session agent bar must offer an Add Agent button when loaded with zero agents"
         );
+    }
+
+    #[test]
+    fn new_session_missing_adapter_offers_install_guidance_and_allows_terminal_fallback() {
+        let claude_def = vibex_core::builtin_agent_definitions()
+            .into_iter()
+            .find(|def| def.id.as_str() == "claude")
+            .expect("claude builtin");
+        let mut claude = AgentSnapshotEntry::from_definition(&claude_def, None, None);
+        claude.added = true;
+        claude.enabled = true;
+        claude.installed = true;
+        claude.install_status = vibex_core::AgentInstallStatus::Installed;
+        claude.runtime_status = vibex_core::AgentRuntimeStatus::Unavailable;
+        claude.resolved_origin = Some(vibex_core::ResolvedAgentProgramOrigin::Unavailable {
+            reason: "Found Claude Code CLI at /opt/homebrew/bin/claude, but its ACP adapter is not installed yet".to_string(),
+        });
+
+        assert!(is_new_session_agent_missing_managed_runtime(&claude));
+        assert_eq!(
+            new_session_agent_missing_runtime_action_label(&claude, vibex_ui::locale::Locale::En),
+            "Install Adapter"
+        );
+        let notice = new_session_agent_missing_runtime_notice(&claude);
+        assert!(notice.contains("Claude Code"));
+
+        // Once download starts, it transitions to the downloading state instead.
+        claude.managed_install.status = AgentManagedInstallStatus::Installing;
+        assert!(!is_new_session_agent_missing_managed_runtime(&claude));
+        assert!(is_new_session_agent_downloading(&claude));
+
+        // Once the managed adapter is installed, it is no longer missing a runtime.
+        claude.managed_install.status = AgentManagedInstallStatus::Installed;
+        claude.managed_install.installed_version = Some("0.118.1".to_string());
+        claude.runtime_status = vibex_core::AgentRuntimeStatus::Ready;
+        claude.resolved_origin = Some(
+            vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                cli_path: "/opt/homebrew/bin/claude".to_string(),
+                cli_version: Some("2.1.0".to_string()),
+                cli_install_method: vibex_core::CliInstallMethod::Homebrew,
+                adapter_path: "/vibex/claude-agent-acp".to_string(),
+                adapter_version: Some("0.118.1".to_string()),
+            },
+        );
+        assert!(!is_new_session_agent_missing_managed_runtime(&claude));
+
+        let source = include_str!("app.rs");
+        let readiness = source
+            .split_once("    fn render_new_session_readiness_indicator(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn open_management_and_discover_agents("))
+            .map(|(body, _)| body)
+            .expect("readiness indicator should remain inspectable");
+        assert!(readiness.contains("is_new_session_agent_missing_managed_runtime"));
+        assert!(readiness.contains("install_new_session_managed_agent"));
+
+        let submit = source
+            .split_once("    fn submit_new_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn choose_runtime_selection("))
+            .map(|(body, _)| body)
+            .expect("submit_new_session should remain inspectable");
+        assert!(submit.contains("is_new_session_agent_missing_managed_runtime(&agent)"));
+        assert!(submit.contains("self.submit_new_terminal_session(&agent.id, window, cx);"));
     }
 
     #[test]
