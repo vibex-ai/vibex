@@ -15494,6 +15494,40 @@ impl CodeWorkbench {
         );
     }
 
+    pub(crate) fn push_to_target(
+        &mut self,
+        remote: String,
+        branch: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let request = GitRemoteActionRequest {
+            workspace_id: workspace.id.clone(),
+            kind: GitRemoteActionKind::Push,
+            remote: Some(remote),
+            branch: Some(branch),
+            pull_strategy: None,
+        };
+        let status_workspace = workspace.id;
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::Push,
+                Vec::new(),
+                None,
+            ),
+            GitMutationOperation::RemoteAction {
+                request,
+                status_workspace,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
     fn remote_action_with_pull_strategy(
         &mut self,
         kind: GitRemoteActionKind,
@@ -15911,9 +15945,12 @@ impl CodeWorkbench {
                     }
                     Ok(Err(error)) => {
                         let commit_dialog_window = this.commit_reset_window;
-                        let committed_before_push_rejected =
-                            reset_commit_form && error.code == "git_push_rejected_non_fast_forward";
-                        if committed_before_push_rejected {
+                        let committed_before_push_failed = reset_commit_form
+                            && matches!(
+                                error.code.as_str(),
+                                "git_push_rejected_non_fast_forward" | "git_push_upstream_mismatch"
+                            );
+                        if committed_before_push_failed {
                             this.reset_commit_form(cx);
                         } else if reset_commit_form {
                             this.commit_reset_window = None;
@@ -15940,7 +15977,7 @@ impl CodeWorkbench {
                                 | GitMutationKind::MergeAbort
                                 | GitMutationKind::RebaseContinue
                                 | GitMutationKind::RebaseAbort
-                        ) || committed_before_push_rejected
+                        ) || committed_before_push_failed
                         {
                             // Pull, push, merge, and rebase mutations can leave or
                             // reveal remote/conflict state even when git exits
@@ -16005,7 +16042,37 @@ impl CodeWorkbench {
                                         },
                                     )
                             };
-                        if !opened_diverged_dialog && !opened_push_rejected_dialog {
+                        let opened_push_mismatch_dialog = !opened_diverged_dialog
+                            && !opened_push_rejected_dialog
+                            && matches!(
+                                mutation_kind,
+                                GitMutationKind::Push
+                                    | GitMutationKind::Commit
+                                    | GitMutationKind::Amend
+                            )
+                            && error.code == "git_push_upstream_mismatch"
+                            && this.workspace_generation == workspace_generation
+                            && push_upstream_mismatch_details(&error).is_some_and(|details| {
+                                notification_window.or(commit_dialog_window).is_some_and(
+                                    |window_handle| {
+                                        let workbench = cx.weak_entity();
+                                        cx.update_window(window_handle, |_, window, cx| {
+                                            open_push_upstream_mismatch_dialog(
+                                                workbench.clone(),
+                                                workspace_generation,
+                                                details.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .is_ok()
+                                    },
+                                )
+                            });
+                        if !opened_diverged_dialog
+                            && !opened_push_rejected_dialog
+                            && !opened_push_mismatch_dialog
+                        {
                             let (message, copy_details) = format_git_mutation_error(&error);
                             if !push_git_mutation_failure_hint(
                                 notification_window,
@@ -32155,6 +32222,210 @@ fn open_push_rejected_dialog(
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PushUpstreamMismatchDetails {
+    branch: String,
+    remote: String,
+    upstream: String,
+    upstream_branch: String,
+}
+
+fn push_upstream_mismatch_details(error: &BackendError) -> Option<PushUpstreamMismatchDetails> {
+    let diag = |key: &str| {
+        error
+            .diagnostics
+            .iter()
+            .find(|entry| entry.key == key && !entry.value.trim().is_empty())
+            .map(|entry| entry.value.trim().to_string())
+    };
+    let branch = diag("branch")?;
+    let remote = diag("remote")?;
+    let upstream_branch = diag("upstream_branch")?;
+    let upstream = diag("upstream").unwrap_or_else(|| format!("{remote}/{upstream_branch}"));
+    Some(PushUpstreamMismatchDetails {
+        branch,
+        remote,
+        upstream,
+        upstream_branch,
+    })
+}
+
+fn format_push_upstream_mismatch_summary(
+    locale: locale::ResolvedLocale,
+    details: &PushUpstreamMismatchDetails,
+) -> String {
+    let branch = &details.branch;
+    let upstream = &details.upstream;
+    match locale {
+        locale::ResolvedLocale::ZhCn => format!(
+            "当前分支 {branch} 的上游为 {upstream}，与本地分支名不一致，Git 默认拒绝直接推送。请选择推送目标："
+        ),
+        locale::ResolvedLocale::ZhTw => format!(
+            "目前分支 {branch} 的上游為 {upstream}，與本地分支名不一致，Git 預設拒絕直接推送。請選擇推送目標："
+        ),
+        _ => format!(
+            "Current branch {branch} tracks {upstream}, whose name differs from the local branch, so Git refused a plain push. Choose where to push:"
+        ),
+    }
+}
+
+fn open_push_upstream_mismatch_dialog(
+    workbench: WeakEntity<CodeWorkbench>,
+    workspace_generation: u64,
+    details: PushUpstreamMismatchDetails,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let summary = format_push_upstream_mismatch_summary(locale::current_locale(), &details);
+    let same_name_target = format!("{}/{}", details.remote, details.branch);
+    let upstream_target = details.upstream.clone();
+    let remote_for_same = details.remote.clone();
+    let branch_for_same = details.branch.clone();
+    let remote_for_upstream = details.remote.clone();
+    let upstream_refspec = format!("HEAD:refs/heads/{}", details.upstream_branch);
+    let upstream_branch_name = details.upstream_branch.clone();
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let workbench_upstream = workbench.clone();
+        let workbench_same = workbench.clone();
+        let summary_text = summary.clone();
+        let same_name_label = match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("推送至同名分支 ({same_name_target}，推荐)"),
+            locale::ResolvedLocale::ZhTw => format!("推送至同名分支 ({same_name_target}，推薦)"),
+            _ => format!("Push to matching branch ({same_name_target}, Recommended)"),
+        };
+        let same_name_desc = match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!(
+                "将当前分支推送到远端同名分支 {same_name_target}，并更新上游跟踪，后续可直接推送。"
+            ),
+            locale::ResolvedLocale::ZhTw => format!(
+                "將目前分支推送到遠端同名分支 {same_name_target}，並更新上游追蹤，後續可直接推送。"
+            ),
+            _ => format!(
+                "Publishes this branch to {same_name_target} and updates its upstream tracking so future pushes work directly."
+            ),
+        };
+        let upstream_label = match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("推送至原上游分支 ({upstream_target})"),
+            locale::ResolvedLocale::ZhTw => format!("推送至原上游分支 ({upstream_target})"),
+            _ => format!("Push to configured upstream ({upstream_target})"),
+        };
+        let upstream_desc = match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!(
+                "将当前 HEAD 提交推送到已配置的上游分支 {upstream_target}（HEAD:{upstream_branch_name}）。"
+            ),
+            locale::ResolvedLocale::ZhTw => format!(
+                "將目前 HEAD 提交推送到已設定的上游分支 {upstream_target}（HEAD:{upstream_branch_name}）。"
+            ),
+            _ => format!(
+                "Pushes HEAD directly to the configured upstream branch {upstream_target} (HEAD:{upstream_branch_name})."
+            ),
+        };
+        let remote_for_same = remote_for_same.clone();
+        let branch_for_same = branch_for_same.clone();
+        let remote_for_upstream = remote_for_upstream.clone();
+        let upstream_refspec = upstream_refspec.clone();
+
+        dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+            .title(locale::text(
+                "Upstream branch name mismatch",
+                "上游分支名称不匹配",
+                "上游分支名稱不匹配",
+            ))
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(div().text_sm().child(summary_text))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(same_name_label),
+                                    )
+                                    .child(same_name_desc),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(upstream_label),
+                                    )
+                                    .child(upstream_desc),
+                            ),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().child(
+                        Button::new("cancel-git-push-mismatch")
+                            .secondary()
+                            .label(locale::text("Cancel", "取消", "取消")),
+                    ))
+                    .child(
+                        Button::new("confirm-git-push-upstream-target")
+                            .outline()
+                            .label(locale::text(
+                                "Push to upstream",
+                                "推送至原上游",
+                                "推送至原上游",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let _ = workbench_upstream.update(cx, |workbench, cx| {
+                                    if workbench.workspace_generation == workspace_generation {
+                                        workbench.push_to_target(
+                                            remote_for_upstream.clone(),
+                                            upstream_refspec.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(DialogAction::new().child(
+                        Button::new("confirm-git-push-matching-branch")
+                            .primary()
+                            .label(locale::text(
+                                "Push to matching branch",
+                                "推送至同名分支",
+                                "推送至同名分支",
+                            )),
+                    )),
+            )
+            .on_ok(move |_, window, cx| {
+                let _ = workbench_same.update(cx, |workbench, cx| {
+                    if workbench.workspace_generation == workspace_generation {
+                        workbench.push_to_target(
+                            remote_for_same.clone(),
+                            branch_for_same.clone(),
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                true
+            })
+    });
+}
+
 fn git_sync_badge(count: u32, arrow: &'static str, color: Hsla, cx: &App) -> AnyElement {
     h_flex()
         .h(px(18.0))
@@ -36521,6 +36792,31 @@ mod tests {
                 "git_command_failed: git command failed\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6"
             )
         );
+    }
+
+    #[test]
+    fn push_upstream_mismatch_details_and_summary_cover_both_targets() {
+        let error = BackendError::from(
+            VibexError::conflict("git_push_upstream_mismatch", "mismatch")
+                .with_diagnostic("branch", "feat/demo")
+                .with_diagnostic("remote", "origin")
+                .with_diagnostic("upstream", "origin/main")
+                .with_diagnostic("upstream_branch", "main"),
+        );
+        let details = push_upstream_mismatch_details(&error).expect("details should parse");
+        assert_eq!(
+            details,
+            PushUpstreamMismatchDetails {
+                branch: "feat/demo".to_string(),
+                remote: "origin".to_string(),
+                upstream: "origin/main".to_string(),
+                upstream_branch: "main".to_string(),
+            }
+        );
+        let zh = format_push_upstream_mismatch_summary(locale::ResolvedLocale::ZhCn, &details);
+        assert!(zh.contains("feat/demo") && zh.contains("origin/main"));
+        let en = format_push_upstream_mismatch_summary(locale::ResolvedLocale::En, &details);
+        assert!(en.contains("feat/demo") && en.contains("origin/main"));
     }
 
     #[test]

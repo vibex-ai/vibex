@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{OnceLock, RwLock};
 
 use fs2::FileExt as _;
 use serde::Serialize;
@@ -33,10 +35,164 @@ const MAX_HISTORY_QUERY_BYTES: usize = 256;
 const MAX_BLAME_LINES: u32 = 500;
 const VIBEX_GIT_MUTATION_LOCK_FILE: &str = "vibex-mutation.lock";
 
+#[derive(Debug, Clone, Default)]
+struct HostShellEnvState {
+    search_paths: Vec<PathBuf>,
+    vars: BTreeMap<String, String>,
+}
+
+static HOST_SHELL_ENV: OnceLock<RwLock<HostShellEnvState>> = OnceLock::new();
+
+const BLOCKED_HOST_SHELL_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "LD_LIBRARY_PATH",
+    "LD_PRELOAD",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "APPDIR",
+    "APPIMAGE",
+    "ARGV0",
+    "OWD",
+    "PYTHONDONTWRITEBYTECODE",
+    "NODE_OPTIONS",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+];
+
+fn host_shell_env_lock() -> &'static RwLock<HostShellEnvState> {
+    HOST_SHELL_ENV.get_or_init(|| RwLock::new(HostShellEnvState::default()))
+}
+
+/// Registers login-shell search paths and environment variables captured by the
+/// runtime so GUI-launched `git` subprocesses inherit user-configured `PATH`,
+/// proxy settings, SSH agent sockets, and credential helpers.
+pub fn set_host_shell_env(search_paths: Vec<PathBuf>, vars: BTreeMap<String, String>) {
+    if let Ok(mut guard) = host_shell_env_lock().write() {
+        guard.search_paths = search_paths;
+        guard.vars = vars;
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_git_program(search_paths: &[PathBuf]) -> PathBuf {
+    let executable = if cfg!(windows) { "git.exe" } else { "git" };
+    for dir in search_paths {
+        let candidate = dir.join(executable);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from("git")
+}
+
+fn merge_host_shell_paths(
+    search_paths: &[PathBuf],
+    inherited_path: Option<&OsStr>,
+    app_dir: Option<&Path>,
+) -> Option<OsString> {
+    if search_paths.is_empty() {
+        return None;
+    }
+    let mut merged = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_dir = |dir: PathBuf| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if app_dir.is_some_and(|root| dir.starts_with(root)) {
+            return;
+        }
+        let key = if cfg!(windows) {
+            dir.to_string_lossy().to_ascii_lowercase()
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
+        if seen.insert(key) {
+            merged.push(dir);
+        }
+    };
+    for dir in search_paths {
+        push_dir(dir.clone());
+    }
+    if let Some(inherited_path) = inherited_path {
+        for dir in std::env::split_paths(inherited_path) {
+            push_dir(dir);
+        }
+    }
+    std::env::join_paths(merged).ok()
+}
+
+fn apply_host_shell_env_to_command(
+    command: &mut Command,
+    search_paths: &[PathBuf],
+    vars: &BTreeMap<String, String>,
+    inherited_var: impl Fn(&str) -> Option<OsString>,
+    app_dir: Option<&Path>,
+) {
+    if let Some(merged_path) =
+        merge_host_shell_paths(search_paths, inherited_var("PATH").as_deref(), app_dir)
+    {
+        command.env("PATH", merged_path);
+    }
+    for (key, value) in vars {
+        if value.is_empty()
+            || BLOCKED_HOST_SHELL_ENV_KEYS
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(key))
+            || inherited_var(key).is_some()
+        {
+            continue;
+        }
+        command.env(key, value);
+    }
+}
+
 fn git_command() -> Command {
-    let mut command = Command::new("git");
+    let snapshot = host_shell_env_lock()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let mut command = Command::new(resolve_git_program(&snapshot.search_paths));
     vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
     vibex_core::process_environment::apply_windows_no_window(&mut command);
+    let app_dir = if cfg!(target_os = "linux") {
+        std::env::var_os("APPDIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    } else {
+        None
+    };
+    apply_host_shell_env_to_command(
+        &mut command,
+        &snapshot.search_paths,
+        &snapshot.vars,
+        |key| std::env::var_os(key),
+        app_dir.as_deref(),
+    );
     command
 }
 
@@ -416,6 +572,9 @@ pub fn branch_create(
         vec!["branch".to_string(), request.name.clone()]
     };
     if let Some(base_ref) = request.base_ref.as_deref() {
+        if should_disable_branch_tracking(&request.name, base_ref) {
+            args.insert(1, "--no-track".to_string());
+        }
         args.push(base_ref.to_string());
     }
     run_git_owned(&root, &args)?;
@@ -621,6 +780,11 @@ pub fn worktree_add_recoverable(
             args.push(request.branch_name.clone());
         }
         None => {
+            if request.base_ref.as_deref().is_some_and(|base_ref| {
+                should_disable_branch_tracking(&request.branch_name, base_ref)
+            }) {
+                args.push("--no-track".to_string());
+            }
             args.push("-b".to_string());
             args.push(request.branch_name.clone());
             args.push(path_text);
@@ -2681,7 +2845,28 @@ fn fetch_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<St
     if normalized_optional(&request.remote).is_none() && list_remotes(root)?.is_empty() {
         return Ok(String::new());
     }
-    run_git_owned(root, &fetch_args(request)?)
+    let args = fetch_args(request)?;
+    let output = git_command()
+        .arg("-C")
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(&args)
+        .output()
+        .map_err(|err| {
+            VibexError::process("git_spawn_failed", "failed to spawn git")
+                .with_diagnostic("error", err.to_string())
+        })?;
+    if !output.status.success() {
+        return Err(
+            git_command_error("git_command_failed", "git command failed", &output)
+                .with_diagnostic("args", args.join(" ")),
+        );
+    }
+    String::from_utf8(output.stdout).map_err(|err| {
+        VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
+            .with_diagnostic("error", err.to_string())
+    })
 }
 
 /// Fetch, then integrate the checked-out branch with its upstream using the
@@ -2830,9 +3015,23 @@ fn sync_with_upstream(root: &Path, strategy: GitPullStrategy) -> VibexResult<Opt
     }
 }
 
+fn should_disable_branch_tracking(branch_name: &str, base_ref: &str) -> bool {
+    let normalized = base_ref.strip_prefix("refs/remotes/").unwrap_or(base_ref);
+    // Keep Git's automatic upstream tracking only when creating a local branch
+    // with the same name as a remote-tracking ref (for example `feat/a` from
+    // `origin/feat/a`). Creating `feat/a` from `origin/main` must pass
+    // `--no-track` so subsequent `git push` does not fail under
+    // `push.default=simple`.
+    let same_remote_branch = normalized
+        .split_once('/')
+        .is_some_and(|(remote, remote_branch)| !remote.is_empty() && remote_branch == branch_name);
+    !same_remote_branch
+}
+
 fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<String> {
     let remote = normalized_optional(&request.remote);
     let branch = normalized_optional(&request.branch);
+    let explicit_target = remote.is_some() || branch.is_some();
     let args = match (remote, branch) {
         (Some(remote), Some(branch)) => {
             validate_remote_name(remote)?;
@@ -2877,10 +3076,10 @@ fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<Str
             }
         }
     };
-    run_git_push(root, &args)
+    run_git_push(root, &args, explicit_target)
 }
 
-fn run_git_push(root: &Path, args: &[String]) -> VibexResult<String> {
+fn run_git_push(root: &Path, args: &[String], explicit_target: bool) -> VibexResult<String> {
     let output = git_command()
         .arg("-C")
         .arg(root)
@@ -2899,6 +3098,11 @@ fn run_git_push(root: &Path, args: &[String]) -> VibexResult<String> {
         if is_push_rejected_non_fast_forward(&stdout, &stderr) {
             return Err(push_rejected_non_fast_forward_error(root, &output, args));
         }
+        if !explicit_target
+            && let Some(mismatch_error) = detect_push_upstream_mismatch(root, &output, args)
+        {
+            return Err(mismatch_error);
+        }
         return Err(
             git_command_error("git_command_failed", "git command failed", &output)
                 .with_diagnostic("args", args.join(" ")),
@@ -2909,6 +3113,97 @@ fn run_git_push(root: &Path, args: &[String]) -> VibexResult<String> {
         VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
             .with_diagnostic("error", err.to_string())
     })
+}
+
+fn detect_push_upstream_mismatch(
+    root: &Path,
+    output: &Output,
+    args: &[String],
+) -> Option<VibexError> {
+    if output.status.code() != Some(128) || !output.stdout.is_empty() {
+        return None;
+    }
+    let branch = current_branch(root).ok().flatten()?;
+    let remote = run_git_optional(
+        root,
+        &["config", "--get", &format!("branch.{branch}.remote")],
+    )
+    .ok()
+    .flatten()
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty() && value != ".")?;
+    let merge_ref = run_git_optional(
+        root,
+        &["config", "--get", &format!("branch.{branch}.merge")],
+    )
+    .ok()
+    .flatten()
+    .map(|value| value.trim().to_string())?;
+    let upstream_branch = merge_ref.strip_prefix("refs/heads/")?.trim();
+    if upstream_branch.is_empty() || upstream_branch == branch {
+        return None;
+    }
+    // Only `push.default=simple` (Git's default when unset) rejects an
+    // upstream whose remote branch name differs from the local branch name,
+    // and only when the push remote matches the fetch remote and no explicit
+    // `remote.<remote>.push` refspec overrides default push resolution.
+    let push_default = run_git_optional(root, &["config", "--get", "push.default"])
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    if push_default.as_deref().is_some_and(|mode| mode != "simple") {
+        return None;
+    }
+    let push_remote = run_git_optional(
+        root,
+        &["config", "--get", &format!("branch.{branch}.pushRemote")],
+    )
+    .ok()
+    .flatten()
+    .or_else(|| {
+        run_git_optional(root, &["config", "--get", "remote.pushDefault"])
+            .ok()
+            .flatten()
+    })
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    if push_remote
+        .as_deref()
+        .is_some_and(|target| target != remote.as_str())
+    {
+        return None;
+    }
+    if run_git_optional(
+        root,
+        &["config", "--get-all", &format!("remote.{remote}.push")],
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|value| !value.trim().is_empty())
+    {
+        return None;
+    }
+
+    let upstream = current_upstream(root)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| format!("{remote}/{upstream_branch}"));
+    let mut error = VibexError::conflict(
+        "git_push_upstream_mismatch",
+        "the upstream branch name does not match the current branch name; choose an explicit push target",
+    )
+    .with_diagnostic("status", output.status.to_string())
+    .with_diagnostic("args", args.join(" "))
+    .with_diagnostic("branch", branch)
+    .with_diagnostic("remote", remote)
+    .with_diagnostic("upstream", upstream)
+    .with_diagnostic("upstream_branch", upstream_branch);
+    let detail = git_command_failure_detail(output);
+    if !detail.is_empty() {
+        error = error.with_diagnostic("stderr", detail);
+    }
+    Some(error)
 }
 
 fn is_push_rejected_non_fast_forward(stdout: &str, stderr: &str) -> bool {
@@ -5166,6 +5461,276 @@ mod tests {
             "To origin\n!\trefs/heads/main:refs/heads/main\t[remote rejected] (pre-receive hook declined)\nDone\n",
             "remote: protected branch"
         ));
+    }
+
+    #[test]
+    fn push_upstream_mismatch_reports_conflict_and_allows_explicit_targets() {
+        let bare = temp_repo("push-mismatch-bare");
+        let local = temp_repo("push-mismatch-local");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_raw(&bare, &["init", "--bare"]).unwrap();
+
+        std::fs::create_dir_all(&local).unwrap();
+        init_repo_with_commit(&local, "README.md", "base\n", "initial");
+        run_raw(&local, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let workspace_id = WorkspaceId::new();
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+        let default_branch = current_branch(&local).unwrap().unwrap();
+        run_raw(
+            &local,
+            &[
+                "switch",
+                "-c",
+                "feat/mismatched",
+                &format!("origin/{default_branch}"),
+            ],
+        )
+        .unwrap();
+        std::fs::write(local.join("feature.txt"), "feature work\n").unwrap();
+        run_raw(&local, &["add", "feature.txt"]).unwrap();
+        run_raw(&local, &["commit", "-m", "feature commit"]).unwrap();
+
+        let err = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "git_push_upstream_mismatch");
+        assert_eq!(err.category, vibex_core::ErrorCategory::Conflict);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.key == "branch" && d.value == "feat/mismatched")
+        );
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.key == "remote" && d.value == "origin")
+        );
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.key == "upstream_branch" && d.value == default_branch)
+        );
+
+        // Explicit same-name push publishes `origin/feat/mismatched` and updates upstream.
+        let pushed = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: Some("origin".to_string()),
+                branch: Some("feat/mismatched".to_string()),
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed.kind, GitRemoteActionKind::Push);
+        assert_eq!(
+            current_upstream(&local).unwrap().as_deref(),
+            Some("origin/feat/mismatched")
+        );
+
+        // Explicit `HEAD:refs/heads/<upstream>` push works for a renamed local branch too.
+        run_raw(
+            &local,
+            &["switch", "-c", "local-alias", "origin/feat/mismatched"],
+        )
+        .unwrap();
+        std::fs::write(local.join("alias.txt"), "alias work\n").unwrap();
+        run_raw(&local, &["add", "alias.txt"]).unwrap();
+        run_raw(&local, &["commit", "-m", "alias commit"]).unwrap();
+        let alias_err = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(alias_err.code, "git_push_upstream_mismatch");
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id,
+                kind: GitRemoteActionKind::Push,
+                remote: Some("origin".to_string()),
+                branch: Some("HEAD:refs/heads/feat/mismatched".to_string()),
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(local);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn branch_create_and_worktree_add_disable_tracking_for_mismatched_remote_base() {
+        let bare = temp_repo("notrack-bare");
+        let local = temp_repo("notrack-local");
+        let wt = temp_repo("notrack-wt");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_raw(&bare, &["init", "--bare"]).unwrap();
+
+        std::fs::create_dir_all(&local).unwrap();
+        init_repo_with_commit(&local, "README.md", "base\n", "initial");
+        run_raw(&local, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let workspace_id = WorkspaceId::new();
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+        let default_branch = current_branch(&local).unwrap().unwrap();
+        let remote_base = format!("origin/{default_branch}");
+
+        branch_create(
+            workspace_id.clone(),
+            &local,
+            &GitBranchCreateRequest {
+                workspace_id: workspace_id.clone(),
+                name: "feat/from-remote".to_string(),
+                base_ref: Some(remote_base.clone()),
+                checkout: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(current_upstream(&local).unwrap(), None);
+
+        worktree_add(
+            &local,
+            &wt,
+            &GitWorktreeCreateRequest {
+                workspace_id: workspace_id.clone(),
+                branch_name: "feat/wt-from-remote".to_string(),
+                base_ref: Some(remote_base),
+                name: None,
+                worktree_path: None,
+                target_workspace_id: None,
+                target_branch: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(current_upstream(&wt).unwrap(), None);
+        assert!(!should_disable_branch_tracking(
+            "feat/same",
+            "origin/feat/same"
+        ));
+        assert!(should_disable_branch_tracking("feat/other", "origin/main"));
+
+        let _ = std::fs::remove_dir_all(wt);
+        let _ = std::fs::remove_dir_all(local);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn host_shell_env_helper_merges_path_and_filters_unsafe_vars() {
+        let mut command = Command::new("git");
+        let search_paths = vec![PathBuf::from("/opt/custom/bin"), PathBuf::from("/usr/bin")];
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "SSH_AUTH_SOCK".to_string(),
+            "/run/user/1000/ssh.sock".to_string(),
+        );
+        vars.insert(
+            "https_proxy".to_string(),
+            "http://127.0.0.1:7890".to_string(),
+        );
+        vars.insert(
+            "http_proxy".to_string(),
+            "http://from-shell:7890".to_string(),
+        );
+        vars.insert("GIT_DIR".to_string(), "/tmp/hijack".to_string());
+        vars.insert(
+            "LD_LIBRARY_PATH".to_string(),
+            "/tmp/.mount_vibex/usr/lib".to_string(),
+        );
+        vars.insert("NODE_OPTIONS".to_string(), "--inspect".to_string());
+        vars.insert("PATH".to_string(), "/ignored".to_string());
+
+        let app_dir = Path::new("/tmp/.mount_vibex");
+        let inherited_path = std::env::join_paths([
+            PathBuf::from("/tmp/.mount_vibex/usr/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .unwrap();
+        apply_host_shell_env_to_command(
+            &mut command,
+            &search_paths,
+            &vars,
+            |key| match key {
+                "PATH" => Some(inherited_path.clone()),
+                "http_proxy" => Some(OsString::from("http://from-process:8080")),
+                _ => None,
+            },
+            Some(app_dir),
+        );
+
+        let envs = command
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            envs.get("SSH_AUTH_SOCK").map(String::as_str),
+            Some("/run/user/1000/ssh.sock")
+        );
+        assert_eq!(
+            envs.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        // Existing process env wins over login-shell snapshot.
+        assert!(!envs.contains_key("http_proxy"));
+        // Unsafe loader and repo-hijacking vars are never injected.
+        assert!(!envs.contains_key("GIT_DIR"));
+        assert!(!envs.contains_key("LD_LIBRARY_PATH"));
+        assert!(!envs.contains_key("NODE_OPTIONS"));
+        let merged_dirs = std::env::split_paths(envs.get("PATH").unwrap()).collect::<Vec<_>>();
+        assert_eq!(
+            merged_dirs,
+            vec![
+                PathBuf::from("/opt/custom/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
     }
 
     #[test]

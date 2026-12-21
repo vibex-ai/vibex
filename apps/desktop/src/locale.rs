@@ -3452,6 +3452,12 @@ fn error_code_summary(locale: ResolvedLocale, code: &str) -> &'static str {
             "远端已有新提交，请先拉取整合后再推送",
             "遠端已有新提交，請先拉取整合後再推送",
         )
+    } else if code == "git_push_upstream_mismatch" {
+        (
+            "The upstream branch name does not match the current branch",
+            "当前分支名与上游分支名不一致，请明确选择推送目标",
+            "目前分支名與上游分支名不一致，請明確選擇推送目標",
+        )
     } else if code == "git_push_detached_head" {
         (
             "Cannot push automatically from a detached HEAD",
@@ -4070,6 +4076,13 @@ mod tests {
                 "git_push_rejected_non_fast_forward: remote contains commits that are not present locally; pull and integrate before pushing",
             ),
             "git_push_rejected_non_fast_forward: 远端已有新提交，请先拉取整合后再推送"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "git_push_upstream_mismatch: the upstream branch name does not match the current branch name; choose an explicit push target",
+            ),
+            "git_push_upstream_mismatch: 当前分支名与上游分支名不一致，请明确选择推送目标"
         );
     }
 
