@@ -757,7 +757,11 @@ pub use team::*;
 pub use timeline::{
     AGENT_INITIATED_TURN_CORRELATION_PREFIX, AgentEventContentBlock, AgentEventLocation,
     AgentEventRawExtension, AgentEventRawOutput, AgentEventRawOutputMode, AgentMessageDeltaPayload,
-    AgentMessagePayload, AgentMessagePhase, AgentRetryPayload, CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+    AgentMessagePayload, AgentMessagePhase, AgentRetryPayload,
+    BACKGROUND_TASK_COLLABORATION_ACTION, CLAUDE_AGENT_DURATION_MS_META_KEY,
+    CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY, CLAUDE_AGENT_TOTAL_TOKENS_META_KEY,
+    CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_MESSAGE_PREFIX,
+    CLAUDE_SUBAGENT_REF_META_KEY, CLAUDE_SUBAGENT_TYPE_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
     CollaborationPayload, CommandPayload, CommandStatus, FileOperationKind, FileOperationPatch,
     FileOperationPatchFormat, FileOperationPayload, GitNoticePayload, INLINE_ATTACHMENT_URI_PREFIX,
     ImageGenerationPayload, MessageAttachment, PlanPayload, PlanStepPayload, PlanStepStatus,
@@ -767,11 +771,11 @@ pub use timeline::{
     TimelineSequenceGap, TimelineSource, TimelineTurnIndex, TimelineTurnIndexEntry,
     TimelineTurnStart, TodoUpdatePayload, ToolCallPayload, ToolCallStatus,
     TurnExecutionAttribution, TurnExecutionAttributionView, UserMessageDelivery,
-    UserMessagePayload, WebSearchPayload, host_local_image_attachment_mime,
-    infer_image_mime_from_path, inline_attachment_index, is_agent_initiated_turn_notice,
-    is_runtime_startup_message, latest_timeline_turn_ended_normally,
-    latest_timeline_turn_was_explicitly_cancelled, turn_startup_notice, user_message_display_text,
-    utf16_offset_to_byte,
+    UserMessagePayload, WebSearchPayload, claude_subagent_message_correlation_id,
+    host_local_image_attachment_mime, infer_image_mime_from_path, inline_attachment_index,
+    is_agent_initiated_turn_notice, is_runtime_startup_message,
+    latest_timeline_turn_ended_normally, latest_timeline_turn_was_explicitly_cancelled,
+    turn_startup_notice, user_message_display_text, utf16_offset_to_byte,
 };
 pub use ui_surface::*;
 pub use usage::{

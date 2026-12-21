@@ -971,7 +971,11 @@ pub(crate) fn build_initialize_params_with_policy(
         // root session, tagging every relayed update with `_meta.dsh.subagent`.
         // Vibex scopes those updates to the child that produced them, so the
         // statement holds for every Agent: one that ignores the key behaves
-        // exactly as before.
+        // exactly as before. Claude Code's adapter reads the same key and then
+        // also forwards a subagent's consolidated text; every subagent chunk
+        // carries `_meta.claudeCode.parentToolUseId`, which the runtime turns
+        // into the subagent's own rows, so that text is nested under its
+        // `Agent` call rather than read as Claude's answer.
         reserved_meta.insert("subagent-transcript".to_string(), json!(true));
         if parameterized_model_picker {
             // Cursor reads the spec's reserved `_meta` (not the plain `meta`

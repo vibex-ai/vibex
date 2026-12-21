@@ -2996,9 +2996,16 @@ mod tests {
         let parsed = crate::claude_meta::ClaudeCodeMeta::from_event_meta(&extension.meta);
         assert_eq!(parsed.parent_tool_use_id.as_deref(), Some("toolu_agent"));
 
-        // A collapsed row still knows which subagent made it.
+        // A collapsed row still knows which subagent made it and which tool
+        // it is; the background task id is detail.
         let summary = extension.into_summary();
-        assert_eq!(summary.meta.len(), 1);
+        assert_eq!(
+            summary.meta.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+                crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY,
+            ]
+        );
         assert!(!summary.carries_tool_detail());
         assert_eq!(
             summary
