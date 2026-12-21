@@ -445,40 +445,6 @@ pub fn render_mcp_workbench_live(
             }
         });
 
-        let b_manual = bridge.clone();
-        let manual_footer = in_catalog.then(|| {
-            bind_card_grid_reveal_slot(
-                view()
-                    .w_full()
-                    .pt(px(16.0))
-                    .border_t_1()
-                    .border_color(theme.divider_border)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        text(locale.tr(
-                            "Need a private or custom MCP server?",
-                            "需要接入私有或自定义 MCP 服务器？",
-                            "需要接入私有或自訂 MCP 伺服器？",
-                        ))
-                        .text_size(px(12.5))
-                        .text_color(theme.fg_muted),
-                    )
-                    .child(secondary_btn(
-                        locale.tr("Add manually", "手动配置", "手動設定"),
-                        Some(icons::plus()),
-                        false,
-                        true,
-                        28.0,
-                        theme,
-                        move || b_manual.send(ManagementCommand::OpenMcpEditor { server_id: None }),
-                    )),
-                8,
-            )
-        });
-
         let stage_content = view()
             .w_full()
             .pt(px(22.0))
@@ -487,8 +453,7 @@ pub fn render_mcp_workbench_live(
             .gap(px(16.0))
             .child(header_slot)
             .child(toolbar_dock)
-            .child(view().w_full().pt(px(2.0)).child(main_body))
-            .children(manual_footer);
+            .child(view().w_full().pt(px(2.0)).child(main_body));
 
         scroll()
             .size_full()
