@@ -272,6 +272,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         }
     }
 
@@ -279,6 +281,7 @@ mod tests {
         TimelineConversationTurn {
             id: id.into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),

@@ -4538,6 +4538,8 @@ fn the_plan_band_reports_progress_from_the_timeline() {
         failed: false,
         runtime_attribution: None,
         file_path: None,
+        subagent_parent_ref: None,
+        subagent_ref: None,
     }];
     assert_eq!(app.todo_done_count(), 1);
     assert_eq!(app.todo_total_count(), 3);

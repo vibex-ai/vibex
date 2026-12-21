@@ -233,19 +233,20 @@ use vibex_desktop_model::{
     SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
     ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
     TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
-    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind,
-    UpdateChannelPreference, WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState,
-    WorkspaceStateScope, WorktreeLifecycleDisplayState, active_collaborations,
-    clamp_editor_autosave_delay_ms, complete_string_order, composer_trigger_at,
-    current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
+    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, TurnWaitReason, UiStateStore,
+    UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute, WorkspaceContextProjection,
+    WorkspaceLayoutState, WorkspaceStateScope, WorktreeLifecycleDisplayState,
+    active_collaborations, clamp_editor_autosave_delay_ms, complete_string_order,
+    composer_trigger_at, current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
     has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
-    move_strings_relative, ordered_agent_ids, parse_unified_diff,
+    move_strings_relative, nest_subagent_rows, ordered_agent_ids, parse_unified_diff,
     predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
     sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
     sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
-    sidebar_root_items, split_share, timeline_agent_message_count_after_sequence,
-    timeline_conversation_turns, timeline_conversation_turns_with_leading_turn_start,
-    timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
+    sidebar_root_items, split_share, subagent_card_facts,
+    timeline_agent_message_count_after_sequence, timeline_conversation_turns,
+    timeline_conversation_turns_with_leading_turn_start,
+    timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation, turn_wait_reason,
 };
 use vibex_desktop_runtime::DriverState;
 use vibex_desktop_runtime::{
@@ -8671,7 +8672,10 @@ impl ChildAgentTimelineState {
                 key.reasoning_display_mode,
             )
             .into_iter()
-            .map(Rc::new)
+            .map(|mut turn| {
+                nest_subagent_rows(&mut turn);
+                Rc::new(turn)
+            })
             .collect::<Vec<_>>(),
         );
         self.projection.turns = Some((key, turns.clone()));
@@ -10242,6 +10246,8 @@ fn refresh_conversation_turns_cache_incrementally(
             None
         },
     );
+    let mut suffix = suffix;
+    suffix.iter_mut().for_each(nest_subagent_rows);
     let Some(first_suffix) = suffix.first() else {
         return false;
     };
@@ -10339,7 +10345,11 @@ fn agent_streaming_delta_updates(
         let TimelinePayload::AgentMessageDelta(delta) = &event.item.payload else {
             return None;
         };
-        if delta.text_delta.contains("Reconnecting... ") {
+        // A subagent's words go under its card, which only the projection
+        // places; they never extend the main conversation's row in place.
+        if delta.text_delta.contains("Reconnecting... ")
+            || event.item.subagent_parent_ref().is_some()
+        {
             return None;
         }
         updates.push(AgentStreamingDeltaUpdate {
@@ -10589,6 +10599,7 @@ fn append_agent_streaming_deltas_to_cache(
     };
     if last_turn.complete
         || last_row.kind != TimelineRowKind::AgentMessage
+        || last_row.subagent_parent_ref.is_some()
         || !last_row.streaming
         || last_row.conclusion != conclusion
         || updates.iter().any(|update| update.conclusion != conclusion)
@@ -10719,7 +10730,7 @@ fn agent_reasoning_delta_updates(
         let TimelinePayload::Reasoning(reasoning) = &event.item.payload else {
             return None;
         };
-        if reasoning.is_final {
+        if reasoning.is_final || event.item.subagent_parent_ref().is_some() {
             return None;
         }
         updates.push(AgentReasoningDeltaUpdate {
@@ -12009,6 +12020,46 @@ fn agent_generation_status_label(
             .to_string();
     }
     agent_generation_phase_label(agent_generation_phase(turn), locale).to_string()
+}
+
+/// The words the information bar states for what a running turn waits on.
+fn turn_wait_reason_text(reason: &TurnWaitReason) -> String {
+    match reason {
+        TurnWaitReason::Approval { title } => title.clone(),
+        TurnWaitReason::Retry { title, detail } => {
+            let detail = detail.lines().next().unwrap_or_default().trim();
+            if detail.is_empty() {
+                title.clone()
+            } else {
+                format!("{title} · {detail}")
+            }
+        }
+        TurnWaitReason::Subagents { count: 1, latest } => locale::text_filled(
+            "Waiting on subagent: {name}",
+            "等待子代理：{name}",
+            "等待子代理：{name}",
+            &[("name", latest.clone())],
+        ),
+        TurnWaitReason::Subagents { count, latest } => locale::text_filled(
+            "Waiting on {count} subagents · {name}",
+            "等待 {count} 个子代理 · {name}",
+            "等待 {count} 個子代理 · {name}",
+            &[("count", count.to_string()), ("name", latest.clone())],
+        ),
+        TurnWaitReason::BackgroundTasks { count: 1, latest } => locale::text_filled(
+            "Waiting on background work: {name}",
+            "等待后台工作：{name}",
+            "等待背景工作：{name}",
+            &[("name", latest.clone())],
+        ),
+        TurnWaitReason::BackgroundTasks { count, latest } => locale::text_filled(
+            "Waiting on {count} background tasks · {name}",
+            "等待 {count} 个后台任务 · {name}",
+            "等待 {count} 個背景任務 · {name}",
+            &[("count", count.to_string()), ("name", latest.clone())],
+        ),
+        TurnWaitReason::Tool { title } => title.clone(),
+    }
 }
 
 fn agent_generation_tool_call_count(turn: &TimelineConversationTurn) -> usize {
@@ -49826,6 +49877,14 @@ impl VibexWorkbench {
         // reasoning, and a cut sentence of it belongs to the timeline's pending
         // row rather than to a status bar that must read as a phase.
         let phase_label = agent_generation_status_label(&turn, locale);
+        // What the turn is waiting on, read from its rows: the subagent, the
+        // retry, the running call, or the background work holding it open.
+        let wait_reason = turn_wait_reason(
+            &turn,
+            &self.timeline.items,
+            &active_collaborations(&self.timeline.items),
+        )
+        .map(|reason| turn_wait_reason_text(&reason));
         let duration = format_compact_duration(started_at_ms, None);
         let tool_count = agent_generation_tool_call_count(&turn);
         let compaction_count = self
@@ -49913,6 +49972,22 @@ impl VibexWorkbench {
                         }),
                 )
                 .child(phase_label)
+                .when_some(wait_reason, |this, reason| {
+                    this.child(separator()).child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "agent-generation-wait-reason:{}",
+                                turn.id
+                            )))
+                            .min_w_0()
+                            .max_w(px(320.0))
+                            .truncate()
+                            .child(reason.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(reason.clone()).build(window, cx)
+                            }),
+                    )
+                })
                 .child(separator())
                 .child(duration)
                 .when(tool_count > 0, |this| {
@@ -51168,7 +51243,14 @@ impl VibexWorkbench {
             })
     }
 
+    /// The view's turns, with each Claude subagent's rows under its card.
     fn conversation_turns(&self) -> Vec<TimelineConversationTurn> {
+        let mut turns = self.conversation_turns_flat();
+        turns.iter_mut().for_each(nest_subagent_rows);
+        turns
+    }
+
+    fn conversation_turns_flat(&self) -> Vec<TimelineConversationTurn> {
         if let Some(items) = self
             .pending_user_message_edit
             .as_ref()
@@ -103506,6 +103588,182 @@ impl VibexWorkbench {
             })
     }
 
+    /// One Claude Code subagent as a card: its type and task, its status, and
+    /// either its current step (while it works) or its totals (once done). The
+    /// rows it produced open under it; collapsed by default, like the CLI.
+    fn render_claude_subagent_card(
+        &mut self,
+        row: &TimelineRow,
+        turn: &TimelineConversationTurn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let nested = row
+            .subagent_ref
+            .as_ref()
+            .and_then(|subagent_ref| turn.subagent_rows.get(subagent_ref))
+            .cloned()
+            .unwrap_or_default();
+        let facts = subagent_card_facts(row, &self.active_timeline().items, &nested);
+        let expansion_key = format!("subagent-card:{}", row.id);
+        let expanded = self
+            .timeline_command_expansion
+            .get(&expansion_key)
+            .copied()
+            .unwrap_or(false);
+        let status = if row.failed {
+            vibex_core::ToolCallStatus::Failed
+        } else if row.streaming && !timeline_turn_finished(turn) {
+            vibex_core::ToolCallStatus::Progress
+        } else {
+            vibex_core::ToolCallStatus::Completed
+        };
+        let title = match (facts.subagent_type.as_deref(), facts.description.as_deref()) {
+            (Some(kind), Some(description)) => format!("{kind} · {description}"),
+            (Some(kind), None) => kind.to_string(),
+            (None, Some(description)) => description.to_string(),
+            (None, None) => locale::text("Subagent", "子代理", "子代理").to_string(),
+        };
+        let mut facts_line = Vec::<String>::new();
+        if status == vibex_core::ToolCallStatus::Progress {
+            if let Some(step) = facts.current_step.as_ref() {
+                facts_line.push(step.clone());
+            }
+            if facts.nested_tool_count > 0 {
+                facts_line.push(locale::text_filled(
+                    "{count} tool uses",
+                    "{count} 次工具调用",
+                    "{count} 次工具呼叫",
+                    &[("count", facts.nested_tool_count.to_string())],
+                ));
+            }
+        } else {
+            let tool_uses = facts
+                .tool_use_count
+                .map(|count| count as usize)
+                .unwrap_or(facts.nested_tool_count);
+            if tool_uses > 0 {
+                facts_line.push(locale::text_filled(
+                    "{count} tool uses",
+                    "{count} 次工具调用",
+                    "{count} 次工具呼叫",
+                    &[("count", tool_uses.to_string())],
+                ));
+            }
+            if let Some(tokens) = facts.total_tokens {
+                facts_line.push(format!(
+                    "{} {}",
+                    format_compact_tokens(tokens),
+                    locale::text("tokens", "tokens", "tokens")
+                ));
+            }
+            if let Some(duration_ms) = facts.duration_ms {
+                facts_line.push(format_compact_duration(
+                    0,
+                    Some(i64::try_from(duration_ms).unwrap_or(i64::MAX)),
+                ));
+            }
+        }
+        let card_id = format!("claude-subagent-card:{}", row.id);
+        let toggle_key = expansion_key.clone();
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new(format!("{card_id}:toggle"))
+                    .ghost()
+                    .w_7()
+                    .px_0()
+                    .icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .tooltip(if expanded {
+                        locale::text("Collapse subagent", "收起子代理", "收起子代理")
+                    } else {
+                        locale::text("Expand subagent", "展开子代理", "展開子代理")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let expanded = this
+                            .timeline_command_expansion
+                            .get(&toggle_key)
+                            .copied()
+                            .unwrap_or(false);
+                        this.timeline_command_expansion
+                            .insert(toggle_key.clone(), !expanded);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_sm()
+                    .font_medium()
+                    .child(title),
+            )
+            .child(Self::render_child_agent_status_badge(status));
+        let mut details = v_flex().min_w_0().flex_1().gap_1().child(header);
+        if !facts_line.is_empty() {
+            details = details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(facts_line.join(" · ")),
+            );
+        }
+        if expanded {
+            let children = nested
+                .iter()
+                .map(|child| self.render_timeline_row(child, turn, None, None, window, cx))
+                .collect::<Vec<_>>();
+            details = details.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pt_1()
+                    .gap_2()
+                    .children(children),
+            );
+        }
+        h_flex()
+            .id(card_id)
+            .w_full()
+            .min_w_0()
+            .items_stretch()
+            .gap_2()
+            .py_1()
+            .child(
+                v_flex()
+                    .w(px(20.0))
+                    .flex_none()
+                    .items_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(px(16.0))
+                            .flex_none()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .w(px(1.0))
+                            .flex_1()
+                            .bg(cx.theme().muted_foreground.opacity(0.46)),
+                    ),
+            )
+            .child(details)
+            .into_any_element()
+    }
+
     fn render_agent_delegation_card(
         &mut self,
         row: &TimelineRow,
@@ -104279,6 +104537,9 @@ impl VibexWorkbench {
             }
             TimelineRowKind::ImageGeneration => {
                 self.render_image_generation_card(row, turn_live, window, cx)
+            }
+            TimelineRowKind::ToolCall if row.subagent_ref.is_some() => {
+                self.render_claude_subagent_card(row, turn, window, cx)
             }
             TimelineRowKind::ToolCall
             | TimelineRowKind::WebSearch
@@ -113333,9 +113594,21 @@ impl VibexWorkbench {
                                             .flex_none()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(agent_activity_status_label(
-                                                collaboration.status,
-                                            )),
+                                            .child(if collaboration.started_at_ms > 0 {
+                                                format!(
+                                                    "{} · {}",
+                                                    agent_activity_status_label(
+                                                        collaboration.status,
+                                                    ),
+                                                    format_compact_duration(
+                                                        collaboration.started_at_ms,
+                                                        None,
+                                                    )
+                                                )
+                                            } else {
+                                                agent_activity_status_label(collaboration.status)
+                                                    .to_string()
+                                            }),
                                     ),
                             )
                             .child(
@@ -144637,6 +144910,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let started_at = Instant::now();
         let (first_source, first_sequence) = timeline_markdown_source_snapshot(
@@ -144826,6 +145101,7 @@ mod tests {
         let turn = |id: &str, complete: bool, pending_permission: bool| TimelineConversationTurn {
             id: id.into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -144855,6 +145131,7 @@ mod tests {
         let mut turn = TimelineConversationTurn {
             id: "turn:streaming-conclusion".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -144881,6 +145158,8 @@ mod tests {
                 failed: false,
                 runtime_attribution: None,
                 file_path: None,
+                subagent_parent_ref: None,
+                subagent_ref: None,
             }),
             runtime_attribution: None,
             complete: false,
@@ -144965,6 +145244,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
@@ -144972,6 +145253,7 @@ mod tests {
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:progress".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -145095,12 +145377,15 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:progress".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -145378,6 +145663,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         }
     }
 
@@ -157734,10 +158021,13 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = TimelineConversationTurn {
             id: "turn:stream".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: vec![reasoning_row],
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -157965,6 +158255,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
@@ -157972,6 +158264,7 @@ mod tests {
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:generation".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -164326,6 +164619,7 @@ mod tests {
         let turn = TimelineConversationTurn {
             id: "turn:superseded".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -172967,6 +173261,8 @@ Intro paragraph.
                 failed: false,
                 runtime_attribution: None,
                 file_path: file_path.map(str::to_string),
+                subagent_parent_ref: None,
+                subagent_ref: None,
             };
         let turn = TimelineConversationTurn {
             id: "turn:preview".into(),
@@ -172976,6 +173272,7 @@ Intro paragraph.
                 "  Continue\nnow  ",
                 None,
             )),
+            subagent_rows: Default::default(),
             process_rows: vec![
                 row(
                     "file-a",
@@ -173098,10 +173395,13 @@ Intro paragraph.
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         });
         Rc::new(TimelineConversationTurn {
             id: id.to_string(),
             user_row,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -179392,6 +179692,8 @@ Intro paragraph.
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let rows = visible_agent_timeline_rows(vec![
             row("notice", TimelineRowKind::SystemNotice),
