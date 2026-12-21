@@ -321,7 +321,7 @@ impl PaneTree {
             }
         }
 
-        self.prune_empty_panes_preserving(&already_empty);
+        self.prune_empty_panes_preserving_nested(&already_empty);
         if !self.has_any_pane() {
             *self = Self::Pane {
                 pane: Pane::new(preferred_first_pane_id),
@@ -337,7 +337,7 @@ impl PaneTree {
     fn has_any_pane(&self) -> bool {
         match self {
             Self::Pane { .. } => true,
-            Self::Split { children, .. } => !children.is_empty(),
+            Self::Split { children, .. } => children.iter().any(Self::has_any_pane),
         }
     }
 
@@ -385,7 +385,7 @@ impl PaneTree {
                 }
                 children.retain(|child| match child {
                     Self::Pane { pane } => !pane.is_empty() || keep.contains(&pane.id),
-                    Self::Split { .. } => true,
+                    Self::Split { children, .. } => !children.is_empty(),
                 });
                 // A split that lost every child is itself empty.
                 if children.is_empty() {
@@ -1611,6 +1611,71 @@ impl PaneLayout {
     pub fn has_nothing_to_split(&self) -> bool {
         let sessions = self.tree.ordered_session_ids().len();
         sessions == 0 || (self.tree.pane_count() <= 1 && sessions <= 1)
+    }
+
+    /// Bounds a layout without a member list that was read back from disk.
+    ///
+    /// The document may be stale or hand-edited, so it is held to the same
+    /// limits the gestures enforce: a session id is bounded and listed once,
+    /// a pane that only lost unreadable ids is pruned the way
+    /// [`Self::normalize_free`] prunes one, and a tree past
+    /// [`SESSION_GROUP_PANE_LIMIT`] closes its trailing panes until it fits.
+    /// A tree that names one pane id twice cannot be addressed pane by pane,
+    /// so it collapses to one pane holding its sessions in reading order.
+    pub fn normalize_persisted(&mut self) {
+        let pane_ids = self.tree.pane_ids();
+        let unique_pane_ids = pane_ids.iter().collect::<BTreeSet<_>>();
+        let pane_ids_valid = unique_pane_ids.len() == pane_ids.len()
+            && pane_ids
+                .iter()
+                .all(|id| bounded_text(id, 256).as_deref() == Some(id.as_str()));
+        if !pane_ids_valid {
+            let sessions = self.tree.ordered_session_ids();
+            *self = Self::single_pane(SESSION_GROUP_MAIN_PANE_ID, &sessions);
+        }
+        let known = self
+            .tree
+            .ordered_session_ids()
+            .into_iter()
+            .filter(|id| bounded_text(id, 256).as_deref() == Some(id.as_str()))
+            .collect::<BTreeSet<_>>();
+        self.normalize_free(&known);
+        while self.tree.pane_count() > SESSION_GROUP_PANE_LIMIT {
+            let Some(last) = self.tree.pane_ids().pop() else {
+                break;
+            };
+            if self.close_pane(&last).is_none() {
+                break;
+            }
+        }
+        if self
+            .maximized_pane_id
+            .as_deref()
+            .is_some_and(|pane_id| bounded_text(pane_id, 256).is_none())
+        {
+            self.maximized_pane_id = None;
+        }
+    }
+
+    /// The session whose project and Worktree a new session started from
+    /// `pane_id` belongs with.
+    ///
+    /// A pane showing a session answers with that session. An empty pane has
+    /// none of its own, so it borrows its neighbour's: the nearest pane before
+    /// it in reading order that shows a session — the pane it was split from,
+    /// for a pane opened empty beside another — or else the nearest one after
+    /// it. A layout that shows no session at all answers `None`.
+    pub fn draft_anchor_session(&self, pane_id: &str) -> Option<String> {
+        let pane_ids = self.tree.pane_ids();
+        let index = pane_ids.iter().position(|id| id == pane_id)?;
+        let active = |id: &String| {
+            self.tree
+                .find_pane(id)
+                .and_then(|pane| pane.active_session_id.clone())
+        };
+        active(&pane_ids[index])
+            .or_else(|| pane_ids[..index].iter().rev().find_map(active))
+            .or_else(|| pane_ids[index + 1..].iter().find_map(active))
     }
 
     fn preferred_first_pane_id(&self) -> String {
@@ -3051,6 +3116,130 @@ mod tests {
         assert!(layout.has_nothing_to_split());
     }
 
+    /// A flat split of `count` panes, pane `n` holding session `s{n}`, as a
+    /// hand-edited document could describe it past the pane limit.
+    fn flat_split(count: usize) -> PaneLayout {
+        let children = (0..count)
+            .map(|index| PaneTree::Pane {
+                pane: pane_with(&format!("pane-{index}"), &[format!("s{index}")]),
+            })
+            .collect::<Vec<_>>();
+        PaneLayout {
+            tree: PaneTree::Split {
+                id: "split-flat".into(),
+                direction: SplitDirection::Horizontal,
+                sizes: vec![1; count],
+                children,
+            },
+            focused_pane_id: format!("pane-{}", count - 1),
+            maximized_pane_id: None,
+        }
+    }
+
+    #[test]
+    fn a_persisted_layout_is_held_to_the_pane_limit() {
+        let mut layout = flat_split(SESSION_GROUP_PANE_LIMIT + 2);
+        layout.normalize_persisted();
+        assert_eq!(layout.tree.pane_count(), SESSION_GROUP_PANE_LIMIT);
+        // The trailing panes close, and their sessions leave with them.
+        let kept = (0..SESSION_GROUP_PANE_LIMIT)
+            .map(|index| format!("s{index}"))
+            .collect::<Vec<_>>();
+        assert_eq!(layout.tree.ordered_session_ids(), kept);
+        assert!(layout.tree.contains_pane(&layout.focused_pane_id));
+
+        // A layout already inside the limit is left as it was.
+        let mut fitting = split_layout();
+        let before = fitting.clone();
+        fitting.normalize_persisted();
+        assert_eq!(fitting, before);
+    }
+
+    #[test]
+    fn a_persisted_layout_drops_unreadable_ids_and_repeated_sessions() {
+        let mut layout = split_layout();
+        let long = "x".repeat(300);
+        layout.tree = PaneTree::Split {
+            id: "split-1".into(),
+            direction: SplitDirection::Horizontal,
+            sizes: vec![500, 500],
+            children: vec![
+                PaneTree::Pane {
+                    pane: pane_with(SESSION_GROUP_MAIN_PANE_ID, &members(&["a", "b"])),
+                },
+                PaneTree::Pane {
+                    pane: pane_with("pane-2", &[long.clone(), "a".to_string()]),
+                },
+            ],
+        };
+        layout.maximized_pane_id = Some("pane-2".into());
+        layout.normalize_persisted();
+        // `pane-2` only held an unreadable id and a session listed earlier, so
+        // it became empty here and is pruned with its maximization.
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["a", "b"]));
+        assert_eq!(layout.maximized_pane_id, None);
+    }
+
+    #[test]
+    fn a_persisted_layout_with_a_repeated_pane_id_collapses_to_one_pane() {
+        let mut layout = flat_split(2);
+        if let PaneTree::Split { children, .. } = &mut layout.tree {
+            children[1] = PaneTree::Pane {
+                pane: pane_with("pane-0", &members(&["s1"])),
+            };
+        }
+        layout.normalize_persisted();
+        assert_eq!(layout.tree.pane_ids(), [SESSION_GROUP_MAIN_PANE_ID]);
+        assert_eq!(layout.tree.ordered_session_ids(), members(&["s0", "s1"]));
+        assert_eq!(layout.focused_pane_id, SESSION_GROUP_MAIN_PANE_ID);
+    }
+
+    #[test]
+    fn an_empty_pane_takes_its_draft_anchor_from_the_pane_beside_it() {
+        let mut layout = split_layout();
+        // A pane showing a session anchors on that session.
+        assert_eq!(layout.draft_anchor_session("pane-2").as_deref(), Some("c"));
+        assert_eq!(
+            layout
+                .draft_anchor_session(SESSION_GROUP_MAIN_PANE_ID)
+                .as_deref(),
+            Some("a")
+        );
+        // An empty pane opened after `pane-2` borrows the pane before it.
+        layout
+            .tree
+            .split_open_pane(
+                "pane-2",
+                SplitDirection::Vertical,
+                "pane-3",
+                "split-2",
+                SessionGroupSplitPosition::After,
+            )
+            .expect("an empty pane should open");
+        assert_eq!(layout.draft_anchor_session("pane-3").as_deref(), Some("c"));
+        // An empty first pane borrows the next pane that shows a session.
+        let mut leading = PaneLayout::single_pane("pane-x", &members(&["q"]));
+        leading
+            .tree
+            .split_open_pane(
+                "pane-x",
+                SplitDirection::Horizontal,
+                "pane-y",
+                "split-y",
+                SessionGroupSplitPosition::Before,
+            )
+            .expect("an empty pane should open");
+        assert_eq!(leading.tree.pane_ids(), ["pane-y", "pane-x"]);
+        assert_eq!(leading.draft_anchor_session("pane-y").as_deref(), Some("q"));
+        // Nothing to anchor on, and no such pane.
+        assert!(layout.remove_session("a"));
+        assert!(layout.remove_session("b"));
+        assert!(layout.remove_session("c"));
+        assert_eq!(layout.draft_anchor_session("pane-3"), None);
+        assert_eq!(layout.draft_anchor_session("missing"), None);
+    }
+
     #[test]
     fn group_pane_methods_delegate_to_the_pane_layout() {
         let mut group =
@@ -3070,5 +3259,87 @@ mod tests {
             group.pane_layout.tree.ordered_session_ids(),
             group.member_session_ids
         );
+    }
+
+    #[test]
+    fn normalize_free_drops_emptied_nested_split_without_leaving_blank_void() {
+        let leaf = |id: &str, sid: &str| PaneTree::Pane {
+            pane: Pane {
+                id: id.to_string(),
+                session_ids: vec![sid.to_string()],
+                active_session_id: Some(sid.to_string()),
+            },
+        };
+        let mut layout = PaneLayout {
+            tree: PaneTree::Split {
+                id: "root".to_string(),
+                direction: SplitDirection::Horizontal,
+                children: vec![
+                    PaneTree::Split {
+                        id: "left".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("p1", "s1"), leaf("p2", "s2")],
+                        sizes: vec![500, 500],
+                    },
+                    PaneTree::Split {
+                        id: "right".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("p3", "s3"), leaf("p4", "s4")],
+                        sizes: vec![500, 500],
+                    },
+                ],
+                sizes: vec![500, 500],
+            },
+            focused_pane_id: "p3".to_string(),
+            maximized_pane_id: None,
+        };
+        let known = ["s1", "s2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>();
+        layout.normalize_free(&known);
+        assert_eq!(layout.tree.pane_ids(), ["p1", "p2"]);
+        assert_eq!(layout.focused_pane_id, "p1");
+        assert!(matches!(
+            layout.tree,
+            PaneTree::Split {
+                ref id,
+                direction: SplitDirection::Vertical,
+                ref children,
+                ..
+            } if id == "left" && children.len() == 2
+        ));
+    }
+
+    #[test]
+    fn reconcile_members_preserves_nested_empty_pane() {
+        let leaf = |id: &str, sid: &str| PaneTree::Pane {
+            pane: Pane {
+                id: id.to_string(),
+                session_ids: vec![sid.to_string()],
+                active_session_id: Some(sid.to_string()),
+            },
+        };
+        let mut group = SessionGroupUiState::new("g", "project", "workspace", members(&["a", "b"]));
+        group.pane_layout = PaneLayout {
+            tree: PaneTree::Split {
+                id: "split-1".to_string(),
+                direction: SplitDirection::Horizontal,
+                children: vec![
+                    leaf("main", "a"),
+                    PaneTree::Split {
+                        id: "split-2".to_string(),
+                        direction: SplitDirection::Vertical,
+                        children: vec![leaf("pane-2", "b"), PaneTree::pane("nested-empty")],
+                        sizes: vec![500, 500],
+                    },
+                ],
+                sizes: vec![500, 500],
+            },
+            focused_pane_id: "nested-empty".to_string(),
+            maximized_pane_id: None,
+        };
+        group.add_members(&members(&["c"]));
+        assert!(group.pane_layout.tree.contains_pane("nested-empty"));
     }
 }

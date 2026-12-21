@@ -50,6 +50,9 @@ pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
 /// session is selected. Bounded so a long session history cannot grow the
 /// UI-state file without limit.
 pub const SCOPED_LAYOUT_LIMIT: usize = 64;
+/// How many runtime authorities may keep an ad-hoc split in
+/// [`DesktopUiStateV1::session_split`].
+pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum UiStateError {
@@ -209,7 +212,8 @@ pub enum WorkspaceStateScope {
     Session,
     /// Every session of one session group shares the state. The group is a
     /// single Worktree, so preview tabs and file-tree paths stay meaningful
-    /// across its panes; a session that belongs to no group keeps its
+    /// across its panes; a session that belongs to no group — or that an
+    /// ad-hoc split is showing, which may hold several Worktrees — keeps its
     /// workspace's state.
     Group,
 }
@@ -2463,19 +2467,6 @@ pub struct DeveloperUiState {
     /// entry becomes unconditional again.
     #[serde(default)]
     pub im_channels_beta: bool,
-    /// Whether the Vibex Bot beta surface is exposed in the left sidebar.
-    ///
-    /// Vibex Bot is still evolving, so the `Projects | Bots` sidebar tab
-    /// switcher and Bot workspace entry points stay hidden until this is on.
-    /// Temporary: it goes away once Vibex Bot graduates from beta.
-    #[serde(default)]
-    pub vibex_bot_beta: bool,
-    /// Whether the Repo Hub beta surface is exposed on desktop and mobile.
-    ///
-    /// Repo Hub is still in beta, so its desktop and mobile entry points stay
-    /// hidden until this is turned on.
-    #[serde(default)]
-    pub repo_hub_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2738,6 +2729,13 @@ pub struct DesktopUiStateV1 {
     /// a session, depending on `workbench.workspace_state_scope`).
     #[serde(default)]
     pub workspace_layouts: BTreeMap<String, WorkspaceLayoutState>,
+    /// The ad-hoc split of the session view, one per runtime authority, keyed
+    /// the way `sidebar.arrangement_authority` is. It is local to this desktop:
+    /// it never enters `SidebarOrganizationState`, so it is never synced to a
+    /// remote client and never moves the sidebar revision. Omitted while no
+    /// authority has one, so a document without a split keeps its bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_split: BTreeMap<String, crate::PaneLayout>,
     pub terminal: TerminalUiState,
     #[serde(default)]
     pub terminal_preferences: TerminalPreferencesUiState,
@@ -2806,6 +2804,7 @@ impl Default for DesktopUiStateV1 {
             bot_live_configs: BTreeMap::new(),
             preview: PreviewUiState::default(),
             workspace_layouts: BTreeMap::new(),
+            session_split: BTreeMap::new(),
             terminal: TerminalUiState::default(),
             terminal_preferences: TerminalPreferencesUiState::default(),
             browser: crate::BrowserUiState::default(),
@@ -2915,6 +2914,7 @@ impl DesktopUiStateV1 {
             })
             .collect();
         normalize_workspace_layouts(&mut self.workspace_layouts);
+        normalize_session_splits(&mut self.session_split);
         let mut recovery = crate::EditorBufferRegistry::default();
         recovery.restore_recovery(std::mem::take(&mut self.preview.editor_recovery));
         self.preview.editor_recovery = recovery.recovery_snapshot();
@@ -3737,6 +3737,20 @@ fn normalize_workspace_layouts(layouts: &mut BTreeMap<String, WorkspaceLayoutSta
             (layout.preview_visible || layout.right_rail_visible).then_some((owner, layout))
         })
         .take(SCOPED_LAYOUT_LIMIT)
+        .collect();
+}
+
+/// Bounds the ad-hoc splits parked per runtime authority. A split that has
+/// nothing left to split is the plain session view, so it is not kept.
+fn normalize_session_splits(splits: &mut BTreeMap<String, crate::PaneLayout>) {
+    *splits = std::mem::take(splits)
+        .into_iter()
+        .filter_map(|(authority, mut layout)| {
+            let authority = bounded_required(&authority, 128)?;
+            layout.normalize_persisted();
+            (!layout.has_nothing_to_split()).then_some((authority, layout))
+        })
+        .take(SESSION_SPLIT_AUTHORITY_LIMIT)
         .collect();
 }
 
@@ -4570,45 +4584,38 @@ mod tests {
         let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.developer.show_fps_monitor);
 
-        // A state file written before the beta switches existed has no
-        // `imChannelsBeta`, `vibexBotBeta`, or `repoHubBeta`, so the entries
-        // they gate stay hidden rather than appearing for everyone on the
-        // upgrade.
+        // A state file written before the IM channels beta switch existed has
+        // no `imChannelsBeta`, so the entry it gates stays hidden rather than
+        // appearing for everyone on the upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
-        dev_obj.remove("vibexBotBeta");
-        dev_obj.remove("repoHubBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
-        assert!(!before_beta.developer.vibex_bot_beta);
-        assert!(!before_beta.developer.repo_hub_beta);
 
-        // The HUD's placement used to be persisted as `fpsMonitorPlacement`,
-        // and the SSH remote runtime used to be gated by a stored
-        // `sshRemoteRuntime`. The workbench places the HUD itself now, and the
-        // remote runtime is always on, so a state file that still carries
-        // either retired key has to keep loading rather than failing whole.
+        // Retired developer flags (`fpsMonitorPlacement`, `sshRemoteRuntime`,
+        // `vibexBotBeta`, `repoHubBeta`) are no longer stored preferences:
+        // Vibex Bot and Repo Hub graduated from beta and are enabled by
+        // default, so older state files carrying any of these keys must keep
+        // loading cleanly without re-serializing them.
         let mut stored: serde_json::Value =
             serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         stored["developer"]["showFpsMonitor"] = serde_json::json!(true);
         stored["developer"]["fpsMonitorPlacement"] =
             serde_json::json!({ "top": 240.0, "right": 96.0 });
         stored["developer"]["sshRemoteRuntime"] = serde_json::json!(true);
+        stored["developer"]["vibexBotBeta"] = serde_json::json!(false);
+        stored["developer"]["repoHubBeta"] = serde_json::json!(false);
         let loaded: DesktopUiStateV1 = serde_json::from_value(stored).unwrap();
         assert!(loaded.developer.show_fps_monitor);
 
         let mut state = DesktopUiStateV1::default();
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
-        state.developer.vibex_bot_beta = true;
-        state.developer.repo_hub_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
-        assert_eq!(serialized["vibexBotBeta"], serde_json::json!(true));
-        assert_eq!(serialized["repoHubBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -4617,12 +4624,18 @@ mod tests {
             serialized.get("sshRemoteRuntime").is_none(),
             "the SSH remote runtime is no longer a stored preference"
         );
+        assert!(
+            serialized.get("vibexBotBeta").is_none(),
+            "Vibex Bot graduated from beta and is no longer a stored developer flag"
+        );
+        assert!(
+            serialized.get("repoHubBeta").is_none(),
+            "Repo Hub graduated from beta and is no longer a stored developer flag"
+        );
         let round_trip: DesktopUiStateV1 =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
-        assert!(round_trip.developer.vibex_bot_beta);
-        assert!(round_trip.developer.repo_hub_beta);
     }
 
     #[test]
@@ -6700,6 +6713,82 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 
+    /// The ad-hoc split as `desktop-ui-state.json` stores it under one runtime
+    /// authority: two panes, the second focused.
+    const SESSION_SPLIT_FIXTURE: &str = r#"{"local":{"layout":{"kind":"split","id":"split-1","direction":"horizontal","children":[{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":["a","b"],"activeSessionId":"a"}},{"kind":"pane","pane":{"id":"pane-2","sessionIds":["c"],"activeSessionId":"c"}}],"sizes":[500,500]},"focusedPaneId":"pane-2"}}"#;
+
+    /// `session_split` is additive: a document that never had a split keeps
+    /// its exact bytes, and one that has a split saves and loads it back
+    /// unchanged under its authority.
+    #[test]
+    fn session_split_is_additive_and_round_trips_per_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut plain = DesktopUiStateV1::default();
+        plain.normalize().unwrap();
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("sessionSplit"), "{plain_json}");
+        store.save(&plain).unwrap();
+        let plain_bytes = std::fs::read(&path).unwrap();
+        let reloaded = store.load_read_only().unwrap().state;
+        assert!(reloaded.session_split.is_empty());
+        store.save(&reloaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), plain_bytes);
+
+        // A document written before the field existed still loads.
+        let mut legacy = serde_json::to_value(&plain).unwrap();
+        legacy.as_object_mut().unwrap().remove("sessionSplit");
+        let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.session_split.is_empty());
+
+        let mut state = plain.clone();
+        state.session_split =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap();
+        state.normalize().unwrap();
+        let compact = serde_json::to_string(&state).unwrap();
+        assert!(
+            compact.contains(&format!("\"sessionSplit\":{SESSION_SPLIT_FIXTURE}")),
+            "session split changed: {compact}"
+        );
+        store.save(&state).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = store.load_or_default(1).unwrap().state;
+        assert_eq!(loaded.session_split, state.session_split);
+        store.save(&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // The split is desktop-local presentation: it is not sidebar state.
+        assert_eq!(loaded.sidebar, state.sidebar);
+    }
+
+    #[test]
+    fn session_split_normalization_bounds_authorities_and_spent_splits() {
+        let split: crate::PaneLayout =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap()
+                .remove("local")
+                .unwrap();
+        let mut state = DesktopUiStateV1::default();
+        for index in 0..SESSION_SPLIT_AUTHORITY_LIMIT + 3 {
+            state
+                .session_split
+                .insert(format!("server:{index:02}"), split.clone());
+        }
+        // One pane showing one session is the plain session view.
+        state.session_split.insert(
+            "local".into(),
+            crate::PaneLayout::single_pane("pane-1", &["a".to_string()]),
+        );
+        state.session_split.insert("   ".into(), split.clone());
+        state.normalize().unwrap();
+        assert_eq!(state.session_split.len(), SESSION_SPLIT_AUTHORITY_LIMIT);
+        assert!(!state.session_split.contains_key("local"));
+        assert!(!state.session_split.contains_key("   "));
+        assert!(state.session_split.values().all(|layout| layout == &split));
+    }
+
     #[test]
     fn sidebar_top_nav_order_and_workspace_feature_prefs_round_trip() {
         assert_eq!(
@@ -6820,22 +6909,24 @@ mod tests {
             vibex_core::BotLiveCoPilotMode::Guide
         );
 
-        let mut cfg = vibex_core::BotLiveCoPilotConfig::default();
-        cfg.backend = Some(vibex_core::BotLiveBackendSelection::Composed {
-            brain_source: vibex_core::BotLiveBrainSource::Gateway {
-                model: "claude-sonnet-4-5".to_string(),
-            },
-            stt: vibex_core::BotLiveSttConfig::LocalLoopback {
-                base_url: "http://127.0.0.1:8178".to_string(),
-                language: Some("zh".to_string()),
-            },
-            tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
-        });
-        cfg.default_mode = vibex_core::BotLiveCoPilotMode::Demonstrate;
-        cfg.default_capture_scope = vibex_core::BotLiveCaptureScope::VirtualDesktop;
-        cfg.speak_replies = false;
-        cfg.pointer_copilot_enabled = true;
-        cfg.idle_timeout_secs = 99_999; // exceeds max; must clamp
+        let cfg = vibex_core::BotLiveCoPilotConfig {
+            backend: Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source: vibex_core::BotLiveBrainSource::Gateway {
+                    model: "claude-sonnet-4-5".to_string(),
+                },
+                stt: vibex_core::BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: Some("zh".to_string()),
+                },
+                tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
+            }),
+            default_mode: vibex_core::BotLiveCoPilotMode::Demonstrate,
+            default_capture_scope: vibex_core::BotLiveCaptureScope::VirtualDesktop,
+            speak_replies: false,
+            pointer_copilot_enabled: true,
+            idle_timeout_secs: 99_999, // exceeds max; must clamp
+            ..Default::default()
+        };
 
         state.set_bot_live_config(&bot_id, cfg);
         state.bot_live_configs.insert(

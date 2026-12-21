@@ -720,10 +720,15 @@ mod tests {
             Locale::Ru,
         ];
         let keys = [
+            "A session in this split already belongs to a session group.",
             "Close pane",
             "Close split pane",
+            "New chat here",
             "Open in split",
             "Remove from split",
+            "Save as group",
+            "Save as group needs at least two sessions in the split.",
+            "Save as group needs every pane in one Worktree.",
             "This split already has the most panes it can hold ({limit}).",
         ];
 
@@ -882,6 +887,138 @@ mod tests {
                         translated.contains("{message}"),
                         "{key:?} must preserve {{message}} placeholder for {locale:?}: {translated:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paired_phone_settings_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Allow Agents to control paired phones on an isolated virtual screen.",
+            "No paired phones yet. Connect a phone to enable phone control.",
+            "Paired mobile devices and per-device phone control switches",
+            "Paired phones",
+            "Paired phones are managed by the local runtime. Switch to the local runtime to view them and change phone control access.",
+            "Paired phones could not be read.",
+            "Phone control access could not be updated.",
+        ];
+        for key in [
+            "Connect a device",
+            "Connected now",
+            "Loading",
+            "Online",
+            "Phone control",
+            "Refresh",
+        ] {
+            assert!(
+                crate::locale_copy::row_for(key).is_some(),
+                "missing locale_copy row for shared paired phone key {key:?}"
+            );
+        }
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for paired phone key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bot_and_repo_hub_settings_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Bot inspector width",
+            "Bot workspace",
+            "Choose the default tab when opening Repo Hub",
+            "Choose which view opens first when entering Repo Hub from the sidebar.",
+            "Composer PR / Issue references",
+            "Control Repo Hub visibility in the sidebar and its default landing view.",
+            "Default Repo Hub tab",
+            "Default width of the Bot inspector drawer",
+            "Default width of the right-hand Bot inspector drawer (20 px steps).",
+            "Display Git worktrees created by Bots inside the Projects sidebar.",
+            "Display Repo Hub in the left sidebar top navigation. Re-enable here after hiding it from the context menu.",
+            "Enable Bot",
+            "Enable or disable Bot workspace mode and sidebar switcher",
+            "Enable the Bots sidebar mode switcher, Bot workbench, and session handoff to Bots.",
+            "Fetch and display the active branch's pull-request status inside the Git panel.",
+            "Git branch PR status card",
+            "No custom Bot pins, groups, tags, or inspector width overrides.",
+            "Reset Bot sidebar organization",
+            "Show @pr, @issue, and @ci suggestions in the chat composer",
+            "Show @pr, @issue, @ci, and # quick-reference suggestions above the chat composer.",
+            "Show Bot unread badge",
+            "Show Bot-created worktrees",
+            "Show Git worktrees created by Bots in the Projects sidebar",
+            "Show Repo Hub in sidebar",
+            "Show active branch pull-request status in the Git panel",
+            "Show or hide Repo Hub in the left sidebar top navigation",
+            "Show unread message counts on the Bots sidebar tab",
+            "Show unread message counts on the Bots tab in the sidebar switcher.",
+            "Sidebar & layout",
+            "Sidebar & navigation",
+            "Turn the Bot workspace entry on or off. You can re-enable it here anytime.",
+            "Workbench integrations",
+            "{pins} pinned item(s), {groups} custom group(s). Reset to clear pins, groups, tags, and custom drawer width.",
+        ];
+        for key in [
+            "Automation",
+            "Bot",
+            "CI Runs",
+            "Issues",
+            "Projects",
+            "Pull Requests",
+            "Releases",
+            "Repo Hub",
+            "Reset",
+        ] {
+            assert!(
+                crate::locale_copy::row_for(key).is_some(),
+                "missing locale_copy row for shared Bot/Repo Hub key {key:?}"
+            );
+        }
+        for key in keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for Bot/Repo Hub settings key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                for placeholder in ["{pins}", "{groups}"] {
+                    if key.contains(placeholder) {
+                        assert!(
+                            translated.contains(placeholder),
+                            "{key:?} must preserve {placeholder} for {locale:?}: {translated:?}"
+                        );
+                    }
                 }
             }
         }

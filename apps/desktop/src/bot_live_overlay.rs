@@ -19,9 +19,13 @@
 //! - Linux Wayland requests `WindowKind::LayerShell(Layer::Overlay)` with
 //!   `KeyboardInteractivity::None`; compositors lacking `zwlr_layer_shell_v1`
 //!   (such as stock GNOME Mutter) degrade gracefully without error spam.
-//! - Windows applies `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through and
-//!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` so `cua-driver` captures
-//!   never see Vibex HUD surfaces.
+//! - Windows uses `WindowKind::PopUp` (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`),
+//!   applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` paired with
+//!   `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)` so DirectComposition
+//!   stays visible while passing clicks through, and keeps
+//!   `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` opt-in via
+//!   `VIBEX_BOT_LIVE_EXCLUDE_CAPTURE=1` so remote-desktop viewers (ToDesk,
+//!   RustDesk, Parsec, RDP) never hide the HUD from the user.
 
 use std::time::{Duration, Instant};
 
@@ -52,6 +56,23 @@ pub const CIRCLE_FEEDBACK_DURATION_MS: u64 = 1_500;
 /// Default confirm countdown total window (ms) when calculating bar ratio.
 const CONFIRM_DEFAULT_DURATION_MS: i64 = 15_000;
 
+/// Returns `true` when running inside a Linux Wayland session.
+pub fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Builds platform-appropriate [`WindowOptions`] for the transparent,
 /// non-focus-stealing live overlay window.
 pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowOptions {
@@ -62,16 +83,12 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
 
     #[cfg(target_os = "linux")]
     let kind = {
-        let is_wayland = std::env::var("WAYLAND_DISPLAY")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            || std::env::var("XDG_SESSION_TYPE")
-                .map(|v| v.eq_ignore_ascii_case("wayland"))
-                .unwrap_or(false);
-        if is_wayland {
+        if is_wayland_session() {
+            // Place the full-screen overlay on `Layer::Top` so the interactive
+            // Companion Bot Mascot on `Layer::Overlay` always stays strictly above it.
             WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
                 namespace: "vibex-bot-live-overlay".to_string(),
-                layer: gpui::layer_shell::Layer::Overlay,
+                layer: gpui::layer_shell::Layer::Top,
                 anchor: gpui::layer_shell::Anchor::TOP
                     | gpui::layer_shell::Anchor::BOTTOM
                     | gpui::layer_shell::Anchor::LEFT
@@ -86,7 +103,10 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
         }
     };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let kind = WindowKind::PopUp;
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let kind = WindowKind::Floating;
 
     WindowOptions {
@@ -96,9 +116,30 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
         window_decorations: Some(WindowDecorations::Client),
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
         app_id,
         ..Default::default()
     }
+}
+
+/// Whether Vibex should call `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
+/// on Windows Live Co-Pilot HUD surfaces.
+///
+/// Kept off by default on Windows because `WDA_EXCLUDEFROMCAPTURE` also hides
+/// the window from remote-desktop viewers (ToDesk, RustDesk, Parsec, AnyDesk,
+/// Sunshine, RDP) and screen recorders, leaving remote users looking at
+/// invisible Companion Pill / Confirm Gate windows. Set
+/// `VIBEX_BOT_LIVE_EXCLUDE_CAPTURE=1` on a physical local display to opt in.
+#[cfg(target_os = "windows")]
+fn windows_exclude_capture_opted_in() -> bool {
+    std::env::var("VIBEX_BOT_LIVE_EXCLUDE_CAPTURE")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("true")
+        })
 }
 
 /// Excludes a Vibex floating HUD or overlay window from OS screen capture where
@@ -106,6 +147,9 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
 pub fn exclude_window_from_capture(window: &Window) {
     #[cfg(target_os = "windows")]
     {
+        if !windows_exclude_capture_opted_in() {
+            return;
+        }
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -134,14 +178,304 @@ pub fn exclude_window_from_capture(window: &Window) {
     }
 }
 
+/// Removes native rectangular window borders, DWM non-client frames, and OS
+/// rectangular drop shadows from transparent floating HUD surfaces.
+///
+/// On Windows 10 (build < 22000) and Windows 11, `gpui-fast-windows` creates
+/// `WindowKind::PopUp` with `WS_CAPTION | WS_EX_WINDOWEDGE` and sets
+/// `ACCENT_ENABLE_TRANSPARENTGRADIENT` for `Transparent` windows, which leaves
+/// a faint 1 px rectangular outline and rectangular DWM shadow around floating
+/// mascots and rounded capsules. Converting the HWND to pure `WS_POPUP`,
+/// disabling DWM non-client rendering (`DWMNCRP_DISABLED`), and clearing the
+/// accent policy when DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) is active
+/// yields clean per-pixel alpha transparency with zero rectangular box.
+pub fn configure_frameless_transparent_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::{c_char, c_void};
+
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
+            WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_POPUP, WS_THICKFRAME,
+        };
+
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            pv_data: *mut c_void,
+            cb_data: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+        }
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+            // SAFETY: valid HWND borrowed from the active GPUI window.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let frame_bits =
+                    (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+                let next_style = (style & !frame_bits) | (WS_POPUP.0 | WS_CLIPSIBLINGS.0) as isize;
+                if next_style != style {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+                }
+
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let edge_bits = (WS_EX_WINDOWEDGE.0
+                    | WS_EX_DLGMODALFRAME.0
+                    | WS_EX_CLIENTEDGE.0
+                    | WS_EX_STATICEDGE.0) as isize;
+                let next_ex = ex_style & !edge_bits;
+                if next_ex != ex_style {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                }
+
+                let policy = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    (&raw const policy).cast(),
+                    std::mem::size_of_val(&policy) as u32,
+                );
+
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const corner).cast(),
+                    std::mem::size_of_val(&corner) as u32,
+                );
+
+                // DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) already handles
+                // premultiplied per-pixel alpha natively; reset any Win10
+                // `ACCENT_ENABLE_TRANSPARENTGRADIENT` policy that would otherwise
+                // outline the rectangular HWND bounds.
+                if (next_ex & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)) != 0 {
+                    let user32 = GetModuleHandleA(c"user32.dll".as_ptr());
+                    if !user32.is_null() {
+                        let proc_ptr =
+                            GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr());
+                        if !proc_ptr.is_null() {
+                            let set_wca: unsafe extern "system" fn(
+                                HWND,
+                                *mut WindowCompositionAttribData,
+                            )
+                                -> i32 = std::mem::transmute(proc_ptr);
+                            let mut accent = AccentPolicy {
+                                accent_state: 0,
+                                accent_flags: 0,
+                                gradient_color: 0,
+                                animation_id: 0,
+                            };
+                            let mut data = WindowCompositionAttribData {
+                                attrib: 0x13,
+                                pv_data: (&raw mut accent).cast(),
+                                cb_data: std::mem::size_of::<AccentPolicy>(),
+                            };
+                            let _ = set_wca(hwnd, &raw mut data);
+                        }
+                    }
+                }
+
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::set_ns_window_has_shadow(window, false);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+    }
+}
+
+/// Shapes the interactive hit-test & clip region of a fixed-size floating
+/// companion window on Windows (`SetWindowRgn`) and Linux Wayland
+/// (`wl_surface::set_input_region`) without ever resizing the surface,
+/// eliminating resize flashes while making surrounding transparent wings
+/// cross-process click-through to desktop apps underneath.
+///
+/// Pass `Some((x, y, width, height))` in logical pixels to restrict clicks to
+/// the active floating silhouette, or `None` to expose the full window bounds.
+pub fn set_floating_window_active_region(
+    window: &Window,
+    logical_rect: Option<(f32, f32, f32, f32)>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+            let scale = window.scale_factor();
+            // SAFETY: valid HWND borrowed from the active GPUI window. On success
+            // `SetWindowRgn` takes ownership of the `HRGN`; on failure we free it.
+            unsafe {
+                match logical_rect {
+                    Some((x, y, w, h)) => {
+                        let x1 = (x * scale).floor() as i32;
+                        let y1 = (y * scale).floor() as i32;
+                        let x2 = ((x + w) * scale).ceil() as i32;
+                        let y2 = ((y + h) * scale).ceil() as i32;
+                        let region = CreateRectRgn(x1, y1, x2, y2);
+                        if SetWindowRgn(hwnd, Some(region), false) == 0 {
+                            let _ = DeleteObject(region.into());
+                        }
+                    }
+                    None => {
+                        let _ = SetWindowRgn(hwnd, None, false);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland_session() {
+            match logical_rect {
+                Some((x, y, w, h)) => {
+                    let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+                    window.set_input_region(Some(&[rect]));
+                }
+                None => {
+                    window.set_input_region(None);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (window, logical_rect);
+    }
+}
+
+/// Returns the current global screen cursor position in physical device pixels on Windows.
+#[cfg(target_os = "windows")]
+pub fn windows_cursor_screen_pos() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    // SAFETY: valid stack `POINT` output pointer.
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
+/// Returns `((window_left, window_top), (work_left, work_top, work_right, work_bottom))`
+/// in physical device pixels for the monitor currently containing `window` on Windows.
+#[cfg(target_os = "windows")]
+pub fn windows_window_pos_and_work_area(
+    window: &Window,
+) -> Option<((i32, i32), (i32, i32, i32, i32))> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    let mut rect = RECT::default();
+    // SAFETY: valid HWND borrowed from the active GPUI window.
+    unsafe {
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return None;
+        }
+        let w = mi.rcWork;
+        Some(((rect.left, rect.top), (w.left, w.top, w.right, w.bottom)))
+    }
+}
+
+/// Moves a floating Windows HWND synchronously without changing its size
+/// (`SWP_NOSIZE`), avoiding `WM_SIZE` / DirectComposition `ResizeBuffers` flashes.
+#[cfg(target_os = "windows")]
+pub fn windows_move_window(window: &Window, x: i32, y: i32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        // SAFETY: valid HWND borrowed from the active GPUI window; `SWP_NOSIZE`
+        // only updates position (`WM_MOVE` does not re-enter GPUI `App` borrows).
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Applies or clears OS-level click-through transparency on the overlay window.
 pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]
     {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{COLORREF, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowLongPtrW,
+            SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
         };
 
         if let Ok(handle) = HasWindowHandle::window_handle(window)
@@ -149,17 +483,29 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
         {
             let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
             // SAFETY: valid HWND borrowed from the active GPUI window.
+            // A Win32 `WS_EX_LAYERED` window stays completely invisible (alpha 0)
+            // until `SetLayeredWindowAttributes(..., 255, LWA_ALPHA)` is called.
             unsafe {
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                let flags = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+                let click_flags = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
                 let next_style = if click_through {
-                    ex_style | flags
+                    ex_style | (WS_EX_LAYERED.0 as isize) | click_flags
                 } else {
-                    ex_style & !(WS_EX_TRANSPARENT.0 as isize)
+                    (ex_style | (WS_EX_LAYERED.0 as isize)) & !click_flags
                 };
                 if next_style != ex_style {
                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_style);
                 }
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -171,7 +517,15 @@ pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
 
     #[cfg(target_os = "linux")]
     {
-        linux_x11_shape::apply_x11_input_click_through(window, click_through);
+        if is_wayland_session() {
+            if click_through {
+                window.set_input_region(Some(&[]));
+            } else {
+                window.set_input_region(None);
+            }
+        } else {
+            linux_x11_shape::apply_x11_input_click_through(window, click_through);
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -233,6 +587,19 @@ mod macos_native {
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
                 std::mem::transmute(objc_msgSend as *const ());
             send(ns_window, sel, i8::from(click_through));
+        }
+    }
+
+    pub(super) fn set_ns_window_has_shadow(window: &Window, has_shadow: bool) {
+        // SAFETY: `setHasShadow:` takes Objective-C `BOOL` (`i8`).
+        unsafe {
+            let Some(ns_window) = ns_window_from_gpui(window) else {
+                return;
+            };
+            let sel = sel_registerName(c"setHasShadow:".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send(ns_window, sel, i8::from(has_shadow));
         }
     }
 }
@@ -423,6 +790,7 @@ impl BotLiveOverlaySurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        configure_frameless_transparent_window(window);
         exclude_window_from_capture(window);
         let initial_confirm = initial_live
             .as_ref()

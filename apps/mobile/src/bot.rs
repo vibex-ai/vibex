@@ -21,12 +21,13 @@ use vibex_backend::{
 use vibex_core::{
     AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar, BotEvent,
     BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMarkState,
-    BotItemId, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
-    BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord, BotStatusSnapshot,
-    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
-    FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind,
-    ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule,
-    ScheduledTaskStatus, UpdateBotRequest, VibexSessionId,
+    BotItemId, BotItemStatus, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
+    BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord,
+    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait,
+    BotWaitId, FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution,
+    PermissionResponseKind, ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask,
+    ScheduledTaskSchedule, ScheduledTaskStatus, SendBotMessageRequest, UpdateBotRequest,
+    VibexSessionId,
 };
 
 use crate::{bot_avatar::MobileAvatarClock, session::detach};
@@ -289,12 +290,12 @@ impl BotController {
         self.chat_banner
     }
 
-    /// Returns whether Desktop's `developer.vibex_bot_beta` feature toggle is enabled.
+    /// Returns whether the host currently has Vibex Bot enabled.
     pub(crate) fn is_feature_enabled(&self) -> bool {
         self.feature_enabled.get_untracked()
     }
 
-    /// Mirrors Desktop's `developer.vibex_bot_beta` feature toggle.
+    /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
     /// When disabled, all mobile Bot surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
         let was_enabled = self.feature_enabled.get_untracked();
@@ -1917,6 +1918,54 @@ impl BotController {
         });
     }
 
+    fn reply_needs_you_option(&self, entry_id: &str, option: &str) {
+        let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
+            return;
+        };
+        let reply_text = option.trim().to_owned();
+        if reply_text.is_empty() {
+            return;
+        }
+        self.inbox_busy.set(true);
+        self.inbox_error.set(None);
+        let controller = self.clone();
+        let bot_backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Some(item_id) = entry.item_id.clone() {
+                        bot_backend
+                            .update_item_status(item_id, BotItemStatus::Working, None)
+                            .await?;
+                    }
+                    bot_backend
+                        .send_bot_message(SendBotMessageRequest {
+                            bot_id: entry.bot_id.clone(),
+                            session_id: Some(entry.session_id.clone()),
+                            text: format!("> {}\n{reply_text}", entry.title),
+                            attachments: Vec::new(),
+                            desired_runtime: None,
+                            sender_label: None,
+                        })
+                        .await?;
+                    Ok::<(), BackendError>(())
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.inbox_busy.set(false);
+            match result {
+                Ok(Ok(())) => {
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
+                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
     fn snooze_needs_you(&self, entry_id: &str, until_ms: Option<i64>) {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
@@ -2255,6 +2304,12 @@ impl BotController {
                     let controller = self.clone();
                     Rc::new(move |entry_id: &str| controller.approve_needs_you(entry_id))
                 },
+                on_reply_option: Some({
+                    let controller = self.clone();
+                    Rc::new(move |entry_id: &str, option: &str| {
+                        controller.reply_needs_you_option(entry_id, option)
+                    })
+                }),
                 on_snooze: {
                     let controller = self.clone();
                     Rc::new(move |entry_id: &str| controller.snooze_needs_you(entry_id, None))
@@ -3508,6 +3563,7 @@ fn project_needs_you_cards(
                 avatar_svg,
                 title,
                 detail: entry.detail.clone(),
+                options: entry.options.clone(),
                 target_session_id,
                 can_approve: entry.approval_request_id.is_some(),
                 can_snooze: entry.item_id.is_some(),
@@ -4168,6 +4224,7 @@ mod tests {
             worker_session_id: None,
             title: "Approve deploy".to_owned(),
             detail: "Needs confirmation in side topic".to_owned(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
@@ -4184,6 +4241,7 @@ mod tests {
             worker_session_id: Some(worker_sid.clone()),
             title: "Worker approval".to_owned(),
             detail: "Needs confirmation in worker".to_owned(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,

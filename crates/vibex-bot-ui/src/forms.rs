@@ -140,6 +140,48 @@ pub(crate) fn humanize_tool_activity(
         } else {
             locale.tr("Updated 3D avatar", "已更新 3D 形象", "已更新 3D 形象")
         }
+    } else if lower.contains("bot_routine_list") {
+        if running {
+            locale.tr(
+                "Checking your scheduled routines…",
+                "正在查看定时任务列表…",
+                "正在檢視定時任務清單…",
+            )
+        } else {
+            locale.tr(
+                "Checked scheduled routines",
+                "已查看定时任务列表",
+                "已檢視定時任務清單",
+            )
+        }
+    } else if lower.contains("bot_routine_update") {
+        if running {
+            locale.tr(
+                "Updating a scheduled routine…",
+                "正在更新定时任务…",
+                "正在更新定時任務…",
+            )
+        } else {
+            locale.tr(
+                "Updated scheduled routine",
+                "已更新定时任务",
+                "已更新定時任務",
+            )
+        }
+    } else if lower.contains("bot_routine_delete") {
+        if running {
+            locale.tr(
+                "Removing a scheduled routine…",
+                "正在删除定时任务…",
+                "正在刪除定時任務…",
+            )
+        } else {
+            locale.tr(
+                "Removed scheduled routine",
+                "已删除定时任务",
+                "已刪除定時任務",
+            )
+        }
     } else if lower.contains("bot_routine") || lower.contains("bot_check_back") {
         if running {
             locale.tr(
@@ -461,6 +503,69 @@ pub(crate) fn humanize_permission_card(
                     "{bot} wants to save a preference or note to its durable memory.",
                     "{bot} 想把刚才的约定或偏好写进长期记忆，下次继续记住。",
                     "{bot} 想把剛才的約定或偏好寫進長期記憶，下次繼續記住。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_routine_list") {
+        (
+            locale
+                .tr(
+                    "List scheduled routines?",
+                    "想查看定时任务列表",
+                    "想檢視定時任務清單",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to inspect the current scheduled routines.",
+                    "{bot} 想查看当前已安排的定时任务列表。",
+                    "{bot} 想檢視目前安排的定時任務清單。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_routine_update") {
+        (
+            locale
+                .tr(
+                    "Update a scheduled routine?",
+                    "想修改一个定时任务",
+                    "想修改一個定時任務",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to update the schedule, status, or details of an existing routine.",
+                    "{bot} 想调整已有定时任务的计划、启停状态或内容。",
+                    "{bot} 想調整既有定時任務的排程、啟停狀態或內容。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_routine_delete") {
+        (
+            locale
+                .tr(
+                    "Delete a scheduled routine?",
+                    "想删除一个定时任务",
+                    "想刪除一個定時任務",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to remove an existing scheduled routine.",
+                    "{bot} 想删除一条已有的定时任务。",
+                    "{bot} 想刪除一條既有的定時任務。",
                     &[("bot", bot_name.to_string())],
                 )
             } else {
@@ -3253,6 +3358,30 @@ mod tests {
             humanize_tool_activity("vibex_bot_topic_archive", "", false, BotSpaceLocale::En)
                 .expect("topic archive label");
         assert!(topic_archive.contains("archive"));
+
+        let routine_list =
+            humanize_tool_activity("vibex_bot_routine_list", "", true, BotSpaceLocale::En)
+                .expect("routine list label");
+        assert!(routine_list.contains("Checking your scheduled routines"));
+
+        let routine_update = humanize_tool_activity(
+            "Agent-delegation_vibex_bot_routine_update",
+            "",
+            false,
+            BotSpaceLocale::En,
+        )
+        .expect("routine update label");
+        assert!(routine_update.contains("Updated scheduled routine"));
+
+        let routine_delete =
+            humanize_tool_activity("vibex_bot_routine_delete", "", false, BotSpaceLocale::ZhCn)
+                .expect("routine delete label");
+        assert!(routine_delete.contains("已删除定时任务"));
+
+        let routine_create =
+            humanize_tool_activity("vibex_bot_routine_create", "", true, BotSpaceLocale::En)
+                .expect("routine create label");
+        assert!(routine_create.contains("Scheduling a routine reminder"));
     }
 
     #[test]
@@ -3266,6 +3395,30 @@ mod tests {
         assert!(title.contains("表情"));
         assert!(body.contains("圆宝"));
         assert_eq!(tech.as_deref(), Some("Agent-delegation_vibex_react"));
+
+        let (list_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_routine_list",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::En,
+        );
+        assert!(list_title.contains("List scheduled routines"));
+
+        let (update_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_routine_update",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::ZhCn,
+        );
+        assert!(update_title.contains("修改"));
+
+        let (delete_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_routine_delete",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::ZhCn,
+        );
+        assert!(delete_title.contains("删除"));
     }
 
     #[test]

@@ -288,7 +288,7 @@ pub struct AgentSidebarItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentInstallView {
     pub managed: bool,
-    pub is_builtin: bool,
+    pub can_switch_program_preference: bool,
     pub installed: bool,
     pub install_status: AgentInstallStatus,
     pub managed_status: AgentManagedInstallStatus,

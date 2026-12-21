@@ -122,8 +122,48 @@ the new-session flow. Every change settles the split the same way: it dissolves
 back to the plain view once it has nothing left to split (one pane showing at
 most one session, or no session at all), so one pane with several tabs stays a
 split; closing its only pane, or merging it, dissolves it. It is local to the
-window and in memory only: never written into `SidebarOrganizationState`,
-never synced to mobile or remote clients, and dropped on an authority switch.
+desktop: never written into `SidebarOrganizationState`, never synced to mobile
+or remote clients, and never a reason to bump the sidebar revision.
+
+Unlike a group, an ad-hoc split has no single-Worktree rule: its panes may show
+sessions of different projects and Worktrees. The right-hand column, Git panel
+and file tree follow the focused session as they always do; in
+`WorkspaceStateScope::Group` a session the split shows is keyed by its own
+Worktree rather than by `group:<id>`, even when it is also a group member,
+because preview tabs and file paths are relative to one checkout. An empty pane
+(of a split or a group) offers **New chat here**
+(`open_new_session_in_pane`): a group pane opens the draft in the group's
+Worktree and files it into the group; an ad-hoc pane opens it in the Worktree of
+the session beside it (`PaneLayout::draft_anchor_session` — the nearest pane
+before it in reading order that shows a session, else the next one). The
+created session is placed in that pane (`place_new_session_in_pane`), and a
+pane that disappeared while the draft was open is simply skipped.
+
+The split is persisted per runtime authority in the additive
+`DesktopUiStateV1::session_split` map (`BTreeMap<authority, PaneLayout>`, keyed
+like `sidebar.arrangement_authority`; `serde(default)` and omitted while empty,
+so a document without a split keeps its bytes and older builds ignore it). Every
+layout change rewrites the active authority's entry and dissolving the split
+removes it; moving focus between its panes writes nothing, because a restored
+split takes its focus from the selected session. Loading normalizes each entry with
+`PaneLayout::normalize_persisted` (bounded ids, each session once, at most
+`SESSION_GROUP_PANE_LIMIT` panes, trailing panes closed first) and drops entries
+with nothing to split. Switching authority parks the split
+(`park_ad_hoc_pane_layout`) without touching the saved copy, and
+`restore_ad_hoc_pane_layout` brings it back once that authority's session list
+has loaded, dropping sessions that no longer exist and the panes they leave
+empty. A restored split applies no automatic layout, so
+`SESSION_GROUP_LIVE_PANE_LIMIT` (which bounds automatic layouts) is not involved;
+its panes load their timelines only when painted, like a group's.
+
+**Save as group** (title bar, beside Merge panes and Close pane) turns the split
+into a session group through `create_session_group`, then gives the group the
+split's arrangement and dissolves the split. Groups stay single-Worktree
+(`RemoteSessionGroup.workspace_id` and the mobile Worktree cards depend on it),
+so the action is enabled only when every session in the split shares one
+Worktree, the split holds at least two sessions, and none of them already
+belongs to a group (`SaveSplitAsGroupAvailability`); otherwise the button is
+disabled and its tooltip says why.
 
 Workbench state that a split shares has to be scoped to the pane when the
 surface it drives is per-pane. The Composer geometry (surface, input, and

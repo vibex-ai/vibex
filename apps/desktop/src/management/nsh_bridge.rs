@@ -19,8 +19,8 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use vibex_core::{
     AgentAuthContextStatus, AgentAuthMethodEffect, AgentAuthMethodKind, AgentBuiltinTool,
-    AgentInstallStatus, AgentManagedInstallStatus, AgentSourceKind, BrowserToolDelivery,
-    ComputerUseDelivery,
+    AgentInstallStatus, AgentManagedInstallStatus, AgentSnapshotEntry, AgentSourceKind,
+    BrowserToolDelivery, ComputerUseDelivery,
 };
 use vibex_desktop_model::{AgentOrderEntry, ManagementSection, ordered_agent_ids};
 use vibex_management_ui::{
@@ -258,6 +258,13 @@ impl ManagementNshState {
         *slot = Some(arc.clone());
         arc
     }
+}
+
+/// Returns true when the Agent can switch between local CLI and Vibex-managed
+/// runtime preferences in Config Center (non-custom Agents that have a
+/// Vibex-managed distribution).
+fn agent_supports_program_preference_switch(agent: &AgentSnapshotEntry) -> bool {
+    agent.source_kind != AgentSourceKind::Custom && agent.managed_install.managed
 }
 
 /// Encode raw image bytes into a `data:<mime>;base64,...` URI for NSH `ImageSrc`.
@@ -1359,7 +1366,7 @@ impl ManagementCenter {
 
         AgentInstallView {
             managed: state.managed,
-            is_builtin: agent.source_kind == AgentSourceKind::Builtin,
+            can_switch_program_preference: agent_supports_program_preference_switch(agent),
             installed: agent.installed,
             install_status: agent.install_status,
             managed_status: state.status,
@@ -2064,5 +2071,64 @@ mod tests {
             !Arc::ptr_eq(&second, &third),
             "mutated snapshot slices should allocate a new Arc pointer"
         );
+    }
+
+    #[test]
+    fn program_preference_switch_allows_managed_builtin_and_catalog_agents_only() {
+        let definitions = vibex_core::builtin_agent_definitions();
+        let mut switchable = 0usize;
+        let mut external_catalog = 0usize;
+        for def in &definitions {
+            let snapshot = AgentSnapshotEntry::from_definition(def, None, None);
+            let expected = vibex_core::acp_registry_agent_id(&def.id).is_some();
+            assert_eq!(
+                agent_supports_program_preference_switch(&snapshot),
+                expected,
+                "unexpected preference switch availability for {}",
+                def.id
+            );
+            if expected {
+                switchable += 1;
+            } else {
+                external_catalog += 1;
+            }
+        }
+        assert!(switchable >= 50);
+        assert_eq!(external_catalog, 2);
+
+        let gemini_def = definitions
+            .iter()
+            .find(|def| def.id.as_str() == "gemini")
+            .expect("gemini catalog definition");
+        assert_eq!(gemini_def.source_kind, AgentSourceKind::Catalog);
+        assert!(agent_supports_program_preference_switch(
+            &AgentSnapshotEntry::from_definition(gemini_def, None, None)
+        ));
+
+        let claude_def = definitions
+            .iter()
+            .find(|def| def.id.as_str() == "claude")
+            .expect("claude builtin definition");
+        assert_eq!(claude_def.source_kind, AgentSourceKind::Builtin);
+        assert!(agent_supports_program_preference_switch(
+            &AgentSnapshotEntry::from_definition(claude_def, None, None)
+        ));
+
+        for external_id in ["blackbox", "aider"] {
+            let def = definitions
+                .iter()
+                .find(|def| def.id.as_str() == external_id)
+                .expect("external catalog definition");
+            assert!(
+                !agent_supports_program_preference_switch(&AgentSnapshotEntry::from_definition(
+                    def, None, None
+                )),
+                "{external_id} has no managed runtime and must not expose a preference switch"
+            );
+        }
+
+        let mut custom = AgentSnapshotEntry::from_definition(claude_def, None, None);
+        custom.source_kind = AgentSourceKind::Custom;
+        assert!(!agent_supports_program_preference_switch(&custom));
     }
 }

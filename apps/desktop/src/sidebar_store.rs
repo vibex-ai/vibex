@@ -143,6 +143,7 @@ pub struct RuntimeSidebarProjectionCache {
 pub struct RuntimeSidebarSyncState {
     pub organization_revision: Option<u64>,
     pub queue_sync_disabled: bool,
+    pub deferred_snapshot_refresh: bool,
     pub pending_mutations: VecDeque<PendingRemoteSidebarMutation>,
     pub mutation_task: Option<Task<()>>,
     pub sync_generation: u64,
@@ -188,6 +189,7 @@ impl RuntimeSidebarSyncState {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.organization_revision = None;
         self.queue_sync_disabled = false;
+        self.deferred_snapshot_refresh = false;
         self.pending_mutations.clear();
         self.mutation_task = None;
     }
@@ -286,6 +288,16 @@ impl RuntimeSidebarStore {
         } else if let Some(entry) = self.entries.get_mut(runtime_id) {
             entry.queue_sync_disabled = false;
         }
+    }
+
+    pub fn mark_deferred_snapshot_refresh(&mut self, runtime_id: &str) {
+        self.entry_mut(runtime_id).deferred_snapshot_refresh = true;
+    }
+
+    pub fn take_deferred_snapshot_refresh(&mut self, runtime_id: &str) -> bool {
+        self.entries
+            .get_mut(runtime_id)
+            .is_some_and(|entry| std::mem::take(&mut entry.deferred_snapshot_refresh))
     }
 
     pub fn clear_pending_mutations(&mut self, runtime_id: &str) {
@@ -523,5 +535,19 @@ mod tests {
         assert!(!remote.session_auto_continue_paused("sess-off"));
         assert_eq!(remote.next_scheduled_message_at("sess-on"), Some(3_000));
         assert_eq!(remote.next_scheduled_message_at("sess-off"), None);
+    }
+
+    #[test]
+    fn deferred_snapshot_refresh_is_scoped_per_runtime_and_cleared_on_disconnect() {
+        let mut store = RuntimeSidebarStore::default();
+        assert!(!store.take_deferred_snapshot_refresh("remote-a"));
+
+        store.mark_deferred_snapshot_refresh("remote-a");
+        store.mark_deferred_snapshot_refresh("remote-b");
+        assert!(store.take_deferred_snapshot_refresh("remote-a"));
+        assert!(!store.take_deferred_snapshot_refresh("remote-a"));
+
+        store.disconnect_runtime("remote-b");
+        assert!(!store.take_deferred_snapshot_refresh("remote-b"));
     }
 }

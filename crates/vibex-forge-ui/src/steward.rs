@@ -33,6 +33,10 @@ use crate::{
 const DEFAULT_POLL_SECS: u32 = 120;
 const DEFAULT_BUDGET_MICRO_USD: Option<u64> = Some(10_000_000);
 const DEFAULT_MAX_WORKERS: u32 = 2;
+const STEWARD_STAGE_MAX_W: f32 = 780.0;
+const STEWARD_STAGE_PAD_X: f32 = 32.0;
+const STEWARD_STAGE_PAD_TOP: f32 = 28.0;
+const STEWARD_STAGE_PAD_BOTTOM: f32 = 40.0;
 
 /// Local reactive draft state for editing the active repository's Steward
 /// binding & automation policy before committing via `ForgeHubCommand::BindRepoSteward`.
@@ -201,6 +205,8 @@ pub fn render_steward_console(
                 .min_w(px(440.0))
                 .min_h(px(0.0))
                 .h_full()
+                .flex_col()
+                .bg(theme.canvas_bg)
                 .child(left_pane),
         )
         .child(
@@ -269,9 +275,8 @@ fn render_config_column(
 
     let mut content = view()
         .w_full()
-        .max_w(px(760.0))
-        .px(px(24.0))
-        .py(px(20.0))
+        .max_w(px(STEWARD_STAGE_MAX_W))
+        .min_w(px(0.0))
         .flex_col()
         .gap(px(16.0));
 
@@ -407,7 +412,16 @@ fn render_config_column(
     footer = footer.child(footer_btns);
     content = content.child(footer);
 
-    scroll().flex_1().size_full().child(content)
+    scroll().flex_1().min_h(px(0.0)).size_full().child(
+        view()
+            .w_full()
+            .flex_col()
+            .items_center()
+            .px(px(STEWARD_STAGE_PAD_X))
+            .pt(px(STEWARD_STAGE_PAD_TOP))
+            .pb(px(STEWARD_STAGE_PAD_BOTTOM))
+            .child(content),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
