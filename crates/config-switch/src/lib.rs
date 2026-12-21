@@ -91,8 +91,9 @@ pub mod program_resolution;
 mod provider_projection;
 pub use model_gateway::*;
 pub use program_resolution::{
-    ResolvedAgentProgram, classify_cli_install_method, host_shell_env_var, host_shell_env_vars,
-    host_shell_search_paths, is_macos_gui_app_binary, resolve_agent_program,
+    ResolvedAgentProgram, apply_user_cli_compatibility_policy,
+    check_user_cli_version_compatibility, classify_cli_install_method, host_shell_env_var,
+    host_shell_env_vars, host_shell_search_paths, is_macos_gui_app_binary, resolve_agent_program,
     resolve_codex_native_binary, resolve_user_native_cli_path, set_host_shell_env_vars,
     set_host_shell_search_paths,
 };
@@ -271,11 +272,15 @@ impl ProviderConfigService {
         })?;
         let config = AgentConfigRepository::get(&conn, agent_id)?;
         let managed = AgentManagedInstallationRepository::get(&conn, agent_id)?;
-        Ok(resolve_agent_program(
+        let discovery =
+            AgentDiscoveryRepository::latest_for_agent(&conn, agent_id, DEFAULT_AGENT_CWD_SCOPE)?;
+        Ok(resolve_agent_program_with_discovery(
             &definition,
             config.as_ref(),
             managed.as_ref(),
-        ))
+            discovery.as_ref(),
+        )
+        .resolved)
     }
 
     pub fn managed_install_root_for_agent(
@@ -532,7 +537,7 @@ impl ProviderConfigService {
         let definition = custom_agent_definition(&config).expect("new custom Agent is active");
         self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
         let mut snapshot = AgentSnapshotEntry::from_definition(&definition, Some(&config), None);
-        apply_resolved_program_to_snapshot(&mut snapshot, &definition, Some(&config), None);
+        apply_resolved_program_to_snapshot(&mut snapshot, &definition, Some(&config), None, None);
         Ok(snapshot)
     }
 
@@ -698,28 +703,34 @@ impl ProviderConfigService {
         if added && config.enabled && definition.runtime_kind == AgentRuntimeKind::Acp {
             self.ensure_default_acp_profile_for_agent(&conn, &definition, &config)?;
         }
+        let discovery = AgentDiscoveryRepository::latest_for_agent(
+            &conn,
+            &config.agent_id,
+            DEFAULT_AGENT_CWD_SCOPE,
+        )?;
         let mut reconciled_profiles = Vec::new();
         if reconcile_profiles
             && added
             && definition.runtime_kind == AgentRuntimeKind::Acp
             && (request.program_preference.is_some() || program_preference != previous_preference)
         {
-            let resolved =
-                resolve_agent_program(&definition, Some(&config), managed_record.as_ref());
-            if let Some(effective_command) = resolved.command.as_ref() {
+            let effective = resolve_agent_program_with_discovery(
+                &definition,
+                Some(&config),
+                managed_record.as_ref(),
+                discovery.as_ref(),
+            );
+            if !effective.rejected_by_version_policy
+                && let Some(effective_command) = effective.resolved.command.as_ref()
+            {
                 reconciled_profiles = self.reconcile_profiles_to_command(
                     &conn,
                     &config.agent_id,
                     effective_command,
-                    &resolved.extra_env,
+                    &effective.resolved.extra_env,
                 )?;
             }
         }
-        let discovery = AgentDiscoveryRepository::latest_for_agent(
-            &conn,
-            &config.agent_id,
-            DEFAULT_AGENT_CWD_SCOPE,
-        )?;
         let mut snapshot =
             AgentSnapshotEntry::from_definition(&definition, Some(&config), discovery.as_ref());
         apply_resolved_program_to_snapshot(
@@ -727,6 +738,7 @@ impl ProviderConfigService {
             &definition,
             Some(&config),
             managed_record.as_ref(),
+            discovery.as_ref(),
         );
         drop(conn);
         for profile in &reconciled_profiles {
@@ -772,8 +784,16 @@ impl ProviderConfigService {
             return Ok(0);
         }
         let managed_record = AgentManagedInstallationRepository::get(&conn, &agent_id)?;
+        let discovery =
+            AgentDiscoveryRepository::latest_for_agent(&conn, &agent_id, DEFAULT_AGENT_CWD_SCOPE)?;
         let (effective_command, extra_env) = if let Some(record) = managed_record.as_ref() {
-            let resolved = resolve_agent_program(&definition, existing.as_ref(), Some(record));
+            let resolved = resolve_agent_program_with_discovery(
+                &definition,
+                existing.as_ref(),
+                Some(record),
+                discovery.as_ref(),
+            )
+            .resolved;
             match resolved.command {
                 Some(resolved_command)
                     if !matches!(
@@ -976,6 +996,7 @@ impl ProviderConfigService {
             &definition,
             config.as_ref(),
             managed_record.as_ref(),
+            None,
         );
         let cwd_scope = request
             .cwd_scope
@@ -1018,6 +1039,7 @@ impl ProviderConfigService {
             &definition,
             config.as_ref(),
             managed_record.as_ref(),
+            Some(&discovery),
         );
         // Version discovery is normally idempotent. Only publish a profile
         // event when reconciling the detected identity actually changed the
@@ -2239,7 +2261,7 @@ impl ProviderConfigService {
             &conn,
             &provider_profile_id,
         )? {
-            return Ok(AcpProviderConfig {
+            let mut config = AcpProviderConfig {
                 command: runtime.command,
                 args: runtime.args,
                 env: runtime.safe_env_references,
@@ -2251,10 +2273,21 @@ impl ProviderConfigService {
                 modes: runtime.modes,
                 features: runtime.features,
                 disabled_tools: runtime.disabled_tools,
-            });
+            };
+            apply_dynamic_agent_program_to_profile_config(
+                &conn,
+                &runtime.version_identity.route.agent_id,
+                &mut config,
+            )?;
+            return Ok(config);
         }
         drop(conn);
-        self.get_acp_profile_config(provider_profile_id)
+        let mut config = self.get_acp_profile_config(provider_profile_id.clone())?;
+        let conn = self.open_connection()?;
+        if let Some(profile) = ProviderProfileRepository::get(&conn, &provider_profile_id)? {
+            apply_dynamic_agent_program_to_profile_config(&conn, &profile.agent_id, &mut config)?;
+        }
+        Ok(config)
     }
 
     pub fn get_acp_profile_config(
@@ -5249,21 +5282,268 @@ fn find_existing_skill_by_source_uri(
         .find(|skill| skill.source_uri.as_deref() == Some(source_uri)))
 }
 
+struct EffectiveAgentProgramResolution {
+    resolved: ResolvedAgentProgram,
+    rejected_by_version_policy: bool,
+}
+
+fn paths_refer_to_same_binary(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(canonical_left), Ok(canonical_right)) => canonical_left == canonical_right,
+        _ => false,
+    }
+}
+
+fn discovery_version_for_resolved_user_cli<'a>(
+    resolved: &ResolvedAgentProgram,
+    discovery: Option<&'a AgentDiscoveryRecord>,
+) -> Option<&'a str> {
+    let discovery = discovery?;
+    let version = discovery
+        .version
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let resolved_user_path = match &resolved.origin {
+        ResolvedAgentProgramOrigin::UserCli { binary_path, .. } => Some(binary_path.as_str()),
+        ResolvedAgentProgramOrigin::UserCliWithManagedAdapter { cli_path, .. } => {
+            Some(cli_path.as_str())
+        }
+        _ => None,
+    }?;
+    if let Some(recorded_path) = discovery.binary_path.as_deref()
+        && !paths_refer_to_same_binary(recorded_path, resolved_user_path)
+    {
+        return None;
+    }
+    Some(version)
+}
+
+fn resolve_agent_program_with_discovery(
+    definition: &AgentDefinition,
+    agent_config: Option<&AgentConfig>,
+    managed_record: Option<&AgentManagedInstallationRecord>,
+    discovery: Option<&AgentDiscoveryRecord>,
+) -> EffectiveAgentProgramResolution {
+    let raw = resolve_agent_program(definition, agent_config, managed_record);
+    let raw_was_user_backed = raw.origin.is_user_backed();
+    let Some(version) = discovery_version_for_resolved_user_cli(&raw, discovery) else {
+        return EffectiveAgentProgramResolution {
+            resolved: raw,
+            rejected_by_version_policy: false,
+        };
+    };
+    let mut gated =
+        apply_user_cli_compatibility_policy(definition, raw, Some(version), managed_record);
+    let rejected_by_version_policy = raw_was_user_backed
+        && matches!(gated.origin, ResolvedAgentProgramOrigin::Unavailable { .. });
+    if !rejected_by_version_policy {
+        match &mut gated.origin {
+            ResolvedAgentProgramOrigin::UserCli {
+                version: origin_version,
+                ..
+            } if origin_version.is_none() => {
+                *origin_version = Some(version.to_string());
+            }
+            ResolvedAgentProgramOrigin::UserCliWithManagedAdapter { cli_version, .. }
+                if cli_version.is_none() =>
+            {
+                *cli_version = Some(version.to_string());
+            }
+            _ => {}
+        }
+    }
+    EffectiveAgentProgramResolution {
+        resolved: gated,
+        rejected_by_version_policy,
+    }
+}
+
+fn executable_basename_matches(command: &str, candidate: &str) -> bool {
+    let command_name = Path::new(command.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(command.trim());
+    let candidate_name = Path::new(candidate.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(candidate.trim());
+    #[cfg(windows)]
+    {
+        if command_name.eq_ignore_ascii_case(candidate_name) {
+            return true;
+        }
+        let strip_win_ext = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            for ext in [".exe", ".cmd", ".bat", ".ps1"] {
+                if lower.ends_with(ext) {
+                    return &name[..name.len() - ext.len()];
+                }
+            }
+            name
+        };
+        strip_win_ext(command_name).eq_ignore_ascii_case(strip_win_ext(candidate_name))
+    }
+    #[cfg(not(windows))]
+    {
+        command_name.eq_ignore_ascii_case(candidate_name)
+    }
+}
+
+/// Returns true when a persisted ACP Profile still points at a built-in,
+/// preset, Vibex-managed, or standard user-CLI command for `definition` rather
+/// than an explicit custom command override (for example a wrapper script or
+/// test fixture).
+fn profile_command_uses_agent_managed_or_default_runtime(
+    definition: &AgentDefinition,
+    agent_config: Option<&AgentConfig>,
+    managed_record: Option<&AgentManagedInstallationRecord>,
+    config: &AcpProviderConfig,
+) -> bool {
+    let cmd = config.command.trim();
+    if cmd.is_empty() {
+        return true;
+    }
+    if definition
+        .command
+        .as_ref()
+        .is_some_and(|def_cmd| def_cmd.command.trim() == cmd)
+    {
+        return true;
+    }
+    let preset_id = agent_config
+        .map(|cfg| &cfg.params)
+        .unwrap_or(&definition.params)
+        .get("preset")
+        .and_then(serde_json::Value::as_str);
+    if preset_id
+        .and_then(|id| {
+            bundled_acp_catalog_presets()
+                .into_iter()
+                .find(|preset| preset.preset_id == id)
+        })
+        .is_some_and(|preset| preset.default_config.command.trim() == cmd)
+    {
+        return true;
+    }
+    let managed_root = managed_record
+        .and_then(|record| record.install_root.as_deref())
+        .filter(|root| !root.trim().is_empty())
+        .map(PathBuf::from);
+    if managed_record
+        .and_then(|record| record.command.as_ref())
+        .is_some_and(|managed_cmd| managed_cmd.command.trim() == cmd)
+    {
+        return true;
+    }
+    if let Some(root) = managed_root.as_deref()
+        && Path::new(cmd).starts_with(root)
+    {
+        return true;
+    }
+    if classify_cli_install_method(Path::new(cmd), managed_root.as_deref())
+        == vibex_core::CliInstallMethod::VibexManaged
+    {
+        return true;
+    }
+    vibex_core::builtin_agent_user_acp_command_candidates(definition)
+        .iter()
+        .any(|candidate| {
+            executable_basename_matches(cmd, &candidate.command) && config.args == candidate.args
+        })
+}
+
+/// Re-applies the Agent's live `AgentProgramPreference` (`PreferUser` /
+/// `PreferManaged`) and user-CLI version compatibility policy when launching
+/// through a `ProviderProfile` or `ModelRoute`, while leaving explicit custom
+/// command overrides untouched.
+fn apply_dynamic_agent_program_to_profile_config(
+    conn: &vibex_db::DbConnection,
+    agent_id: &AgentId,
+    config: &mut AcpProviderConfig,
+) -> VibexResult<()> {
+    let Some(definition) = agent_definition(conn, agent_id)? else {
+        return Ok(());
+    };
+    if definition.source_kind == vibex_core::AgentSourceKind::Custom {
+        return Ok(());
+    }
+    let agent_config = AgentConfigRepository::get(conn, agent_id)?;
+    if agent_config
+        .as_ref()
+        .is_some_and(|cfg| cfg.program_preference == AgentProgramPreference::CustomCommand)
+    {
+        return Ok(());
+    }
+    let managed_record = AgentManagedInstallationRepository::get(conn, agent_id)?;
+    if !profile_command_uses_agent_managed_or_default_runtime(
+        &definition,
+        agent_config.as_ref(),
+        managed_record.as_ref(),
+        config,
+    ) {
+        return Ok(());
+    }
+    let discovery =
+        AgentDiscoveryRepository::latest_for_agent(conn, agent_id, DEFAULT_AGENT_CWD_SCOPE)?;
+    let effective = resolve_agent_program_with_discovery(
+        &definition,
+        agent_config.as_ref(),
+        managed_record.as_ref(),
+        discovery.as_ref(),
+    );
+    if effective.rejected_by_version_policy
+        && let ResolvedAgentProgramOrigin::Unavailable { reason } = &effective.resolved.origin
+    {
+        return Err(
+            VibexError::capability("user_cli_version_incompatible", reason.clone())
+                .with_diagnostic("agentId", agent_id.as_str()),
+        );
+    }
+    if !matches!(
+        effective.resolved.origin,
+        ResolvedAgentProgramOrigin::Unavailable { .. }
+    ) && let Some(command) = effective.resolved.command
+    {
+        config.command = command.command;
+        config.args = command.args;
+        apply_bridge_env_to_acp_config(config, &effective.resolved.extra_env);
+    }
+    Ok(())
+}
+
 fn apply_resolved_program_to_snapshot(
     snapshot: &mut AgentSnapshotEntry,
     definition: &AgentDefinition,
     config: Option<&AgentConfig>,
     managed_record: Option<&AgentManagedInstallationRecord>,
+    discovery: Option<&AgentDiscoveryRecord>,
 ) {
     if let Some(record) = managed_record {
         snapshot.apply_managed_install_state(record.state.clone());
     }
-    let resolved = resolve_agent_program(definition, config, managed_record);
+    let effective =
+        resolve_agent_program_with_discovery(definition, config, managed_record, discovery);
+    let resolved = effective.resolved;
     snapshot.program_preference = resolved.preference;
     if let Some(command) = resolved.command {
         snapshot.command = Some(command);
     }
-    if snapshot.added
+    if effective.rejected_by_version_policy {
+        snapshot.runtime_status = AgentRuntimeStatus::Unavailable;
+        if let ResolvedAgentProgramOrigin::Unavailable { reason } = &resolved.origin {
+            snapshot
+                .diagnostics
+                .retain(|entry| entry.key != "userCliCompatibility");
+            snapshot.diagnostics.push(ProviderBindingMetadata {
+                key: "userCliCompatibility".to_string(),
+                value: reason.clone(),
+            });
+        }
+    } else if snapshot.added
         && matches!(
             resolved.origin,
             ResolvedAgentProgramOrigin::UserCli { .. }
@@ -5318,16 +5598,14 @@ fn build_agent_snapshots(
         .iter()
         .map(|definition| {
             let config = configs_by_id.get(&definition.id).copied();
-            let mut snapshot = AgentSnapshotEntry::from_definition(
-                definition,
-                config,
-                discoveries.get(&definition.id),
-            );
+            let discovery = discoveries.get(&definition.id);
+            let mut snapshot = AgentSnapshotEntry::from_definition(definition, config, discovery);
             apply_resolved_program_to_snapshot(
                 &mut snapshot,
                 definition,
                 config,
                 managed_installations.get(&definition.id),
+                discovery,
             );
             snapshot
         })
@@ -5537,6 +5815,8 @@ fn probe_explicit_agent_version(
 /// package's. A managed install records the authoritative npm version instead.
 fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'static str]> {
     match agent_id {
+        "claude" => Some(&["claude"]),
+        "gemini" => Some(&["gemini"]),
         "opencode" => Some(&["opencode"]),
         "codewhale" => Some(&["codewhale"]),
         "crow-cli" => Some(&["crow-cli"]),
@@ -6434,8 +6714,23 @@ fn default_acp_runtime_config_for_agent(
     })?;
     let agent_config = AgentConfigRepository::get(conn, agent_id)?;
     let managed_record = AgentManagedInstallationRepository::get(conn, agent_id)?;
-    let resolved =
-        resolve_agent_program(&definition, agent_config.as_ref(), managed_record.as_ref());
+    let discovery =
+        AgentDiscoveryRepository::latest_for_agent(conn, agent_id, DEFAULT_AGENT_CWD_SCOPE)?;
+    let effective = resolve_agent_program_with_discovery(
+        &definition,
+        agent_config.as_ref(),
+        managed_record.as_ref(),
+        discovery.as_ref(),
+    );
+    if effective.rejected_by_version_policy
+        && let ResolvedAgentProgramOrigin::Unavailable { reason } = &effective.resolved.origin
+    {
+        return Err(
+            VibexError::capability("user_cli_version_incompatible", reason.clone())
+                .with_diagnostic("agentId", agent_id.as_str()),
+        );
+    }
+    let resolved = effective.resolved;
     let preset_id = agent_config
         .as_ref()
         .map(|config| &config.params)
@@ -15040,6 +15335,276 @@ Authorization = "Bearer should-not-be-stored"
             !request.to_ascii_lowercase().contains("authorization:"),
             "a blank key must not be sent as an empty credential: {request}"
         );
+    }
+
+    #[test]
+    fn user_cli_compatibility_policy_gates_incompatible_versions_and_falls_back_to_managed() {
+        let _env_lock = env_mutex().lock().unwrap();
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let bin_dir = dir.path().join("user-bin");
+        write_fake_executable(&bin_dir, "kimi");
+        let user_kimi = bin_dir.join(if cfg!(windows) { "kimi.cmd" } else { "kimi" });
+        let _path_guard = EnvVarGuard::set("PATH", &bin_dir);
+
+        let service = ProviderConfigService::new(&db_path);
+        let agent_id = AgentId::parse("kimi").unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(AgentProgramPreference::PreferUser),
+            })
+            .unwrap();
+
+        // Record an incompatible probed user CLI version (< 1.0.0) without a managed copy.
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            AgentDiscoveryRepository::insert(
+                &conn,
+                &AgentDiscoveryRecord {
+                    discovery_record_id: "disc-kimi-old".to_string(),
+                    agent_id: agent_id.clone(),
+                    cwd_scope: DEFAULT_AGENT_CWD_SCOPE.to_string(),
+                    install_status: AgentInstallStatus::Installed,
+                    config_status: AgentConfigStatus::Configured,
+                    runtime_status: AgentRuntimeStatus::Ready,
+                    binary_path: Some(user_kimi.to_string_lossy().into_owned()),
+                    version: Some("0.8.2".to_string()),
+                    native_config_paths: Vec::new(),
+                    models: Vec::new(),
+                    modes: vec!["default".to_string()],
+                    diagnostics: Vec::new(),
+                    discovered_at_ms: unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+        }
+
+        let snapshot = service
+            .list_agents_cached(AgentListRequest {
+                include_disabled: true,
+            })
+            .unwrap()
+            .agents
+            .into_iter()
+            .find(|agent| agent.id == agent_id)
+            .expect("kimi snapshot");
+        assert_eq!(snapshot.runtime_status, AgentRuntimeStatus::Unavailable);
+        assert!(matches!(
+            snapshot.resolved_origin,
+            Some(ResolvedAgentProgramOrigin::Unavailable { ref reason })
+                if reason.contains("0.8.2") && reason.contains("1.0.0")
+        ));
+        let launch_err = service.get_agent_acp_runtime_config(&agent_id).unwrap_err();
+        assert_eq!(launch_err.code, "user_cli_version_incompatible");
+
+        // Once a usable managed copy is installed, resolution transparently degrades to ManagedCopy.
+        let managed_root = dir.path().join("managed/agents/kimi/2.10.1");
+        std::fs::create_dir_all(&managed_root).unwrap();
+        let managed_bin = managed_root.join("kimi");
+        std::fs::write(&managed_bin, b"#!/bin/sh\n").unwrap();
+        {
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: agent_id.clone(),
+                    registry_agent_id: "kimi".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Npm),
+                        installed_version: Some("2.10.1".to_string()),
+                        available_version: Some("2.10.1".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(unix_timestamp_ms()),
+                    },
+                    command: Some(AgentCommandConfig {
+                        command: managed_bin.to_string_lossy().into_owned(),
+                        args: vec!["acp".to_string()],
+                    }),
+                    install_root: Some(managed_root.to_string_lossy().into_owned()),
+                    updated_at_ms: unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+        }
+
+        let resolved = service.resolve_agent_program_for_agent(&agent_id).unwrap();
+        assert!(matches!(
+            resolved.origin,
+            ResolvedAgentProgramOrigin::ManagedCopy { ref binary_path, .. }
+                if binary_path == &managed_bin.to_string_lossy()
+        ));
+        let launch_cfg = service.get_agent_acp_runtime_config(&agent_id).unwrap();
+        assert_eq!(launch_cfg.command, managed_bin.to_string_lossy());
+    }
+
+    #[test]
+    fn get_acp_profile_config_for_launch_dynamically_follows_prefer_user_and_preserves_custom_commands()
+     {
+        let _env_lock = env_mutex().lock().unwrap();
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        let empty_path_dir = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&empty_path_dir).unwrap();
+        let managed_root = dir.path().join("managed/agents/opencode/1.0.0");
+        std::fs::create_dir_all(&managed_root).unwrap();
+        let managed_bin = managed_root.join("opencode");
+        std::fs::write(&managed_bin, b"#!/bin/sh\n").unwrap();
+
+        let service = ProviderConfigService::new(&db_path);
+        let agent_id = AgentId::parse("opencode").unwrap();
+
+        // Install managed copy while no user CLI is on PATH, and create a ProviderProfile under PreferUser.
+        {
+            let _path_guard = EnvVarGuard::set("PATH", &empty_path_dir);
+            let mut conn = vibex_db::open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+            vibex_db::AgentManagedInstallationRepository::upsert(
+                &conn,
+                &vibex_db::AgentManagedInstallationRecord {
+                    agent_id: agent_id.clone(),
+                    registry_agent_id: "opencode".to_string(),
+                    state: vibex_core::AgentManagedInstallState {
+                        managed: true,
+                        status: vibex_core::AgentManagedInstallStatus::Installed,
+                        distribution_kind: Some(vibex_core::AgentManagedDistributionKind::Binary),
+                        installed_version: Some("1.0.0".to_string()),
+                        available_version: Some("1.0.0".to_string()),
+                        last_error_code: None,
+                        last_error_message: None,
+                        updated_at_ms: Some(unix_timestamp_ms()),
+                    },
+                    command: Some(AgentCommandConfig {
+                        command: managed_bin.to_string_lossy().into_owned(),
+                        args: vec!["acp".to_string()],
+                    }),
+                    install_root: Some(managed_root.to_string_lossy().into_owned()),
+                    updated_at_ms: unix_timestamp_ms(),
+                },
+            )
+            .unwrap();
+            drop(conn);
+
+            service
+                .update_agent_config(AgentUpdateConfigRequest {
+                    agent_id: agent_id.clone(),
+                    added: Some(true),
+                    enabled: Some(true),
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: None,
+                    env: None,
+                    params: None,
+                    program_preference: Some(AgentProgramPreference::PreferUser),
+                })
+                .unwrap();
+        }
+
+        let managed_profile = {
+            let _path_guard = EnvVarGuard::set("PATH", &empty_path_dir);
+            service
+                .create_acp_profile(vibex_core::AcpProviderProfileCreateRequest {
+                    agent_id: Some(agent_id.clone()),
+                    display_name: "Managed fallback profile".to_string(),
+                    account_alias: None,
+                    preset_id: None,
+                    config: Some(AcpProviderConfig {
+                        command: managed_bin.to_string_lossy().into_owned(),
+                        args: vec!["acp".to_string()],
+                        env: Vec::new(),
+                        cwd_template: Some("{workspaceRoot}".to_string()),
+                        process_strategy: AcpProcessStrategy::default(),
+                        terminal_tools: false,
+                        terminal_auth: false,
+                        models: Vec::new(),
+                        modes: Vec::new(),
+                        features: default_acp_preset_features(),
+                        disabled_tools: Vec::new(),
+                    }),
+                })
+                .unwrap()
+        };
+
+        // An explicit custom wrapper profile must never be hijacked by dynamic resolution.
+        let custom_wrapper = dir.path().join("my-custom-acp-wrapper");
+        std::fs::write(&custom_wrapper, b"#!/bin/sh\n").unwrap();
+        let custom_profile = service
+            .create_acp_profile(vibex_core::AcpProviderProfileCreateRequest {
+                agent_id: Some(agent_id.clone()),
+                display_name: "Custom wrapper profile".to_string(),
+                account_alias: None,
+                preset_id: None,
+                config: Some(AcpProviderConfig {
+                    command: custom_wrapper.to_string_lossy().into_owned(),
+                    args: vec!["--serve".to_string()],
+                    env: Vec::new(),
+                    cwd_template: Some("{workspaceRoot}".to_string()),
+                    process_strategy: AcpProcessStrategy::default(),
+                    terminal_tools: false,
+                    terminal_auth: false,
+                    models: Vec::new(),
+                    modes: Vec::new(),
+                    features: default_acp_preset_features(),
+                    disabled_tools: Vec::new(),
+                }),
+            })
+            .unwrap();
+
+        // Later, the user installs a local `opencode` CLI on PATH without manually re-saving the profile.
+        let user_bin_dir = dir.path().join("user-bin");
+        write_fake_executable(&user_bin_dir, "opencode");
+        let user_opencode = user_bin_dir.join(if cfg!(windows) {
+            "opencode.cmd"
+        } else {
+            "opencode"
+        });
+        let _path_guard = EnvVarGuard::set("PATH", &user_bin_dir);
+
+        let dynamic_launch = service
+            .get_acp_profile_config_for_launch(managed_profile.id.clone())
+            .unwrap();
+        assert_eq!(dynamic_launch.command, user_opencode.to_string_lossy());
+        assert_eq!(dynamic_launch.args, vec!["acp".to_string()]);
+
+        let custom_launch = service
+            .get_acp_profile_config_for_launch(custom_profile.id.clone())
+            .unwrap();
+        assert_eq!(custom_launch.command, custom_wrapper.to_string_lossy());
+        assert_eq!(custom_launch.args, vec!["--serve".to_string()]);
+
+        // Switching preference to PreferManaged immediately resolves back to managed_bin on launch.
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id,
+                added: None,
+                enabled: None,
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: None,
+                program_preference: Some(AgentProgramPreference::PreferManaged),
+            })
+            .unwrap();
+        let managed_launch = service
+            .get_acp_profile_config_for_launch(managed_profile.id)
+            .unwrap();
+        assert_eq!(managed_launch.command, managed_bin.to_string_lossy());
     }
 }
 
