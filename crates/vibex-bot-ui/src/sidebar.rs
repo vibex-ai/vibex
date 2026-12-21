@@ -15,8 +15,9 @@ use vibex_core::{
 use crate::{
     avatar::{AvatarLiveClock, bot_avatar_live_passive, bot_group_avatar},
     bridge::{
-        BotSidebarGroup, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot,
-        BotSpaceViewTarget, OverlayDismissScope,
+        BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
+        BotSidebarMultiInstanceMode, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
+        BotSpaceSnapshot, BotSpaceViewTarget, OverlayDismissScope,
     },
     controls::{
         direct_topic_display_title, format_time_hm, icon_btn, is_default_bot_home_title,
@@ -3484,6 +3485,1630 @@ pub(crate) fn render_sidebar_overlays(
     })
 }
 
+fn section_bot_activity_timestamp_ms(
+    s: &BotStatusSnapshot,
+    section: &BotRuntimeSectionSnapshot,
+) -> i64 {
+    section
+        .bot_last_activity_ms
+        .get(&s.bot.id)
+        .copied()
+        .unwrap_or(0)
+        .max(s.bot.updated_at_ms)
+}
+
+fn sort_section_bots(
+    bots: &mut [&BotStatusSnapshot],
+    section: &BotRuntimeSectionSnapshot,
+    sort: BotSidebarSort,
+) {
+    match sort {
+        BotSidebarSort::Updated => {
+            bots.sort_by(|a, b| {
+                section_bot_activity_timestamp_ms(b, section)
+                    .cmp(&section_bot_activity_timestamp_ms(a, section))
+                    .then_with(|| {
+                        a.bot
+                            .name
+                            .to_ascii_lowercase()
+                            .cmp(&b.bot.name.to_ascii_lowercase())
+                    })
+                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+            });
+        }
+        BotSidebarSort::Name => {
+            bots.sort_by(|a, b| {
+                a.bot
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.bot.name.to_ascii_lowercase())
+                    .then_with(|| {
+                        section_bot_activity_timestamp_ms(b, section)
+                            .cmp(&section_bot_activity_timestamp_ms(a, section))
+                    })
+                    .then_with(|| a.bot.id.as_str().cmp(b.bot.id.as_str()))
+            });
+        }
+    }
+}
+
+fn render_runtime_status_banner(
+    section: &BotRuntimeSectionSnapshot,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> Option<AnyElement> {
+    let rt_id = section.runtime_id.clone();
+    if section.needs_attention_home_conflict {
+        return Some(
+            button()
+                .on_press(move || {
+                    bridge.send(BotSpaceCommand::ConnectRuntime {
+                        runtime_id: rt_id.clone(),
+                    });
+                })
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(
+                    theme.warning,
+                    if theme.dark { 0.16 } else { 0.11 },
+                ))
+                .hover(move |s| {
+                    s.bg(with_alpha(
+                        theme.warning,
+                        if theme.dark { 0.22 } else { 0.16 },
+                    ))
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme.warning),
+                )
+                .child(
+                    text(locale.tr(
+                        "Remote home in use · click to choose",
+                        "远端目录正在使用 · 点击选择",
+                        "遠端目錄正在使用 · 點擊選擇",
+                    ))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.warning)
+                    .truncate(),
+                )
+                .into_element(),
+        );
+    }
+
+    if !section.is_online && !section.is_connecting {
+        let offline_label = section
+            .offline_relative_label
+            .clone()
+            .unwrap_or_else(|| locale.tr("Offline", "离线", "離線").to_string());
+        return Some(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(9.0))
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(offline_label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            bridge.send(BotSpaceCommand::ConnectRuntime {
+                                runtime_id: rt_id.clone(),
+                            });
+                        })
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_card)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            text(locale.tr("Reconnect", "重连", "重連"))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg),
+                        ),
+                )
+                .into_element(),
+        );
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_runtime_section_header(
+    section: &BotRuntimeSectionSnapshot,
+    total_items: usize,
+    is_expanded: bool,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let dot_color = match section.health_tone {
+        BotRuntimeHealthTone::Ready => theme.success,
+        BotRuntimeHealthTone::Warning => theme.warning,
+        BotRuntimeHealthTone::Danger => theme.danger,
+        BotRuntimeHealthTone::Muted => with_alpha(theme.fg_muted, 0.45),
+    };
+    let header_bg = if section.is_focal {
+        with_alpha(theme.fg, if theme.dark { 0.06 } else { 0.05 })
+    } else {
+        with_alpha(theme.fg, if theme.dark { 0.032 } else { 0.028 })
+    };
+    let header_hover = with_alpha(theme.fg, if theme.dark { 0.085 } else { 0.068 });
+    let header_border = with_alpha(
+        theme.border,
+        if section.is_focal {
+            if theme.dark { 0.72 } else { 0.65 }
+        } else if theme.dark {
+            0.38
+        } else {
+            0.42
+        },
+    );
+    let icon_color = if section.is_online {
+        with_alpha(theme.fg, 0.78)
+    } else {
+        with_alpha(theme.fg_muted, 0.55)
+    };
+    let name_color = if section.is_online {
+        theme.fg
+    } else {
+        with_alpha(theme.fg, 0.58)
+    };
+
+    let rt_toggle = section.runtime_id.clone();
+    let b_toggle = bridge.clone();
+    let mut main_btn = button()
+        .on_press(move || {
+            b_toggle.send(BotSpaceCommand::ToggleRuntimeSectionCollapsed {
+                runtime_id: rt_toggle.clone(),
+            });
+        })
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    svg(if is_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.fg_muted),
+                )
+                .child(
+                    view()
+                        .flex_shrink_0()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    svg(if section.is_local {
+                        icons::monitor()
+                    } else {
+                        icons::server()
+                    })
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+                )
+                .child(
+                    text(section.display_name.clone())
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(name_color)
+                        .truncate(),
+                ),
+        );
+
+    let trailing: AnyElement = if section.needs_attention_home_conflict {
+        text(locale.tr("Needs action", "待处理", "待處理"))
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.warning)
+            .into_element()
+    } else if section.is_connecting {
+        text(locale.tr("Connecting", "连接中", "連線中"))
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.warning)
+            .into_element()
+    } else if !section.is_online {
+        let label = section
+            .offline_relative_label
+            .clone()
+            .unwrap_or_else(|| locale.tr("Offline", "离线", "離線").to_string());
+        text(label)
+            .flex_shrink_0()
+            .text_size(px(11.0))
+            .text_color(with_alpha(theme.fg_muted, 0.72))
+            .into_element()
+    } else {
+        let mut meta = view()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text(section.route_label.clone())
+                    .text_size(px(11.0))
+                    .text_color(with_alpha(theme.fg_muted, 0.78)),
+            );
+        if total_items > 0 {
+            meta = meta.child(
+                view()
+                    .min_w(px(18.0))
+                    .h(px(18.0))
+                    .px(px(5.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.06 }))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        text(total_items.to_string())
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+        meta.into_element()
+    };
+
+    main_btn = main_btn.child(trailing);
+
+    let mut row = view()
+        .w_full()
+        .h(px(32.0))
+        .px(px(8.0))
+        .rounded(px(9.0))
+        .bg(header_bg)
+        .border_1()
+        .border_color(header_border)
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .transition_all()
+        .duration(120.0)
+        .ease_out()
+        .hover(move |s| s.bg(header_hover))
+        .child(main_btn);
+
+    if section.is_online {
+        let rt_create = section.runtime_id.clone();
+        row = row.child(icon_btn(
+            icons::plus(),
+            20.0,
+            11.5,
+            theme.fg_muted,
+            theme.surface_hover,
+            None,
+            move || {
+                bridge.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                    runtime_id: rt_create.clone(),
+                });
+            },
+        ));
+    }
+
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mirrored_bot_row(
+    runtime_id: &str,
+    s: &BotStatusSnapshot,
+    section: &BotRuntimeSectionSnapshot,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let pal = bot_palette(s.bot.avatar.tile_color, theme.dark);
+    let needs_item = s.needs_you.first();
+    let (preview_text, preview_is_attention) = if let Some(n) = needs_item {
+        let label = locale.tr_fmt(
+            "Needs you · {title}",
+            "待确认 · {title}",
+            "待確認 · {title}",
+            &[("title", n.title.clone())],
+        );
+        (label, true)
+    } else {
+        let txt = section
+            .bot_previews
+            .get(&s.bot.id)
+            .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
+            .or_else(|| {
+                if s.bot.description.trim().is_empty() {
+                    None
+                } else {
+                    Some(s.bot.description.clone())
+                }
+            })
+            .unwrap_or_else(|| {
+                locale
+                    .tr("Ready to chat", "随时可以对话", "隨時可以對話")
+                    .to_string()
+            });
+        (txt, false)
+    };
+    let is_working = section.is_online
+        && (matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty());
+    let is_paused = s.bot.paused;
+    let unread = if section.is_online { s.unread_count } else { 0 };
+    let accent_col = pal.accent;
+
+    let mut av_box = view()
+        .relative()
+        .flex_shrink_0()
+        .child(bot_avatar_live_passive(
+            s.bot.id.as_str(),
+            &s.bot.avatar,
+            if section.is_online {
+                s.expression
+            } else {
+                BotExpressionState::Idle
+            },
+            40.0,
+            theme.dark,
+            false,
+            avatar_clock,
+        ));
+    if is_working || preview_is_attention || is_paused {
+        let dot_color = if preview_is_attention {
+            theme.warning
+        } else if is_working {
+            pal.accent
+        } else {
+            theme.fg_muted
+        };
+        let mut dot = view()
+            .absolute()
+            .bottom(px(0.0))
+            .right(px(0.0))
+            .size(px(9.5))
+            .rounded_full()
+            .bg(dot_color)
+            .border(px(1.8))
+            .border_color(theme.sidebar_bg);
+        if is_working || preview_is_attention {
+            dot = dot.animate_pulse();
+        }
+        av_box = av_box.child(dot);
+    }
+
+    let activity_ts_ms = section_bot_activity_timestamp_ms(s, section);
+    let ts_label = if activity_ts_ms > 0 {
+        format_time_hm(activity_ts_ms)
+    } else {
+        String::new()
+    };
+    let has_ts = !ts_label.is_empty();
+    let topics: &[BotHomeSessionSummary] = section
+        .bot_topics
+        .get(&s.bot.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let active_session_id = section
+        .selected_session_by_bot
+        .get(&s.bot.id)
+        .or(s.bot.home_session_id.as_ref());
+    let expanded_bots = signals.expanded_bots.get();
+    let collapsed_bots = signals.collapsed_bots.get();
+    let topics_expanded = is_bot_topics_expanded(
+        &s.bot.id,
+        topics,
+        active_session_id,
+        &expanded_bots,
+        &collapsed_bots,
+    );
+    let has_subtopics = topics.iter().any(|t| !t.is_home);
+    let active_subtopic_count = topics
+        .iter()
+        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
+        .count();
+
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.5))
+        .child(
+            text(s.bot.name.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if section.is_online {
+                    theme.fg
+                } else {
+                    with_alpha(theme.fg, 0.72)
+                })
+                .truncate(),
+        );
+    if is_paused {
+        name_cluster = name_cluster.child(
+            text(locale.tr("Paused", "已暂停", "已暫停"))
+                .flex_shrink_0()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.warning),
+        );
+    }
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(name_cluster)
+        .child(when(
+            move || has_ts,
+            move || {
+                text(ts_label.clone())
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(if is_working {
+                        accent_col
+                    } else {
+                        theme.fg_muted
+                    })
+            },
+        ));
+
+    let mut preview_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            text(preview_text)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(if preview_is_attention {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if preview_is_attention {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                })
+                .truncate(),
+        );
+    if unread > 0 {
+        preview_row = preview_row.child(
+            view()
+                .flex_shrink_0()
+                .min_w(px(17.0))
+                .h(px(17.0))
+                .px(px(5.0))
+                .rounded_full()
+                .bg(theme.success)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(unread.to_string())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(contrast_fg(theme.success)),
+                ),
+        );
+    }
+
+    let rt_select = runtime_id.to_string();
+    let bid_select = s.bot.id.clone();
+    let b_select = bridge.clone();
+    let main_hit = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .active(|st| st.scale(0.99))
+        .on_press(move |_ev: &PressEvent| {
+            signals.close_menus();
+            b_select.send(BotSpaceCommand::SelectScopedBot {
+                runtime_id: rt_select.clone(),
+                bot_id: bid_select.clone(),
+            });
+        })
+        .child(av_box)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(title_row)
+                .child(preview_row),
+        );
+
+    let mut row = view()
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.5))
+        .rounded(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .transition_all()
+        .duration(130.0)
+        .ease_out()
+        .hover(move |st| st.bg(theme.surface_hover))
+        .child(main_hit);
+
+    if has_subtopics || topics_expanded {
+        let bid_toggle = s.bot.id.clone();
+        row = row.child(
+            button()
+                .on_press(move || {
+                    signals.close_menus();
+                    signals.toggle_bot_topics(&bid_toggle, topics_expanded);
+                })
+                .h(px(20.0))
+                .min_w(px(20.0))
+                .px(px(3.5))
+                .rounded(px(6.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0))
+                .cursor_pointer()
+                .hover(move |st| st.bg(theme.surface_hover))
+                .child(when(
+                    move || !topics_expanded && active_subtopic_count > 0,
+                    move || {
+                        text(active_subtopic_count.to_string())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_muted)
+                    },
+                ))
+                .child(
+                    svg(if topics_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(11.0))
+                    .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    let mut container = view().w_full().gap(px(2.0)).child(row);
+    if topics_expanded && !topics.is_empty() {
+        let (main_topic, active_subtopics, _archived) = partition_bot_topics(topics);
+        let mut sublist = view()
+            .w_full()
+            .pl(px(20.0))
+            .pr(px(4.0))
+            .pb(px(3.0))
+            .gap(px(2.0));
+        for topic in main_topic.into_iter().chain(active_subtopics) {
+            let display_title = direct_topic_display_title(topic, &s.bot.name, locale);
+            let is_running = section.is_online
+                && matches!(
+                    topic.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+            let has_attention = section.is_online
+                && (topic.pending_attention_count > 0
+                    || matches!(topic.state, AgentSessionState::NeedsInput));
+            let dot_color = if has_attention {
+                theme.warning
+            } else if is_running {
+                accent_col
+            } else if topic.is_home {
+                theme.primary
+            } else {
+                with_alpha(theme.fg_muted, 0.5)
+            };
+            let rt_topic = runtime_id.to_string();
+            let bid_topic = s.bot.id.clone();
+            let sid_topic = topic.session_id.clone();
+            let b_topic = bridge.clone();
+            sublist = sublist.child(
+                button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        b_topic.send(BotSpaceCommand::SelectScopedBotTopic {
+                            runtime_id: rt_topic.clone(),
+                            bot_id: bid_topic.clone(),
+                            session_id: sid_topic.clone(),
+                        });
+                    })
+                    .w_full()
+                    .h(px(25.0))
+                    .px(px(7.0))
+                    .rounded(px(7.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(theme.surface_hover))
+                    .child(
+                        view()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        text(display_title)
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                    ),
+            );
+        }
+        container = container.child(sublist);
+    }
+
+    container
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mirrored_room_row(
+    runtime_id: &str,
+    r: &BotRoomRecord,
+    section: &BotRuntimeSectionSnapshot,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+) -> impl IntoElement {
+    let preview_text = section
+        .room_previews
+        .get(&r.id)
+        .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
+        .unwrap_or_else(|| {
+            locale.tr_fmt(
+                "{count} bots in group",
+                "{count} 个 Bot 群聊",
+                "{count} 個 Bot 群聊",
+                &[("count", r.effective_member_refs().len().to_string())],
+            )
+        });
+    let unread = if section.is_online {
+        section.room_unread_counts.get(&r.id).copied().unwrap_or(0)
+    } else {
+        0
+    };
+    let ts_label = if r.updated_at_ms > 0 {
+        format_time_hm(r.updated_at_ms)
+    } else {
+        String::new()
+    };
+    let has_ts = !ts_label.is_empty();
+    let members: Vec<(BotAvatar, BotExpressionState)> = r
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .take(3)
+        .map(|s| (s.bot.avatar.clone(), s.expression))
+        .collect();
+    let rt_select = runtime_id.to_string();
+    let room_id = r.id.clone();
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            text(r.title.clone())
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if section.is_online {
+                    theme.fg
+                } else {
+                    with_alpha(theme.fg, 0.72)
+                })
+                .truncate(),
+        )
+        .child(when(
+            move || has_ts,
+            move || {
+                text(ts_label.clone())
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted)
+            },
+        ));
+
+    let mut preview_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            text(preview_text)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    if unread > 0 {
+        preview_row = preview_row.child(
+            view()
+                .flex_shrink_0()
+                .min_w(px(17.0))
+                .h(px(17.0))
+                .px(px(5.0))
+                .rounded_full()
+                .bg(theme.success)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(unread.to_string())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(contrast_fg(theme.success)),
+                ),
+        );
+    }
+
+    view()
+        .on_press(move |_ev: &PressEvent| {
+            signals.close_menus();
+            bridge.send(BotSpaceCommand::SelectScopedRoom {
+                runtime_id: rt_select.clone(),
+                room_id: room_id.clone(),
+            });
+        })
+        .w_full()
+        .px(px(9.0))
+        .py(px(7.5))
+        .rounded(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .transition_all()
+        .duration(130.0)
+        .ease_out()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .active(|s| s.scale(0.985))
+        .child(bot_group_avatar(
+            &members,
+            40.0,
+            theme.sidebar_bg,
+            theme.dark,
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(title_row)
+                .child(preview_row),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_non_focal_tab_sidebar(
+    section: &BotRuntimeSectionSnapshot,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+    avatar_clock: AvatarLiveClock,
+) -> View {
+    let query_raw = signals.search_query.get();
+    let query = query_raw.trim().to_ascii_lowercase();
+    let active_filter = signals.filter_tab.get().min(2);
+    let active_sort = signals.sort_mode.get();
+    let filter_menu_open = signals.filter_menu_open.get();
+    let is_filtered = active_filter != 0;
+
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        section.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+
+    let mut matching_bots: Vec<&BotStatusSnapshot> = if active_filter == 2 {
+        Vec::new()
+    } else {
+        section
+            .statuses
+            .iter()
+            .filter(|s| {
+                query.is_empty()
+                    || s.bot.name.to_ascii_lowercase().contains(&query)
+                    || s.bot.description.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    };
+    sort_section_bots(&mut matching_bots, section, active_sort);
+
+    let mut matching_rooms: Vec<&BotRoomRecord> = if active_filter == 1 {
+        Vec::new()
+    } else {
+        section
+            .rooms
+            .iter()
+            .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+            .collect()
+    };
+    sort_rooms(&mut matching_rooms, active_sort);
+
+    let mut filter_btn_wrap = view().relative().child(icon_btn(
+        icons::filter(),
+        28.0,
+        13.5,
+        if filter_menu_open || is_filtered {
+            theme.primary
+        } else {
+            theme.fg_secondary
+        },
+        theme.surface_hover,
+        Some(if filter_menu_open || is_filtered {
+            theme.surface_active
+        } else {
+            theme.surface_subtle
+        }),
+        move || {
+            signals.context_menu.set(None);
+            signals
+                .filter_menu_open
+                .set(!signals.filter_menu_open.get_untracked());
+        },
+    ));
+    if is_filtered {
+        filter_btn_wrap = filter_btn_wrap.child(
+            view()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(theme.primary)
+                .pointer_events(PointerEvents::None),
+        );
+    }
+
+    let rt_group = section.runtime_id.clone();
+    let rt_create = section.runtime_id.clone();
+    let b_group = bridge.clone();
+    let b_create = bridge.clone();
+    let mut header_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(filter_btn_wrap);
+    if section.is_online {
+        header_actions = header_actions
+            .child(icon_btn(
+                icons::users(),
+                28.0,
+                14.5,
+                theme.fg_secondary,
+                theme.surface_hover,
+                Some(theme.surface_subtle),
+                move || {
+                    signals.close_menus();
+                    b_group.send(BotSpaceCommand::OpenNewGroupForRuntime {
+                        runtime_id: rt_group.clone(),
+                    });
+                },
+            ))
+            .child(pill_button(
+                locale.tr("New", "新建", "新建"),
+                Some(icons::plus()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg,
+                None,
+                move || {
+                    signals.close_menus();
+                    b_create.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                        runtime_id: rt_create.clone(),
+                    });
+                },
+            ));
+    }
+
+    let header = view()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(9.0))
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr("Bots", "Bots", "Bots"))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(header_actions),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded_full()
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::search())
+                        .size(px(13.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .value(query_raw.clone())
+                        .placeholder(locale.tr(
+                            "Search bots, tags & groups…",
+                            "搜索 Bot、标签与群聊…",
+                            "搜尋 Bot、標籤與群聊…",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.primary)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg)
+                        .on_change(move |val: &str| signals.search_query.set(val.to_string())),
+                )
+                .child(when(
+                    move || !query_raw.is_empty(),
+                    move || {
+                        icon_btn(
+                            icons::x_mark(),
+                            20.0,
+                            11.5,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || signals.search_query.set(String::new()),
+                        )
+                    },
+                )),
+        );
+
+    let mut list_col = view().w_full().px(px(10.0)).pb(px(16.0)).gap(px(4.0));
+    if let Some(banner) = render_runtime_status_banner(section, locale, theme, bridge.clone()) {
+        list_col = list_col.child(view().w_full().pb(px(4.0)).child(banner));
+    }
+
+    if matching_bots.is_empty() && matching_rooms.is_empty() {
+        let rt_empty = section.runtime_id.clone();
+        let b_empty = bridge.clone();
+        let can_create = section.is_online && query.is_empty();
+        let mut empty = view()
+            .w_full()
+            .py(px(32.0))
+            .px(px(16.0))
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .size(px(44.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg(if active_filter == 2 {
+                            icons::users()
+                        } else {
+                            icons::sparkles()
+                        })
+                        .size(px(20.0))
+                        .text_color(theme.primary),
+                    ),
+            )
+            .child(
+                text(if !query.is_empty() {
+                    locale.tr("No matches", "没有匹配结果", "沒有符合的結果")
+                } else if active_filter == 2 {
+                    locale.tr("No groups yet", "还没有群聊", "還沒有群聊")
+                } else {
+                    locale.tr("No Bots yet", "还没有 Bot", "還沒有 Bot")
+                })
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+            );
+        if can_create {
+            if active_filter == 2 {
+                empty = empty.child(pill_button(
+                    locale.tr("New Group", "新建群聊", "新建群聊"),
+                    Some(icons::users()),
+                    theme.primary,
+                    theme.primary,
+                    theme.primary_fg,
+                    None,
+                    move || {
+                        b_empty.send(BotSpaceCommand::OpenNewGroupForRuntime {
+                            runtime_id: rt_empty.clone(),
+                        });
+                    },
+                ));
+            } else {
+                empty = empty.child(pill_button(
+                    locale.tr("Create Bot", "新建 Bot", "新建 Bot"),
+                    Some(icons::plus()),
+                    theme.primary,
+                    theme.primary,
+                    theme.primary_fg,
+                    None,
+                    move || {
+                        b_empty.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                            runtime_id: rt_empty.clone(),
+                        });
+                    },
+                ));
+            }
+        }
+        list_col = list_col.child(empty);
+    } else {
+        if !matching_rooms.is_empty() {
+            list_col = list_col.child(render_section_label(
+                locale.tr("Groups", "群聊", "群聊"),
+                theme,
+            ));
+            for r in &matching_rooms {
+                list_col = list_col.child(render_mirrored_room_row(
+                    &section.runtime_id,
+                    r,
+                    section,
+                    &status_by_id,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                    signals,
+                ));
+            }
+        }
+        if !matching_bots.is_empty() {
+            if !matching_rooms.is_empty() {
+                list_col = list_col.child(render_section_label(
+                    locale.tr("Bots", "Bots", "Bots"),
+                    theme,
+                ));
+            }
+            for s in &matching_bots {
+                list_col = list_col.child(render_mirrored_bot_row(
+                    &section.runtime_id,
+                    s,
+                    section,
+                    locale,
+                    theme,
+                    bridge.clone(),
+                    signals,
+                    avatar_clock,
+                ));
+            }
+        }
+    }
+
+    let b_dismiss_main = bridge;
+    view()
+        .relative()
+        .w_full()
+        .h_full()
+        .bg(theme.sidebar_bg)
+        .on_press_down(move |_ev: &PressEvent| {
+            b_dismiss_main.dismiss_overlays(OverlayDismissScope::Main);
+        })
+        .on_layout(move |bounds: &Bounds<Points>| {
+            signals
+                .sidebar_size
+                .set((bounds.size.width.0, bounds.size.height.0));
+        })
+        .child(header)
+        .child(scroll().flex_1().min_h(px(0.0)).child(list_col))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_grouped_multi_instance_sidebar(
+    snap: &BotSpaceSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
+    avatar_clock: AvatarLiveClock,
+) -> View {
+    let locale = snap.locale;
+    let query_raw = signals.search_query.get();
+    let query = query_raw.trim().to_ascii_lowercase();
+    let active_filter = signals.filter_tab.get().min(2);
+    let active_sort = signals.sort_mode.get();
+    let filter_menu_open = signals.filter_menu_open.get();
+    let is_filtered = active_filter != 0;
+    let is_new_group_chat = matches!(snap.target, BotSpaceViewTarget::NewGroup);
+    let is_create_bot = matches!(snap.target, BotSpaceViewTarget::CreateBot);
+
+    let focal_status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let valid_group_ids: HashSet<&str> = snap.custom_groups.iter().map(|g| g.id.as_str()).collect();
+    let empty_selected: HashSet<&BotId> = HashSet::new();
+
+    let mut filter_btn_wrap = view().relative().child(icon_btn(
+        icons::filter(),
+        28.0,
+        13.5,
+        if filter_menu_open || is_filtered {
+            theme.primary
+        } else {
+            theme.fg_secondary
+        },
+        theme.surface_hover,
+        Some(if filter_menu_open || is_filtered {
+            theme.surface_active
+        } else {
+            theme.surface_subtle
+        }),
+        move || {
+            signals.context_menu.set(None);
+            signals
+                .filter_menu_open
+                .set(!signals.filter_menu_open.get_untracked());
+        },
+    ));
+    if is_filtered {
+        filter_btn_wrap = filter_btn_wrap.child(
+            view()
+                .absolute()
+                .top(px(2.0))
+                .right(px(2.0))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(theme.primary)
+                .pointer_events(PointerEvents::None),
+        );
+    }
+
+    let b_group_chat = bridge.clone();
+    let b_create = bridge.clone();
+    let header = view()
+        .w_full()
+        .px(px(14.0))
+        .pt(px(8.0))
+        .pb(px(9.0))
+        .gap(px(8.0))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr("Bots", "Bots", "Bots"))
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(filter_btn_wrap)
+                        .child(icon_btn(
+                            icons::users(),
+                            28.0,
+                            14.5,
+                            if is_new_group_chat {
+                                theme.primary
+                            } else {
+                                theme.fg_secondary
+                            },
+                            theme.surface_hover,
+                            Some(if is_new_group_chat {
+                                theme.surface_active
+                            } else {
+                                theme.surface_subtle
+                            }),
+                            move || {
+                                signals.close_menus();
+                                b_group_chat.send(BotSpaceCommand::OpenNewGroup);
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("New", "新建", "新建"),
+                            Some(icons::plus()),
+                            if is_create_bot {
+                                theme.primary
+                            } else {
+                                theme.surface_subtle
+                            },
+                            if is_create_bot {
+                                theme.primary
+                            } else {
+                                theme.surface_hover
+                            },
+                            if is_create_bot {
+                                theme.primary_fg
+                            } else {
+                                theme.fg
+                            },
+                            None,
+                            move || {
+                                signals.close_menus();
+                                b_create.send(BotSpaceCommand::OpenCreateBot);
+                            },
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded_full()
+                .bg(theme.surface_subtle)
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::search())
+                        .size(px(13.5))
+                        .text_color(theme.fg_muted),
+                )
+                .child(
+                    input()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .value(query_raw.clone())
+                        .placeholder(locale.tr(
+                            "Search bots, tags & groups…",
+                            "搜索 Bot、标签与群聊…",
+                            "搜尋 Bot、標籤與群聊…",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.primary)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg)
+                        .on_change(move |val: &str| signals.search_query.set(val.to_string())),
+                )
+                .child(when(
+                    move || !query_raw.is_empty(),
+                    move || {
+                        icon_btn(
+                            icons::x_mark(),
+                            20.0,
+                            11.5,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || signals.search_query.set(String::new()),
+                        )
+                    },
+                )),
+        );
+
+    let mut sections_col = view().w_full().px(px(10.0)).pb(px(16.0)).gap(px(10.0));
+    let mut any_rendered = false;
+
+    for section in &snap.runtime_sections {
+        let mut matching_bots: Vec<&BotStatusSnapshot> = if active_filter == 2 {
+            Vec::new()
+        } else {
+            let source: &[BotStatusSnapshot] = if section.is_focal {
+                snap.statuses.as_slice()
+            } else {
+                section.statuses.as_slice()
+            };
+            source
+                .iter()
+                .filter(|s| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    let tag_hit = section.is_focal
+                        && snap
+                            .bot_tags
+                            .get(&s.bot.id)
+                            .is_some_and(|tag| tag.to_ascii_lowercase().contains(&query));
+                    s.bot.name.to_ascii_lowercase().contains(&query)
+                        || s.bot.description.to_ascii_lowercase().contains(&query)
+                        || tag_hit
+                })
+                .collect()
+        };
+        if section.is_focal {
+            sort_bots(&mut matching_bots, snap, active_sort);
+        } else {
+            sort_section_bots(&mut matching_bots, section, active_sort);
+        }
+
+        let mut matching_rooms: Vec<&BotRoomRecord> = if active_filter == 1 {
+            Vec::new()
+        } else {
+            let source: &[BotRoomRecord] = if section.is_focal {
+                snap.rooms.as_slice()
+            } else {
+                section.rooms.as_slice()
+            };
+            source
+                .iter()
+                .filter(|r| query.is_empty() || r.title.to_ascii_lowercase().contains(&query))
+                .collect()
+        };
+        sort_rooms(&mut matching_rooms, active_sort);
+
+        if !query.is_empty() && matching_bots.is_empty() && matching_rooms.is_empty() {
+            continue;
+        }
+        any_rendered = true;
+
+        let total_items = if section.is_focal {
+            snap.statuses.len() + snap.rooms.len()
+        } else {
+            section.statuses.len() + section.rooms.len()
+        };
+        let is_expanded = !section.collapsed || !query.is_empty();
+
+        let mut section_box = view()
+            .w_full()
+            .gap(px(4.0))
+            .child(render_runtime_section_header(
+                section,
+                total_items,
+                is_expanded,
+                locale,
+                theme,
+                bridge.clone(),
+            ));
+
+        if is_expanded {
+            let mut body = view().w_full().gap(px(2.0));
+            if let Some(banner) =
+                render_runtime_status_banner(section, locale, theme, bridge.clone())
+            {
+                body = body.child(banner);
+            }
+
+            if matching_rooms.is_empty() && matching_bots.is_empty() {
+                if section.is_online {
+                    let rt_create = section.runtime_id.clone();
+                    let b_create_empty = bridge.clone();
+                    body = body.child(
+                        view()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                text(locale.tr("No Bots yet", "暂无 Bot", "尚無 Bot"))
+                                    .text_size(px(11.5))
+                                    .text_color(theme.fg_muted),
+                            )
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        b_create_empty.send(
+                                            BotSpaceCommand::OpenCreateBotForRuntime {
+                                                runtime_id: rt_create.clone(),
+                                            },
+                                        );
+                                    })
+                                    .h(px(22.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.surface_subtle)
+                                    .hover(move |s| s.bg(theme.surface_hover))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(
+                                        text(locale.tr("New Bot", "新建 Bot", "新建 Bot"))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    ),
+                            ),
+                    );
+                }
+            } else if section.is_focal {
+                let visible_order = Arc::new(
+                    matching_bots
+                        .iter()
+                        .map(|s| s.bot.id.clone())
+                        .collect::<Vec<_>>(),
+                );
+                if !matching_rooms.is_empty() {
+                    body = body.child(render_section_label(
+                        locale.tr("Groups", "群聊", "群聊"),
+                        theme,
+                    ));
+                    for r in &matching_rooms {
+                        body = body.child(render_room_row(
+                            r,
+                            snap,
+                            &focal_status_by_id,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                        ));
+                    }
+                }
+                if !matching_bots.is_empty() {
+                    if !matching_rooms.is_empty() {
+                        body = body.child(render_section_label(
+                            locale.tr("Bots", "Bots", "Bots"),
+                            theme,
+                        ));
+                    }
+                    for s in &matching_bots {
+                        body = body.child(render_bot_row(
+                            s,
+                            snap,
+                            visible_order.clone(),
+                            &valid_group_ids,
+                            false,
+                            &empty_selected,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                            avatar_clock,
+                        ));
+                    }
+                }
+            } else {
+                let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+                    section.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+                if !matching_rooms.is_empty() {
+                    body = body.child(render_section_label(
+                        locale.tr("Groups", "群聊", "群聊"),
+                        theme,
+                    ));
+                    for r in &matching_rooms {
+                        body = body.child(render_mirrored_room_row(
+                            &section.runtime_id,
+                            r,
+                            section,
+                            &status_by_id,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                        ));
+                    }
+                }
+                if !matching_bots.is_empty() {
+                    if !matching_rooms.is_empty() {
+                        body = body.child(render_section_label(
+                            locale.tr("Bots", "Bots", "Bots"),
+                            theme,
+                        ));
+                    }
+                    for s in &matching_bots {
+                        body = body.child(render_mirrored_bot_row(
+                            &section.runtime_id,
+                            s,
+                            section,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                            signals,
+                            avatar_clock,
+                        ));
+                    }
+                }
+            }
+
+            section_box = section_box.child(body);
+        }
+
+        sections_col = sections_col.child(section_box);
+    }
+
+    if !any_rendered {
+        sections_col = sections_col.child(
+            view()
+                .w_full()
+                .py(px(32.0))
+                .px(px(16.0))
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr("No matches", "没有匹配结果", "沒有符合的結果"))
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg_muted),
+                ),
+        );
+    }
+
+    let b_dismiss_main = bridge;
+    view()
+        .relative()
+        .w_full()
+        .h_full()
+        .bg(theme.sidebar_bg)
+        .on_press_down(move |_ev: &PressEvent| {
+            b_dismiss_main.dismiss_overlays(OverlayDismissScope::Main);
+        })
+        .on_layout(move |bounds: &Bounds<Points>| {
+            signals
+                .sidebar_size
+                .set((bounds.size.width.0, bounds.size.height.0));
+        })
+        .child(header)
+        .child(scroll().flex_1().min_h(px(0.0)).child(sections_col))
+}
+
 pub fn render_sidebar(
     snap: &BotSpaceSnapshot,
     theme: SpaceTheme,
@@ -3491,6 +5116,35 @@ pub fn render_sidebar(
     signals: BotSidebarSignals,
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement + use<> {
+    if !snap.runtime_sections.is_empty() {
+        match snap.multi_instance_mode {
+            BotSidebarMultiInstanceMode::Grouped => {
+                return render_grouped_multi_instance_sidebar(
+                    snap,
+                    theme,
+                    bridge,
+                    signals,
+                    avatar_clock,
+                );
+            }
+            BotSidebarMultiInstanceMode::Tabs => {
+                if let Some(section) = snap.selected_runtime_section()
+                    && !section.is_focal
+                {
+                    return render_non_focal_tab_sidebar(
+                        section,
+                        snap.locale,
+                        theme,
+                        bridge,
+                        signals,
+                        avatar_clock,
+                    );
+                }
+            }
+            BotSidebarMultiInstanceMode::Single => {}
+        }
+    }
+
     let locale = snap.locale;
     let query_raw = signals.search_query.get();
     let query = query_raw.trim().to_ascii_lowercase();

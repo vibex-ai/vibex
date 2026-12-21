@@ -292,6 +292,20 @@ fn reconcile_status_after_needs_you_change(
     }
 }
 
+/// Deferred Bot Space navigation target executed as soon as a cross-instance
+/// runtime switch delivers the incoming runtime's Bot snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum PendingScopedBotTarget {
+    Bot(BotId),
+    BotTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    Room(String),
+    CreateBot,
+    NewGroup,
+}
+
 /// All Bot-layer state owned by [`VibexWorkbench`].
 #[derive(Default)]
 pub(super) struct BotShellState {
@@ -302,6 +316,12 @@ pub(super) struct BotShellState {
     /// Last non-Bot Projects session remembered before entering `Bots` mode so
     /// switching back to `Projects` never lands on a Bot home session.
     pub last_non_bot_session_id: Option<VibexSessionId>,
+    /// Lightweight per-runtime Bot & Group Room mirrors for non-focal online
+    /// instances and across focal runtime switches.
+    pub runtime_mirrors: BTreeMap<String, crate::sidebar_mirror::BotRuntimeMirror>,
+    /// Deferred `(runtime_id, target)` queued when clicking a Bot, Topic, Room,
+    /// or create action belonging to a non-focal runtime in multi-instance mode.
+    pub pending_scoped_target: Option<(String, PendingScopedBotTarget)>,
     pub nsh_host: Option<super::bot_nsh_host::BotNshHostState>,
     pub nsh_subview: Option<super::bot_nsh_host::BotNshSubView>,
     pub nsh_workspace_bot_id: Option<BotId>,
@@ -1894,6 +1914,11 @@ impl VibexWorkbench {
         self.bot_shell.bot_home_workspace_ids = home_workspaces;
         self.bot_shell.snapshot_stale_after_switch = false;
         self.bot_shell.has_applied_backend_snapshot = true;
+        let active_rt_id = self.runtime_registry.active_runtime_id().to_string();
+        let focal_bot_mirror = self.snapshot_focal_bot_mirror();
+        self.bot_shell
+            .runtime_mirrors
+            .insert(active_rt_id.clone(), focal_bot_mirror);
         let control_sets_changed = self.bot_shell.rebuild_session_control_sets();
         if let Some(created_id) = self.bot_shell.creating_bot_created_id.as_ref()
             && self
@@ -1910,6 +1935,17 @@ impl VibexWorkbench {
         }
         if control_sets_changed && self.sidebar_session_filter.narrowed() {
             self.publish_sidebar_invalidation();
+        }
+
+        if let Some((pending_rt, _)) = self.bot_shell.pending_scoped_target.as_ref()
+            && pending_rt == &active_rt_id
+        {
+            if let Some((_, target)) = self.bot_shell.pending_scoped_target.take() {
+                self.apply_scoped_bot_target_on_active_runtime(target, cx);
+            }
+            self.maybe_drain_bot_composer_queue(cx);
+            cx.notify();
+            return;
         }
 
         if self.bot_shell.bot_mode {
@@ -3991,7 +4027,7 @@ impl VibexWorkbench {
         let bot_mode = self.bot_shell.bot_mode;
         let selected_index = usize::from(bot_mode);
         let projects_unread = self.projects_unread_count();
-        let bots_unread = self.bot_shell.total_unread_count();
+        let bots_unread = self.bots_mode_tab_unread_count();
         let theme = cx.theme();
 
         let projects_unread_badge =
@@ -4143,6 +4179,194 @@ impl VibexWorkbench {
             self.publish_sidebar_invalidation();
         }
         cx.notify();
+    }
+
+    /// Captures the active focal runtime's live Bot state into a
+    /// [`BotRuntimeMirror`] for non-focal preview and seamless switches.
+    pub(super) fn snapshot_focal_bot_mirror(&self) -> crate::sidebar_mirror::BotRuntimeMirror {
+        let mut statuses = self.bot_shell.statuses.clone();
+        for status in &mut statuses {
+            if let Some(&unread) = self.bot_shell.unread_bot_counts.get(&status.bot.id) {
+                status.unread_count = status.unread_count.max(unread);
+            }
+        }
+        let mut bot_topics = HashMap::new();
+        for status in &statuses {
+            let topics = self
+                .bot_shell
+                .projected_home_sessions_for(&status.bot.id, status.bot.home_session_id.as_ref());
+            if !topics.is_empty() {
+                bot_topics.insert(status.bot.id.clone(), topics);
+            }
+        }
+        let mut bot_last_activity_ms = self.bot_shell.bot_last_activity_ms.clone();
+        for status in &statuses {
+            let ts = bot_last_activity_ms
+                .get(&status.bot.id)
+                .copied()
+                .unwrap_or(0)
+                .max(status.bot.updated_at_ms);
+            if ts > 0 {
+                bot_last_activity_ms.insert(status.bot.id.clone(), ts);
+            }
+        }
+        crate::sidebar_mirror::BotRuntimeMirror {
+            statuses,
+            rooms: self.bot_shell.bot_rooms.clone(),
+            bot_topics,
+            bot_previews: self.bot_shell.bot_previews.clone(),
+            bot_last_activity_ms,
+            room_previews: self.bot_shell.room_previews.clone(),
+            room_unread_counts: self.bot_shell.unread_room_counts.clone(),
+            selected_session_by_bot: self.bot_shell.selected_session_by_bot.clone(),
+        }
+    }
+
+    /// Saves the outgoing focal runtime's live Bot state right before switching
+    /// authorities so the outgoing runtime stays populated in multi-instance
+    /// `Tabs` and `Grouped` views with zero empty flash.
+    pub(super) fn capture_outgoing_focal_bot_mirror(&mut self) {
+        if self.bot_shell.snapshot_stale_after_switch
+            || !self.bot_shell.has_applied_backend_snapshot
+        {
+            return;
+        }
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let snapshot = self.snapshot_focal_bot_mirror();
+        self.bot_shell.runtime_mirrors.insert(active_id, snapshot);
+    }
+
+    /// Returns the unread count displayed on the `Bots` sidebar mode tab,
+    /// aggregating across visible runtimes when an aggregated scope is active.
+    pub(super) fn bots_mode_tab_unread_count(&self) -> usize {
+        let active_id = self.runtime_registry.active_runtime_id();
+        let focal_unread = if self.bot_shell.snapshot_stale_after_switch {
+            self.bot_shell
+                .runtime_mirrors
+                .get(active_id)
+                .map(|m| {
+                    m.statuses.iter().map(|s| s.unread_count).sum::<usize>()
+                        + m.room_unread_counts.values().sum::<usize>()
+                })
+                .unwrap_or(0)
+        } else {
+            self.bot_shell.total_unread_count()
+        };
+        if !self.ui_state.sidebar.runtime_scope.is_aggregated()
+            || self.runtime_registry.runtimes.is_empty()
+        {
+            return focal_unread;
+        }
+        let mut total = 0usize;
+        for rt_id in self.visible_aggregated_runtime_ids() {
+            if rt_id == active_id {
+                total = total.saturating_add(focal_unread);
+            } else if self.is_runtime_online(&rt_id)
+                && let Some(mirror) = self.bot_shell.runtime_mirrors.get(&rt_id)
+            {
+                let bot_sum: usize = mirror.statuses.iter().map(|s| s.unread_count).sum();
+                let room_sum: usize = mirror.room_unread_counts.values().sum();
+                total = total.saturating_add(bot_sum).saturating_add(room_sum);
+            }
+        }
+        total
+    }
+
+    /// Selects a Bot, direct Topic, Group Room, or creation flow owned by
+    /// `runtime_id`. Swaps focal authority on demand when `runtime_id` is not
+    /// yet the active runtime.
+    pub(super) fn select_scoped_bot_target(
+        &mut self,
+        runtime_id: String,
+        target: PendingScopedBotTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runtime_switch_pending.is_some() {
+            return;
+        }
+        let already_active = self.runtime_registry.active_runtime_id() == runtime_id.as_str()
+            && (runtime_id == crate::remote_client::LOCAL_RUNTIME_ID
+                || self.remote_client.is_some());
+        self.reveal_runtime_in_sidebar(&runtime_id, false);
+        if already_active && !self.bot_shell.snapshot_stale_after_switch {
+            self.bot_shell.pending_scoped_target = None;
+            self.apply_scoped_bot_target_on_active_runtime(target, cx);
+            return;
+        }
+        self.bot_shell.bot_mode = true;
+        self.settings_open = false;
+        self.new_session_open = false;
+        self.bot_shell.pending_scoped_target = Some((runtime_id.clone(), target));
+        if already_active {
+            self.refresh_bots_snapshot(cx);
+            cx.notify();
+        } else {
+            self.switch_to_runtime(runtime_id, cx);
+        }
+    }
+
+    fn apply_scoped_bot_target_on_active_runtime(
+        &mut self,
+        target: PendingScopedBotTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.bot_shell.bot_mode {
+            self.enter_bot_mode(cx);
+        }
+        self.bot_shell.nsh_subview = None;
+        self.bot_shell.nsh_file_preview = None;
+        self.bot_shell.action_error = None;
+        match target {
+            PendingScopedBotTarget::Bot(bot_id) => {
+                if self.bot_shell.statuses.iter().any(|s| s.bot.id == bot_id) {
+                    self.select_bot_space_bot(bot_id, cx);
+                } else if let Some(first) =
+                    self.bot_shell.statuses.first().map(|s| s.bot.id.clone())
+                {
+                    self.select_bot_space_bot(first, cx);
+                } else {
+                    self.bot_shell.space_target = None;
+                    cx.notify();
+                }
+            }
+            PendingScopedBotTarget::BotTopic { bot_id, session_id } => {
+                self.select_bot_space_topic(bot_id, session_id, cx);
+            }
+            PendingScopedBotTarget::Room(room_id) => {
+                if self.bot_shell.bot_rooms.iter().any(|r| r.id == room_id) {
+                    self.select_bot_space_room(room_id, cx);
+                } else if let Some(first) =
+                    self.bot_shell.statuses.first().map(|s| s.bot.id.clone())
+                {
+                    self.select_bot_space_bot(first, cx);
+                } else {
+                    self.bot_shell.space_target = None;
+                    cx.notify();
+                }
+            }
+            PendingScopedBotTarget::CreateBot => {
+                self.open_create_bot_home(cx);
+            }
+            PendingScopedBotTarget::NewGroup => {
+                self.bot_shell.space_target = Some(BotSpaceTarget::NewGroup);
+                self.refresh_peer_catalog(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Opens Create Bot on the currently selected sidebar instance tab (in
+    /// multi-instance `Tabs` mode) or on the active runtime otherwise.
+    pub(super) fn open_create_bot_for_sidebar_target(&mut self, cx: &mut Context<Self>) {
+        if self.is_sidebar_instance_tabs_view_active()
+            && !self.runtime_registry.runtimes.is_empty()
+            && let Some(target_rt) = self.sidebar_multi_instance_selected_tab_id.clone()
+            && target_rt != self.runtime_registry.active_runtime_id()
+        {
+            self.select_scoped_bot_target(target_rt, PendingScopedBotTarget::CreateBot, cx);
+            return;
+        }
+        self.open_create_bot_home(cx);
     }
 
     fn restore_non_bot_session_for_projects(&mut self, cx: &mut Context<Self>) {

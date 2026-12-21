@@ -491,10 +491,10 @@ use crate::sidebar_aggregate::{
     scoped_element_id,
 };
 use crate::sidebar_mirror::{
-    CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
-    SidebarSessionMirror, SidebarWorkspaceMirror, collect_bot_created_session_ids,
-    collect_bot_managed_session_mirrors, fetch_runtime_sidebar_mirror,
-    parse_mirrored_session_state, write_cache_atomic,
+    BotRuntimeMirror, CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry,
+    SidebarProjectMirror, SidebarSessionMirror, SidebarWorkspaceMirror,
+    collect_bot_created_session_ids, collect_bot_managed_session_mirrors, fetch_runtime_bot_mirror,
+    fetch_runtime_sidebar_mirror, parse_mirrored_session_state, write_cache_atomic,
 };
 use crate::sidebar_store::{
     PendingRemoteSidebarMutation, RuntimeSidebarStore, SidebarRuntimeRenderContext,
@@ -27790,6 +27790,14 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.pending_scoped_new_project_menu = false;
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt == runtime_id)
+        {
+            self.bot_shell.pending_scoped_target = None;
+        }
         if !self
             .runtime_pool
             .state(runtime_id)
@@ -28762,6 +28770,9 @@ impl VibexWorkbench {
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
         let outgoing_id = self.runtime_registry.active_runtime_id().to_string();
+        if outgoing_id != client.runtime_id {
+            self.capture_outgoing_focal_bot_mirror();
+        }
         if outgoing_id != client.runtime_id
             && self.sessions_loaded
             && (!self.workspaces.is_empty() || !self.sessions.is_empty())
@@ -31390,6 +31401,9 @@ impl VibexWorkbench {
     /// Makes the embedded runtime authoritative again. A parked runtime is
     /// reused as-is; only a shell that never started one pays for a boot.
     fn activate_local_runtime(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_registry.active_runtime_id() != LOCAL_RUNTIME_ID {
+            self.capture_outgoing_focal_bot_mirror();
+        }
         if self.runtime_registry.active_runtime_id() != LOCAL_RUNTIME_ID
             && self.sessions_loaded
             && (!self.workspaces.is_empty() || !self.sessions.is_empty())
@@ -31677,6 +31691,14 @@ impl VibexWorkbench {
         if self.runtime_switch_pending.is_some() {
             return;
         }
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt != &id)
+        {
+            self.bot_shell.pending_scoped_target = None;
+        }
         self.close_runtime_manager(cx);
         if self.runtime_registry.active_runtime_id() == id
             && (id == LOCAL_RUNTIME_ID || self.remote_client.is_some())
@@ -31830,6 +31852,15 @@ impl VibexWorkbench {
         self.sidebar_store.remove_runtime(&id);
         if self.sidebar_mirrors.remove(&id) {
             self.schedule_sidebar_mirror_flush(cx);
+        }
+        self.bot_shell.runtime_mirrors.remove(&id);
+        if self
+            .bot_shell
+            .pending_scoped_target
+            .as_ref()
+            .is_some_and(|(rt, _)| rt == &id)
+        {
+            self.bot_shell.pending_scoped_target = None;
         }
         self.config_scope.prune_removed_runtime(&id);
         if self.config_bound_runtime_id.as_deref() == Some(id.as_str()) {
@@ -32079,19 +32110,96 @@ impl VibexWorkbench {
             .count()
     }
 
+    /// Toggles the unified multi-instance sidebar layout (`Tabs` <-> `Grouped`)
+    /// shared by both Projects and Bots views.
+    fn toggle_sidebar_multi_instance_layout(&mut self, cx: &mut Context<Self>) {
+        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        if self.is_sidebar_instance_tabs_view_active() {
+            if !in_bot_mode {
+                self.save_current_sidebar_instance_tab_scroll_offset();
+            }
+            self.sidebar_last_rendered_instance_tab_id = None;
+            self.cancel_pending_sidebar_instance_tab_scroll_restore();
+        }
+        self.ui_state.sidebar.multi_instance_layout =
+            self.ui_state.sidebar.multi_instance_layout.toggled();
+        if self.is_sidebar_instance_tabs_view_active() {
+            let active_id = self.runtime_registry.active_runtime_id().to_string();
+            self.sidebar_multi_instance_selected_tab_id = Some(active_id.clone());
+            self.sync_sidebar_batch_mode_on_tab_change(&active_id);
+            self.pending_sidebar_tab_scroll = true;
+            if !in_bot_mode {
+                self.sidebar_last_rendered_instance_tab_id = Some(active_id.clone());
+                self.restore_sidebar_instance_tab_scroll_offset(&active_id);
+            }
+        }
+        self.queue_ui_state();
+        cx.notify();
+    }
+
+    /// Trailing toggle button placed beside the top `All instances` switcher to
+    /// switch both Projects and Bots between `Tabs` and `Grouped` layouts.
+    fn render_sidebar_multi_instance_layout_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (icon_path, tip) = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            (
+                "icons/vibex/layers.svg",
+                locale::text(
+                    "Switch to grouped instances",
+                    "切换为实例分组视图",
+                    "切換為執行個體分組檢視",
+                ),
+            )
+        } else {
+            (
+                "icons/vibex/columns-2.svg",
+                locale::text(
+                    "Switch to instance tabs",
+                    "切换为实例标签页视图",
+                    "切換為執行個體分頁檢視",
+                ),
+            )
+        };
+        Button::new("sidebar-multi-instance-layout")
+            .small()
+            .ghost()
+            .compact()
+            .w(px(30.0))
+            .h(px(32.0))
+            .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+            .icon(sidebar_icon(icon_path))
+            .tooltip(tip)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_sidebar_multi_instance_layout(cx);
+            }))
+            .into_any_element()
+    }
+
     /// Top-of-sidebar instance switcher container.
     ///
-    /// Always spans the full sidebar width in both single-host and multi-host
-    /// states; users can open the switcher popover to view or add remote
-    /// instances.
+    /// Spans the full sidebar width in single-host and single-instance scopes,
+    /// and pairs with the unified `Tabs` / `Grouped` multi-instance layout
+    /// toggle on the right when an aggregated scope (`All` / `Online`) is
+    /// active.
     fn render_sidebar_instance_switcher(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
+        let aggregated_scope = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        h_flex()
             .w_full()
-            .child(self.render_runtime_manager_trigger(window, cx))
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_runtime_manager_trigger(window, cx)),
+            )
+            .when(aggregated_scope, |this| {
+                this.child(self.render_sidebar_multi_instance_layout_button(cx))
+            })
             .into_any_element()
     }
 
@@ -34332,6 +34440,7 @@ impl VibexWorkbench {
 
         enum MirrorSignal {
             Snapshot(Box<crate::sidebar_mirror::RuntimeSidebarMirror>),
+            BotMirror(Box<BotRuntimeMirror>),
             Renamed(String),
             Disconnected,
         }
@@ -34347,15 +34456,26 @@ impl VibexWorkbench {
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             let facade = pump_backend.facade();
             let mut current_name = display_name;
-            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                pump_runtime_id.clone(),
-                current_name.clone(),
-                &facade,
-                unix_timestamp_ms(),
-            )
-            .await
+            let (mirror_res, bot_mirror_res) = tokio::join!(
+                fetch_runtime_sidebar_mirror(
+                    pump_runtime_id.clone(),
+                    current_name.clone(),
+                    &facade,
+                    unix_timestamp_ms(),
+                ),
+                fetch_runtime_bot_mirror(&facade),
+            );
+            if let Ok(mirror) = mirror_res
                 && tx
                     .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if let Ok(bot_mirror) = bot_mirror_res
+                && tx
+                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                     .await
                     .is_err()
             {
@@ -34367,6 +34487,7 @@ impl VibexWorkbench {
             };
             let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
             let mut last_refresh = std::time::Instant::now();
+            let mut last_bot_refresh = std::time::Instant::now();
             loop {
                 enum PumpWake {
                     Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
@@ -34413,13 +34534,45 @@ impl VibexWorkbench {
                     PumpWake::Backend(Ok(Some(event)))
                         if backend_event_invalidates_sidebar_mirror(&event) =>
                     {
+                        let refresh_bots = matches!(
+                            event,
+                            BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+                                | BackendEvent::Lagged { .. }
+                        );
                         let elapsed = last_refresh.elapsed();
                         let min_gap = Duration::from_millis(400);
                         if elapsed < min_gap {
                             tokio::time::sleep(min_gap - elapsed).await;
                         }
                         last_refresh = std::time::Instant::now();
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                        if refresh_bots {
+                            last_bot_refresh = last_refresh;
+                            let (mirror_res, bot_mirror_res) = tokio::join!(
+                                fetch_runtime_sidebar_mirror(
+                                    pump_runtime_id.clone(),
+                                    current_name.clone(),
+                                    &facade,
+                                    unix_timestamp_ms(),
+                                ),
+                                fetch_runtime_bot_mirror(&facade),
+                            );
+                            if let Ok(mirror) = mirror_res
+                                && tx
+                                    .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                            if let Ok(bot_mirror) = bot_mirror_res
+                                && tx
+                                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        } else if let Ok(mirror) = fetch_runtime_sidebar_mirror(
                             pump_runtime_id.clone(),
                             current_name.clone(),
                             &facade,
@@ -34451,15 +34604,47 @@ impl VibexWorkbench {
                             tokio::time::sleep(min_gap - elapsed).await;
                         }
                         last_refresh = std::time::Instant::now();
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
+                        last_bot_refresh = last_refresh;
+                        let (mirror_res, bot_mirror_res) = tokio::join!(
+                            fetch_runtime_sidebar_mirror(
+                                pump_runtime_id.clone(),
+                                current_name.clone(),
+                                &facade,
+                                unix_timestamp_ms(),
+                            ),
+                            fetch_runtime_bot_mirror(&facade),
+                        );
+                        if let Ok(mirror) = mirror_res
                             && tx
                                 .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                        if let Ok(bot_mirror) = bot_mirror_res
+                            && tx
+                                .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                    ))) => {
+                        let elapsed = last_bot_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_bot_refresh = std::time::Instant::now();
+                        if let Ok(bot_mirror) = fetch_runtime_bot_mirror(&facade).await
+                            && tx
+                                .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
                                 .is_err()
                         {
@@ -34509,6 +34694,20 @@ impl VibexWorkbench {
                                 }
                                 if outcome.visual_changed {
                                     this.sidebar_store.invalidate_projection(&drain_id);
+                                    cx.notify();
+                                }
+                                true
+                            }
+                            MirrorSignal::BotMirror(bot_mirror) => {
+                                let changed = this
+                                    .bot_shell
+                                    .runtime_mirrors
+                                    .get(&drain_id)
+                                    .is_none_or(|prev| prev != bot_mirror.as_ref());
+                                if changed {
+                                    this.bot_shell
+                                        .runtime_mirrors
+                                        .insert(drain_id.clone(), *bot_mirror);
                                     cx.notify();
                                 }
                                 true
@@ -34952,6 +35151,7 @@ impl VibexWorkbench {
 
         enum LocalPumpSignal {
             Mirror(Box<RuntimeSidebarMirror>),
+            BotMirror(Box<BotRuntimeMirror>),
             UnreadCompleted {
                 session_id: String,
                 watermark: i64,
@@ -34966,15 +35166,26 @@ impl VibexWorkbench {
         let (tx, mut rx) = mpsc::channel::<LocalPumpSignal>(16);
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             let facade = Arc::new(NativeBackend::new(local_runtime.clone())).facade();
-            if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                LOCAL_RUNTIME_ID.to_string(),
-                display_name.clone(),
-                &facade,
-                unix_timestamp_ms(),
-            )
-            .await
+            let (mirror_res, bot_mirror_res) = tokio::join!(
+                fetch_runtime_sidebar_mirror(
+                    LOCAL_RUNTIME_ID.to_string(),
+                    display_name.clone(),
+                    &facade,
+                    unix_timestamp_ms(),
+                ),
+                fetch_runtime_bot_mirror(&facade),
+            );
+            if let Ok(mirror) = mirror_res
                 && tx
                     .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if let Ok(bot_mirror) = bot_mirror_res
+                && tx
+                    .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                     .await
                     .is_err()
             {
@@ -35089,7 +35300,10 @@ impl VibexWorkbench {
                         vibex_core::BotEvent::ManagedSessionUpdated { .. }
                         | vibex_core::BotEvent::BotUpdated { .. }
                         | vibex_core::BotEvent::BotCreated { .. }
-                        | vibex_core::BotEvent::BotDeleted { .. },
+                        | vibex_core::BotEvent::BotDeleted { .. }
+                        | vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
                     ))) => {}
                     LocalPumpWake::Bot(Ok(Some(_))) => continue,
                     LocalPumpWake::Bot(Ok(None) | Err(_)) => {
@@ -35103,15 +35317,26 @@ impl VibexWorkbench {
                     tokio::time::sleep(min_gap - elapsed).await;
                 }
                 last_refresh = std::time::Instant::now();
-                if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                    LOCAL_RUNTIME_ID.to_string(),
-                    display_name.clone(),
-                    &facade,
-                    unix_timestamp_ms(),
-                )
-                .await
+                let (mirror_res, bot_mirror_res) = tokio::join!(
+                    fetch_runtime_sidebar_mirror(
+                        LOCAL_RUNTIME_ID.to_string(),
+                        display_name.clone(),
+                        &facade,
+                        unix_timestamp_ms(),
+                    ),
+                    fetch_runtime_bot_mirror(&facade),
+                );
+                if let Ok(mirror) = mirror_res
                     && tx
                         .send(LocalPumpSignal::Mirror(Box::new(mirror)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                if let Ok(bot_mirror) = bot_mirror_res
+                    && tx
+                        .send(LocalPumpSignal::BotMirror(Box::new(bot_mirror)))
                         .await
                         .is_err()
                 {
@@ -35142,6 +35367,19 @@ impl VibexWorkbench {
                                 }
                                 if outcome.visual_changed {
                                     this.sidebar_store.invalidate_projection(LOCAL_RUNTIME_ID);
+                                    cx.notify();
+                                }
+                            }
+                            LocalPumpSignal::BotMirror(bot_mirror) => {
+                                let changed = this
+                                    .bot_shell
+                                    .runtime_mirrors
+                                    .get(LOCAL_RUNTIME_ID)
+                                    .is_none_or(|prev| prev != bot_mirror.as_ref());
+                                if changed {
+                                    this.bot_shell
+                                        .runtime_mirrors
+                                        .insert(LOCAL_RUNTIME_ID.to_string(), *bot_mirror);
                                     cx.notify();
                                 }
                             }
@@ -35283,17 +35521,23 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
-        if self.is_sidebar_instance_tabs_view_active() {
+        let in_bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        if self.is_sidebar_instance_tabs_view_active() && !in_bot_mode {
             self.save_current_sidebar_instance_tab_scroll_offset();
         }
         self.sidebar_multi_instance_selected_tab_id = Some(target.to_string());
         self.sync_sidebar_batch_mode_on_tab_change(target);
         if self.is_sidebar_instance_tabs_view_active() {
-            self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
-            if restore_scroll {
-                self.restore_sidebar_instance_tab_scroll_offset(target);
-            } else {
+            if in_bot_mode {
+                self.sidebar_last_rendered_instance_tab_id = None;
                 self.cancel_pending_sidebar_instance_tab_scroll_restore();
+            } else {
+                self.sidebar_last_rendered_instance_tab_id = Some(target.to_string());
+                if restore_scroll {
+                    self.restore_sidebar_instance_tab_scroll_offset(target);
+                } else {
+                    self.cancel_pending_sidebar_instance_tab_scroll_restore();
+                }
             }
         }
         self.pending_sidebar_tab_scroll = true;
@@ -35424,6 +35668,7 @@ impl VibexWorkbench {
         self.pending_scoped_new_session_runtime = None;
         self.pending_scoped_new_session_project = None;
         self.pending_scoped_new_project_menu = false;
+        self.bot_shell.pending_scoped_target = None;
         self.pending_scoped_session_focus = Some((runtime_id.clone(), session_id));
         self.pending_scoped_session_record_history = record_history;
         self.pending_scoped_session_locate = locate_in_sidebar;
@@ -36327,11 +36572,53 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Renders the shared multi-instance horizontal tab strip when an
+    /// aggregated runtime scope (`All` / `Online`) is in `Tabs` layout.
+    ///
+    /// Mounted directly above the `[ Projects | Bots ]` switcher in
+    /// [`Self::render_agent_sidebar_top_nav`] so selecting an instance updates
+    /// both Projects and Bots sidebars together.
+    fn render_sidebar_instance_tabs_strip_if_active(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        if !is_aggregated || !self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            return None;
+        }
+        let model = self.build_aggregated_sidebar_model_for_render();
+        let active_id = self.runtime_registry.active_runtime_id().to_string();
+        let available_ids = self.all_registered_runtime_ids();
+        let selected_tab_id = self
+            .sidebar_multi_instance_selected_tab_id
+            .as_ref()
+            .filter(|id| model.sections.iter().any(|s| s.runtime_id == **id))
+            .cloned()
+            .or_else(|| {
+                model
+                    .sections
+                    .iter()
+                    .find(|s| s.runtime_id == active_id)
+                    .map(|s| s.runtime_id.clone())
+            })
+            .or_else(|| model.sections.first().map(|s| s.runtime_id.clone()));
+        selected_tab_id.as_deref().map(|selected_id| {
+            self.render_aggregated_instance_tabs(
+                &model.sections,
+                selected_id,
+                &active_id,
+                &available_ids,
+                cx,
+            )
+        })
+    }
+
     /// Renders the aggregated sidebar (`All` / `Online` scopes) in either:
     /// - `Grouped`: collapsible, draggable per-instance sections with clean tonal
     ///   host headers and full single-instance tree parity inside each instance.
-    /// - `Tabs`: a pinned, horizontally scrollable instance tab strip right under
-    ///   the Projects toolbar, showing the selected instance's full tree below.
+    /// - `Tabs`: renders the selected instance's full tree under the shared
+    ///   instance tab strip pinned above `[ Projects | Bots ]`.
     ///
     /// Returns `(optional_pinned_tabs_strip, scrollable_list_elements)`.
     fn render_aggregated_sidebar_content(
@@ -36387,15 +36674,9 @@ impl VibexWorkbench {
             self.sidebar_last_rendered_instance_tab_id = None;
         }
 
-        let instance_tabs_strip = selected_tab_id.as_deref().map(|selected_id| {
-            self.render_aggregated_instance_tabs(
-                &model.sections,
-                selected_id,
-                &active_id,
-                &available_ids,
-                cx,
-            )
-        });
+        // The shared horizontal instance tab strip now mounts above
+        // `[ Projects | Bots ]` inside `render_agent_sidebar_top_nav`.
+        let instance_tabs_strip: Option<AnyElement> = None;
 
         // 1. Inline connecting banner (Esc-cancellable)
         if let Some(pending_id) = self.runtime_switch_pending.clone() {
@@ -37282,10 +37563,11 @@ impl VibexWorkbench {
             .min_w_0()
             .items_center()
             .gap_1p5()
+            .mt_2()
             .px_4()
             .pt_2()
-            .pb_1p5()
-            .border_b_1()
+            .pb_0p5()
+            .border_t_1()
             .border_color(cx.theme().sidebar_border.opacity(0.45))
             .overflow_x_scroll()
             .track_scroll(&self.sidebar_instance_tabs_scroll)
@@ -80335,7 +80617,7 @@ impl VibexWorkbench {
                         .child(div().flex_1())
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.ui_state.bot_sidebar.enabled && this.bot_shell.bot_mode {
-                                this.open_create_bot_home(cx);
+                                this.open_create_bot_for_sidebar_target(cx);
                             } else {
                                 this.open_new_session(None, window, cx);
                             }
@@ -80566,14 +80848,25 @@ impl VibexWorkbench {
             .pt_3()
             .child(nav_links)
             .into_any_element();
+        let instance_tabs_strip = self.render_sidebar_instance_tabs_strip_if_active(cx);
+        let has_instance_tabs = instance_tabs_strip.is_some();
         let bot_tabs_visible = self.ui_state.bot_sidebar.enabled;
-        let mode_tabs = bot_tabs_visible.then(|| {
-            div()
+        let mode_tabs = (has_instance_tabs || bot_tabs_visible).then(|| {
+            v_flex()
                 .flex_none()
-                .px_4()
-                .pt_2()
-                .pb_1()
-                .child(self.render_sidebar_mode_tabs(cx))
+                .w_full()
+                .min_w_0()
+                .when_some(instance_tabs_strip, |this, strip| this.child(strip))
+                .when(bot_tabs_visible, |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .px_4()
+                            .pt(if has_instance_tabs { px(6.0) } else { px(8.0) })
+                            .pb_1()
+                            .child(self.render_sidebar_mode_tabs(cx)),
+                    )
+                })
                 .into_any_element()
         });
         (top_nav, mode_tabs)
@@ -80610,35 +80903,6 @@ impl VibexWorkbench {
             && visible_session_ids
                 .iter()
                 .all(|session_id| self.sidebar_state.selected_ids.contains(session_id));
-        let aggregated_tabs_strip = if is_aggregated && multi_instance_layout.is_tabs() {
-            let model = self.build_aggregated_sidebar_model_for_render();
-            let active_id = self.runtime_registry.active_runtime_id().to_string();
-            let available_ids = self.all_registered_runtime_ids();
-            let selected_tab_id = self
-                .sidebar_multi_instance_selected_tab_id
-                .as_ref()
-                .filter(|id| model.sections.iter().any(|s| s.runtime_id == **id))
-                .cloned()
-                .or_else(|| {
-                    model
-                        .sections
-                        .iter()
-                        .find(|s| s.runtime_id == active_id)
-                        .map(|s| s.runtime_id.clone())
-                })
-                .or_else(|| model.sections.first().map(|s| s.runtime_id.clone()));
-            selected_tab_id.as_deref().map(|selected_id| {
-                self.render_aggregated_instance_tabs(
-                    &model.sections,
-                    selected_id,
-                    &active_id,
-                    &available_ids,
-                    cx,
-                )
-            })
-        } else {
-            None
-        };
         let selected_count = self.sidebar_state.selected_ids.len();
         let group_creation = self.sidebar_group_creation_candidates();
         // The count beside the batch bar describes the rows the column paints:
@@ -80705,68 +80969,6 @@ impl VibexWorkbench {
                         h_flex()
                             .items_center()
                             .gap_1()
-                            .when(is_aggregated, |this| {
-                                let (icon_path, tip) = if multi_instance_layout.is_tabs() {
-                                    (
-                                        "icons/vibex/layers.svg",
-                                        locale::text(
-                                            "Switch to grouped instances",
-                                            "切换为实例分组视图",
-                                            "切換為執行個體分組檢視",
-                                        ),
-                                    )
-                                } else {
-                                    (
-                                        "icons/vibex/columns-2.svg",
-                                        locale::text(
-                                            "Switch to instance tabs",
-                                            "切换为实例标签页视图",
-                                            "切換為執行個體分頁檢視",
-                                        ),
-                                    )
-                                };
-                                this.child(
-                                    Button::new("sidebar-multi-instance-layout")
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .w(px(28.0))
-                                        .h(px(28.0))
-                                        .icon(sidebar_icon(icon_path))
-                                        .tooltip(tip)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.is_sidebar_instance_tabs_view_active() {
-                                                this.save_current_sidebar_instance_tab_scroll_offset();
-                                                this.sidebar_last_rendered_instance_tab_id = None;
-                                                this.cancel_pending_sidebar_instance_tab_scroll_restore();
-                                            }
-                                            this.ui_state.sidebar.multi_instance_layout = this
-                                                .ui_state
-                                                .sidebar
-                                                .multi_instance_layout
-                                                .toggled();
-                                            if this.is_sidebar_instance_tabs_view_active() {
-                                                let active_id = this
-                                                    .runtime_registry
-                                                    .active_runtime_id()
-                                                    .to_string();
-                                                this.sidebar_multi_instance_selected_tab_id =
-                                                    Some(active_id.clone());
-                                                this.sync_sidebar_batch_mode_on_tab_change(
-                                                    &active_id,
-                                                );
-                                                this.sidebar_last_rendered_instance_tab_id =
-                                                    Some(active_id.clone());
-                                                this.pending_sidebar_tab_scroll = true;
-                                                this.restore_sidebar_instance_tab_scroll_offset(
-                                                    &active_id,
-                                                );
-                                            }
-                                            this.queue_ui_state();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
                             .child(
                                 Button::new("sidebar-toolbar-more")
                                     .small()
@@ -80866,7 +81068,6 @@ impl VibexWorkbench {
                             }),
                     ),
             )
-            .when_some(aggregated_tabs_strip, |this, strip| this.child(strip))
             .when(self.sidebar_batch_mode, |this| {
                 let clone_batch_rt = batch_runtime_id.clone();
                 this.child(
@@ -185144,5 +185345,76 @@ mod route_picker_tests {
         assert!(menu.contains("SidebarTopNavMoveAction::ResetDefault"));
         assert!(menu.contains("if item == SidebarTopNavItem::RepoHub"));
         assert!(menu.contains("set_repo_hub_sidebar_disabled(true, cx)"));
+    }
+
+    #[test]
+    fn unified_multi_instance_switcher_controls_both_projects_and_bots() {
+        let source = include_str!("app.rs");
+
+        // 1. The Tabs/Grouped layout toggle sits beside the top `All instances`
+        //    row rather than inside the Projects-only toolbar.
+        let switcher = source
+            .split_once("    fn render_sidebar_instance_switcher(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_trigger("))
+            .map(|(body, _)| body)
+            .expect("render_sidebar_instance_switcher should remain inspectable");
+        assert!(
+            switcher.contains("self.render_sidebar_multi_instance_layout_button(cx)"),
+            "multi-instance layout toggle must sit on the right of the top All instances row"
+        );
+
+        let header = source
+            .split_once("    fn render_agent_sidebar_header(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_sidebar_session_list("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar_header should remain inspectable");
+        assert!(
+            !header.contains("sidebar-multi-instance-layout"),
+            "Projects toolbar must no longer own the multi-instance layout toggle"
+        );
+        assert!(
+            !header.contains("render_aggregated_instance_tabs("),
+            "Projects header must no longer mount the instance tabs strip below Projects"
+        );
+
+        // 2. In Tabs mode, the shared instance tabs strip mounts directly above
+        //    the `[ Projects | Bots ]` switcher inside `render_agent_sidebar_top_nav`.
+        let top_nav = source
+            .split_once("    fn render_agent_sidebar_top_nav(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_sidebar_header("))
+            .map(|(body, _)| body)
+            .expect("render_agent_sidebar_top_nav should remain inspectable");
+        let strip_pos = top_nav
+            .find("self.render_sidebar_instance_tabs_strip_if_active(cx)")
+            .expect("top nav must build the shared instance tabs strip");
+        let mode_tabs_pos = top_nav
+            .find("self.render_sidebar_mode_tabs(cx)")
+            .expect("top nav must still render the Projects | Bots mode tabs");
+        assert!(
+            strip_pos < mode_tabs_pos,
+            "instance tabs strip must appear above the Projects | Bots mode tabs"
+        );
+        assert!(
+            top_nav.contains("this.open_create_bot_for_sidebar_target(cx);"),
+            "New Bot top-nav button must target the selected instance tab in Bots mode"
+        );
+
+        // 3. Background pumps keep Bot mirrors synchronized for both remote and
+        //    parked local runtimes.
+        let remote_pump = source
+            .split_once("    fn ensure_pooled_sidebar_pump(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn schedule_sidebar_mirror_flush("))
+            .map(|(body, _)| body)
+            .expect("ensure_pooled_sidebar_pump should remain inspectable");
+        assert!(remote_pump.contains("fetch_runtime_bot_mirror(&facade)"));
+        assert!(remote_pump.contains(".runtime_mirrors"));
+
+        let local_pump = source
+            .split_once("    fn ensure_local_background_sidebar_pump(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Switches the sidebar view scope"))
+            .map(|(body, _)| body)
+            .expect("ensure_local_background_sidebar_pump should remain inspectable");
+        assert!(local_pump.contains("fetch_runtime_bot_mirror(&facade)"));
+        assert!(local_pump.contains(".runtime_mirrors"));
     }
 }

@@ -24,7 +24,8 @@ use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
     BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
+    BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
+    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
@@ -1142,6 +1143,9 @@ impl VibexWorkbench {
             .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
             .collect();
 
+        let (multi_instance_mode, selected_runtime_id, runtime_sections) =
+            self.build_bot_sidebar_multi_instance_state();
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -1232,7 +1236,118 @@ impl VibexWorkbench {
             bot_live_configs,
             live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
             live_provider_profiles,
+            multi_instance_mode,
+            selected_runtime_id,
+            runtime_sections,
         }
+    }
+
+    /// Projects the unified multi-instance sidebar mode (`Single`, `Tabs`, or
+    /// `Grouped`) and ordered per-instance Bot sections for [`BotSidebarRoot`].
+    fn build_bot_sidebar_multi_instance_state(
+        &self,
+    ) -> (
+        BotSidebarMultiInstanceMode,
+        Option<String>,
+        Vec<BotRuntimeSectionSnapshot>,
+    ) {
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        if !is_aggregated {
+            return (BotSidebarMultiInstanceMode::Single, None, Vec::new());
+        }
+
+        let mode = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            BotSidebarMultiInstanceMode::Tabs
+        } else {
+            BotSidebarMultiInstanceMode::Grouped
+        };
+        let agg_model = self.build_aggregated_sidebar_model_for_render();
+        let active_id = self.runtime_registry.active_runtime_id();
+        let selected_runtime_id = if mode == BotSidebarMultiInstanceMode::Tabs {
+            self.sidebar_multi_instance_selected_tab_id
+                .as_ref()
+                .filter(|id| agg_model.sections.iter().any(|s| s.runtime_id == **id))
+                .cloned()
+                .or_else(|| {
+                    agg_model
+                        .sections
+                        .iter()
+                        .find(|s| s.runtime_id == active_id)
+                        .map(|s| s.runtime_id.clone())
+                })
+                .or_else(|| agg_model.sections.first().map(|s| s.runtime_id.clone()))
+        } else {
+            None
+        };
+
+        let mut sections = Vec::with_capacity(agg_model.sections.len());
+        for sec in agg_model.sections {
+            let is_focal = sec.runtime_id == active_id;
+            let state = if sec.is_local {
+                self.runtime_state(super::RuntimeTarget::Local)
+            } else {
+                self.runtime_state(super::RuntimeTarget::Remote(&sec.runtime_id))
+            };
+            let health_tone = if sec.needs_attention_home_conflict || sec.is_connecting {
+                BotRuntimeHealthTone::Warning
+            } else {
+                match state {
+                    super::RuntimeStatePresentation::Ready => BotRuntimeHealthTone::Ready,
+                    super::RuntimeStatePresentation::Connecting
+                    | super::RuntimeStatePresentation::Degraded
+                    | super::RuntimeStatePresentation::Reconnecting
+                    | super::RuntimeStatePresentation::NeedsAttention
+                    | super::RuntimeStatePresentation::Incompatible => {
+                        BotRuntimeHealthTone::Warning
+                    }
+                    super::RuntimeStatePresentation::Offline
+                    | super::RuntimeStatePresentation::Revoked
+                    | super::RuntimeStatePresentation::Failed => BotRuntimeHealthTone::Danger,
+                    super::RuntimeStatePresentation::Stopped
+                    | super::RuntimeStatePresentation::Paused => BotRuntimeHealthTone::Muted,
+                }
+            };
+            let route_label = if sec.is_local {
+                crate::locale::text("Local", "本机", "本機").to_string()
+            } else {
+                sec.route_badge
+                    .clone()
+                    .unwrap_or_else(|| crate::locale::text("Remote", "远程", "遠端").to_string())
+            };
+            let mirror = if is_focal && !self.bot_shell.snapshot_stale_after_switch {
+                self.snapshot_focal_bot_mirror()
+            } else {
+                self.bot_shell
+                    .runtime_mirrors
+                    .get(&sec.runtime_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            sections.push(BotRuntimeSectionSnapshot {
+                runtime_id: sec.runtime_id,
+                display_name: sec.display_name,
+                is_local: sec.is_local,
+                is_focal,
+                is_online: sec.is_online,
+                is_connecting: sec.is_connecting,
+                needs_attention_home_conflict: sec.needs_attention_home_conflict,
+                health_tone,
+                route_label,
+                offline_relative_label: sec.offline_relative_label,
+                collapsed: sec.collapsed,
+                statuses: mirror.statuses,
+                rooms: mirror.rooms,
+                bot_topics: mirror.bot_topics,
+                bot_previews: mirror.bot_previews,
+                bot_last_activity_ms: mirror.bot_last_activity_ms,
+                room_previews: mirror.room_previews,
+                room_unread_counts: mirror.room_unread_counts,
+                selected_session_by_bot: mirror.selected_session_by_bot,
+            });
+        }
+
+        (mode, selected_runtime_id, sections)
     }
 
     fn collect_bot_runtime_brand_icons(
@@ -1371,6 +1486,57 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::SelectBotTopic { bot_id, session_id } => {
                 self.select_bot_space_topic(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::SelectScopedBot { runtime_id, bot_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Bot(bot_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedBotTopic {
+                runtime_id,
+                bot_id,
+                session_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::BotTopic { bot_id, session_id },
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedRoom {
+                runtime_id,
+                room_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Room(room_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenCreateBotForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::CreateBot,
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenNewGroupForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::NewGroup,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ToggleRuntimeSectionCollapsed { runtime_id } => {
+                self.ui_state.sidebar.toggle_runtime_collapsed(&runtime_id);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ConnectRuntime { runtime_id } => {
+                self.switch_to_runtime(runtime_id, cx);
             }
             BotSpaceCommand::CreateDirectTopic { bot_id, title } => {
                 self.create_direct_topic_from_ui(bot_id, title, cx);

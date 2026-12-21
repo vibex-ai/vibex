@@ -9,7 +9,7 @@
 //! rapidly-churning transient fields (`running`, `needs_attention`, `is_live`)
 //! are stripped so streaming output never causes disk write storms.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,10 +19,10 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendFacade, BackendResult};
 use vibex_core::{
-    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotAvatar, BotId,
-    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, ProjectId,
-    ProjectRecord, RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId,
-    WorkspaceId, WorkspaceMode, WorkspaceRecord,
+    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotAvatar, BotHomeSessionSummary,
+    BotId, BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary,
+    BotRoomRecord, BotStatusSnapshot, ProjectId, ProjectRecord, RemoteSidebarOrganizationSnapshot,
+    SessionToolSettings, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::WorkspaceContextProjection;
 
@@ -835,6 +835,81 @@ pub async fn fetch_runtime_sidebar_mirror(
         running_session_count,
         bot_managed_sessions,
         bot_created_session_ids,
+    })
+}
+
+/// Lightweight per-runtime Bot & Group Room mirror maintained for non-focal
+/// online instances (and preserved across focal switches) so the Bots sidebar
+/// supports instant multi-instance `Tabs` and `Grouped` rendering.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BotRuntimeMirror {
+    pub statuses: Vec<BotStatusSnapshot>,
+    pub rooms: Vec<BotRoomRecord>,
+    pub bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+    pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
+    pub room_previews: HashMap<String, String>,
+    pub room_unread_counts: HashMap<String, usize>,
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+}
+
+/// Fetches a lightweight Bot & Group Room sidebar mirror for a runtime using
+/// only summary RPCs (`list_bot_statuses`, `list_bot_rooms`, `list_home_sessions`).
+pub async fn fetch_runtime_bot_mirror(facade: &BackendFacade) -> BackendResult<BotRuntimeMirror> {
+    let bot_api = facade.bot();
+    let (statuses_res, rooms_res) =
+        tokio::join!(bot_api.list_bot_statuses(), bot_api.list_bot_rooms());
+    let statuses = statuses_res?;
+    let rooms = rooms_res.unwrap_or_default();
+
+    let topic_futs = statuses.iter().map(|status| {
+        let bot_id = status.bot.id.clone();
+        let api = facade.bot();
+        async move { (bot_id.clone(), api.list_home_sessions(bot_id).await) }
+    });
+    let mut bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>> = HashMap::new();
+    let mut bot_previews: HashMap<BotId, String> = HashMap::new();
+    let mut bot_last_activity_ms: HashMap<BotId, i64> = HashMap::new();
+
+    for (bot_id, res) in futures_util::future::join_all(topic_futs).await {
+        if let Ok(topics) = res {
+            let mut latest_ts = 0_i64;
+            let mut latest_preview: Option<(i64, String)> = None;
+            for topic in &topics {
+                if topic.archived_at_ms.is_some() {
+                    continue;
+                }
+                latest_ts = latest_ts.max(topic.updated_at_ms);
+                if let Some(preview) = topic
+                    .preview
+                    .as_deref()
+                    .and_then(vibex_core::sanitize_bot_preview_text)
+                    && latest_preview
+                        .as_ref()
+                        .is_none_or(|(ts, _)| topic.updated_at_ms >= *ts)
+                {
+                    latest_preview = Some((topic.updated_at_ms, preview));
+                }
+            }
+            if latest_ts > 0 {
+                bot_last_activity_ms.insert(bot_id.clone(), latest_ts);
+            }
+            if let Some((_, preview)) = latest_preview {
+                bot_previews.insert(bot_id.clone(), preview);
+            }
+            bot_topics.insert(bot_id, topics);
+        }
+    }
+
+    Ok(BotRuntimeMirror {
+        statuses,
+        rooms,
+        bot_topics,
+        bot_previews,
+        bot_last_activity_ms,
+        room_previews: HashMap::new(),
+        room_unread_counts: HashMap::new(),
+        selected_session_by_bot: HashMap::new(),
     })
 }
 

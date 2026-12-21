@@ -339,6 +339,52 @@ pub struct BotSidebarGroup {
     pub collapsed: bool,
 }
 
+/// Multi-instance sidebar presentation mirrored from the desktop workbench's
+/// unified sidebar scope & layout toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSidebarMultiInstanceMode {
+    #[default]
+    Single,
+    Tabs,
+    Grouped,
+}
+
+/// Health status tone of a runtime instance header in the multi-instance Bot
+/// sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotRuntimeHealthTone {
+    #[default]
+    Ready,
+    Warning,
+    Danger,
+    Muted,
+}
+
+/// Per-instance Bot & Group Room slice projected into the Bot left sidebar
+/// when multi-instance `Tabs` or `Grouped` layout is active.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BotRuntimeSectionSnapshot {
+    pub runtime_id: String,
+    pub display_name: String,
+    pub is_local: bool,
+    pub is_focal: bool,
+    pub is_online: bool,
+    pub is_connecting: bool,
+    pub needs_attention_home_conflict: bool,
+    pub health_tone: BotRuntimeHealthTone,
+    pub route_label: String,
+    pub offline_relative_label: Option<String>,
+    pub collapsed: bool,
+    pub statuses: Vec<BotStatusSnapshot>,
+    pub rooms: Vec<BotRoomRecord>,
+    pub bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+    pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
+    pub room_previews: HashMap<String, String>,
+    pub room_unread_counts: HashMap<String, usize>,
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+}
+
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotBrandIcon {
@@ -630,6 +676,12 @@ pub struct BotSpaceSnapshot {
     pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
     /// Saved Provider Profiles `(profile_id, display_name)` selectable for Live Co-Pilot.
     pub live_provider_profiles: Vec<(String, String)>,
+    /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
+    pub multi_instance_mode: BotSidebarMultiInstanceMode,
+    /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
+    pub selected_runtime_id: Option<String>,
+    /// Ordered runtime sections when `multi_instance_mode != BotSidebarMultiInstanceMode::Single`.
+    pub runtime_sections: Vec<BotRuntimeSectionSnapshot>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -664,6 +716,19 @@ impl BotSpaceSnapshot {
 
     pub fn room_scope_key(room_id: &str) -> String {
         format!("room:{room_id}")
+    }
+
+    /// Returns the currently selected instance section in `Tabs` mode, falling
+    /// back to the focal runtime or the first available section.
+    pub fn selected_runtime_section(&self) -> Option<&BotRuntimeSectionSnapshot> {
+        if self.runtime_sections.is_empty() {
+            return None;
+        }
+        self.selected_runtime_id
+            .as_deref()
+            .and_then(|id| self.runtime_sections.iter().find(|s| s.runtime_id == id))
+            .or_else(|| self.runtime_sections.iter().find(|s| s.is_focal))
+            .or_else(|| self.runtime_sections.first())
     }
 
     /// Returns the currently selected direct topic session for `bot_id`,
@@ -916,6 +981,31 @@ pub enum BotSpaceCommand {
     SelectBotTopic {
         bot_id: BotId,
         session_id: VibexSessionId,
+    },
+    SelectScopedBot {
+        runtime_id: String,
+        bot_id: BotId,
+    },
+    SelectScopedBotTopic {
+        runtime_id: String,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    SelectScopedRoom {
+        runtime_id: String,
+        room_id: String,
+    },
+    OpenCreateBotForRuntime {
+        runtime_id: String,
+    },
+    OpenNewGroupForRuntime {
+        runtime_id: String,
+    },
+    ToggleRuntimeSectionCollapsed {
+        runtime_id: String,
+    },
+    ConnectRuntime {
+        runtime_id: String,
     },
     CreateDirectTopic {
         bot_id: BotId,
