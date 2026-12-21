@@ -19,13 +19,14 @@
 //! schema):
 //!
 //! 1. `initialize.clientCapabilities` on the current wire carries the
-//!    adapter-extension keys `auth`, `mcpServers` and `meta` (plain `meta`,
-//!    not the spec's `_meta`). The stable
-//!    [`agent_client_protocol_schema::v1::ClientCapabilities`] surface cannot
-//!    represent them, so [`build_initialize_params`] serializes the typed base
-//!    and then splices these extension keys back in. Agents whose dialect
-//!    advertises `parameterized_model_picker` additionally receive the
-//!    reserved `_meta.parameterizedModelPicker` capability.
+//!    adapter-extension keys `mcpServers` and `meta` (plain `meta`, not the
+//!    spec's `_meta`). The typed
+//!    [`agent_client_protocol_schema::v1::ClientCapabilities`] surface covers
+//!    `fs`, `terminal`, `auth`, `session`, and `elicitation` natively, while
+//!    [`build_initialize_params`] splices the legacy extension keys and the
+//!    reserved `_meta` keys back in. Agents whose dialect advertises
+//!    `parameterized_model_picker` additionally receive the reserved
+//!    `_meta.parameterizedModelPicker` capability.
 //! 2. `session/new.mcpServers` and `session/load.mcpServers` are serialized by
 //!    the runtime through the official
 //!    [`agent_client_protocol_schema::v1::McpServer`] types and spliced into
@@ -47,7 +48,7 @@ use std::path::{Path, PathBuf};
 use agent_client_protocol_schema::{
     ProtocolVersion,
     v1::{
-        AuthenticateRequest, BooleanConfigOptionCapabilities, CancelNotification,
+        AuthCapabilities, AuthenticateRequest, BooleanConfigOptionCapabilities, CancelNotification,
         ClientCapabilities, ClientSessionCapabilities, ContentBlock, ElicitationCapabilities,
         ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
         LoadSessionRequest, LogoutRequest, NewSessionRequest, PromptRequest, ResumeSessionRequest,
@@ -746,9 +747,24 @@ pub(crate) fn build_initialize_params(
     let mut fs = FileSystemCapabilities::new();
     fs.read_text_file = read_text_file;
     fs.write_text_file = write_text_file;
+    let mut session = ClientSessionCapabilities::new();
+    // ACP 1.6+ gates every `type: "boolean"` config option on the client
+    // declaring `session.configOptions.boolean`. Agents MUST fall back to a
+    // two-value `select` without it — current claude-agent-acp and codex-acp
+    // both read exactly this key before deciding the shape of their Fast mode
+    // / ultracode toggles. Vibex renders a Boolean option natively
+    // (`SessionRuntimeFeatureKind::Toggle`) and writes it with the tagged
+    // `{ configId, type: "boolean", value }` request, so it can advertise the
+    // capability; leaving it undeclared silently downgraded those controls to
+    // selects.
+    session.config_options = Some(
+        SessionConfigOptionsCapabilities::new().boolean(BooleanConfigOptionCapabilities::default()),
+    );
     let mut capabilities = ClientCapabilities::new();
     capabilities.fs = fs;
     capabilities.terminal = terminal_tools;
+    capabilities.auth = AuthCapabilities::new().terminal(terminal_auth);
+    capabilities.session = Some(session);
     capabilities.elicitation =
         Some(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     let mut request = InitializeRequest::new(ProtocolVersion::V1);
@@ -769,7 +785,6 @@ pub(crate) fn build_initialize_params(
         .get_mut("clientCapabilities")
         .and_then(Value::as_object_mut)
     {
-        capabilities.insert("auth".to_string(), json!({ "terminal": terminal_auth }));
         capabilities.insert("mcpServers".to_string(), Value::Bool(mcp_servers));
         capabilities.insert(
             "meta".to_string(),
@@ -813,28 +828,6 @@ pub(crate) fn build_initialize_params(
             reserved_meta.insert("parameterizedModelPicker".to_string(), json!(true));
         }
         capabilities.insert("_meta".to_string(), Value::Object(reserved_meta));
-    }
-    // ACP 1.6 gates every `type: "boolean"` config option on the client
-    // declaring `session.configOptions.boolean`. Agents MUST fall back to a
-    // two-value `select` without it — current claude-agent-acp and codex-acp
-    // both read exactly this key before deciding the shape of their Fast mode
-    // / ultracode toggles. Vibex renders a Boolean option natively
-    // (`SessionRuntimeFeatureKind::Toggle`) and writes it with the tagged
-    // `{ configId, type: "boolean", value }` request, so it can advertise the
-    // capability; leaving it undeclared silently downgraded those controls to
-    // selects. The value is built through the typed v1 schema so its field name
-    // cannot drift from what the Agents read.
-    if let Some(capabilities) = params
-        .get_mut("clientCapabilities")
-        .and_then(Value::as_object_mut)
-    {
-        let mut session = ClientSessionCapabilities::new();
-        session.config_options = Some(
-            SessionConfigOptionsCapabilities::new()
-                .boolean(BooleanConfigOptionCapabilities::default()),
-        );
-        let session = serde_json::to_value(&session).unwrap_or_else(|_| json!({}));
-        capabilities.insert("session".to_string(), session);
     }
     params
 }

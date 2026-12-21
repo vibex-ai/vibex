@@ -14,7 +14,7 @@ command-group.workspace = true
 libc.workspace = true
 # Official typed ACP wire schema. Pin upgrades so the Compatibility Registry
 # and frozen serialization contract move together.
-agent-client-protocol-schema = { version = "=1.6.0", features = ["unstable_auth_methods", "unstable_elicitation"] }
+agent-client-protocol-schema = { version = "=1.26.0", features = ["unstable_quota", "unstable_token_usage"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 semver.workspace = true
 serde.workspace = true

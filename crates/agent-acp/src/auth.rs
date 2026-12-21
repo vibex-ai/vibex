@@ -79,6 +79,59 @@ pub(crate) fn parse_initialize_auth_catalog(
         .flatten()
         .take(AUTH_METHOD_LIMIT)
     {
+        if value.get("type").and_then(Value::as_str) == Some("env_var") {
+            let Ok(method) = serde_json::from_value::<LegacyEnvVarAuthMethod>(value.clone()) else {
+                continue;
+            };
+            let id = method.id;
+            let name = bounded_text(&method.name);
+            if !valid_method_id(&id) || name.is_empty() || !seen_ids.insert(id.clone()) {
+                continue;
+            }
+            let environment = method
+                .vars
+                .into_iter()
+                .filter_map(|variable| {
+                    let name = variable.name.trim().to_string();
+                    valid_env_key(&name).then(|| AgentAuthEnvironmentVariable {
+                        name,
+                        label: variable
+                            .label
+                            .map(|label| bounded_text(&label))
+                            .filter(|label| !label.is_empty()),
+                        secret: variable.secret,
+                        optional: variable.optional,
+                        configured: false,
+                    })
+                })
+                .take(AUTH_ENV_LIMIT)
+                .collect::<Vec<_>>();
+            if environment.is_empty() {
+                continue;
+            }
+            let description = method
+                .description
+                .as_deref()
+                .map(bounded_text)
+                .filter(|value| !value.is_empty());
+            let credential_link = method.link.filter(|link| valid_credential_link(link));
+            if let Some(terminal) =
+                legacy_terminal_spec_from_meta(method.meta.as_ref(), cwd.clone())
+            {
+                terminal_methods.insert(id.clone(), terminal);
+            }
+            methods.push(AgentAuthMethod {
+                id,
+                name,
+                description,
+                kind: AgentAuthMethodKind::Environment,
+                effect: AgentAuthMethodEffect::RequiresProviderProfile,
+                environment,
+                credential_link,
+            });
+            continue;
+        }
+
         let Ok(method) = serde_json::from_value::<SchemaAuthMethod>(value.clone()) else {
             continue;
         };
@@ -94,35 +147,6 @@ pub(crate) fn parse_initialize_auth_catalog(
         let legacy_terminal = legacy_terminal_spec(&method, cwd.clone());
 
         let (kind, environment, credential_link, terminal) = match method {
-            SchemaAuthMethod::EnvVar(method) => {
-                let environment = method
-                    .vars
-                    .into_iter()
-                    .filter_map(|variable| {
-                        let name = variable.name.trim().to_string();
-                        valid_env_key(&name).then(|| AgentAuthEnvironmentVariable {
-                            name,
-                            label: variable
-                                .label
-                                .map(|label| bounded_text(&label))
-                                .filter(|label| !label.is_empty()),
-                            secret: variable.secret,
-                            optional: variable.optional,
-                            configured: false,
-                        })
-                    })
-                    .take(AUTH_ENV_LIMIT)
-                    .collect::<Vec<_>>();
-                if environment.is_empty() {
-                    continue;
-                }
-                (
-                    AgentAuthMethodKind::Environment,
-                    environment,
-                    method.link.filter(|link| valid_credential_link(link)),
-                    legacy_terminal,
-                )
-            }
             SchemaAuthMethod::Terminal(method) => {
                 let Some(terminal_base_args) =
                     first_class_terminal_auth_base_args(&agent_id, &id, base_args)
@@ -376,6 +400,36 @@ pub(crate) fn append_known_terminal_auth_fallback(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct LegacyEnvVarAuthMethod {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    vars: Vec<LegacyEnvVarDefinition>,
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default, rename = "_meta")]
+    meta: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyEnvVarDefinition {
+    name: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default = "default_env_var_secret")]
+    secret: bool,
+    #[serde(default)]
+    optional: bool,
+}
+
+fn default_env_var_secret() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct LegacyTerminalAuth {
     label: String,
     command: String,
@@ -390,8 +444,15 @@ fn legacy_terminal_spec(
     cwd: Option<String>,
 ) -> Option<AcpTerminalAuthSpec> {
     let meta = serde_json::to_value(method.meta()?).ok()?;
+    legacy_terminal_spec_from_meta(Some(&meta), cwd)
+}
+
+fn legacy_terminal_spec_from_meta(
+    meta: Option<&Value>,
+    cwd: Option<String>,
+) -> Option<AcpTerminalAuthSpec> {
     let auth =
-        serde_json::from_value::<LegacyTerminalAuth>(meta.get("terminal-auth")?.clone()).ok()?;
+        serde_json::from_value::<LegacyTerminalAuth>(meta?.get("terminal-auth")?.clone()).ok()?;
     let command = auth.command.trim();
     if command.is_empty() || command.contains(['\0', '\n', '\r']) {
         return None;
