@@ -359,12 +359,12 @@ impl BotLivePillSurface {
         } else {
             #[cfg(target_os = "windows")]
             if let Some((cx_px, cy_px)) = crate::bot_live_overlay::windows_cursor_screen_pos()
-                && let Some(((wx, wy), _)) =
+                && let Some(area) =
                     crate::bot_live_overlay::windows_window_pos_and_work_area(window)
             {
                 self.drag_state = Some(PillDragState {
                     start_cursor: (cx_px as f32, cy_px as f32),
-                    start_origin: (wx as f32, wy as f32),
+                    start_origin: (area.win_left as f32, area.win_top as f32),
                     moved: false,
                     started_from_edge: self.snapshot.docked_edge,
                 });
@@ -527,9 +527,13 @@ impl BotLivePillSurface {
             self.push_snapshot(cx);
         } else {
             #[cfg(target_os = "windows")]
-            if let Some(((wx, wy), (work_l, work_t, work_r, work_b))) =
-                crate::bot_live_overlay::windows_window_pos_and_work_area(window)
-            {
+            if let Some(area) = crate::bot_live_overlay::windows_window_pos_and_work_area(window) {
+                let wx = area.win_left;
+                let wy = area.win_top;
+                let work_l = area.work_left;
+                let work_t = area.work_top;
+                let work_r = area.work_right;
+                let work_b = area.work_bottom;
                 let scale = window.scale_factor().max(1.0);
                 let win_w = PILL_EXPANDED_WIDTH_PX * scale;
                 let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * scale;

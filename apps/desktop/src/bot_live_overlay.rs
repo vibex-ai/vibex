@@ -401,12 +401,22 @@ pub fn windows_cursor_screen_pos() -> Option<(i32, i32)> {
     Some((pt.x, pt.y))
 }
 
-/// Returns `((window_left, window_top), (work_left, work_top, work_right, work_bottom))`
-/// in physical device pixels for the monitor currently containing `window` on Windows.
+/// Physical-pixel window origin and containing monitor work area on Windows.
 #[cfg(target_os = "windows")]
-pub fn windows_window_pos_and_work_area(
-    window: &Window,
-) -> Option<((i32, i32), (i32, i32, i32, i32))> {
+#[derive(Debug, Clone, Copy)]
+pub struct WindowsWindowWorkArea {
+    pub win_left: i32,
+    pub win_top: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+}
+
+/// Returns the window origin and containing monitor work area in physical device
+/// pixels for `window` on Windows.
+#[cfg(target_os = "windows")]
+pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindowWorkArea> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -432,7 +442,14 @@ pub fn windows_window_pos_and_work_area(
             return None;
         }
         let w = mi.rcWork;
-        Some(((rect.left, rect.top), (w.left, w.top, w.right, w.bottom)))
+        Some(WindowsWindowWorkArea {
+            win_left: rect.left,
+            win_top: rect.top,
+            work_left: w.left,
+            work_top: w.top,
+            work_right: w.right,
+            work_bottom: w.bottom,
+        })
     }
 }
 
