@@ -80,6 +80,11 @@ mod session_restore;
 mod spawn_config;
 
 pub use adapter_activation::VerifiedAcpAdapterActivation;
+pub use antigravity::{
+    ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER, ANTIGRAVITY_BROKEN_ONBOARDING_WS_VERSION,
+    is_antigravity_1_5_32_version, probe_and_rewrite_antigravity_1_5_32_onboarding_url,
+    rewrite_antigravity_1_5_32_onboarding_url,
+};
 pub use bridge_contract::{
     AcpBridgeContractAdapterReport, AcpBridgeContractRunner, BridgeContractMcpFixture,
 };

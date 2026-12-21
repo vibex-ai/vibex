@@ -873,13 +873,11 @@ async fn evaluate_headless_queue(
                 ) {
                     return;
                 }
-                if !is_scheduled
-                    && matches!(
-                        session.state,
-                        AgentSessionState::Idle | AgentSessionState::Error
-                    )
-                {
-                    let ended_normally = agent
+                if matches!(
+                    session.state,
+                    AgentSessionState::Idle | AgentSessionState::Error
+                ) {
+                    let Ok(page) = agent
                         .fetch_timeline(FetchTimelineRequest {
                             session_id: session_id.clone(),
                             after_sequence: None,
@@ -889,9 +887,16 @@ async fn evaluate_headless_queue(
                             max_bytes: None,
                         })
                         .await
-                        .ok()
-                        .and_then(|page| latest_timeline_turn_ended_normally(&page.items));
-                    if ended_normally == Some(false) {
+                    else {
+                        return;
+                    };
+                    let ended_normally = latest_timeline_turn_ended_normally(&page.items);
+                    let blocked = match ended_normally {
+                        Some(true) => false,
+                        Some(false) => true,
+                        None => session.state == AgentSessionState::Error || page.has_older,
+                    };
+                    if blocked {
                         return;
                     }
                 }
@@ -1247,9 +1252,8 @@ impl SidebarOrganizationBridge {
         if let Some(ui_state_path) = &self.ui_state_path
             && let Ok(loaded) = UiStateStore::new(ui_state_path).load_read_only()
         {
-            snapshot.vibex_bot_enabled =
-                loaded.state.developer.vibex_bot_beta && loaded.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = loaded.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = loaded.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
         }
         Ok(snapshot)
     }
@@ -1831,6 +1835,182 @@ mod tests {
         assert!(
             drained_after_auto,
             "switching from Manual back to Auto should automatically dispatch the waiting head"
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_holds_queued_and_scheduled_sends_after_restart_interruption() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let repo = temp_dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+
+        let (project, workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo");
+
+        let now = unix_timestamp_ms();
+        let mut session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Interrupted Headless Session".to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").expect("codex agent id"),
+            state: AgentSessionState::Error,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        {
+            let mut conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::SessionRepository::insert(&conn, &session).expect("insert test session");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::User,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "previous interrupted turn".to_string(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append user message");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Provider,
+                TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                    code: "agent_turn_recovered_after_restart".to_string(),
+                    message: "Agent session was interrupted before the provider turn completed"
+                        .to_string(),
+                    recoverable: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append restart error");
+        }
+
+        runtime.start_headless_sidebar_organization_bridge();
+        let bridge = runtime.sidebar_organization_bridge();
+
+        // 1. Ordinary queued message must stay held on the interrupted Error session.
+        let queued = bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id: session.id.as_str().to_string(),
+                    text: "Wait for previous turn recovery".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    desired_runtime: None,
+                },
+                None,
+            )
+            .await
+            .expect("enqueue on interrupted session");
+        assert_eq!(queued.queued_sends.len(), 1);
+        let message_id = queued.queued_sends[0].message_id;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_held = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot while interrupted");
+        assert_eq!(
+            still_held.queued_sends.len(),
+            1,
+            "queued message must stay held while previous turn is interrupted"
+        );
+
+        // 2. A due scheduled send persisted across a restart on the interrupted
+        // Error session must also wait behind recovery rather than firing.
+        {
+            let store = UiStateStore::new(runtime.ui_state_path());
+            let mut loaded = store.load_read_only().expect("load persisted ui state");
+            assert_eq!(loaded.state.composer.queue.len(), 1);
+            assert_eq!(loaded.state.composer.queue[0].id, message_id);
+            loaded.state.composer.queue[0].scheduled_at_ms = Some(unix_timestamp_ms() - 1_000);
+            store
+                .save(&loaded.state)
+                .expect("save due scheduled queue entry");
+        }
+        let _ = runtime
+            .events
+            .send(DesktopEvent::SessionUpdated(session.clone()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_held_scheduled = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot while scheduled on interrupted session");
+        assert_eq!(
+            still_held_scheduled.queued_sends.len(),
+            1,
+            "due scheduled message must also wait behind an interrupted Error turn"
+        );
+
+        // 3. Once the previous turn finishes normally (`Idle` + final Agent message),
+        // the queued message automatically dispatches.
+        {
+            let mut conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Agent,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "previous turn completed".to_string(),
+                    is_final: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append final agent answer");
+            vibex_db::SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle)
+                .expect("set session idle");
+        }
+        session.state = AgentSessionState::Idle;
+        session.updated_at_ms = unix_timestamp_ms();
+        let _ = runtime
+            .events
+            .send(DesktopEvent::SessionUpdated(session.clone()));
+
+        let mut drained = false;
+        for _ in 0..40 {
+            let snap = bridge.sidebar_organization().await.expect("poll snapshot");
+            if snap.queued_sends.is_empty() {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            drained,
+            "queued message should dispatch once the recovered turn completes normally"
         );
 
         let _ = runtime.shutdown().await;

@@ -22,5 +22,8 @@ url.workspace = true
 uuid.workspace = true
 vibex-core = { path = "../core" }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 axum.workspace = true

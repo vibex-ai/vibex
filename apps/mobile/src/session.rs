@@ -518,6 +518,8 @@ pub struct SessionService {
     sidebar_backend: Arc<dyn SidebarBackend>,
     bots: crate::bot::BotController,
     forge: crate::forge::ForgeController,
+    management: crate::management::ManagementController,
+    usage: crate::usage::UsageController,
     sidebar_sync: Rc<futures_util::lock::Mutex<()>>,
     sidebar_snapshot: Rc<RefCell<RemoteSidebarOrganizationSnapshot>>,
     sidebar_collapsed: Rc<RefCell<sidebar::LocalSidebarCollapseState>>,
@@ -1012,7 +1014,15 @@ impl SessionService {
             session_records,
             unread,
         );
+        let runtime_signal: Signal<Option<SharedString>> = signal(Some(runtime.into()));
         let forge = crate::forge::ForgeController::new(web.clone(), bot_backend, alive.clone());
+        let management = crate::management::ManagementController::new(
+            web.clone(),
+            runtime_signal,
+            alive.clone(),
+        );
+        let usage =
+            crate::usage::UsageController::new(backend.clone(), runtime_signal, alive.clone());
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,
@@ -1024,6 +1034,8 @@ impl SessionService {
             sidebar_backend,
             bots,
             forge,
+            management,
+            usage,
             sidebar_sync: Rc::new(futures_util::lock::Mutex::new(())),
             sidebar_snapshot: Rc::new(RefCell::new(Default::default())),
             sidebar_collapsed: Rc::new(RefCell::new(sidebar_collapsed)),
@@ -1050,7 +1062,7 @@ impl SessionService {
             draft: signal(String::new()),
             sending: signal(false),
             error: signal(None),
-            runtime: signal(Some(runtime.into())),
+            runtime: runtime_signal,
             pending: signal(None),
             question: signal(None),
             question_request: Rc::new(RefCell::new(None)),
@@ -1329,6 +1341,8 @@ impl SessionService {
         self.alive.set(false);
         self.bots.reset();
         self.forge.reset();
+        self.management.reset();
+        self.usage.reset();
         self.connection_wake.notify_one();
         self.refresh_wake.notify_one();
         self.live_scope_wake.notify_one();
@@ -2461,19 +2475,13 @@ impl SessionService {
                         })
                     })
                 },
-                on_start_prompt: {
-                    let service = self.clone();
-                    Rc::new(move |title: String, prompt: String| {
-                        service.open_new_session();
-                        service.new_title.set(title);
-                        service.new_prompt.set(prompt);
-                    })
-                },
                 on_open_session: {
                     let service = self.clone();
                     Rc::new(move |id: String| service.open(&id))
                 },
             }),
+            management: self.management.host(),
+            usage: self.usage.host(),
         }
     }
 
@@ -3946,6 +3954,7 @@ impl SessionService {
             BackendEvent::AgentQuotaUpdated(quota) => {
                 self.note_online();
                 let quota = *quota;
+                self.usage.apply_quota_update(quota.clone());
                 self.agent_quotas
                     .borrow_mut()
                     .insert(quota.agent_id.as_str().to_owned(), quota);
@@ -3989,6 +3998,7 @@ impl SessionService {
                 // Provider/model availability changed: mark the catalogue
                 // stale and only fetch now if a runtime picker or the
                 // new-session sheet is currently visible.
+                self.management.mark_stale();
                 self.runtime_catalog_stale.set(true);
                 let runtime_visible = self.runtime_open.get_untracked();
                 let new_session_visible = self.new_session_open.get_untracked();
@@ -4008,8 +4018,7 @@ impl SessionService {
                 }
             }
             BackendProjection::Usage => {
-                // Mobile does not render the usage-analytics screen; avoid
-                // triggering a full session/workspace reload after every turn.
+                self.usage.mark_stale();
             }
         }
     }

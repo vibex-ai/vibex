@@ -25,6 +25,12 @@ use crate::wire::{
 
 /// Default timeout for waiting on the upstream WebSocket connect + setup ack.
 pub const DEFAULT_REALTIME_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+/// Maximum automatic `SessionRotating` / `GoAway` reconnects per live session.
+const MAX_SESSION_ROTATIONS: u32 = 16;
+/// Maximum consecutive connect retries when rotating a live session.
+const MAX_ROTATION_CONNECT_RETRIES: u32 = 3;
+/// Continuity prompt injected right after a seamless upstream session rotation.
+const SESSION_ROTATION_HANDOFF_NOTE: &str = "[Session rotated seamlessly after upstream GoAway; continue assisting the owner without re-introducing yourself or repeating prior steps.]";
 
 /// Connection settings for [`NativeRealtimeBackend`].
 #[derive(Debug, Clone)]
@@ -105,55 +111,6 @@ impl NativeRealtimeBackend {
         }
     }
 
-    fn build_request(&self) -> RealtimeResult<tokio_tungstenite::tungstenite::http::Request<()>> {
-        let parsed = url::Url::parse(&self.config.endpoint_url).map_err(|_| {
-            RealtimeError::InvalidConfig("realtime endpoint URL is malformed".to_string())
-        })?;
-        match parsed.scheme() {
-            "ws" | "wss" => {}
-            scheme => {
-                return Err(RealtimeError::InvalidConfig(format!(
-                    "realtime endpoint must use ws:// or wss:// (got `{scheme}`)"
-                )));
-            }
-        }
-
-        let mut request = self
-            .config
-            .endpoint_url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| {
-                RealtimeError::InvalidConfig(
-                    "could not construct WebSocket upgrade request".to_string(),
-                )
-            })?;
-
-        let headers = request.headers_mut();
-        if let Some(token) = self
-            .config
-            .bearer_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                RealtimeError::InvalidConfig("invalid authorization header characters".to_string())
-            })?;
-            headers.insert(HeaderName::from_static("authorization"), value);
-        }
-        for (name, value) in &self.config.extra_headers {
-            let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
-                RealtimeError::InvalidConfig(format!("invalid header name `{name}`"))
-            })?;
-            let header_value = HeaderValue::from_str(value).map_err(|_| {
-                RealtimeError::InvalidConfig(format!("invalid header value for `{name}`"))
-            })?;
-            headers.insert(header_name, header_value);
-        }
-        Ok(request)
-    }
-
     async fn enqueue(&self, outbound: RealtimeOutbound) -> RealtimeResult<()> {
         let Some(tx) = &self.outbound_tx else {
             return Err(RealtimeError::Closed(
@@ -186,202 +143,37 @@ impl LiveCortexBackend for NativeRealtimeBackend {
             self.close().await?;
         }
 
-        let request = self.build_request()?;
-        let (ws_stream, _response) = tokio::time::timeout(
-            self.config.handshake_timeout,
-            tokio_tungstenite::connect_async(request),
-        )
-        .await
-        .map_err(|_| RealtimeError::Timeout("WebSocket connect timed out".to_string()))?
-        .map_err(|error| {
-            // Do not echo the full URL in case it carries query credentials.
-            RealtimeError::Connection(format!("WebSocket connect failed: {error}"))
-        })?;
-
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-
-        let (setup_frames, expects_ack, protocol_id) = {
-            let mut wire = self.wire.lock().await;
-            (
-                wire.setup_messages(&init),
-                wire.expects_setup_ack(),
-                wire.protocol_id(),
-            )
-        };
-        for frame in setup_frames {
-            let encoded = serde_json::to_string(&frame)
-                .map_err(|e| RealtimeError::Protocol(format!("failed to encode setup: {e}")))?;
-            ws_sink
-                .send(Message::Text(encoded.into()))
-                .await
-                .map_err(|e| RealtimeError::Connection(format!("failed to send setup: {e}")))?;
-        }
-
         let (event_tx, event_rx) = mpsc::channel::<LiveCortexEvent>(256);
+        let (ws_sink, ws_source) = connect_and_setup(
+            &self.config,
+            &self.wire,
+            &self.active_response_id,
+            &init,
+            &event_tx,
+        )
+        .await?;
 
-        if expects_ack {
-            let wire_ref = Arc::clone(&self.wire);
-            let active_resp_ref = Arc::clone(&self.active_response_id);
-            let event_tx_init = event_tx.clone();
-            ws_source = tokio::time::timeout(self.config.handshake_timeout, async move {
-                while let Some(msg) = ws_source.next().await {
-                    let msg = msg.map_err(|e| {
-                        RealtimeError::Connection(format!(
-                            "WebSocket closed during setup ({protocol_id}): {e}"
-                        ))
-                    })?;
-                    let text = match msg {
-                        Message::Text(text) => text.to_string(),
-                        Message::Binary(bin) => String::from_utf8_lossy(&bin).into_owned(),
-                        Message::Ping(_) | Message::Pong(_) => continue,
-                        Message::Close(frame) => {
-                            let reason = frame
-                                .map(|f| f.reason.to_string())
-                                .unwrap_or_else(|| "remote close".to_string());
-                            return Err(RealtimeError::Connection(format!(
-                                "server closed before setup complete: {reason}"
-                            )));
-                        }
-                        _ => continue,
-                    };
-                    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            debug!(error = %e, "ignoring non-JSON frame during realtime setup");
-                            continue;
-                        }
-                    };
-                    let outcomes = wire_ref.lock().await.decode(parsed)?;
-                    let mut ready = false;
-                    for outcome in outcomes {
-                        match outcome {
-                            WireDecodeOutcome::SetupComplete => ready = true,
-                            WireDecodeOutcome::ResponseStarted(id) => {
-                                *active_resp_ref.lock().await = Some(id);
-                            }
-                            WireDecodeOutcome::Event(ev) => {
-                                let _ = event_tx_init.send(ev).await;
-                            }
-                        }
-                    }
-                    if ready {
-                        return Ok(ws_source);
-                    }
-                }
-                Err(RealtimeError::Connection(
-                    "WebSocket stream ended before setup completed".to_string(),
-                ))
-            })
-            .await
-            .map_err(|_| {
-                RealtimeError::Timeout(format!(
-                    "timed out waiting for realtime setup ack ({protocol_id})"
-                ))
-            })??;
-        }
-
-        let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundControl>(128);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<OutboundControl>(128);
         self.outbound_tx = Some(outbound_tx);
 
-        // Writer task
-        let wire_writer = Arc::clone(&self.wire);
-        let event_tx_writer = event_tx.clone();
-        let writer_handle = tokio::spawn(async move {
-            while let Some(cmd) = outbound_rx.recv().await {
-                match cmd {
-                    OutboundControl::Wire(outbound) => {
-                        let frames = wire_writer.lock().await.encode(outbound);
-                        for frame in frames {
-                            let Ok(encoded) = serde_json::to_string(&frame) else {
-                                continue;
-                            };
-                            if let Err(err) = ws_sink.send(Message::Text(encoded.into())).await {
-                                let _ = event_tx_writer
-                                    .send(LiveCortexEvent::Error {
-                                        code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED
-                                            .to_string(),
-                                        message: format!("realtime send failed: {err}"),
-                                        fatal: true,
-                                    })
-                                    .await;
-                                return;
-                            }
-                        }
-                    }
-                    OutboundControl::Close => {
-                        let _ = ws_sink.send(Message::Close(None)).await;
-                        return;
-                    }
-                }
-            }
-        });
+        // Unified full-duplex supervisor task owning both WebSocket sink & source
+        // so upstream `SessionRotating` / `GoAway` notices can transparently open
+        // a replacement connection without dropping `outbound_tx` or `event_rx`.
+        let config = self.config.clone();
+        let wire_ref = Arc::clone(&self.wire);
+        let active_resp_ref = Arc::clone(&self.active_response_id);
+        let supervisor_handle = tokio::spawn(run_realtime_supervisor(
+            config,
+            wire_ref,
+            active_resp_ref,
+            init,
+            ws_sink,
+            ws_source,
+            outbound_rx,
+            event_tx,
+        ));
 
-        // Reader task
-        let wire_reader = Arc::clone(&self.wire);
-        let active_resp_reader = Arc::clone(&self.active_response_id);
-        let reader_handle = tokio::spawn(async move {
-            while let Some(msg) = ws_source.next().await {
-                let msg = match msg {
-                    Ok(m) => m,
-                    Err(err) => {
-                        let _ = event_tx
-                            .send(LiveCortexEvent::Error {
-                                code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED.to_string(),
-                                message: format!("realtime read failed: {err}"),
-                                fatal: true,
-                            })
-                            .await;
-                        return;
-                    }
-                };
-                let text = match msg {
-                    Message::Text(t) => t.to_string(),
-                    Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    Message::Close(_) => return,
-                    _ => continue,
-                };
-                let parsed: serde_json::Value = match serde_json::from_str(&text) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                let outcomes = match wire_reader.lock().await.decode(parsed) {
-                    Ok(o) => o,
-                    Err(err) => {
-                        let _ = event_tx
-                            .send(LiveCortexEvent::Error {
-                                code: err.code().to_string(),
-                                message: err.to_string(),
-                                fatal: false,
-                            })
-                            .await;
-                        continue;
-                    }
-                };
-                for outcome in outcomes {
-                    match outcome {
-                        WireDecodeOutcome::SetupComplete => {}
-                        WireDecodeOutcome::ResponseStarted(id) => {
-                            *active_resp_reader.lock().await = Some(id);
-                        }
-                        WireDecodeOutcome::Event(ev) => {
-                            if matches!(
-                                ev,
-                                LiveCortexEvent::TurnComplete | LiveCortexEvent::Interrupted
-                            ) {
-                                *active_resp_reader.lock().await = None;
-                            }
-                            if event_tx.send(ev).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        self.io_tasks.push(writer_handle);
-        self.io_tasks.push(reader_handle);
+        self.io_tasks.push(supervisor_handle);
         Ok(LiveCortexEventStream::new(event_rx))
     }
 
@@ -416,5 +208,370 @@ impl LiveCortexBackend for NativeRealtimeBackend {
         }
         *self.active_response_id.lock().await = None;
         Ok(())
+    }
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
+type WsSource = futures_util::stream::SplitStream<WsStream>;
+
+fn build_ws_request(
+    config: &NativeRealtimeConfig,
+) -> RealtimeResult<tokio_tungstenite::tungstenite::http::Request<()>> {
+    let parsed = url::Url::parse(&config.endpoint_url).map_err(|_| {
+        RealtimeError::InvalidConfig("realtime endpoint URL is malformed".to_string())
+    })?;
+    match parsed.scheme() {
+        "ws" | "wss" => {}
+        scheme => {
+            return Err(RealtimeError::InvalidConfig(format!(
+                "realtime endpoint must use ws:// or wss:// (got `{scheme}`)"
+            )));
+        }
+    }
+
+    let mut request = config
+        .endpoint_url
+        .as_str()
+        .into_client_request()
+        .map_err(|_| {
+            RealtimeError::InvalidConfig(
+                "could not construct WebSocket upgrade request".to_string(),
+            )
+        })?;
+
+    let headers = request.headers_mut();
+    if let Some(token) = config
+        .bearer_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            RealtimeError::InvalidConfig("invalid authorization header characters".to_string())
+        })?;
+        headers.insert(HeaderName::from_static("authorization"), value);
+    }
+    for (name, value) in &config.extra_headers {
+        let header_name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| RealtimeError::InvalidConfig(format!("invalid header name `{name}`")))?;
+        let header_value = HeaderValue::from_str(value).map_err(|_| {
+            RealtimeError::InvalidConfig(format!("invalid header value for `{name}`"))
+        })?;
+        headers.insert(header_name, header_value);
+    }
+    Ok(request)
+}
+
+async fn connect_and_setup(
+    config: &NativeRealtimeConfig,
+    wire_ref: &Arc<Mutex<Box<dyn RealtimeWire>>>,
+    active_resp_ref: &Arc<Mutex<Option<String>>>,
+    init: &LiveCortexInit,
+    event_tx: &mpsc::Sender<LiveCortexEvent>,
+) -> RealtimeResult<(WsSink, WsSource)> {
+    let request = build_ws_request(config)?;
+    let (ws_stream, _response) = tokio::time::timeout(
+        config.handshake_timeout,
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .map_err(|_| RealtimeError::Timeout("WebSocket connect timed out".to_string()))?
+    .map_err(|error| {
+        // Do not echo the full URL in case it carries query credentials.
+        RealtimeError::Connection(format!("WebSocket connect failed: {error}"))
+    })?;
+
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+    let (setup_frames, expects_ack, protocol_id) = {
+        let mut wire = wire_ref.lock().await;
+        (
+            wire.setup_messages(init),
+            wire.expects_setup_ack(),
+            wire.protocol_id(),
+        )
+    };
+    for frame in setup_frames {
+        let encoded = serde_json::to_string(&frame)
+            .map_err(|e| RealtimeError::Protocol(format!("failed to encode setup: {e}")))?;
+        ws_sink
+            .send(Message::Text(encoded.into()))
+            .await
+            .map_err(|e| RealtimeError::Connection(format!("failed to send setup: {e}")))?;
+    }
+
+    if expects_ack {
+        let wire_ack = Arc::clone(wire_ref);
+        let resp_ack = Arc::clone(active_resp_ref);
+        let tx_ack = event_tx.clone();
+        ws_source = tokio::time::timeout(config.handshake_timeout, async move {
+            while let Some(msg) = ws_source.next().await {
+                let msg = msg.map_err(|e| {
+                    RealtimeError::Connection(format!(
+                        "WebSocket closed during setup ({protocol_id}): {e}"
+                    ))
+                })?;
+                let text = match msg {
+                    Message::Text(text) => text.to_string(),
+                    Message::Binary(bin) => String::from_utf8_lossy(&bin).into_owned(),
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Close(frame) => {
+                        let reason = frame
+                            .map(|f| f.reason.to_string())
+                            .unwrap_or_else(|| "remote close".to_string());
+                        return Err(RealtimeError::Connection(format!(
+                            "server closed before setup complete: {reason}"
+                        )));
+                    }
+                    _ => continue,
+                };
+                let parsed: serde_json::Value = match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        debug!(error = %e, "ignoring non-JSON frame during realtime setup");
+                        continue;
+                    }
+                };
+                let outcomes = wire_ack.lock().await.decode(parsed)?;
+                let mut ready = false;
+                for outcome in outcomes {
+                    match outcome {
+                        WireDecodeOutcome::SetupComplete => ready = true,
+                        WireDecodeOutcome::ResponseStarted(id) => {
+                            *resp_ack.lock().await = Some(id);
+                        }
+                        WireDecodeOutcome::Event(ev) => {
+                            let _ = tx_ack.send(ev).await;
+                        }
+                    }
+                }
+                if ready {
+                    return Ok(ws_source);
+                }
+            }
+            Err(RealtimeError::Connection(
+                "WebSocket stream ended before setup completed".to_string(),
+            ))
+        })
+        .await
+        .map_err(|_| {
+            RealtimeError::Timeout(format!(
+                "timed out waiting for realtime setup ack ({protocol_id})"
+            ))
+        })??;
+    }
+
+    Ok((ws_sink, ws_source))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_realtime_supervisor(
+    config: NativeRealtimeConfig,
+    wire_ref: Arc<Mutex<Box<dyn RealtimeWire>>>,
+    active_resp_ref: Arc<Mutex<Option<String>>>,
+    init: LiveCortexInit,
+    mut ws_sink: WsSink,
+    mut ws_source: WsSource,
+    mut outbound_rx: mpsc::Receiver<OutboundControl>,
+    event_tx: mpsc::Sender<LiveCortexEvent>,
+) {
+    let mut rotations_used: u32 = 0;
+    let mut pending_rotation_delay_ms: Option<u64> = None;
+
+    loop {
+        let mut rotate_now = false;
+
+        tokio::select! {
+            cmd = outbound_rx.recv() => {
+                match cmd {
+                    Some(OutboundControl::Wire(outbound)) => {
+                        let frames = wire_ref.lock().await.encode(outbound);
+                        for frame in frames {
+                            let Ok(encoded) = serde_json::to_string(&frame) else {
+                                continue;
+                            };
+                            if let Err(err) = ws_sink.send(Message::Text(encoded.into())).await {
+                                if pending_rotation_delay_ms.is_some() {
+                                    rotate_now = true;
+                                    break;
+                                }
+                                let _ = event_tx
+                                    .send(LiveCortexEvent::Error {
+                                        code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED
+                                            .to_string(),
+                                        message: format!("realtime send failed: {err}"),
+                                        fatal: true,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    Some(OutboundControl::Close) | None => {
+                        let _ = ws_sink.send(Message::Close(None)).await;
+                        return;
+                    }
+                }
+            }
+            incoming = ws_source.next() => {
+                match incoming {
+                    Some(Ok(msg)) => {
+                        let text = match msg {
+                            Message::Text(t) => t.to_string(),
+                            Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
+                            Message::Ping(_) | Message::Pong(_) => continue,
+                            Message::Close(_) => {
+                                if pending_rotation_delay_ms.is_some() {
+                                    rotate_now = true;
+                                } else {
+                                    return;
+                                }
+                                String::new()
+                            }
+                            _ => continue,
+                        };
+                        if !rotate_now {
+                            let parsed: serde_json::Value = match serde_json::from_str(&text) {
+                                Ok(v) => v,
+                                Err(_) => continue,
+                            };
+                            let outcomes = match wire_ref.lock().await.decode(parsed) {
+                                Ok(o) => o,
+                                Err(err) => {
+                                    let _ = event_tx
+                                        .send(LiveCortexEvent::Error {
+                                            code: err.code().to_string(),
+                                            message: err.to_string(),
+                                            fatal: false,
+                                        })
+                                        .await;
+                                    continue;
+                                }
+                            };
+                            for outcome in outcomes {
+                                match outcome {
+                                    WireDecodeOutcome::SetupComplete => {}
+                                    WireDecodeOutcome::ResponseStarted(id) => {
+                                        *active_resp_ref.lock().await = Some(id);
+                                    }
+                                    WireDecodeOutcome::Event(ev) => {
+                                        if matches!(ev, LiveCortexEvent::SessionRotating { .. }) {
+                                            pending_rotation_delay_ms = Some(50);
+                                            // If no response is mid-flight, rotate cleanly once
+                                            // we forward this notice (or on immediate Close).
+                                            if active_resp_ref.lock().await.is_none() {
+                                                rotate_now = true;
+                                            }
+                                        } else if matches!(
+                                            ev,
+                                            LiveCortexEvent::TurnComplete
+                                                | LiveCortexEvent::Interrupted
+                                        ) {
+                                            *active_resp_ref.lock().await = None;
+                                            if pending_rotation_delay_ms.is_some() {
+                                                rotate_now = true;
+                                            }
+                                        }
+                                        if event_tx.send(ev).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        if pending_rotation_delay_ms.is_some() {
+                            rotate_now = true;
+                        } else {
+                            let _ = event_tx
+                                .send(LiveCortexEvent::Error {
+                                    code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED
+                                        .to_string(),
+                                    message: format!("realtime read failed: {err}"),
+                                    fatal: true,
+                                })
+                                .await;
+                            return;
+                        }
+                    }
+                    None => {
+                        if pending_rotation_delay_ms.is_some() {
+                            rotate_now = true;
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        if rotate_now {
+            let delay_ms = pending_rotation_delay_ms.take().unwrap_or(50);
+            let _ = ws_sink.send(Message::Close(None)).await;
+            *active_resp_ref.lock().await = None;
+
+            if rotations_used >= MAX_SESSION_ROTATIONS {
+                let _ = event_tx
+                    .send(LiveCortexEvent::Error {
+                        code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED.to_string(),
+                        message: "exceeded maximum upstream realtime session rotations".to_string(),
+                        fatal: true,
+                    })
+                    .await;
+                return;
+            }
+            rotations_used += 1;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+
+            let mut reconnected = None;
+            let mut last_err = None;
+            for attempt in 1..=MAX_ROTATION_CONNECT_RETRIES {
+                match connect_and_setup(&config, &wire_ref, &active_resp_ref, &init, &event_tx)
+                    .await
+                {
+                    Ok(pair) => {
+                        reconnected = Some(pair);
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        if attempt < MAX_ROTATION_CONNECT_RETRIES {
+                            tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt)))
+                                .await;
+                        }
+                    }
+                }
+            }
+
+            let Some((mut next_sink, next_source)) = reconnected else {
+                let reason = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "reconnect failed".to_string());
+                let _ = event_tx
+                    .send(LiveCortexEvent::Error {
+                        code: vibex_core::bot_live_codes::REALTIME_DISCONNECTED.to_string(),
+                        message: format!("realtime session rotation reconnect failed: {reason}"),
+                        fatal: true,
+                    })
+                    .await;
+                return;
+            };
+
+            // Inject a quiet continuity handoff note on the fresh upstream session.
+            let handoff_frames = wire_ref.lock().await.encode(RealtimeOutbound::Text(
+                SESSION_ROTATION_HANDOFF_NOTE.to_string(),
+            ));
+            for frame in handoff_frames {
+                if let Ok(encoded) = serde_json::to_string(&frame) {
+                    let _ = next_sink.send(Message::Text(encoded.into())).await;
+                }
+            }
+            ws_sink = next_sink;
+            ws_source = next_source;
+        }
     }
 }

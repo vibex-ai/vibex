@@ -72,6 +72,8 @@ pub(crate) use budget::load_budget_policy;
 mod integration_tests;
 mod read;
 mod remote;
+#[cfg(test)]
+mod routine_tests;
 mod selection;
 mod team;
 
@@ -6285,7 +6287,10 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotOffer => self.bot_offer(&actor, &arguments),
                 VibexUseTool::BotCreate => self.bot_create(&actor, &arguments).await,
                 VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
+                VibexUseTool::BotRoutineList => self.bot_routine_list(&actor, &arguments),
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
+                VibexUseTool::BotRoutineUpdate => self.bot_routine_update(&actor, &arguments),
+                VibexUseTool::BotRoutineDelete => self.bot_routine_delete(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
                 VibexUseTool::BotTopicList => self.bot_topic_list(&actor, &arguments),
                 VibexUseTool::BotTopicCreate => self.bot_topic_create(&actor, &arguments).await,
@@ -6661,13 +6666,35 @@ impl VibexUseService {
                 state: None,
             });
         }
+        let mut question_options: Vec<String> = Vec::new();
+        if let Some(raw_options) = arguments
+            .get("questionOptions")
+            .and_then(serde_json::Value::as_array)
+        {
+            for value in raw_options {
+                if question_options.len() >= 4 {
+                    break;
+                }
+                let Some(raw) = value.as_str() else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let clamped: String = trimmed.chars().take(120).collect();
+                if !question_options.iter().any(|existing| existing == &clamped) {
+                    question_options.push(clamped);
+                }
+            }
+        }
         let question = optional_string(arguments, "questionPrompt", 1024).map(|prompt| {
             vibex_core::BotItemQuestion {
                 prompt,
                 detail: optional_string(arguments, "questionDetail", 2048),
                 worker_session_id: None,
                 approval_request_id: None,
-                options: Vec::new(),
+                options: question_options,
             }
         });
         let item = bots.upsert_item(
@@ -7129,6 +7156,238 @@ impl VibexUseService {
         serde_json::to_value(&outcome).map_err(internal_encode_error)
     }
 
+    fn resolve_routine_target_bot(
+        bots: &crate::BotHandle,
+        caller_bot: &vibex_core::BotRecord,
+        authority: vibex_core::BotInputAuthority,
+        arguments: &serde_json::Value,
+        cross_bot_verb: &str,
+    ) -> VibexResult<vibex_core::BotRecord> {
+        let target_bot = match optional_string(arguments, "targetBot", 128) {
+            Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
+            None => caller_bot.clone(),
+        };
+        if target_bot.id != caller_bot.id && authority != vibex_core::BotInputAuthority::Owner {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                format!("only direct owner turns may {cross_bot_verb} routines on another Bot"),
+            ));
+        }
+        Ok(target_bot)
+    }
+
+    fn parse_bot_routine_task_id(
+        arguments: &serde_json::Value,
+    ) -> VibexResult<vibex_core::ScheduledTaskId> {
+        let raw = required_string(arguments, "taskId", 128)?;
+        vibex_core::ScheduledTaskId::parse(&raw).map_err(|_| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid taskId '{raw}'; expected a scheduled_task_* identifier"),
+            )
+        })
+    }
+
+    fn parse_optional_u64_field(
+        arguments: &serde_json::Value,
+        key: &str,
+    ) -> VibexResult<Option<u64>> {
+        match arguments.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => value.as_u64().map(Some).ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("{key} must be a non-negative integer"),
+                )
+            }),
+        }
+    }
+
+    fn parse_bot_routine_schedule(
+        arguments: &serde_json::Value,
+        now_ms: i64,
+        existing: Option<&vibex_core::ScheduledTaskSchedule>,
+    ) -> VibexResult<Option<vibex_core::ScheduledTaskSchedule>> {
+        let is_present = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+        let has_kind = is_present("scheduleKind");
+        let has_hour = is_present("hour");
+        let has_minute = is_present("minute");
+        let has_interval = is_present("intervalMinutes");
+        let has_delay = is_present("delayMinutes");
+        let has_tz = is_present("timezone");
+
+        if existing.is_some()
+            && !(has_kind || has_hour || has_minute || has_interval || has_delay || has_tz)
+        {
+            return Ok(None);
+        }
+
+        let schedule_kind = if has_kind {
+            let raw = arguments
+                .get("scheduleKind")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "scheduleKind must be one of 'daily', 'interval', or 'once'",
+                    )
+                })?;
+            match raw {
+                "daily" | "interval" | "once" => raw.to_string(),
+                other => {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!(
+                            "invalid scheduleKind '{other}'; expected one of 'daily', 'interval', or 'once'"
+                        ),
+                    ));
+                }
+            }
+        } else if existing.is_none() {
+            "daily".to_string()
+        } else {
+            let has_daily = has_hour || has_minute || has_tz;
+            match (has_daily, has_interval, has_delay) {
+                (false, true, false) => "interval".to_string(),
+                (false, false, true) => "once".to_string(),
+                (true, false, false) => "daily".to_string(),
+                _ => {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "conflicting schedule parameters; specify scheduleKind ('daily', 'interval', or 'once')",
+                    ));
+                }
+            }
+        };
+
+        let schedule = match schedule_kind.as_str() {
+            "interval" => {
+                let default_mins = match existing {
+                    Some(vibex_core::ScheduledTaskSchedule::Interval(interval)) => {
+                        u64::from((interval.every_seconds / 60).max(5))
+                    }
+                    _ => 60,
+                };
+                let mins = Self::parse_optional_u64_field(arguments, "intervalMinutes")?
+                    .unwrap_or(default_mins)
+                    .clamp(5, 10_080) as u32;
+                vibex_core::ScheduledTaskSchedule::Interval(
+                    vibex_core::ScheduledTaskIntervalSchedule {
+                        every_seconds: mins * 60,
+                        start_at_ms: now_ms,
+                        end_at_ms: None,
+                    },
+                )
+            }
+            "once" => {
+                let delay_mins = Self::parse_optional_u64_field(arguments, "delayMinutes")?
+                    .unwrap_or(30)
+                    .clamp(1, 129_600) as i64;
+                vibex_core::ScheduledTaskSchedule::OneShot(
+                    vibex_core::ScheduledTaskOneShotSchedule {
+                        run_at_ms: now_ms.saturating_add(delay_mins * 60_000),
+                    },
+                )
+            }
+            _ => {
+                let (default_hour, default_minute, default_tz) = match existing {
+                    Some(vibex_core::ScheduledTaskSchedule::Daily(daily)) => (
+                        u64::from((daily.local_time_minutes / 60).min(23)),
+                        u64::from((daily.local_time_minutes % 60).min(59)),
+                        daily.timezone.clone(),
+                    ),
+                    _ => (9, 0, "UTC".to_string()),
+                };
+                let hour = Self::parse_optional_u64_field(arguments, "hour")?
+                    .unwrap_or(default_hour)
+                    .min(23) as u16;
+                let minute = Self::parse_optional_u64_field(arguments, "minute")?
+                    .unwrap_or(default_minute)
+                    .min(59) as u16;
+                let timezone = if has_tz {
+                    optional_string(arguments, "timezone", 64).ok_or_else(|| {
+                        VibexError::validation(
+                            use_codes::REQUEST_INVALID,
+                            "timezone must be a non-empty string",
+                        )
+                    })?
+                } else {
+                    default_tz
+                };
+                if !vibex_agent::scheduler::is_supported_daily_timezone(&timezone) {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!(
+                            "unsupported timezone '{timezone}'; supported daily timezones are 'UTC', 'Etc/UTC', 'Z', and 'Asia/Shanghai'"
+                        ),
+                    ));
+                }
+                vibex_core::ScheduledTaskSchedule::Daily(vibex_core::ScheduledTaskDailySchedule {
+                    local_time_minutes: hour * 60 + minute,
+                    timezone,
+                    start_at_ms: now_ms,
+                    end_at_ms: None,
+                })
+            }
+        };
+
+        Ok(Some(schedule))
+    }
+
+    fn bot_routine_mode(
+        task: &vibex_core::ScheduledTask,
+    ) -> vibex_core::ScheduledTaskBotRoutineMode {
+        match task.target {
+            vibex_core::ScheduledTaskTarget::BotRoutine { mode, .. } => mode,
+            _ => vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+        }
+    }
+
+    fn bot_routine_json(
+        task: &vibex_core::ScheduledTask,
+        last_run_at_ms: Option<i64>,
+    ) -> serde_json::Value {
+        let mode = Self::bot_routine_mode(task);
+        let system_kind = crate::bot::system_routine_kind(mode);
+        serde_json::json!({
+            "taskId": task.id.as_str(),
+            "title": task.title,
+            "status": task.status,
+            "paused": task.status == vibex_core::ScheduledTaskStatus::Paused,
+            "schedule": crate::bot::describe_routine_schedule(&task.schedule),
+            "scheduleSpec": task.schedule,
+            "nextRunAtMs": task.next_run_at_ms,
+            "lastRunAtMs": last_run_at_ms,
+            "prompt": task.prompt,
+            "mode": mode,
+            "isSystem": system_kind.is_some(),
+            "systemKind": system_kind,
+        })
+    }
+
+    fn bot_routine_list(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        let target_bot =
+            Self::resolve_routine_target_bot(bots, &caller_bot, authority, arguments, "inspect")?;
+        let routines: Vec<serde_json::Value> = bots
+            .list_bot_routines_with_last_run(&target_bot.id)?
+            .into_iter()
+            .map(|(task, last_run_at_ms)| Self::bot_routine_json(&task, last_run_at_ms))
+            .collect();
+        Ok(serde_json::json!({
+            "botId": target_bot.id.as_str(),
+            "botName": target_bot.name,
+            "count": routines.len(),
+            "routines": routines,
+        }))
+    }
+
     fn bot_routine_create(
         &self,
         actor: &VibexUseActor,
@@ -7144,67 +7403,11 @@ impl VibexUseService {
         }
         let title = required_string(arguments, "title", 160)?;
         let prompt = required_string(arguments, "prompt", 8192)?;
-        let target_bot = match optional_string(arguments, "targetBot", 128) {
-            Some(target_ref) => Self::resolve_bot_by_ref(bots, &target_ref)?,
-            None => caller_bot.clone(),
-        };
-        if target_bot.id != caller_bot.id && authority != vibex_core::BotInputAuthority::Owner {
-            return Err(VibexError::validation(
-                "bot_authority_denied",
-                "only direct owner turns may schedule routines on another Bot",
-            ));
-        }
+        let target_bot =
+            Self::resolve_routine_target_bot(bots, &caller_bot, authority, arguments, "schedule")?;
         let now_ms = unix_timestamp_ms();
-        let schedule_kind =
-            optional_string(arguments, "scheduleKind", 32).unwrap_or_else(|| "daily".to_string());
-        let schedule = match schedule_kind.as_str() {
-            "interval" => {
-                let mins = arguments
-                    .get("intervalMinutes")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(60)
-                    .clamp(5, 10_080) as u32;
-                vibex_core::ScheduledTaskSchedule::Interval(
-                    vibex_core::ScheduledTaskIntervalSchedule {
-                        every_seconds: mins * 60,
-                        start_at_ms: now_ms,
-                        end_at_ms: None,
-                    },
-                )
-            }
-            "once" => {
-                let delay_mins = arguments
-                    .get("delayMinutes")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(30)
-                    .clamp(1, 129_600) as i64;
-                vibex_core::ScheduledTaskSchedule::OneShot(
-                    vibex_core::ScheduledTaskOneShotSchedule {
-                        run_at_ms: now_ms.saturating_add(delay_mins * 60_000),
-                    },
-                )
-            }
-            _ => {
-                let hour = arguments
-                    .get("hour")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(9)
-                    .min(23) as u16;
-                let minute = arguments
-                    .get("minute")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0)
-                    .min(59) as u16;
-                let timezone =
-                    optional_string(arguments, "timezone", 64).unwrap_or_else(|| "UTC".to_string());
-                vibex_core::ScheduledTaskSchedule::Daily(vibex_core::ScheduledTaskDailySchedule {
-                    local_time_minutes: hour * 60 + minute,
-                    timezone,
-                    start_at_ms: now_ms,
-                    end_at_ms: None,
-                })
-            }
-        };
+        let schedule = Self::parse_bot_routine_schedule(arguments, now_ms, None)?
+            .expect("create schedule parser always yields a schedule");
 
         let task = bots.create_bot_routine(vibex_core::CreateBotRoutineRequest {
             bot_id: target_bot.id.clone(),
@@ -7243,6 +7446,159 @@ impl VibexUseService {
             "title": task.title,
             "schedule": crate::bot::describe_routine_schedule(&task.schedule),
             "nextRunAtMs": task.next_run_at_ms,
+        }))
+    }
+
+    fn bot_routine_update(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "info_only turns cannot update scheduled Bot routines; ask the owner first",
+            ));
+        }
+        let target_bot =
+            Self::resolve_routine_target_bot(bots, &caller_bot, authority, arguments, "update")?;
+        let task_id = Self::parse_bot_routine_task_id(arguments)?;
+        let existing = bots.get_owned_bot_routine(&target_bot.id, &task_id)?;
+        if let Some(kind) = crate::bot::system_routine_kind(Self::bot_routine_mode(&existing)) {
+            return Err(VibexError::validation(
+                "bot_system_routine_protected",
+                format!(
+                    "built-in system routine '{kind}' cannot be modified; adjust the Bot's Look Around settings instead"
+                ),
+            ));
+        }
+
+        let paused = match arguments.get("paused") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Bool(value)) => Some(*value),
+            Some(_) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "paused must be a boolean",
+                ));
+            }
+        };
+        let title = match arguments.get("title") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "title must not be empty",
+                    ));
+                }
+                if trimmed.chars().count() > 160 {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "title must be at most 160 characters",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "title must be a string",
+                ));
+            }
+        };
+        let prompt = match arguments.get("prompt") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "prompt must not be empty",
+                    ));
+                }
+                if trimmed.chars().count() > 8192 {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        "prompt must be at most 8192 characters",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            Some(_) => {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "prompt must be a string",
+                ));
+            }
+        };
+        let now_ms = unix_timestamp_ms();
+        let schedule =
+            Self::parse_bot_routine_schedule(arguments, now_ms, Some(&existing.schedule))?;
+
+        if paused.is_none() && title.is_none() && prompt.is_none() && schedule.is_none() {
+            return Err(VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                "provide at least one field to update (paused, title, prompt, or schedule)",
+            ));
+        }
+
+        let updated = bots.update_bot_routine_for_bot(
+            &target_bot.id,
+            &task_id,
+            title,
+            prompt,
+            schedule,
+            paused,
+        )?;
+        let mode = Self::bot_routine_mode(&updated);
+        let system_kind = crate::bot::system_routine_kind(mode);
+        Ok(serde_json::json!({
+            "taskId": updated.id.as_str(),
+            "botId": target_bot.id.as_str(),
+            "botName": target_bot.name,
+            "title": updated.title,
+            "status": updated.status,
+            "paused": updated.status == vibex_core::ScheduledTaskStatus::Paused,
+            "schedule": crate::bot::describe_routine_schedule(&updated.schedule),
+            "scheduleSpec": updated.schedule,
+            "nextRunAtMs": updated.next_run_at_ms,
+            "prompt": updated.prompt,
+            "mode": mode,
+            "isSystem": system_kind.is_some(),
+            "systemKind": system_kind,
+            "updatedAtMs": updated.updated_at_ms,
+        }))
+    }
+
+    fn bot_routine_delete(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, caller_bot) = self.require_bot_context(actor)?;
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                "info_only turns cannot delete scheduled Bot routines; ask the owner first",
+            ));
+        }
+        let target_bot =
+            Self::resolve_routine_target_bot(bots, &caller_bot, authority, arguments, "delete")?;
+        let task_id = Self::parse_bot_routine_task_id(arguments)?;
+        let deleted = bots.delete_bot_routine_for_bot(&target_bot.id, &task_id)?;
+        Ok(serde_json::json!({
+            "taskId": deleted.id.as_str(),
+            "botId": target_bot.id.as_str(),
+            "botName": target_bot.name,
+            "title": deleted.title,
+            "status": deleted.status,
+            "deleted": true,
+            "deletedAtMs": deleted.deleted_at_ms,
         }))
     }
 

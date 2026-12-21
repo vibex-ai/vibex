@@ -507,6 +507,7 @@ mod tests {
                 worker_session_id: None,
                 title: format!("Question {idx}"),
                 detail: "Need input".to_string(),
+                options: Vec::new(),
                 approval_request_id: None,
                 source_instance_id: None,
                 source_instance_label: None,

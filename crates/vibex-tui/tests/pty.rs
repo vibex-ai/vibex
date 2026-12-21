@@ -295,7 +295,10 @@ impl Drop for Session {
 
 #[test]
 fn startup_paints_a_first_frame() {
-    let mut session = Session::start(120, 40);
+    // Wide enough that `Session list` still fits beside the status band even if
+    // the disconnected pairing toast lands while `Connecting…` is still shown
+    // (at 120 columns those segments exceed the 116-column band by 1 cell).
+    let mut session = Session::start(132, 40);
     let screen = session.wait_for_first_frame();
     // The status band, the prompt and the corner entry are three different
     // bands; seeing all three proves the stack was assembled rather than

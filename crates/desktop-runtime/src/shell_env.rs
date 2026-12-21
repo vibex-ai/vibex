@@ -121,6 +121,7 @@ fn snapshot_watch() -> &'static watch::Sender<Option<HostShellEnvSnapshot>> {
 fn store_host_shell_env_snapshot(snapshot: HostShellEnvSnapshot) {
     vibex_config_switch::set_host_shell_search_paths(snapshot.search_paths.clone());
     vibex_config_switch::set_host_shell_env_vars(snapshot.vars.clone());
+    vibex_git::set_host_shell_env(snapshot.search_paths.clone(), snapshot.vars.clone());
     if let Ok(mut guard) = snapshot_lock().write() {
         *guard = Some(snapshot.clone());
     }

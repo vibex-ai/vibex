@@ -1793,7 +1793,7 @@ impl ManagementCenter {
                         this.agent_auth_catalog = None;
                         this.agent_auth_context = None;
                         this.agent_auth_reauthentication = false;
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         this.agent_auth_catalog = None;
@@ -2129,7 +2129,7 @@ impl ManagementCenter {
                         {
                             this.clear_agent_auth_browser_bridge();
                         }
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                         this.refresh_agent_auth_context_preserving_error(
                             scope_for_callback.clone(),
                             generation,
@@ -2484,7 +2484,7 @@ impl ManagementCenter {
                         );
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         this.agent_auth_error = Some(format!(
@@ -2607,7 +2607,7 @@ impl ManagementCenter {
                         {
                             operation.phase = AgentAuthOperationPhase::Running;
                         }
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         if let Some(operation) =
@@ -2703,7 +2703,7 @@ impl ManagementCenter {
                         );
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                         this.load_agent_auth(true, cx);
                     }
                     Err(error) => {
@@ -2800,7 +2800,7 @@ impl ManagementCenter {
                         ));
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                         this.load_agent_auth(true, cx);
                     }
                     Err(error) => {
@@ -2910,7 +2910,7 @@ impl ManagementCenter {
                         );
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         this.agent_auth_error = Some(format!(
@@ -2985,7 +2985,7 @@ impl ManagementCenter {
                         this.agent_auth_error = None;
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         this.agent_auth_error = Some(format!(
@@ -3086,7 +3086,7 @@ impl ManagementCenter {
                         ));
                     }
                     Ok(Err(error)) => {
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                     }
                     Err(error) => {
                         this.agent_auth_error = Some(format!(
@@ -3376,7 +3376,7 @@ impl ManagementCenter {
                     Ok(Ok(AgentAuthTerminalCompletion::AuthenticationRequired(error)))
                     | Ok(Err(error)) => {
                         this.agent_auth_terminal_state = Some(AgentAuthTerminalState::Failed);
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                         this.notice = None;
                         this.refresh_agent_auth_context_preserving_error(
                             scope.clone(),
@@ -3478,8 +3478,7 @@ impl ManagementCenter {
                             catalog.status = AgentAuthStatus::Authenticated;
                         }
                         this.agent_auth_terminal_state = Some(AgentAuthTerminalState::Succeeded);
-                        this.agent_auth_error =
-                            refresh_error.map(|error| format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = refresh_error.as_ref().map(format_agent_auth_error);
                         this.notice = Some(
                             management_locale_text_for(
                                 active_locale,
@@ -3502,7 +3501,7 @@ impl ManagementCenter {
                             catalog.status = AgentAuthStatus::AuthenticationRequired;
                         }
                         this.agent_auth_terminal_state = Some(AgentAuthTerminalState::Failed);
-                        this.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                        this.agent_auth_error = Some(format_agent_auth_error(&error));
                         this.notice = None;
                     }
                     Err(error) => {
@@ -9382,7 +9381,7 @@ impl ManagementCenter {
         {
             Ok(()) => {}
             Err(error) => {
-                self.agent_auth_error = Some(format!("{}: {}", error.code, error.message));
+                self.agent_auth_error = Some(format_agent_auth_error(&error));
                 cx.notify();
             }
         }
@@ -10327,6 +10326,24 @@ fn management_error_text(
 ) -> &'static str {
     // Error state keeps a canonical key so an already-visible error can follow locale changes.
     en
+}
+
+/// Formats an Agent authentication failure for display, appending the raw
+/// `rpcMessage` diagnostic when the runtime sentence does not already include
+/// it so upstream JSON-RPC rejection details survive localization.
+fn format_agent_auth_error(error: &VibexError) -> String {
+    let message = error.message.trim_end();
+    let rpc_detail = error
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.key == "rpcMessage")
+        .map(|diagnostic| diagnostic.value.trim())
+        .filter(|detail| !detail.is_empty() && !message.contains(detail));
+    match rpc_detail {
+        Some(detail) if !message.is_empty() => format!("{}: {message}\n\n{detail}", error.code),
+        Some(detail) => format!("{}: {detail}", error.code),
+        None => format!("{}: {message}", error.code),
+    }
 }
 
 fn management_locale_text_for(
@@ -13877,6 +13894,43 @@ fn save(cx: &mut Context<Self>) {
         assert!(renderer.contains("self.present_feedback(window, cx);"));
         assert!(renderer.contains("self.render_nsh_surface(window, cx)"));
         assert!(!renderer.contains(".bottom_4()"));
+    }
+
+    #[test]
+    fn format_agent_auth_error_surfaces_rpc_message_without_duplication_across_locales() {
+        let rpc_detail = "This client is no longer supported for Gemini Code Assist for individuals.\n\nSet GOOGLE_CLOUD_PROJECT.";
+        let diagnostic_only =
+            crate::app::remote_error_into_vibex(vibex_backend::BackendError::from(
+                VibexError::provider("acp_rpc_error", "ACP agent returned a JSON-RPC error")
+                    .with_diagnostic("rpcMessage", rpc_detail),
+            ));
+        let formatted = format_agent_auth_error(&diagnostic_only);
+        assert_eq!(
+            formatted,
+            format!("acp_rpc_error: ACP agent returned a JSON-RPC error\n\n{rpc_detail}")
+        );
+        assert_eq!(
+            locale::localize_error_message_for(ResolvedLocale::ZhCn, &formatted),
+            format!("acp_rpc_error: ACP Agent 返回了 JSON-RPC 错误\n\n{rpc_detail}")
+        );
+        assert_eq!(
+            locale::localize_error_message_for(ResolvedLocale::ZhTw, &formatted),
+            format!("acp_rpc_error: ACP Agent 傳回了 JSON-RPC 錯誤\n\n{rpc_detail}")
+        );
+        assert_eq!(
+            locale::localize_error_message_for(ResolvedLocale::En, &formatted),
+            formatted
+        );
+
+        let already_embedded =
+            crate::app::remote_error_into_vibex(vibex_backend::BackendError::from(
+                VibexError::provider(
+                    "acp_rpc_error",
+                    format!("ACP agent returned a JSON-RPC error\n\n{rpc_detail}"),
+                )
+                .with_diagnostic("rpcMessage", rpc_detail),
+            ));
+        assert_eq!(format_agent_auth_error(&already_embedded), formatted);
     }
 
     #[test]

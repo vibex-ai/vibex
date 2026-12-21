@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 use vibex_bot::{BotPromptBuilder, BotPromptContext, LiveCoPilotPromptOptions, MemorySaveRequest};
 use vibex_computer::driver::detect_platform;
@@ -32,28 +32,35 @@ use vibex_computer::{
 };
 use vibex_config_switch::{ProviderConfigService, secrets};
 use vibex_core::{
-    BOT_LIVE_MAX_OVERLAY_SHAPES, BOT_LIVE_MAX_SUMMARY_BULLETS, BOT_LIVE_SUMMARY_CORRELATION_PREFIX,
-    BotEvent, BotId, BotInputAuthority, BotItemId, BotItemStatus, BotLiveBackendSelection,
-    BotLiveBrainSource, BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotEvent,
-    BotLiveCoPilotEventKind, BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot,
-    BotLiveConfirmResolution, BotLiveConfirmSource, BotLiveExpressionHint, BotLiveOverlayShape,
-    BotLivePlatformCapabilities, BotLivePointerGesture, BotLiveSessionId, BotLiveSttConfig,
-    BotLiveSummary, BotLiveTranscriptRole, BotLiveTtsConfig, BotMemoryScope, ComputerPlatform,
-    ComputerRect, ComputerSessionId, ComputerToolTier, DeicticPointerContext,
+    BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS, BOT_LIVE_MAX_IDLE_TIMEOUT_SECS,
+    BOT_LIVE_MAX_OVERLAY_SHAPES, BOT_LIVE_MAX_SUMMARY_BULLETS, BOT_LIVE_MIN_IDLE_TIMEOUT_SECS,
+    BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotAutonomyPreset, BotEvent, BotId, BotInputAuthority,
+    BotItemId, BotItemStatus, BotLiveBackendSelection, BotLiveBrainSource,
+    BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotEvent, BotLiveCoPilotEventKind,
+    BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot, BotLiveConfirmResolution,
+    BotLiveConfirmSource, BotLiveExpressionHint, BotLiveOverlayShape, BotLivePlatformCapabilities,
+    BotLivePointerGesture, BotLiveSessionId, BotLiveSttConfig, BotLiveSummary,
+    BotLiveTranscriptRole, BotLiveTtsConfig, BotMemoryScope, ComputerPlatform, ComputerRect,
+    ComputerRiskClass, ComputerSessionId, ComputerToolTier, DeicticPointerContext,
     ModelProviderEndpointKind, ModelProviderProfile, ModelProviderProfileId,
     ModelProviderProfileStatus, StartBotLiveCoPilotRequest, SystemNoticeLevel, SystemNoticePayload,
     TimelinePayload, TimelineRedactionState, TimelineSource, VibexError, VibexResult,
-    VibexSessionId, bot_live_codes, unix_timestamp_ms,
+    VibexSessionId, bot_live_codes, encode_live_summary_notice, unix_timestamp_ms,
 };
 use vibex_db::{TimelineRepository, open_database};
 use vibex_model_gateway::ModelGatewayService;
 use vibex_realtime::{
-    ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
-    ComposedTtsEndpoint, ConfirmGate, DeicticPointerTracker, EncodedVisualFrame, FloorController,
-    FloorReaction, HostInputSignal, LiveCortexBackend, LiveCortexEvent, LiveCortexInit,
-    LiveToolCall, LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
-    NativeRealtimeConfig, SceneFence, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
-    wire_for_protocol,
+    ACTIVE_CADENCE_MS, AudioBackend, ComposedBackendConfig, ComposedBrainEndpoint,
+    ComposedStreamingBackend, ComposedSttEndpoint, ComposedTtsEndpoint, ConfirmGate,
+    DeicticPointerTracker, DemoRecorder, EchoGate, EncodedVisualFrame, FloorController,
+    FloorReaction, FrameScheduler, HostInputSignal, InputMonitor, InputMonitorEvent,
+    InstantLocalCommand, LiveCortexBackend, LiveCortexEvent, LiveCortexInit, LiveToolCall,
+    LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
+    NativeRealtimeConfig, NullAudioBackend, NullInputMonitor, NullScreenFrameSource,
+    PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, PointerOverlayState, RawRgbFrame, SceneFence,
+    ScreenFrameSource, SyntheticActionTracker, SystemAudioBackend, SystemInputMonitor,
+    decode_computer_screenshot, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
+    parse_instant_local_command, probe_system_audio, wire_for_protocol,
 };
 
 use crate::{BotHandle, ComputerRuntime, ProviderHandle};
@@ -61,24 +68,75 @@ use crate::{BotHandle, ComputerRuntime, ProviderHandle};
 const AX_HIT_TEST_TIMEOUT: Duration = Duration::from_millis(150);
 const DEFAULT_HTTP_TURN_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED_WORKER_NOTICES: usize = 8;
+const DEFAULT_FRAME_PUMP_POLL: Duration = Duration::from_millis(ACTIVE_CADENCE_MS as u64);
+const MAX_FRAME_PUMP_BACKOFF: Duration = Duration::from_secs(5);
+const DEFAULT_ACTION_PREVIEW_MS: u64 = 200;
+const CONFIRM_EXPIRY_POLL: Duration = Duration::from_millis(100);
+const INSTANT_SCROLL_DELTA_PX: f64 = 360.0;
+
+/// Production [`ScreenFrameSource`] backed by [`ComputerRuntime`]'s `cua-driver` engine.
+struct ComputerScreenFrameSource {
+    computer: Arc<ComputerRuntime>,
+}
+
+impl ComputerScreenFrameSource {
+    fn new(computer: Arc<ComputerRuntime>) -> Self {
+        Self { computer }
+    }
+}
+
+#[async_trait::async_trait]
+impl ScreenFrameSource for ComputerScreenFrameSource {
+    async fn capture_frame(
+        &self,
+        scope: BotLiveCaptureScope,
+        active_app: Option<&str>,
+        active_window: Option<&str>,
+    ) -> vibex_realtime::RealtimeResult<Option<RawRgbFrame>> {
+        let (app_arg, win_arg) = match scope {
+            BotLiveCaptureScope::ActiveWindow => (
+                active_app.filter(|s| !s.trim().is_empty()),
+                active_window.filter(|s| !s.trim().is_empty()),
+            ),
+            BotLiveCaptureScope::Display | BotLiveCaptureScope::VirtualDesktop => (None, None),
+        };
+        let shot = self
+            .computer
+            .service()
+            .capture_raw_screenshot(app_arg, win_arg)
+            .await
+            .map_err(|e| vibex_realtime::RealtimeError::Internal(e.to_string()))?;
+        match shot {
+            Some(s) => decode_computer_screenshot(&s, unix_timestamp_ms()).map(Some),
+            None => Ok(None),
+        }
+    }
+}
 
 /// Shared mutable state for the single active Live Co-Pilot session.
 struct LiveSessionState {
     session_id: BotLiveSessionId,
     bot_id: BotId,
     bot_name: String,
+    autonomy_preset: BotAutonomyPreset,
     home_session_id: Option<VibexSessionId>,
     computer_session_id: ComputerSessionId,
     capture_scope: BotLiveCaptureScope,
     floor: FloorController,
     pointer: DeicticPointerTracker,
     confirm_gate: ConfirmGate,
+    pending_confirm_waiter: Option<oneshot::Sender<BotLiveConfirmResolution>>,
+    active_tool_task: Option<JoinHandle<()>>,
     speaking: bool,
     muted: bool,
     speak_replies: bool,
+    pointer_copilot_enabled: bool,
+    active_app_id: Option<String>,
     active_window_id: Option<String>,
     latest_frame_fingerprint: Option<u64>,
+    latest_raw_frame: Option<RawRgbFrame>,
     overlay_shapes: Vec<BotLiveOverlayShape>,
+    demo_recorder: Option<DemoRecorder>,
     created_item_ids: Vec<BotItemId>,
     linked_worker_sessions: Vec<VibexSessionId>,
     memory_journal_ids: Vec<String>,
@@ -86,6 +144,9 @@ struct LiveSessionState {
     summary_bullets: Vec<String>,
     queued_worker_notices: VecDeque<String>,
     capabilities: BotLivePlatformCapabilities,
+    synthetic: Arc<SyntheticActionTracker>,
+    idle_timeout_ms: i64,
+    preview_lead_ms: u64,
     started_at_ms: i64,
     last_activity_at_ms: i64,
 }
@@ -109,6 +170,7 @@ impl LiveSessionState {
             latest_pointer: self.pointer.latest_context().cloned(),
             pending_confirm: self.confirm_gate.pending().cloned(),
             overlay_shapes: self.overlay_shapes.clone(),
+            demo_recording: self.demo_recorder.as_ref().map(DemoRecorder::snapshot),
             linked_worker_sessions: self.linked_worker_sessions.clone(),
             capabilities: self.capabilities.clone(),
             started_at_ms: self.started_at_ms,
@@ -166,6 +228,10 @@ impl LiveSessionState {
 struct ActiveLiveLease {
     state: Arc<Mutex<LiveSessionState>>,
     backend: Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+    audio: Arc<Mutex<Box<dyn AudioBackend>>>,
+    input_monitor: Arc<Mutex<Box<dyn InputMonitor>>>,
+    frame_source: Arc<dyn ScreenFrameSource>,
+    echo_gate: Arc<Mutex<EchoGate>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -273,10 +339,26 @@ impl BotLiveCoPilotRuntime {
             });
         }
 
+        let audio_probe = probe_system_audio();
+        let audio_capture = if audio_probe.has_capture() {
+            BotLiveCapabilitySupport::Full
+        } else {
+            notes.push(
+                "No host streaming microphone backend found; voice input degraded to text mode."
+                    .to_string(),
+            );
+            BotLiveCapabilitySupport::Degraded
+        };
+        let audio_playback = if audio_probe.has_playback() {
+            BotLiveCapabilitySupport::Full
+        } else {
+            BotLiveCapabilitySupport::Degraded
+        };
+
         BotLivePlatformCapabilities {
             display_server: platform,
-            audio_capture: BotLiveCapabilitySupport::Full,
-            audio_playback: BotLiveCapabilitySupport::Full,
+            audio_capture,
+            audio_playback,
             cua_driver_version: driver_caps.driver_version,
             cua_driver_meets_floor: meets_floor,
             cua_persistent_transport: driver_caps.persistent_transport,
@@ -303,15 +385,95 @@ impl BotLiveCoPilotRuntime {
             )
         })?;
         let backend = self.resolve_backend(&selection)?;
-        self.start_session_with_backend(request, backend).await
+        let (audio, input_monitor, frame_source): (
+            Box<dyn AudioBackend>,
+            Box<dyn InputMonitor>,
+            Arc<dyn ScreenFrameSource>,
+        ) = match &selection {
+            BotLiveBackendSelection::NativeRealtime { protocol, .. }
+                if protocol.eq_ignore_ascii_case("mock") =>
+            {
+                (
+                    Box::new(NullAudioBackend::default()),
+                    Box::new(NullInputMonitor),
+                    Arc::new(NullScreenFrameSource),
+                )
+            }
+            _ => (
+                Box::new(SystemAudioBackend::discover()),
+                Box::new(SystemInputMonitor::new()),
+                Arc::new(ComputerScreenFrameSource::new(Arc::clone(&self.computer))),
+            ),
+        };
+        self.start_session_with_frame_source(
+            request,
+            backend,
+            audio,
+            input_monitor,
+            frame_source,
+            DEFAULT_FRAME_PUMP_POLL,
+        )
+        .await
     }
 
     /// Starts a Live Co-Pilot session using an explicit [`LiveCortexBackend`]
-    /// (enforcing single-Bot desktop lease mutual exclusion & atomic handover).
+    /// and offline no-op audio + input monitors (ideal for automated tests).
     pub async fn start_session_with_backend(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_parts(
+            request,
+            backend,
+            Box::new(NullAudioBackend::default()),
+            Box::new(NullInputMonitor),
+        )
+        .await
+    }
+
+    /// Starts a Live Co-Pilot session using explicit [`LiveCortexBackend`] and
+    /// [`AudioBackend`] instances with a no-op input monitor.
+    pub async fn start_session_with_backend_and_audio(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+        audio: Box<dyn AudioBackend>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_parts(request, backend, audio, Box::new(NullInputMonitor))
+            .await
+    }
+
+    /// Starts a Live Co-Pilot session with explicit backend, audio, and global
+    /// physical input monitor components using a no-op screen capture source.
+    pub async fn start_session_with_parts(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
+        backend: Box<dyn LiveCortexBackend>,
+        audio: Box<dyn AudioBackend>,
+        input_monitor: Box<dyn InputMonitor>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        self.start_session_with_frame_source(
+            request,
+            backend,
+            audio,
+            input_monitor,
+            Arc::new(NullScreenFrameSource),
+            DEFAULT_FRAME_PUMP_POLL,
+        )
+        .await
+    }
+
+    /// Starts a Live Co-Pilot session with full pluggable backend, audio,
+    /// global physical input monitor, and change-gated screen capture source.
+    pub async fn start_session_with_frame_source(
+        self: &Arc<Self>,
+        request: StartBotLiveCoPilotRequest,
         mut backend: Box<dyn LiveCortexBackend>,
+        mut audio: Box<dyn AudioBackend>,
+        mut input_monitor: Box<dyn InputMonitor>,
+        frame_source: Arc<dyn ScreenFrameSource>,
+        frame_poll_interval: Duration,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
         let bot = self.bots.get_bot(&request.bot_id)?;
         let mode = request
@@ -353,6 +515,8 @@ impl BotLiveCoPilotRuntime {
             .home_session_id
             .clone()
             .unwrap_or_else(VibexSessionId::new);
+        let speak_replies = request.speak_replies.unwrap_or(true);
+        let pointer_copilot_enabled = request.pointer_copilot_enabled.unwrap_or(true);
         let capabilities_note =
             (!capabilities.notes.is_empty()).then(|| capabilities.notes.join(" "));
         let assembled = BotPromptBuilder::assemble_live_copilot(
@@ -370,8 +534,8 @@ impl BotLiveCoPilotRuntime {
             &LiveCoPilotPromptOptions {
                 mode,
                 capture_scope,
-                speak_replies: true,
-                pointer_copilot_enabled: true,
+                speak_replies,
+                pointer_copilot_enabled,
                 capabilities_note,
             },
         );
@@ -380,30 +544,47 @@ impl BotLiveCoPilotRuntime {
             instructions: assembled.full,
             tools: live_copilot_tool_defs(),
             voice: None,
-            speak_replies: true,
+            speak_replies,
             language_hint: None,
         };
         let mut event_stream = backend.start(init).await.map_err(VibexError::from)?;
 
         let now_ms = unix_timestamp_ms();
+        let idle_timeout_secs = request
+            .idle_timeout_secs
+            .unwrap_or(BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS)
+            .clamp(
+                BOT_LIVE_MIN_IDLE_TIMEOUT_SECS,
+                BOT_LIVE_MAX_IDLE_TIMEOUT_SECS,
+            );
+        let idle_timeout_ms = i64::from(idle_timeout_secs) * 1_000;
         let session_id = BotLiveSessionId::new();
         let computer_session_id = ComputerSessionId::new();
+        let synthetic = Arc::new(SyntheticActionTracker::new());
         let state = Arc::new(Mutex::new(LiveSessionState {
             session_id: session_id.clone(),
             bot_id: bot.id.clone(),
             bot_name: bot.name.clone(),
+            autonomy_preset: bot.autonomy_preset,
             home_session_id: bot.home_session_id.clone(),
             computer_session_id,
             capture_scope,
             floor: FloorController::new(mode),
             pointer: DeicticPointerTracker::new(),
             confirm_gate: ConfirmGate::new(),
+            pending_confirm_waiter: None,
+            active_tool_task: None,
             speaking: false,
             muted: false,
-            speak_replies: true,
+            speak_replies,
+            pointer_copilot_enabled,
+            active_app_id: None,
             active_window_id: None,
             latest_frame_fingerprint: None,
+            latest_raw_frame: None,
             overlay_shapes: Vec::new(),
+            demo_recorder: (mode == BotLiveCoPilotMode::Demonstrate)
+                .then(|| DemoRecorder::new(format!("{} demo", bot.name), now_ms)),
             created_item_ids: Vec::new(),
             linked_worker_sessions: Vec::new(),
             memory_journal_ids: Vec::new(),
@@ -411,22 +592,328 @@ impl BotLiveCoPilotRuntime {
             summary_bullets: Vec::new(),
             queued_worker_notices: VecDeque::new(),
             capabilities,
+            synthetic: Arc::clone(&synthetic),
+            idle_timeout_ms,
+            preview_lead_ms: DEFAULT_ACTION_PREVIEW_MS,
             started_at_ms: now_ms,
             last_activity_at_ms: now_ms,
         }));
         let backend_arc = Arc::new(Mutex::new(backend));
+        let capture_rx = audio.start_capture_16k().await.ok();
+        let audio_arc = Arc::new(Mutex::new(audio));
+        let input_rx = input_monitor.start(Arc::clone(&synthetic)).ok();
+        let input_monitor_arc = Arc::new(Mutex::new(input_monitor));
+        let echo_gate_arc = Arc::new(Mutex::new(EchoGate::default()));
 
-        // 3. Spawn Live Cortex event pump + LiveToolBridge task.
+        // 3. Spawn Live Cortex event pump + LiveToolBridge + 24 kHz audio playback task.
         let runtime_ref = Arc::clone(self);
         let state_loop = Arc::clone(&state);
         let backend_loop = Arc::clone(&backend_arc);
+        let audio_loop = Arc::clone(&audio_arc);
+        let echo_loop = Arc::clone(&echo_gate_arc);
         let driver_task = tokio::spawn(async move {
+            let mut playback_seq = 1u64;
             while let Some(ev) = event_stream.recv().await {
                 runtime_ref
-                    .handle_cortex_event(&state_loop, &backend_loop, ev)
+                    .handle_cortex_event(
+                        &state_loop,
+                        &backend_loop,
+                        &audio_loop,
+                        &echo_loop,
+                        &mut playback_seq,
+                        ev,
+                    )
                     .await;
             }
         });
+
+        // 3b. Spawn 16 kHz microphone capture -> EchoGate -> LiveCortexBackend pump.
+        let mut spawned_tasks = vec![driver_task];
+        if let Some(mut mic_rx) = capture_rx {
+            let runtime_mic = Arc::clone(self);
+            let state_mic = Arc::clone(&state);
+            let backend_mic = Arc::clone(&backend_arc);
+            let audio_mic = Arc::clone(&audio_arc);
+            let echo_mic = Arc::clone(&echo_gate_arc);
+            let mic_task = tokio::spawn(async move {
+                while let Some(pcm) = mic_rx.recv().await {
+                    let now_ms = unix_timestamp_ms();
+                    let skip = {
+                        let st = state_mic.lock().await;
+                        st.muted || st.floor.is_hard_stopped()
+                    };
+                    if skip {
+                        continue;
+                    }
+                    let decision = echo_mic.lock().await.evaluate_mic_frame(&pcm, now_ms);
+                    if decision.barge_in_detected {
+                        echo_mic.lock().await.flush_playback();
+                        let _ = audio_mic.lock().await.flush_playback().await;
+                        let _ = backend_mic.lock().await.interrupt().await;
+                        let mut st = state_mic.lock().await;
+                        st.speaking = false;
+                        let scene_gen = st.floor.on_barge_in();
+                        runtime_mic.emit_event(
+                            &st.session_id,
+                            &st.bot_id,
+                            BotLiveCoPilotEventKind::PhaseChanged {
+                                phase: st.floor.phase(),
+                                expression_hint: BotLiveExpressionHint::from_phase(
+                                    st.floor.phase(),
+                                    false,
+                                ),
+                                scene_generation: scene_gen,
+                            },
+                        );
+                    }
+                    if decision.forward_audio {
+                        {
+                            let mut st = state_mic.lock().await;
+                            st.last_activity_at_ms = now_ms;
+                        }
+                        if backend_mic.lock().await.send_audio_16k(pcm).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            spawned_tasks.push(mic_task);
+        }
+
+        // 3c. Spawn global physical input monitor -> FloorController / CircleRegion pump.
+        if let Some(mut monitor_rx) = input_rx {
+            let runtime_input = Arc::clone(self);
+            let state_input = Arc::clone(&state);
+            let input_task = tokio::spawn(async move {
+                let mut last_preview_emit_ms: i64 = 0;
+                while let Some(ev) = monitor_rx.recv().await {
+                    match ev {
+                        InputMonitorEvent::HostSignal(signal) => {
+                            let _ = runtime_input.ingest_host_input(signal).await;
+                        }
+                        InputMonitorEvent::CircleModifierChanged { alt_held, .. } => {
+                            let meta = {
+                                let st = state_input.lock().await;
+                                let active = alt_held
+                                    && st.pointer_copilot_enabled
+                                    && !matches!(
+                                        st.floor.phase(),
+                                        BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                                    );
+                                (st.session_id.clone(), st.bot_id.clone(), active)
+                            };
+                            runtime_input.emit_event(
+                                &meta.0,
+                                &meta.1,
+                                BotLiveCoPilotEventKind::CircleModifierChanged { active: meta.2 },
+                            );
+                            if !meta.2 {
+                                runtime_input.emit_event(
+                                    &meta.0,
+                                    &meta.1,
+                                    BotLiveCoPilotEventKind::CircleDragPreview { rect: None },
+                                );
+                            }
+                        }
+                        InputMonitorEvent::CircleDragProgress { rect, timestamp_ms } => {
+                            if timestamp_ms.saturating_sub(last_preview_emit_ms) < 33 {
+                                continue;
+                            }
+                            let meta = {
+                                let st = state_input.lock().await;
+                                (
+                                    st.pointer_copilot_enabled
+                                        && !matches!(
+                                            st.floor.phase(),
+                                            BotLiveCoPilotPhase::Paused
+                                                | BotLiveCoPilotPhase::Stopped
+                                        ),
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                )
+                            };
+                            if meta.0 {
+                                last_preview_emit_ms = timestamp_ms;
+                                runtime_input.emit_event(
+                                    &meta.1,
+                                    &meta.2,
+                                    BotLiveCoPilotEventKind::CircleDragPreview { rect: Some(rect) },
+                                );
+                            }
+                        }
+                        InputMonitorEvent::CircleDragFinished { rect, timestamp_ms } => {
+                            let (enabled, sid, bid) = {
+                                let st = state_input.lock().await;
+                                (
+                                    st.pointer_copilot_enabled,
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                )
+                            };
+                            runtime_input.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::CircleDragPreview { rect: None },
+                            );
+                            if enabled {
+                                let _ =
+                                    runtime_input.ingest_circle_region(rect, timestamp_ms).await;
+                            }
+                        }
+                        InputMonitorEvent::MonitorDegraded { reason } => {
+                            let (sid, bid, updated_caps) = {
+                                let mut st = state_input.lock().await;
+                                st.capabilities.physical_input_monitor =
+                                    BotLiveCapabilitySupport::Degraded;
+                                if !st.capabilities.notes.iter().any(|n| n == &reason) {
+                                    st.capabilities.notes.push(reason.clone());
+                                }
+                                (
+                                    st.session_id.clone(),
+                                    st.bot_id.clone(),
+                                    st.capabilities.clone(),
+                                )
+                            };
+                            runtime_input.emit_event(
+                                &sid,
+                                &bid,
+                                BotLiveCoPilotEventKind::CapabilitiesDegraded {
+                                    reason,
+                                    capabilities: updated_caps,
+                                },
+                            );
+                        }
+                    }
+                }
+            });
+            spawned_tasks.push(input_task);
+        }
+
+        // 3d. Spawn change-gated visual frame pump with pointer trail/ripple compositing.
+        {
+            let state_vision = Arc::clone(&state);
+            let backend_vision = Arc::clone(&backend_arc);
+            let source_vision = Arc::clone(&frame_source);
+            let base_poll = frame_poll_interval.max(Duration::from_millis(15));
+            let vision_task = tokio::spawn(async move {
+                let mut scheduler = FrameScheduler::default();
+                let mut delay = base_poll;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    let now_ms = unix_timestamp_ms();
+                    let capture_ctx = {
+                        let st = state_vision.lock().await;
+                        if matches!(
+                            st.floor.phase(),
+                            BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
+                        ) {
+                            None
+                        } else {
+                            let active_interaction = st.speaking
+                                || st.floor.phase() == BotLiveCoPilotPhase::Acting
+                                || (st.pointer_copilot_enabled
+                                    && st.pointer.is_recently_active(now_ms, 2_000));
+                            let overlay = if st.pointer_copilot_enabled {
+                                st.pointer.overlay_state(now_ms)
+                            } else {
+                                PointerOverlayState::default()
+                            };
+                            Some((
+                                st.capture_scope,
+                                st.active_app_id.clone(),
+                                st.active_window_id.clone(),
+                                overlay,
+                                active_interaction,
+                            ))
+                        }
+                    };
+                    let Some((scope, app_id, window_id, overlay, active_interaction)) = capture_ctx
+                    else {
+                        delay = base_poll;
+                        continue;
+                    };
+
+                    match source_vision
+                        .capture_frame(scope, app_id.as_deref(), window_id.as_deref())
+                        .await
+                    {
+                        Ok(Some(raw)) => {
+                            delay = base_poll;
+                            {
+                                let mut st = state_vision.lock().await;
+                                st.latest_raw_frame = Some(raw.clone());
+                            }
+                            if let Ok(Some(encoded)) = scheduler.maybe_prepare_frame(
+                                &raw,
+                                &overlay,
+                                active_interaction,
+                                false,
+                            ) {
+                                {
+                                    let mut st = state_vision.lock().await;
+                                    st.latest_frame_fingerprint = Some(encoded.fingerprint);
+                                }
+                                if backend_vision
+                                    .lock()
+                                    .await
+                                    .send_frame(encoded)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            delay = base_poll;
+                        }
+                        Err(_) => {
+                            delay = delay
+                                .saturating_mul(2)
+                                .clamp(base_poll, MAX_FRAME_PUMP_BACKOFF);
+                        }
+                    }
+                }
+            });
+            spawned_tasks.push(vision_task);
+        }
+
+        // 3e. Spawn inactivity watchdog enforcing `idle_timeout_secs` automatic cutoff.
+        {
+            let runtime_idle = Arc::clone(self);
+            let state_idle = Arc::clone(&state);
+            let watchdog_session_id = session_id.clone();
+            let idle_task = tokio::spawn(async move {
+                loop {
+                    let (timeout_ms, last_activity_ms, phase) = {
+                        let st = state_idle.lock().await;
+                        (st.idle_timeout_ms, st.last_activity_at_ms, st.floor.phase())
+                    };
+                    if timeout_ms > 0
+                        && phase != BotLiveCoPilotPhase::AwaitingConfirm
+                        && unix_timestamp_ms().saturating_sub(last_activity_ms) >= timeout_ms
+                    {
+                        // Spawn on a detached task because `finalize_lease` aborts all
+                        // handles in `lease.tasks` (including this watchdog task).
+                        let runtime_stop = Arc::clone(&runtime_idle);
+                        let sid_stop = watchdog_session_id.clone();
+                        tokio::spawn(async move {
+                            let _ = runtime_stop
+                                .stop_session_if_matching(&sid_stop, bot_live_codes::IDLE_TIMEOUT)
+                                .await;
+                        });
+                        break;
+                    }
+                    let poll_ms = if timeout_ms > 0 {
+                        (timeout_ms / 4).clamp(20, 1_000) as u64
+                    } else {
+                        500
+                    };
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                }
+            });
+            spawned_tasks.push(idle_task);
+        }
 
         // 4. Spawn bidirectional Worker -> Live Voice notification bridge.
         let runtime_worker = Arc::clone(self);
@@ -456,13 +943,17 @@ impl BotLiveCoPilotRuntime {
                 }
             }
         });
+        spawned_tasks.push(worker_task);
 
         // 5. Commit lease under mutex (verify nobody raced us during async connect).
         let snapshot = {
             let mut active_slot = self.active.lock().await;
             if active_slot.is_some() {
-                driver_task.abort();
-                worker_task.abort();
+                for task in spawned_tasks.drain(..) {
+                    task.abort();
+                }
+                input_monitor_arc.lock().await.stop();
+                let _ = audio_arc.lock().await.flush_playback().await;
                 let _ = backend_arc.lock().await.close().await;
                 return Err(VibexError::conflict(
                     bot_live_codes::ALREADY_ACTIVE,
@@ -476,7 +967,11 @@ impl BotLiveCoPilotRuntime {
             *active_slot = Some(ActiveLiveLease {
                 state: Arc::clone(&state),
                 backend: backend_arc,
-                tasks: vec![driver_task, worker_task],
+                audio: audio_arc,
+                input_monitor: input_monitor_arc,
+                frame_source,
+                echo_gate: echo_gate_arc,
+                tasks: spawned_tasks,
             });
             snap
         };
@@ -493,10 +988,26 @@ impl BotLiveCoPilotRuntime {
         Ok(snapshot)
     }
 
+    /// Overrides the active session's inactivity timeout in milliseconds (primarily
+    /// for deterministic automated tests and policy tuning).
+    pub async fn set_idle_timeout_ms(&self, timeout_ms: i64) -> VibexResult<()> {
+        let (state_arc, _) = self.require_active().await?;
+        state_arc.lock().await.idle_timeout_ms = timeout_ms.max(0);
+        Ok(())
+    }
+
+    /// Overrides the pre-action target preview lead time in milliseconds (default 200 ms).
+    pub async fn set_preview_lead_ms(&self, preview_lead_ms: u64) -> VibexResult<()> {
+        let (state_arc, _) = self.require_active().await?;
+        state_arc.lock().await.preview_lead_ms = preview_lead_ms.min(2_000);
+        Ok(())
+    }
+
     /// Sends a user text utterance (or local transcript) to the active live session.
     ///
-    /// Locally intercepts explicit hard-stop phrases and pending anti-spoof voice
-    /// confirmation phrases before forwarding to the Live Cortex.
+    /// Locally intercepts `< 30 ms` high-frequency instant commands (hard stop,
+    /// clear overlay, quick scroll) and pending anti-spoof voice confirmations
+    /// before forwarding to the Live Cortex.
     pub async fn send_user_text(&self, text: String) -> VibexResult<()> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -510,10 +1021,45 @@ impl BotLiveCoPilotRuntime {
         }
 
         let (state_arc, backend_arc) = self.require_active().await?;
+        if let Some(cmd) = parse_instant_local_command(trimmed) {
+            match cmd {
+                InstantLocalCommand::HardStop => {
+                    let _ = self.hard_stop("owner spoken stop").await?;
+                    return Ok(());
+                }
+                InstantLocalCommand::ClearOverlay => {
+                    self.handle_instant_clear_overlay(&state_arc, trimmed, now_ms)
+                        .await;
+                    return Ok(());
+                }
+                InstantLocalCommand::ScrollDown => {
+                    self.handle_instant_scroll(
+                        &state_arc,
+                        trimmed,
+                        -INSTANT_SCROLL_DELTA_PX,
+                        now_ms,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                InstantLocalCommand::ScrollUp => {
+                    self.handle_instant_scroll(
+                        &state_arc,
+                        trimmed,
+                        INSTANT_SCROLL_DELTA_PX,
+                        now_ms,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+
         let voice_confirm = {
             let mut st = state_arc.lock().await;
             st.last_activity_at_ms = now_ms;
             if let Some(resolution) = st.confirm_gate.try_resolve_owner_voice(trimmed, now_ms) {
+                let waiter = st.pending_confirm_waiter.take();
                 st.floor.exit_confirm();
                 Some((
                     st.session_id.clone(),
@@ -522,6 +1068,7 @@ impl BotLiveCoPilotRuntime {
                     st.floor.scene_generation(),
                     st.speaking,
                     resolution,
+                    waiter,
                 ))
             } else {
                 // New owner utterance resumes from yielded Watching -> Listening.
@@ -544,7 +1091,12 @@ impl BotLiveCoPilotRuntime {
             }
         };
 
-        if let Some((session_id, bot_id, phase, scene_gen, speaking, resolution)) = voice_confirm {
+        if let Some((session_id, bot_id, phase, scene_gen, speaking, resolution, waiter)) =
+            voice_confirm
+        {
+            if let Some(tx) = waiter {
+                let _ = tx.send(resolution.clone());
+            }
             self.emit_event(
                 &session_id,
                 &bot_id,
@@ -621,30 +1173,68 @@ impl BotLiveCoPilotRuntime {
             .map_err(VibexError::from)
     }
 
+    /// Convenience entry point for preview surfaces (VirtualDesktop / Remote v2)
+    /// forwarding a physical human click coordinate without depending on `vibex-realtime`.
+    pub async fn ingest_pointer_click(
+        &self,
+        point: (f64, f64),
+        timestamp_ms: i64,
+    ) -> VibexResult<FloorReaction> {
+        self.ingest_host_input(HostInputSignal::PointerClick {
+            point,
+            timestamp_ms,
+            is_synthetic: false,
+        })
+        .await
+    }
+
     /// Feeds a physical or synthetic OS input signal into [`FloorController`] and
     /// [`DeicticPointerTracker`], running bounded `ax_hit_test` on dwell/click.
     pub async fn ingest_host_input(&self, signal: HostInputSignal) -> VibexResult<FloorReaction> {
         let (state_arc, backend_arc) = self.require_active().await?;
 
-        let (reaction, hit_probe_request, phase_event) = {
+        let (reaction, hit_probe_request, phase_event, demo_key_event) = {
             let mut st = state_arc.lock().await;
             let reaction = st.floor.on_host_input(signal);
-            let hit_probe = match signal {
-                HostInputSignal::PointerMove {
-                    point,
+            let hit_probe = if st.pointer_copilot_enabled {
+                match signal {
+                    HostInputSignal::PointerMove {
+                        point,
+                        timestamp_ms,
+                        is_synthetic: false,
+                    } => st
+                        .pointer
+                        .record_move(point, timestamp_ms)
+                        .map(|pt| (BotLivePointerGesture::Dwell, pt, timestamp_ms)),
+                    HostInputSignal::PointerClick {
+                        point,
+                        timestamp_ms,
+                        is_synthetic: false,
+                    } => {
+                        st.pointer.record_click(point, timestamp_ms);
+                        Some((BotLivePointerGesture::Click, point, timestamp_ms))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let demo_key = match signal {
+                HostInputSignal::KeyPress {
+                    is_escape: false,
                     timestamp_ms,
                     is_synthetic: false,
-                } => st
-                    .pointer
-                    .record_move(point, timestamp_ms)
-                    .map(|pt| (BotLivePointerGesture::Dwell, pt, timestamp_ms)),
-                HostInputSignal::PointerClick {
-                    point,
-                    timestamp_ms,
-                    is_synthetic: false,
-                } => {
-                    st.pointer.record_click(point, timestamp_ms);
-                    Some((BotLivePointerGesture::Click, point, timestamp_ms))
+                } if st.floor.mode() == BotLiveCoPilotMode::Demonstrate => {
+                    let app = st.active_app_id.clone();
+                    let win = st.active_window_id.clone();
+                    let bot_name = st.bot_name.clone();
+                    let sid = st.session_id.clone();
+                    let bid = st.bot_id.clone();
+                    let rec = st.demo_recorder.get_or_insert_with(|| {
+                        DemoRecorder::new(format!("{bot_name} demo"), timestamp_ms)
+                    });
+                    rec.record_key_activity(app, win, timestamp_ms)
+                        .then(|| (sid, bid, rec.snapshot()))
                 }
                 _ => None,
             };
@@ -662,10 +1252,24 @@ impl BotLiveCoPilotRuntime {
             if matches!(reaction, FloorReaction::HardStopped { .. }) {
                 st.overlay_shapes.clear();
                 st.confirm_gate.clear();
+                let _ = st.pending_confirm_waiter.take();
+                if let Some(task) = st.active_tool_task.take() {
+                    task.abort();
+                }
                 st.speaking = false;
             }
-            (reaction, hit_probe, phase_ev)
+            (reaction, hit_probe, phase_ev, demo_key)
         };
+
+        if let Some((session_id, bot_id, recording)) = demo_key_event {
+            self.emit_event(
+                &session_id,
+                &bot_id,
+                BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                    recording: Some(recording),
+                },
+            );
+        }
 
         if let Some((session_id, bot_id, phase, speaking, scene_gen)) = phase_event {
             if matches!(reaction, FloorReaction::HardStopped { .. }) {
@@ -696,29 +1300,73 @@ impl BotLiveCoPilotRuntime {
             let ctx = self
                 .ground_pointer(gesture, point, None, timestamp_ms)
                 .await;
-            let (session_id, bot_id, sanitized) = {
+            let (session_id, bot_id, sanitized, demo_snapshot) = {
                 let mut st = state_arc.lock().await;
+                if let Some(app) = ctx.app_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                    st.active_app_id = Some(app.clone());
+                }
+                if let Some(win) = ctx.window_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                    st.active_window_id = Some(win.clone());
+                }
                 let sanitized = st.pointer.set_grounded_context(ctx);
-                (st.session_id.clone(), st.bot_id.clone(), sanitized)
+                let demo_snap = if st.floor.mode() == BotLiveCoPilotMode::Demonstrate {
+                    let bot_name = st.bot_name.clone();
+                    let rec = st.demo_recorder.get_or_insert_with(|| {
+                        DemoRecorder::new(format!("{bot_name} demo"), timestamp_ms)
+                    });
+                    rec.record_pointer_context(&sanitized)
+                        .then(|| rec.snapshot())
+                } else {
+                    None
+                };
+                (
+                    st.session_id.clone(),
+                    st.bot_id.clone(),
+                    sanitized,
+                    demo_snap,
+                )
             };
             self.emit_event(
                 &session_id,
                 &bot_id,
                 BotLiveCoPilotEventKind::PointerAnchorUpdated { context: sanitized },
             );
+            if let Some(recording) = demo_snapshot {
+                self.emit_event(
+                    &session_id,
+                    &bot_id,
+                    BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                        recording: Some(recording),
+                    },
+                );
+            }
         }
 
         Ok(reaction)
     }
 
     /// Records a user-circled (`Alt/Option` drag) region, grounds its center via
-    /// bounded `ax_hit_test`, and injects the redacted context into the Live Cortex.
+    /// bounded `ax_hit_test`, streams a crisp cropped JPEG fast-path if a frame
+    /// is available, and injects the redacted context into the Live Cortex.
     pub async fn ingest_circle_region(
         &self,
         rect: ComputerRect,
         timestamp_ms: i64,
     ) -> VibexResult<DeicticPointerContext> {
-        let (state_arc, backend_arc) = self.require_active().await?;
+        let (state_arc, backend_arc, frame_source) = {
+            let active = self.active.lock().await;
+            let lease = active.as_ref().ok_or_else(|| {
+                VibexError::conflict(
+                    bot_live_codes::NOT_ACTIVE,
+                    "no active Live Co-Pilot session",
+                )
+            })?;
+            (
+                Arc::clone(&lease.state),
+                Arc::clone(&lease.backend),
+                Arc::clone(&lease.frame_source),
+            )
+        };
         let center = (rect.x + rect.width * 0.5, rect.y + rect.height * 0.5);
         let ctx = self
             .ground_pointer(
@@ -729,11 +1377,36 @@ impl BotLiveCoPilotRuntime {
             )
             .await;
 
-        let (session_id, bot_id, sanitized) = {
+        let (session_id, bot_id, sanitized, cached_frame, scope, app_id, win_id, demo_snapshot) = {
             let mut st = state_arc.lock().await;
+            if let Some(app) = ctx.app_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                st.active_app_id = Some(app.clone());
+            }
+            if let Some(win) = ctx.window_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                st.active_window_id = Some(win.clone());
+            }
             st.pointer.record_circle(rect, timestamp_ms);
             let sanitized = st.pointer.set_grounded_context(ctx);
-            (st.session_id.clone(), st.bot_id.clone(), sanitized)
+            let demo_snap = if st.floor.mode() == BotLiveCoPilotMode::Demonstrate {
+                let bot_name = st.bot_name.clone();
+                let rec = st.demo_recorder.get_or_insert_with(|| {
+                    DemoRecorder::new(format!("{bot_name} demo"), timestamp_ms)
+                });
+                rec.record_pointer_context(&sanitized)
+                    .then(|| rec.snapshot())
+            } else {
+                None
+            };
+            (
+                st.session_id.clone(),
+                st.bot_id.clone(),
+                sanitized,
+                st.latest_raw_frame.clone(),
+                st.capture_scope,
+                st.active_app_id.clone(),
+                st.active_window_id.clone(),
+                demo_snap,
+            )
         };
         self.emit_event(
             &session_id,
@@ -742,6 +1415,30 @@ impl BotLiveCoPilotRuntime {
                 context: sanitized.clone(),
             },
         );
+        if let Some(recording) = demo_snapshot {
+            self.emit_event(
+                &session_id,
+                &bot_id,
+                BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                    recording: Some(recording),
+                },
+            );
+        }
+
+        // Fast-path: send a crisp cropped JPEG of the circled region to Live Cortex.
+        let source_frame = match cached_frame {
+            Some(frame) => Some(frame),
+            None => frame_source
+                .capture_frame(scope, app_id.as_deref(), win_id.as_deref())
+                .await
+                .ok()
+                .flatten(),
+        };
+        if let Some(raw) = source_frame
+            && let Ok(cropped) = FrameScheduler::default().prepare_region_crop(&raw, rect)
+        {
+            let _ = backend_arc.lock().await.send_frame(cropped).await;
+        }
 
         let context_note = format!(
             "[DeicticPointerContext · circle_region · app={} · element={} · redacted={}]",
@@ -762,6 +1459,17 @@ impl BotLiveCoPilotRuntime {
                 "resume from hard stop before changing Live Co-Pilot mode",
             ));
         }
+        let demo_initialized =
+            if mode == BotLiveCoPilotMode::Demonstrate && st.demo_recorder.is_none() {
+                let now_ms = unix_timestamp_ms();
+                let bot_name = st.bot_name.clone();
+                let rec = DemoRecorder::new(format!("{bot_name} demo"), now_ms);
+                let snap = rec.snapshot();
+                st.demo_recorder = Some(rec);
+                Some(snap)
+            } else {
+                None
+            };
         let seq = self.next_seq();
         let snap = st.snapshot(seq);
         self.emit_event_with_seq(
@@ -772,6 +1480,331 @@ impl BotLiveCoPilotRuntime {
                 phase: snap.phase,
                 expression_hint: snap.expression_hint,
                 scene_generation: snap.scene_generation,
+            },
+        );
+        if let Some(recording) = demo_initialized {
+            self.emit_event(
+                &snap.session_id,
+                &snap.bot_id,
+                BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                    recording: Some(recording),
+                },
+            );
+        }
+        Ok(snap)
+    }
+
+    /// Updates the outbound visual capture scope for the active live session.
+    pub async fn set_capture_scope(
+        &self,
+        capture_scope: BotLiveCaptureScope,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        let (state_arc, _) = self.require_active().await?;
+        let mut st = state_arc.lock().await;
+        st.capture_scope = capture_scope;
+        let seq = self.next_seq();
+        let snap = st.snapshot(seq);
+        self.emit_event_with_seq(
+            seq,
+            &snap.session_id,
+            &snap.bot_id,
+            BotLiveCoPilotEventKind::CaptureScopeChanged { capture_scope },
+        );
+        Ok(snap)
+    }
+
+    /// Clears recorded `Demonstrate` steps while keeping the live session open.
+    pub async fn clear_demo_recording(&self) -> VibexResult<BotLiveCoPilotSnapshot> {
+        let (state_arc, _) = self.require_active().await?;
+        let now_ms = unix_timestamp_ms();
+        let mut st = state_arc.lock().await;
+        let updated_rec = if let Some(rec) = st.demo_recorder.as_mut() {
+            rec.clear(now_ms);
+            Some(rec.snapshot())
+        } else {
+            None
+        };
+        let seq = self.next_seq();
+        let snap = st.snapshot(seq);
+        self.emit_event_with_seq(
+            seq,
+            &snap.session_id,
+            &snap.bot_id,
+            BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                recording: updated_rec,
+            },
+        );
+        Ok(snap)
+    }
+
+    /// Replays non-redacted semantic steps from the active `Demonstrate`
+    /// recording via `ComputerService` (AX `element_ref` first, logical
+    /// coordinates fallback), enforcing `FloorController`, `SceneFence`, and
+    /// `SyntheticActionTracker` anti-loop on every single step.
+    pub async fn replay_demo_recording(&self) -> VibexResult<BotLiveCoPilotSnapshot> {
+        let (state_arc, _) = self.require_active().await?;
+        let now_ms = unix_timestamp_ms();
+
+        let (replay_steps, captured_fence, synthetic_tracker, prev_mode, session_id, bot_id) = {
+            let mut st = state_arc.lock().await;
+            if st.floor.is_hard_stopped() {
+                return Err(VibexError::conflict(
+                    bot_live_codes::HARD_STOPPED,
+                    "resume from hard stop before replaying demonstrated steps",
+                ));
+            }
+            let steps = st
+                .demo_recorder
+                .as_ref()
+                .map(DemoRecorder::to_replay_steps)
+                .unwrap_or_default();
+            if steps.is_empty() {
+                return Err(VibexError::validation(
+                    "bot_live_demo_empty",
+                    "record at least one non-sensitive click step before replaying",
+                ));
+            }
+            let prev_mode = st.floor.mode();
+            st.floor.set_mode(BotLiveCoPilotMode::CoOp);
+            st.floor.mark_fresh_observation();
+            let cursor = st.pointer.latest_cursor();
+            if let Err(reason) = st.floor.begin_action(true, cursor) {
+                let _ = st.floor.set_mode(prev_mode);
+                return Err(VibexError::conflict(bot_live_codes::SCENE_DRIFTED, reason));
+            }
+            if let Some(rec) = st.demo_recorder.as_mut() {
+                rec.set_replay_running(true, now_ms);
+            }
+            let fence = st.current_fence();
+            let rec_snap = st.demo_recorder.as_ref().map(DemoRecorder::snapshot);
+            let sid = st.session_id.clone();
+            let bid = st.bot_id.clone();
+            let phase = st.floor.phase();
+            let speaking = st.speaking;
+            let scene_gen = st.floor.scene_generation();
+            let synth = Arc::clone(&st.synthetic);
+            drop(st);
+
+            self.emit_event(
+                &sid,
+                &bid,
+                BotLiveCoPilotEventKind::PhaseChanged {
+                    phase,
+                    expression_hint: BotLiveExpressionHint::from_phase(phase, speaking),
+                    scene_generation: scene_gen,
+                },
+            );
+            self.emit_event(
+                &sid,
+                &bid,
+                BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                    recording: rec_snap,
+                },
+            );
+            (steps, fence, synth, prev_mode, sid, bid)
+        };
+
+        let computer_ctx = self.computer_tool_context(&state_arc).await;
+        let service = self.computer.service();
+        let total = replay_steps.len();
+        let mut succeeded = 0usize;
+        let mut stopped_reason: Option<String> = None;
+
+        for step in &replay_steps {
+            {
+                let st = state_arc.lock().await;
+                if let Err(err) = captured_fence.verify(&st.current_fence()) {
+                    stopped_reason = Some(err.to_string());
+                    break;
+                }
+            }
+            // Refresh live AX observation so recorded semantic targets bind to
+            // a fresh generation-scoped `element` reference (falling back to
+            // logical coordinates only when no semantic match exists).
+            let mut effective_payload = step.payload.clone();
+            if !step.app_id.is_empty()
+                && (step.ax_role.is_some() || step.ax_name.is_some())
+                && service
+                    .call_tool_checked(
+                        &computer_ctx,
+                        computer_tools::GET_APP_STATE,
+                        &json!({
+                            "app": step.app_id,
+                            "window_id": step.window_id,
+                            "include_screenshot": false,
+                        }),
+                    )
+                    .await
+                    .is_ok()
+            {
+                if let Some(fresh_ref) = service
+                    .find_cached_element_reference(
+                        &computer_ctx.session_id,
+                        step.ax_role.as_deref(),
+                        step.ax_name.as_deref(),
+                    )
+                    .await
+                {
+                    effective_payload["element_ref"] = json!(fresh_ref);
+                } else if let Some((x, y)) = step.point
+                    && let Some(obj) = effective_payload.as_object_mut()
+                {
+                    obj.remove("element_ref");
+                    obj.insert("x".to_string(), json!(x));
+                    obj.insert("y".to_string(), json!(y));
+                }
+            } else if let Some((x, y)) = step.point
+                && let Some(obj) = effective_payload.as_object_mut()
+            {
+                obj.remove("element_ref");
+                obj.insert("x".to_string(), json!(x));
+                obj.insert("y".to_string(), json!(y));
+            }
+
+            record_synthetic_step(
+                &synthetic_tracker,
+                step.kind,
+                &effective_payload,
+                unix_timestamp_ms(),
+            );
+            let res = execute_computer_step(
+                service,
+                &computer_ctx,
+                step.kind,
+                &effective_payload,
+                &step.app_id,
+                step.window_id.as_deref(),
+                false,
+            )
+            .await;
+            record_synthetic_step(
+                &synthetic_tracker,
+                step.kind,
+                &effective_payload,
+                unix_timestamp_ms(),
+            );
+            match res {
+                Ok(_) => {
+                    succeeded += 1;
+                    let mut st = state_arc.lock().await;
+                    st.action_count += 1;
+                    st.last_activity_at_ms = unix_timestamp_ms();
+                }
+                Err(err) => {
+                    stopped_reason = Some(err.message);
+                    break;
+                }
+            }
+        }
+
+        let summary = match stopped_reason {
+            Some(reason) => format!("Replayed {succeeded}/{total} steps (stopped: {reason})"),
+            None => format!("Replayed {succeeded}/{total} demonstrated steps"),
+        };
+
+        let (snap, rec_snap) = {
+            let end_ms = unix_timestamp_ms();
+            let mut st = state_arc.lock().await;
+            st.floor.finish_action();
+            if !st.floor.is_hard_stopped() && st.floor.phase() != BotLiveCoPilotPhase::Watching {
+                let _ = st.floor.set_mode(prev_mode);
+            }
+            if let Some(rec) = st.demo_recorder.as_mut() {
+                rec.set_replay_running(false, end_ms);
+                rec.set_last_replay_summary(summary.clone(), end_ms);
+            }
+            st.push_bullet(summary);
+            let seq = self.next_seq();
+            (
+                st.snapshot(seq),
+                st.demo_recorder.as_ref().map(DemoRecorder::snapshot),
+            )
+        };
+
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                recording: rec_snap,
+            },
+        );
+        self.emit_event_with_seq(
+            snap.seq,
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::PhaseChanged {
+                phase: snap.phase,
+                expression_hint: snap.expression_hint,
+                scene_generation: snap.scene_generation,
+            },
+        );
+        Ok(snap)
+    }
+
+    /// Saves the compiled `Demonstrate` workflow Markdown into the Bot's
+    /// persistent memory (`MEMORY.md` or `memory/<topic>.md`) with Undo journal.
+    pub async fn save_demo_recording_to_memory(
+        &self,
+        topic: Option<String>,
+    ) -> VibexResult<BotLiveCoPilotSnapshot> {
+        let (state_arc, _) = self.require_active().await?;
+        let (bot_id, home_session_id, content) = {
+            let st = state_arc.lock().await;
+            let Some(rec) = st.demo_recorder.as_ref().filter(|r| !r.is_empty()) else {
+                return Err(VibexError::validation(
+                    "bot_live_demo_empty",
+                    "record at least one demonstrated step before saving to memory",
+                ));
+            };
+            (
+                st.bot_id.clone(),
+                st.home_session_id.clone(),
+                rec.to_memory_markdown(),
+            )
+        };
+
+        let clean_topic = topic
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let scope = if clean_topic.is_some() {
+            BotMemoryScope::Topic
+        } else {
+            BotMemoryScope::Global
+        };
+
+        let entry = self.bots.save_memory(
+            &bot_id,
+            MemorySaveRequest {
+                scope,
+                session_id: home_session_id,
+                topic: clean_topic,
+                section: Some("Demonstrated Workflows".to_string()),
+                content,
+                until: None,
+            },
+            BotInputAuthority::Owner,
+        )?;
+
+        let (snap, rec_snap) = {
+            let now_ms = unix_timestamp_ms();
+            let mut st = state_arc.lock().await;
+            st.memory_journal_ids.push(entry.id.clone());
+            if let Some(rec) = st.demo_recorder.as_mut() {
+                rec.set_saved_memory_journal_id(entry.id, now_ms);
+            }
+            st.push_bullet("Saved demonstrated workflow to Bot memory.".to_string());
+            let seq = self.next_seq();
+            (
+                st.snapshot(seq),
+                st.demo_recorder.as_ref().map(DemoRecorder::snapshot),
+            )
+        };
+        self.emit_event_with_seq(
+            snap.seq,
+            &snap.session_id,
+            &snap.bot_id,
+            BotLiveCoPilotEventKind::DemoRecordingUpdated {
+                recording: rec_snap,
             },
         );
         Ok(snap)
@@ -785,7 +1818,9 @@ impl BotLiveCoPilotRuntime {
     }
 
     pub async fn pause(&self) -> VibexResult<BotLiveCoPilotSnapshot> {
-        let (state_arc, backend_arc) = self.require_active().await?;
+        let (state_arc, backend_arc, audio_arc, echo_arc) = self.require_active_full().await?;
+        echo_arc.lock().await.flush_playback();
+        let _ = audio_arc.lock().await.flush_playback().await;
         let _ = backend_arc.lock().await.interrupt().await;
         let mut st = state_arc.lock().await;
         st.floor.pause();
@@ -832,8 +1867,10 @@ impl BotLiveCoPilotRuntime {
 
     /// Emergency hard stop (`Esc × 2`, spoken stop, or Companion stop button).
     pub async fn hard_stop(&self, reason: &str) -> VibexResult<BotLiveCoPilotSnapshot> {
-        let (state_arc, backend_arc) = self.require_active().await?;
+        let (state_arc, backend_arc, audio_arc, echo_arc) = self.require_active_full().await?;
         let _ = self.computer.service().stop(reason).await;
+        echo_arc.lock().await.flush_playback();
+        let _ = audio_arc.lock().await.flush_playback().await;
         let _ = backend_arc.lock().await.interrupt().await;
 
         let snap = {
@@ -842,6 +1879,10 @@ impl BotLiveCoPilotRuntime {
             st.speaking = false;
             st.overlay_shapes.clear();
             st.confirm_gate.clear();
+            let _ = st.pending_confirm_waiter.take();
+            if let Some(task) = st.active_tool_task.take() {
+                task.abort();
+            }
             st.push_bullet(format!("Hard-stopped ({reason})."));
             let seq = self.next_seq();
             st.snapshot(seq)
@@ -879,6 +1920,7 @@ impl BotLiveCoPilotRuntime {
             .confirm_gate
             .resolve(request_id, approved, source, is_synthetic, now_ms)
             .map_err(VibexError::from)?;
+        let waiter = st.pending_confirm_waiter.take();
         st.floor.exit_confirm();
         let session_id = st.session_id.clone();
         let bot_id = st.bot_id.clone();
@@ -886,6 +1928,10 @@ impl BotLiveCoPilotRuntime {
         let speaking = st.speaking;
         let scene_gen = st.floor.scene_generation();
         drop(st);
+
+        if let Some(tx) = waiter {
+            let _ = tx.send(resolution.clone());
+        }
 
         self.emit_event(
             &session_id,
@@ -906,6 +1952,17 @@ impl BotLiveCoPilotRuntime {
         Ok(resolution)
     }
 
+    /// Pauses or resumes the active Target-Anchored confirmation TTL clock while
+    /// the owner's physical pointer hovers over the Confirm Pill.
+    pub async fn set_confirm_hover_paused(&self, hovered: bool) -> VibexResult<()> {
+        let (state_arc, _) = self.require_active().await?;
+        let now_ms = unix_timestamp_ms();
+        let mut st = state_arc.lock().await;
+        st.confirm_gate.set_hover_paused(hovered, now_ms);
+        st.last_activity_at_ms = now_ms;
+        Ok(())
+    }
+
     /// Cleanly stops the active Live Co-Pilot session, releases the single-Bot lease,
     /// and archives one bounded redacted summary into the Bot's home session timeline.
     pub async fn stop_session(&self, reason: &str) -> VibexResult<Option<BotLiveSummary>> {
@@ -916,15 +1973,127 @@ impl BotLiveCoPilotRuntime {
         }
     }
 
+    async fn stop_session_if_matching(
+        &self,
+        session_id: &BotLiveSessionId,
+        reason: &str,
+    ) -> Option<BotLiveSummary> {
+        let lease = {
+            let mut active = self.active.lock().await;
+            let matches = match active.as_ref() {
+                Some(lease) => lease.state.lock().await.session_id == *session_id,
+                None => false,
+            };
+            if matches { active.take() } else { None }
+        };
+        match lease {
+            Some(active) => Some(self.finalize_lease(active, reason).await),
+            None => None,
+        }
+    }
+
     /// Called by [`crate::DesktopRuntime::shutdown_inner`] before stopping gateway/computer.
     pub async fn shutdown(&self) {
         let _ = self.stop_session("runtime_shutdown").await;
+    }
+
+    /// Executes a Remote v2 `RemoteBotAction::LiveCoPilot*` RPC against this host authority.
+    pub async fn execute_remote_action(
+        self: &Arc<Self>,
+        action: vibex_core::RemoteBotAction,
+    ) -> VibexResult<Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |res: Result<Value, serde_json::Error>| {
+            res.map_err(|err| {
+                VibexError::storage(
+                    "bot_live_rpc_encode_failed",
+                    format!("failed to encode Bot Live Co-Pilot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
+            RemoteBotAction::LiveCoPilotProbeCapabilities => {
+                encode(serde_json::to_value(self.probe_capabilities().await))
+            }
+            RemoteBotAction::LiveCoPilotGetSnapshot => {
+                encode(serde_json::to_value(self.snapshot().await))
+            }
+            RemoteBotAction::LiveCoPilotStart(req) => {
+                encode(serde_json::to_value(self.start_session(*req).await?))
+            }
+            RemoteBotAction::LiveCoPilotStop { reason } => {
+                let reason = reason.as_deref().unwrap_or("remote_closed");
+                encode(serde_json::to_value(self.stop_session(reason).await?))
+            }
+            RemoteBotAction::LiveCoPilotSendText { text } => {
+                self.send_user_text(text).await?;
+                Ok(Value::Null)
+            }
+            RemoteBotAction::LiveCoPilotSetMode { mode } => {
+                encode(serde_json::to_value(self.set_mode(mode).await?))
+            }
+            RemoteBotAction::LiveCoPilotSetCaptureScope { capture_scope } => encode(
+                serde_json::to_value(self.set_capture_scope(capture_scope).await?),
+            ),
+            RemoteBotAction::LiveCoPilotSetMuted { muted } => {
+                encode(serde_json::to_value(self.set_muted(muted).await?))
+            }
+            RemoteBotAction::LiveCoPilotPause => encode(serde_json::to_value(self.pause().await?)),
+            RemoteBotAction::LiveCoPilotResume => {
+                encode(serde_json::to_value(self.resume().await?))
+            }
+            RemoteBotAction::LiveCoPilotHardStop { reason } => {
+                let reason = reason.as_deref().unwrap_or("remote_hard_stop");
+                encode(serde_json::to_value(self.hard_stop(reason).await?))
+            }
+            RemoteBotAction::LiveCoPilotResolveConfirm {
+                request_id,
+                approved,
+                source,
+            } => encode(serde_json::to_value(
+                self.resolve_confirm(&request_id, approved, source, false)
+                    .await?,
+            )),
+            RemoteBotAction::LiveCoPilotSetConfirmHover { hovered } => {
+                self.set_confirm_hover_paused(hovered).await?;
+                Ok(Value::Null)
+            }
+            RemoteBotAction::LiveCoPilotIngestPointerClick { x, y } => {
+                let _ = self
+                    .ingest_host_input(HostInputSignal::PointerClick {
+                        point: (x, y),
+                        timestamp_ms: unix_timestamp_ms(),
+                        is_synthetic: false,
+                    })
+                    .await?;
+                Ok(Value::Null)
+            }
+            RemoteBotAction::LiveCoPilotIngestCircleRegion { rect } => encode(
+                serde_json::to_value(self.ingest_circle_region(rect, unix_timestamp_ms()).await?),
+            ),
+            RemoteBotAction::LiveCoPilotReplayDemo => {
+                encode(serde_json::to_value(self.replay_demo_recording().await?))
+            }
+            RemoteBotAction::LiveCoPilotSaveDemo { topic } => encode(serde_json::to_value(
+                self.save_demo_recording_to_memory(topic).await?,
+            )),
+            RemoteBotAction::LiveCoPilotClearDemo => {
+                encode(serde_json::to_value(self.clear_demo_recording().await?))
+            }
+            other => Err(VibexError::validation(
+                "bot_live_invalid_rpc_action",
+                format!("unexpected non-live Bot RPC routed to BotLiveCoPilotRuntime: {other:?}"),
+            )),
+        }
     }
 
     async fn finalize_lease(&self, mut lease: ActiveLiveLease, reason: &str) -> BotLiveSummary {
         for handle in lease.tasks.drain(..) {
             handle.abort();
         }
+        lease.input_monitor.lock().await.stop();
+        lease.echo_gate.lock().await.flush_playback();
+        let _ = lease.audio.lock().await.flush_playback().await;
         let _ = lease.backend.lock().await.close().await;
         let _ = self
             .computer
@@ -937,6 +2106,10 @@ impl BotLiveCoPilotRuntime {
             let mut st = lease.state.lock().await;
             st.overlay_shapes.clear();
             st.confirm_gate.clear();
+            let _ = st.pending_confirm_waiter.take();
+            if let Some(task) = st.active_tool_task.take() {
+                task.abort();
+            }
             st.speaking = false;
             (st.build_summary(reason, now_ms), st.home_session_id.clone())
         };
@@ -965,12 +2138,7 @@ impl BotLiveCoPilotRuntime {
             "{BOT_LIVE_SUMMARY_CORRELATION_PREFIX}{}",
             summary.session_id.as_str()
         );
-        let message = serde_json::to_string(summary).map_err(|err| {
-            VibexError::storage(
-                "bot_live_summary_encode_failed",
-                format!("failed to encode live co-pilot summary: {err}"),
-            )
-        })?;
+        let message = encode_live_summary_notice(summary);
         TimelineRepository::append(
             &mut conn,
             home_session_id,
@@ -992,6 +2160,18 @@ impl BotLiveCoPilotRuntime {
         Arc<Mutex<LiveSessionState>>,
         Arc<Mutex<Box<dyn LiveCortexBackend>>>,
     )> {
+        let (state, backend, _, _) = self.require_active_full().await?;
+        Ok((state, backend))
+    }
+
+    async fn require_active_full(
+        &self,
+    ) -> VibexResult<(
+        Arc<Mutex<LiveSessionState>>,
+        Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        Arc<Mutex<Box<dyn AudioBackend>>>,
+        Arc<Mutex<EchoGate>>,
+    )> {
         let active = self.active.lock().await;
         let Some(lease) = active.as_ref() else {
             return Err(VibexError::conflict(
@@ -999,7 +2179,12 @@ impl BotLiveCoPilotRuntime {
                 "no active Bot Live Co-Pilot session",
             ));
         };
-        Ok((Arc::clone(&lease.state), Arc::clone(&lease.backend)))
+        Ok((
+            Arc::clone(&lease.state),
+            Arc::clone(&lease.backend),
+            Arc::clone(&lease.audio),
+            Arc::clone(&lease.echo_gate),
+        ))
     }
 
     async fn ground_pointer(
@@ -1052,15 +2237,116 @@ impl BotLiveCoPilotRuntime {
         ctx
     }
 
-    async fn handle_cortex_event(
+    async fn handle_instant_clear_overlay(
         &self,
         state_arc: &Arc<Mutex<LiveSessionState>>,
+        utterance: &str,
+        now_ms: i64,
+    ) {
+        let (session_id, bot_id) = {
+            let mut st = state_arc.lock().await;
+            st.last_activity_at_ms = now_ms;
+            st.overlay_shapes.clear();
+            (st.session_id.clone(), st.bot_id.clone())
+        };
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::TranscriptDelta {
+                role: BotLiveTranscriptRole::User,
+                text: utterance.to_string(),
+                is_final: true,
+            },
+        );
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes: Vec::new() },
+        );
+    }
+
+    async fn handle_instant_scroll(
+        &self,
+        state_arc: &Arc<Mutex<LiveSessionState>>,
+        utterance: &str,
+        delta_y: f64,
+        now_ms: i64,
+    ) {
+        let (session_id, bot_id, can_scroll, app, window, synthetic_tracker) = {
+            let mut st = state_arc.lock().await;
+            st.last_activity_at_ms = now_ms;
+            let allowed = !st.floor.is_hard_stopped()
+                && st.floor.phase() != BotLiveCoPilotPhase::Paused
+                && st.floor.phase() != BotLiveCoPilotPhase::AwaitingConfirm
+                && st.floor.mode().allows_desktop_input();
+            let app = st
+                .active_app_id
+                .clone()
+                .or_else(|| {
+                    st.pointer
+                        .latest_context()
+                        .and_then(|ctx| ctx.app_id.clone())
+                })
+                .unwrap_or_default();
+            let window = st.active_window_id.clone();
+            (
+                st.session_id.clone(),
+                st.bot_id.clone(),
+                allowed,
+                app,
+                window,
+                Arc::clone(&st.synthetic),
+            )
+        };
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::TranscriptDelta {
+                role: BotLiveTranscriptRole::User,
+                text: utterance.to_string(),
+                is_final: true,
+            },
+        );
+        if !can_scroll {
+            return;
+        }
+        let computer_ctx = self.computer_tool_context(state_arc).await;
+        let mut args = json!({
+            "app": app,
+            "delta_y": delta_y,
+        });
+        if let Some(win) = window {
+            args["window_id"] = json!(win);
+        }
+        synthetic_tracker.record_pointer_action(None, now_ms);
+        if self
+            .computer
+            .service()
+            .call_tool_checked(&computer_ctx, computer_tools::SCROLL, &args)
+            .await
+            .is_ok()
+        {
+            let mut st = state_arc.lock().await;
+            st.action_count += 1;
+            st.last_activity_at_ms = unix_timestamp_ms();
+        }
+        synthetic_tracker.record_pointer_action(None, unix_timestamp_ms());
+    }
+
+    async fn handle_cortex_event(
+        self: &Arc<Self>,
+        state_arc: &Arc<Mutex<LiveSessionState>>,
         backend_arc: &Arc<Mutex<Box<dyn LiveCortexBackend>>>,
+        audio_arc: &Arc<Mutex<Box<dyn AudioBackend>>>,
+        echo_arc: &Arc<Mutex<EchoGate>>,
+        playback_seq: &mut u64,
         event: LiveCortexEvent,
     ) {
         let now_ms = unix_timestamp_ms();
         match event {
             LiveCortexEvent::SpeechStarted => {
+                echo_arc.lock().await.flush_playback();
+                let _ = audio_arc.lock().await.flush_playback().await;
                 let mut st = state_arc.lock().await;
                 st.last_activity_at_ms = now_ms;
                 st.speaking = false;
@@ -1076,11 +2362,103 @@ impl BotLiveCoPilotRuntime {
                 );
             }
             LiveCortexEvent::InputTranscriptDelta { text, is_final } => {
-                if is_final && is_spoken_hard_stop_phrase(&text) {
-                    let _ = self.hard_stop("owner spoken stop").await;
-                    return;
+                if is_final {
+                    if let Some(cmd) = parse_instant_local_command(&text) {
+                        match cmd {
+                            InstantLocalCommand::HardStop => {
+                                let _ = self.hard_stop("owner spoken stop").await;
+                                return;
+                            }
+                            InstantLocalCommand::ClearOverlay => {
+                                self.handle_instant_clear_overlay(state_arc, &text, now_ms)
+                                    .await;
+                                return;
+                            }
+                            InstantLocalCommand::ScrollDown => {
+                                self.handle_instant_scroll(
+                                    state_arc,
+                                    &text,
+                                    -INSTANT_SCROLL_DELTA_PX,
+                                    now_ms,
+                                )
+                                .await;
+                                return;
+                            }
+                            InstantLocalCommand::ScrollUp => {
+                                self.handle_instant_scroll(
+                                    state_arc,
+                                    &text,
+                                    INSTANT_SCROLL_DELTA_PX,
+                                    now_ms,
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+
+                    let voice_confirm = {
+                        let mut st = state_arc.lock().await;
+                        st.last_activity_at_ms = now_ms;
+                        if let Some(resolution) =
+                            st.confirm_gate.try_resolve_owner_voice(&text, now_ms)
+                        {
+                            let waiter = st.pending_confirm_waiter.take();
+                            st.floor.exit_confirm();
+                            Some((
+                                st.session_id.clone(),
+                                st.bot_id.clone(),
+                                st.floor.phase(),
+                                st.floor.scene_generation(),
+                                st.speaking,
+                                resolution,
+                                waiter,
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((
+                        session_id,
+                        bot_id,
+                        phase,
+                        scene_gen,
+                        speaking,
+                        resolution,
+                        waiter,
+                    )) = voice_confirm
+                    {
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(resolution.clone());
+                        }
+                        self.emit_event(
+                            &session_id,
+                            &bot_id,
+                            BotLiveCoPilotEventKind::TranscriptDelta {
+                                role: BotLiveTranscriptRole::User,
+                                text,
+                                is_final: true,
+                            },
+                        );
+                        self.emit_event(
+                            &session_id,
+                            &bot_id,
+                            BotLiveCoPilotEventKind::ConfirmResolved { resolution },
+                        );
+                        self.emit_event(
+                            &session_id,
+                            &bot_id,
+                            BotLiveCoPilotEventKind::PhaseChanged {
+                                phase,
+                                expression_hint: BotLiveExpressionHint::from_phase(phase, speaking),
+                                scene_generation: scene_gen,
+                            },
+                        );
+                        return;
+                    }
                 }
-                let st = state_arc.lock().await;
+                let mut st = state_arc.lock().await;
+                st.last_activity_at_ms = now_ms;
                 self.emit_event(
                     &st.session_id,
                     &st.bot_id,
@@ -1107,14 +2485,40 @@ impl BotLiveCoPilotRuntime {
                     },
                 );
             }
-            LiveCortexEvent::AudioOut24k(_) => {
-                let mut st = state_arc.lock().await;
-                st.last_activity_at_ms = now_ms;
-                st.speaking = true;
+            LiveCortexEvent::AudioOut24k(pcm) => {
+                let should_play = {
+                    let mut st = state_arc.lock().await;
+                    st.last_activity_at_ms = now_ms;
+                    if st.speak_replies && !st.floor.is_hard_stopped() {
+                        st.speaking = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_play && !pcm.is_empty() {
+                    echo_arc.lock().await.record_playback_chunk(
+                        &pcm,
+                        PLAYBACK_SAMPLE_RATE_HZ,
+                        now_ms,
+                    );
+                    let _ = audio_arc
+                        .lock()
+                        .await
+                        .play_24k(PlaybackKey(*playback_seq), pcm)
+                        .await;
+                }
             }
             LiveCortexEvent::Interrupted => {
+                echo_arc.lock().await.flush_playback();
+                let _ = audio_arc.lock().await.flush_playback().await;
+                *playback_seq = playback_seq.wrapping_add(1);
                 let mut st = state_arc.lock().await;
                 st.speaking = false;
+                let _ = st.pending_confirm_waiter.take();
+                if let Some(task) = st.active_tool_task.take() {
+                    task.abort();
+                }
                 let scene_gen = st.floor.on_barge_in();
                 self.emit_event(
                     &st.session_id,
@@ -1128,17 +2532,35 @@ impl BotLiveCoPilotRuntime {
             }
             LiveCortexEvent::ToolCallsCancelled { .. } => {
                 let mut st = state_arc.lock().await;
+                st.confirm_gate.clear();
+                let _ = st.pending_confirm_waiter.take();
+                if let Some(task) = st.active_tool_task.take() {
+                    task.abort();
+                }
                 let _ = st.floor.on_barge_in();
             }
             LiveCortexEvent::ToolCalls(calls) => {
-                let mut results = Vec::with_capacity(calls.len());
-                for call in calls {
-                    let result = self.execute_live_tool(state_arc, call).await;
-                    results.push(result);
+                // Run tool execution on a child task so the Cortex event pump stays
+                // responsive to voice barge-in, spoken hard-stop, and spoken confirm
+                // resolutions while `live_act` is suspended on `ConfirmGate`.
+                let runtime_tools = Arc::clone(self);
+                let state_tools = Arc::clone(state_arc);
+                let backend_tools = Arc::clone(backend_arc);
+                let handle = tokio::spawn(async move {
+                    let mut results = Vec::with_capacity(calls.len());
+                    for call in calls {
+                        let result = runtime_tools.execute_live_tool(&state_tools, call).await;
+                        results.push(result);
+                    }
+                    let _ = backend_tools.lock().await.send_tool_results(results).await;
+                });
+                let mut st = state_arc.lock().await;
+                if let Some(prev) = st.active_tool_task.replace(handle) {
+                    prev.abort();
                 }
-                let _ = backend_arc.lock().await.send_tool_results(results).await;
             }
             LiveCortexEvent::TurnComplete => {
+                *playback_seq = playback_seq.wrapping_add(1);
                 let pending_notice = {
                     let mut st = state_arc.lock().await;
                     st.speaking = false;
@@ -1160,7 +2582,22 @@ impl BotLiveCoPilotRuntime {
                     },
                 );
             }
-            LiveCortexEvent::Usage(_) | LiveCortexEvent::SessionRotating { .. } => {}
+            LiveCortexEvent::SessionRotating { reason, .. } => {
+                let mut st = state_arc.lock().await;
+                st.last_activity_at_ms = now_ms;
+                self.emit_event(
+                    &st.session_id,
+                    &st.bot_id,
+                    BotLiveCoPilotEventKind::TranscriptDelta {
+                        role: BotLiveTranscriptRole::System,
+                        text: format!(
+                            "Refreshing live session connection ({reason}); context preserved."
+                        ),
+                        is_final: true,
+                    },
+                );
+            }
+            LiveCortexEvent::Usage(_) => {}
         }
     }
 
@@ -1371,6 +2808,141 @@ impl BotLiveCoPilotRuntime {
         }
     }
 
+    async fn await_live_confirm(
+        &self,
+        state_arc: &Arc<Mutex<LiveSessionState>>,
+        spec: LiveConfirmSpec,
+        foreground: bool,
+        captured_fence: &SceneFence,
+    ) -> Result<(), (&'static str, String)> {
+        let now_ms = unix_timestamp_ms();
+        let (tx, mut rx) = oneshot::channel();
+        let (session_id, bot_id, request, phase, speaking, scene_gen) = {
+            let mut st = state_arc.lock().await;
+            let req = st.confirm_gate.open(
+                spec.summary,
+                spec.target_app,
+                spec.target_bounds,
+                spec.risk_class,
+                captured_fence.scene_generation,
+                now_ms,
+            );
+            st.floor.enter_confirm();
+            st.pending_confirm_waiter = Some(tx);
+            (
+                st.session_id.clone(),
+                st.bot_id.clone(),
+                req,
+                st.floor.phase(),
+                st.speaking,
+                st.floor.scene_generation(),
+            )
+        };
+
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::ConfirmRequested { request },
+        );
+        self.emit_event(
+            &session_id,
+            &bot_id,
+            BotLiveCoPilotEventKind::PhaseChanged {
+                phase,
+                expression_hint: BotLiveExpressionHint::from_phase(phase, speaking),
+                scene_generation: scene_gen,
+            },
+        );
+
+        let resolution = loop {
+            tokio::select! {
+                res = &mut rx => {
+                    match res {
+                        Ok(resolution) => break resolution,
+                        Err(_) => {
+                            return Err((
+                                bot_live_codes::HARD_STOPPED,
+                                "pending desktop confirmation was cancelled".to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(CONFIRM_EXPIRY_POLL) => {
+                    let expired = {
+                        let mut st = state_arc.lock().await;
+                        if let Some(req) = st.confirm_gate.expire_if_due(unix_timestamp_ms()) {
+                            let _ = st.pending_confirm_waiter.take();
+                            st.floor.exit_confirm();
+                            Some((
+                                req.request_id,
+                                st.floor.phase(),
+                                st.speaking,
+                                st.floor.scene_generation(),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((request_id, phase, speaking, scene_gen)) = expired {
+                        self.emit_event(
+                            &session_id,
+                            &bot_id,
+                            BotLiveCoPilotEventKind::ConfirmResolved {
+                                resolution: BotLiveConfirmResolution {
+                                    request_id,
+                                    approved: false,
+                                    source: BotLiveConfirmSource::PhysicalKeyboard,
+                                    resolved_at_ms: unix_timestamp_ms(),
+                                },
+                            },
+                        );
+                        self.emit_event(
+                            &session_id,
+                            &bot_id,
+                            BotLiveCoPilotEventKind::PhaseChanged {
+                                phase,
+                                expression_hint: BotLiveExpressionHint::from_phase(phase, speaking),
+                                scene_generation: scene_gen,
+                            },
+                        );
+                        return Err((
+                            bot_live_codes::CONFIRM_INVALID,
+                            "desktop action confirmation timed out".to_string(),
+                        ));
+                    }
+                }
+            }
+        };
+
+        if !resolution.approved {
+            return Err((
+                bot_live_codes::CONFIRM_INVALID,
+                "owner denied desktop action".to_string(),
+            ));
+        }
+
+        // Re-verify SceneFence & re-enter Acting cleanly after owner approval.
+        let mut st = state_arc.lock().await;
+        if let Err(err) = captured_fence.verify(&st.current_fence()) {
+            return Err((bot_live_codes::SCENE_DRIFTED, err.to_string()));
+        }
+        let cursor = st.pointer.latest_cursor();
+        if let Err(reason) = st.floor.begin_action(foreground, cursor) {
+            return Err((bot_live_codes::SCENE_DRIFTED, reason.to_string()));
+        }
+        st.last_activity_at_ms = unix_timestamp_ms();
+        self.emit_event(
+            &st.session_id,
+            &st.bot_id,
+            BotLiveCoPilotEventKind::PhaseChanged {
+                phase: st.floor.phase(),
+                expression_hint: BotLiveExpressionHint::from_phase(st.floor.phase(), st.speaking),
+                scene_generation: st.floor.scene_generation(),
+            },
+        );
+        Ok(())
+    }
+
     async fn tool_live_act(
         &self,
         state_arc: &Arc<Mutex<LiveSessionState>>,
@@ -1410,7 +2982,7 @@ impl BotLiveCoPilotRuntime {
         }
 
         // Enforce scene fence and floor control before dispatching any desktop input.
-        {
+        let (autonomy_preset, preview_lead_ms, synthetic_tracker) = {
             let mut st = state_arc.lock().await;
             if let Err(err) = captured_fence.verify(&st.current_fence()) {
                 return LiveToolResult {
@@ -1441,7 +3013,12 @@ impl BotLiveCoPilotRuntime {
                     scene_generation: st.floor.scene_generation(),
                 },
             );
-        }
+            (
+                st.autonomy_preset,
+                st.preview_lead_ms,
+                Arc::clone(&st.synthetic),
+            )
+        };
 
         let computer_ctx = self.computer_tool_context(state_arc).await;
         let service = self.computer.service();
@@ -1461,6 +3038,111 @@ impl BotLiveCoPilotRuntime {
             }
 
             let kind = step.get("kind").and_then(Value::as_str).unwrap_or_default();
+
+            // 1. Interactive Target-Anchored ConfirmGate for risky / policy-gated steps.
+            if let Some(confirm_spec) =
+                classify_live_step_confirm(autonomy_preset, kind, step, &default_app)
+                && let Err((code, error)) = self
+                    .await_live_confirm(state_arc, confirm_spec, foreground, captured_fence)
+                    .await
+            {
+                executed.push(json!({
+                    "ok": false,
+                    "kind": kind,
+                    "code": code,
+                    "error": error,
+                }));
+                had_error = true;
+                break;
+            }
+
+            // 2. 200 ms pre-action target preview + synthetic agent cursor guidance before pointer clicks/drags.
+            if preview_lead_ms > 0
+                && let Some((px, py)) = step_pointer_target(kind, step)
+            {
+                let step_app = step
+                    .get("app_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&default_app);
+                let step_win = step
+                    .get("window_id")
+                    .and_then(Value::as_str)
+                    .or(default_window.as_deref());
+                let preview_shape = BotLiveOverlayShape::Box {
+                    rect: ComputerRect {
+                        x: (px - 18.0).max(0.0),
+                        y: (py - 14.0).max(0.0),
+                        width: 36.0,
+                        height: 28.0,
+                    },
+                    label: Some(format!("Target · {kind}")),
+                };
+
+                let (session_id, bot_id, shapes_with_preview) = {
+                    let mut st = state_arc.lock().await;
+                    if st.overlay_shapes.len() >= BOT_LIVE_MAX_OVERLAY_SHAPES {
+                        st.overlay_shapes.pop();
+                    }
+                    st.overlay_shapes.push(preview_shape.clone());
+                    (
+                        st.session_id.clone(),
+                        st.bot_id.clone(),
+                        st.overlay_shapes.clone(),
+                    )
+                };
+                self.emit_event(
+                    &session_id,
+                    &bot_id,
+                    BotLiveCoPilotEventKind::OverlayShapesUpdated {
+                        shapes: shapes_with_preview,
+                    },
+                );
+
+                let _ = service
+                    .set_agent_cursor(EngineAgentCursorCommand::SetEnabled { enabled: true })
+                    .await;
+                synthetic_tracker.record_pointer_action(Some((px, py)), unix_timestamp_ms());
+                let _ = service
+                    .set_agent_cursor(EngineAgentCursorCommand::Move {
+                        app_id: (!step_app.is_empty()).then(|| step_app.to_string()),
+                        window_id: step_win.map(str::to_string),
+                        point: (px, py),
+                    })
+                    .await;
+
+                tokio::time::sleep(Duration::from_millis(preview_lead_ms)).await;
+
+                let (cleared_shapes, fence_check) = {
+                    let mut st = state_arc.lock().await;
+                    let before = st.overlay_shapes.len();
+                    st.overlay_shapes.retain(|shape| shape != &preview_shape);
+                    let removed = st.overlay_shapes.len() != before;
+                    (
+                        removed.then(|| st.overlay_shapes.clone()),
+                        captured_fence.verify(&st.current_fence()),
+                    )
+                };
+                if let Some(shapes) = cleared_shapes {
+                    self.emit_event(
+                        &session_id,
+                        &bot_id,
+                        BotLiveCoPilotEventKind::OverlayShapesUpdated { shapes },
+                    );
+                }
+                if let Err(err) = fence_check {
+                    executed.push(json!({
+                        "ok": false,
+                        "kind": kind,
+                        "code": err.code(),
+                        "error": err.to_string(),
+                    }));
+                    had_error = true;
+                    break;
+                }
+            }
+
+            record_synthetic_step(&synthetic_tracker, kind, step, unix_timestamp_ms());
             let step_result = execute_computer_step(
                 service,
                 &computer_ctx,
@@ -1471,6 +3153,7 @@ impl BotLiveCoPilotRuntime {
                 foreground,
             )
             .await;
+            record_synthetic_step(&synthetic_tracker, kind, step, unix_timestamp_ms());
 
             match step_result {
                 Ok(summary) => {
@@ -1945,9 +3628,12 @@ impl BotLiveCoPilotRuntime {
                 };
 
                 let tts_endpoint = match tts {
-                    BotLiveTtsConfig::Off | BotLiveTtsConfig::SystemNative { .. } => {
-                        ComposedTtsEndpoint::Off
-                    }
+                    BotLiveTtsConfig::Off => ComposedTtsEndpoint::Off,
+                    BotLiveTtsConfig::SystemNative { voice } => ComposedTtsEndpoint::SystemNative {
+                        voice: voice.clone(),
+                        timeout: DEFAULT_HTTP_TURN_TIMEOUT,
+                        command_override: None,
+                    },
                     BotLiveTtsConfig::LocalLoopback { base_url, voice } => {
                         ComposedTtsEndpoint::OpenAiCompat {
                             base_url: base_url.clone(),
@@ -2019,6 +3705,196 @@ impl BotLiveCoPilotRuntime {
     }
 }
 
+fn step_pointer_target(kind: &str, step: &Value) -> Option<(f64, f64)> {
+    match kind {
+        "click" | "double_click" | "right_click" | "drag" => step
+            .get("x")
+            .and_then(Value::as_f64)
+            .zip(step.get("y").and_then(Value::as_f64)),
+        _ => None,
+    }
+}
+
+fn parse_risk_class_hint(raw: Option<&str>) -> ComputerRiskClass {
+    match raw.map(str::trim).unwrap_or_default() {
+        "credential_target" => ComputerRiskClass::CredentialTarget,
+        "clipboard_read" => ComputerRiskClass::ClipboardRead,
+        "clipboard_write" => ComputerRiskClass::ClipboardWrite,
+        "file_deletion_or_share" => ComputerRiskClass::FileDeletionOrShare,
+        "launch_app" => ComputerRiskClass::LaunchApp,
+        "kill_app" => ComputerRiskClass::KillApp,
+        "self_target" => ComputerRiskClass::SelfTarget,
+        "foreground_escalation" => ComputerRiskClass::ForegroundEscalation,
+        "ordinary" => ComputerRiskClass::Ordinary,
+        _ => ComputerRiskClass::DestructiveClick,
+    }
+}
+
+struct LiveConfirmSpec {
+    risk_class: ComputerRiskClass,
+    summary: String,
+    target_app: String,
+    target_bounds: Option<ComputerRect>,
+}
+
+fn classify_live_step_confirm(
+    autonomy_preset: BotAutonomyPreset,
+    kind: &str,
+    step: &Value,
+    default_app: &str,
+) -> Option<LiveConfirmSpec> {
+    if kind == "wait" {
+        return None;
+    }
+    let target_app = step
+        .get("app_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_app)
+        .to_string();
+    let target_bounds = step_pointer_target(kind, step).map(|(x, y)| ComputerRect {
+        x: (x - 24.0).max(0.0),
+        y: (y - 18.0).max(0.0),
+        width: 48.0,
+        height: 36.0,
+    });
+
+    if step
+        .get("requires_confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let risk_class = parse_risk_class_hint(step.get("risk_class").and_then(Value::as_str));
+        let summary = step
+            .get("confirm_summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Confirm `{kind}` on {}", app_display(&target_app)));
+        return Some(LiveConfirmSpec {
+            risk_class,
+            summary,
+            target_app,
+            target_bounds,
+        });
+    }
+
+    if kind == "launch_app" {
+        return Some(LiveConfirmSpec {
+            risk_class: ComputerRiskClass::LaunchApp,
+            summary: format!("Launch application {}", app_display(&target_app)),
+            target_app,
+            target_bounds,
+        });
+    }
+
+    let hint_text = [
+        step.get("label").and_then(Value::as_str),
+        step.get("element_ref").and_then(Value::as_str),
+        step.get("text").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_lowercase();
+
+    let deletion_keywords = [
+        "delete",
+        "erase",
+        "remove permanently",
+        "format disk",
+        "empty trash",
+        "删除",
+        "永久删除",
+        "清空回收站",
+        "格式化",
+    ];
+    if deletion_keywords.iter().any(|kw| hint_text.contains(kw)) {
+        return Some(LiveConfirmSpec {
+            risk_class: ComputerRiskClass::FileDeletionOrShare,
+            summary: format!("Destructive `{kind}` on {}", app_display(&target_app)),
+            target_app,
+            target_bounds,
+        });
+    }
+
+    let irreversible_keywords = [
+        "confirm payment",
+        "submit order",
+        "checkout",
+        "transfer",
+        "publish",
+        "send message",
+        "支付",
+        "付款",
+        "转账",
+        "提交订单",
+        "立即发布",
+    ];
+    if irreversible_keywords
+        .iter()
+        .any(|kw| hint_text.contains(kw))
+    {
+        return Some(LiveConfirmSpec {
+            risk_class: ComputerRiskClass::DestructiveClick,
+            summary: format!("Irreversible `{kind}` on {}", app_display(&target_app)),
+            target_app,
+            target_bounds,
+        });
+    }
+
+    if autonomy_preset == BotAutonomyPreset::Cautious {
+        return Some(LiveConfirmSpec {
+            risk_class: ComputerRiskClass::Ordinary,
+            summary: format!("Approve `{kind}` on {}", app_display(&target_app)),
+            target_app,
+            target_bounds,
+        });
+    }
+
+    None
+}
+
+fn app_display(app: &str) -> &str {
+    if app.trim().is_empty() {
+        "active window"
+    } else {
+        app
+    }
+}
+
+fn record_synthetic_step(tracker: &SyntheticActionTracker, kind: &str, step: &Value, now_ms: i64) {
+    match kind {
+        "click" | "double_click" | "right_click" | "scroll" => {
+            let pt = step
+                .get("x")
+                .and_then(Value::as_f64)
+                .zip(step.get("y").and_then(Value::as_f64));
+            tracker.record_pointer_action(pt, now_ms);
+        }
+        "drag" => {
+            let from = step
+                .get("x")
+                .and_then(Value::as_f64)
+                .zip(step.get("y").and_then(Value::as_f64));
+            let to = step
+                .get("to_x")
+                .and_then(Value::as_f64)
+                .zip(step.get("to_y").and_then(Value::as_f64));
+            tracker.record_pointer_action(from, now_ms);
+            if to.is_some() {
+                tracker.record_pointer_action(to, now_ms);
+            }
+        }
+        "type_text" | "set_value" | "press_key" => {
+            tracker.record_keyboard_action(now_ms);
+        }
+        _ => {}
+    }
+}
+
 async fn execute_computer_step(
     service: &ComputerService,
     ctx: &ComputerToolContext,
@@ -2085,10 +3961,10 @@ async fn execute_computer_step(
         "click" | "double_click" | "right_click" => {
             let mut args = json!({ "app": app });
             if let Some(win) = window {
-                args["windowId"] = json!(win);
+                args["window_id"] = json!(win);
             }
             if let Some(el) = step.get("element_ref").and_then(Value::as_str) {
-                args["reference"] = json!(el);
+                args["element"] = json!(el);
             } else if let (Some(x), Some(y)) = (
                 step.get("x").and_then(Value::as_f64),
                 step.get("y").and_then(Value::as_f64),
@@ -2097,9 +3973,12 @@ async fn execute_computer_step(
                 args["y"] = json!(y);
             }
             if kind == "double_click" {
-                args["clickCount"] = json!(2);
+                args["click_count"] = json!(2);
             } else if kind == "right_click" {
                 args["button"] = json!("right");
+            }
+            if foreground {
+                args["delivery_mode"] = json!("foreground");
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::CLICK, &args)
@@ -2112,7 +3991,7 @@ async fn execute_computer_step(
                 "text": step.get("text").and_then(Value::as_str).unwrap_or_default(),
             });
             if let Some(win) = window {
-                args["windowId"] = json!(win);
+                args["window_id"] = json!(win);
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::TYPE_TEXT, &args)
@@ -2122,11 +4001,11 @@ async fn execute_computer_step(
         "set_value" => {
             let mut args = json!({
                 "app": app,
-                "reference": step.get("element_ref").and_then(Value::as_str).unwrap_or_default(),
+                "element": step.get("element_ref").and_then(Value::as_str).unwrap_or_default(),
                 "value": step.get("text").and_then(Value::as_str).unwrap_or_default(),
             });
             if let Some(win) = window {
-                args["windowId"] = json!(win);
+                args["window_id"] = json!(win);
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::SET_VALUE, &args)
@@ -2152,10 +4031,10 @@ async fn execute_computer_step(
         "scroll" => {
             let mut args = json!({
                 "app": app,
-                "deltaY": step.get("delta_y").and_then(Value::as_f64).unwrap_or(-240.0),
+                "delta_y": step.get("delta_y").and_then(Value::as_f64).unwrap_or(-240.0),
             });
             if let Some(win) = window {
-                args["windowId"] = json!(win);
+                args["window_id"] = json!(win);
             }
             let out = service
                 .call_tool_checked(ctx, computer_tools::SCROLL, &args)
@@ -2374,14 +4253,15 @@ mod tests {
     use tempfile::TempDir;
     use vibex_computer::fixture::FixtureEngine;
     use vibex_core::{
-        BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveCoPilotEventKind, BotLiveCoPilotMode,
-        BotLiveCoPilotPhase, BotLiveConfirmSource, BotLiveSummary, CreateBotRequest,
-        StartBotLiveCoPilotRequest, TimelinePayload, bot_live_codes,
+        BOT_LIVE_SUMMARY_CORRELATION_PREFIX, BotLiveCaptureScope, BotLiveCoPilotEventKind,
+        BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveConfirmSource, BotLivePointerGesture,
+        BotLiveSummary, ComputerRect, CreateBotRequest, StartBotLiveCoPilotRequest,
+        TimelinePayload, bot_live_codes,
     };
     use vibex_db::{TimelineRepository, open_database};
     use vibex_realtime::{
         FloorReaction, HostInputSignal, LiveCortexEvent, LiveToolCall, MockLiveCortexBackend,
-        MockScriptedStep,
+        MockScriptedStep, NullAudioBackend,
     };
 
     use crate::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
@@ -2435,6 +4315,9 @@ mod tests {
                     mode: Some(BotLiveCoPilotMode::CoOp),
                     capture_scope: None,
                     backend: None,
+                    idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -2451,6 +4334,9 @@ mod tests {
                     mode: Some(BotLiveCoPilotMode::CoOp),
                     capture_scope: None,
                     backend: None,
+                    idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -2472,6 +4358,9 @@ mod tests {
                     mode: Some(BotLiveCoPilotMode::Guide),
                     capture_scope: None,
                     backend: None,
+                    idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: true,
                 },
                 Box::new(MockLiveCortexBackend::new(Vec::new())),
@@ -2567,6 +4456,9 @@ mod tests {
                     mode: Some(BotLiveCoPilotMode::CoOp),
                     capture_scope: None,
                     backend: None,
+                    idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
                     force_handover: false,
                 },
                 Box::new(mock),
@@ -2668,6 +4560,127 @@ mod tests {
             }
         }
         assert!(saw_ended);
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn simulated_input_monitor_yields_on_human_move_ignores_synthetic_and_grounds_circle() {
+        let (_dir, runtime) = test_runtime().await;
+        let bot = create_test_bot(&runtime, "InputYieldBot").await;
+
+        let mock_backend = MockLiveCortexBackend::new(Vec::new());
+        let recorder = mock_backend.recorder();
+        let (sim_monitor, sim_handle) = vibex_realtime::SimulatedInputMonitor::new();
+        let live = runtime.bot_live();
+        let mut events = live.subscribe_events();
+
+        let started = live
+            .start_session_with_parts(
+                StartBotLiveCoPilotRequest {
+                    bot_id: bot.id.clone(),
+                    mode: Some(BotLiveCoPilotMode::CoOp),
+                    capture_scope: Some(BotLiveCaptureScope::ActiveWindow),
+                    backend: None,
+                    idle_timeout_secs: None,
+                    speak_replies: None,
+                    pointer_copilot_enabled: None,
+                    force_handover: false,
+                },
+                Box::new(mock_backend),
+                Box::new(NullAudioBackend::default()),
+                Box::new(sim_monitor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.phase, BotLiveCoPilotPhase::Listening);
+
+        // Place session into foreground Acting and record a synthetic pointer at (300, 300).
+        {
+            let lease = live.active.lock().await;
+            let active = lease.as_ref().unwrap();
+            let mut st = active.state.lock().await;
+            st.floor.begin_action(true, Some((300.0, 300.0))).unwrap();
+            st.synthetic
+                .record_pointer_action(Some((300.0, 300.0)), 5_000);
+        }
+        assert_eq!(
+            live.snapshot().await.unwrap().phase,
+            BotLiveCoPilotPhase::Acting
+        );
+
+        // Synthetic pointer move near (300, 300) within 120 ms must NOT yield floor.
+        assert!(sim_handle.send_signal(HostInputSignal::PointerMove {
+            point: (302.0, 301.0),
+            timestamp_ms: 5_040,
+            is_synthetic: false,
+        }));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            live.snapshot().await.unwrap().phase,
+            BotLiveCoPilotPhase::Acting
+        );
+
+        // Human physical move > 12 px away yields Acting -> Watching immediately.
+        assert!(sim_handle.send_signal(HostInputSignal::PointerMove {
+            point: (420.0, 420.0),
+            timestamp_ms: 5_060,
+            is_synthetic: false,
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if live.snapshot().await.unwrap().phase == BotLiveCoPilotPhase::Watching {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Alt+drag circle finished through InputMonitor updates pointer anchor & notifies Cortex.
+        assert!(sim_handle.send_circle_finished(
+            ComputerRect {
+                x: 120.0,
+                y: 80.0,
+                width: 140.0,
+                height: 60.0,
+            },
+            5_100,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if recorder
+                    .lock()
+                    .unwrap()
+                    .received_texts
+                    .iter()
+                    .any(|t| t.contains("circle_region"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let snap = live.snapshot().await.unwrap();
+        let ptr = snap.latest_pointer.expect("pointer anchor grounded");
+        assert_eq!(ptr.gesture, BotLivePointerGesture::CircleRegion);
+        assert!(ptr.bounds.is_some());
+
+        let mut saw_anchor_event = false;
+        while let Ok(ev) = events.try_recv() {
+            if matches!(
+                ev.kind,
+                BotLiveCoPilotEventKind::PointerAnchorUpdated { .. }
+            ) {
+                saw_anchor_event = true;
+            }
+        }
+        assert!(saw_anchor_event);
+
+        let _ = live.stop_session("test_done").await;
         let _ = runtime.shutdown().await;
     }
 }

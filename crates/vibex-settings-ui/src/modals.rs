@@ -387,6 +387,91 @@ pub fn render_active_modal_live(
                 move || b.send(SettingsCommand::ImChannelsDelete(channel_id.clone())),
             )
         }
+        ActiveSettingsModal::PhoneRenameDevice { device_id } => {
+            render_phone_rename_modal(&device_id, loc, signals, bridge, theme)
+        }
+        ActiveSettingsModal::PhoneConfirmRevokeDevice { device_id, name } => {
+            let title = loc.tr_fmt(
+                "Revoke access for “{name}”?",
+                "确定撤销“{name}”的访问权限？",
+                "確定撤銷「{name}」的存取權限？",
+                &[("name", name)],
+            );
+            let b = bridge.clone();
+            render_confirm_modal(
+                title,
+                loc.tr(
+                    "Immediately disconnects this device and blocks further requests until restored.",
+                    "将立即断开该设备连接，在恢复前阻止其继续访问。",
+                    "將立即中斷該裝置連線，在恢復前阻止其繼續存取。",
+                ),
+                loc.tr("Revoke", "撤销", "撤銷"),
+                true,
+                loc,
+                signals,
+                theme,
+                move || b.send(SettingsCommand::RevokePhoneDevice(device_id.clone())),
+            )
+        }
+        ActiveSettingsModal::PhoneConfirmRestoreDevice { device_id, name } => {
+            let title = loc.tr_fmt(
+                "Restore access for “{name}”?",
+                "确定恢复“{name}”的访问权限？",
+                "確定恢復「{name}」的存取權限？",
+                &[("name", name)],
+            );
+            let b = bridge.clone();
+            render_confirm_modal(
+                title,
+                loc.tr(
+                    "Allows this device to reconnect with its existing credential without pairing again.",
+                    "允许该设备使用原有凭据重新连接，无需再次配对。",
+                    "允許該裝置使用原有憑證重新連線，無需再次配對。",
+                ),
+                loc.tr("Restore", "恢复", "恢復"),
+                false,
+                loc,
+                signals,
+                theme,
+                move || b.send(SettingsCommand::RestorePhoneDevice(device_id.clone())),
+            )
+        }
+        ActiveSettingsModal::PhoneConfirmDeleteDevice {
+            device_id,
+            name,
+            revoked,
+        } => {
+            let title = loc.tr_fmt(
+                "Delete device “{name}”?",
+                "确定删除设备“{name}”？",
+                "確定刪除裝置「{name}」？",
+                &[("name", name)],
+            );
+            let body = if revoked {
+                loc.tr(
+                    "Removes this revoked device record from the list. Existing audit history is kept.",
+                    "将从列表中移除该已撤销设备的记录，原有审计历史仍会保留。",
+                    "將從清單中移除該已撤銷裝置的記錄，原有稽核歷史仍會保留。",
+                )
+            } else {
+                loc.tr(
+                    "This device still holds access. Deleting it revokes the grant, disconnects it, and removes the record while audit history is kept.",
+                    "该设备仍拥有访问权限。删除将撤销其授权、断开连接并移除记录，原有审计历史仍会保留。",
+                    "該裝置仍擁有存取權限。刪除將撤銷其授權、中斷連線並移除記錄，原有稽核歷史仍會保留。",
+                )
+            };
+            let b = bridge.clone();
+            render_confirm_modal(
+                title,
+                body,
+                loc.tr("Delete", "删除", "刪除"),
+                true,
+                loc,
+                signals,
+                theme,
+                move || b.send(SettingsCommand::DeletePhoneDevice(device_id.clone())),
+            )
+        }
     })
 }
 
@@ -434,6 +519,90 @@ fn render_confirm_modal(
                 move || signals.active_modal.set(None),
             ),
             confirm_btn,
+        ],
+        theme,
+        move || signals.active_modal.set(None),
+    )
+}
+
+fn render_phone_rename_modal(
+    device_id: &str,
+    loc: SettingsLocale,
+    signals: SettingsUiSignals,
+    bridge: &Arc<SettingsBridge>,
+    theme: SettingsTheme,
+) -> AnyElement {
+    let did_enter = device_id.to_string();
+    let did_save = device_id.to_string();
+    let b_enter = bridge.clone();
+    let b_save = bridge.clone();
+
+    let body = text_field_interactive(
+        move || signals.phone_rename_draft.get(),
+        loc.tr("Device name", "设备名称", "裝置名稱"),
+        false,
+        false,
+        true,
+        None,
+        true,
+        false,
+        theme,
+        move |v| signals.phone_rename_draft.set(v),
+        move |v| {
+            let trimmed = v.trim().to_string();
+            if !trimmed.is_empty() {
+                signals.active_modal.set(None);
+                b_enter.send(SettingsCommand::RenamePhoneDevice {
+                    device_id: did_enter.clone(),
+                    name: trimmed,
+                });
+            }
+        },
+    );
+
+    let save_btn = dynamic(move || {
+        let can_save = !signals.phone_rename_draft.get().trim().is_empty();
+        let b_save = b_save.clone();
+        let did_save = did_save.clone();
+        primary_btn(
+            loc.tr("Save", "保存", "儲存"),
+            None,
+            !can_save,
+            30.0,
+            theme,
+            move || {
+                let trimmed = signals
+                    .phone_rename_draft
+                    .get_untracked()
+                    .trim()
+                    .to_string();
+                if !trimmed.is_empty() {
+                    signals.active_modal.set(None);
+                    b_save.send(SettingsCommand::RenamePhoneDevice {
+                        device_id: did_save.clone(),
+                        name: trimmed,
+                    });
+                }
+            },
+        )
+    })
+    .into_element();
+
+    modal_dialog(
+        loc.tr("Rename device", "重命名设备", "重新命名裝置"),
+        420.0,
+        body,
+        vec![
+            secondary_btn(
+                loc.tr("Cancel", "取消", "取消"),
+                None,
+                false,
+                true,
+                30.0,
+                theme,
+                move || signals.active_modal.set(None),
+            ),
+            save_btn,
         ],
         theme,
         move || signals.active_modal.set(None),

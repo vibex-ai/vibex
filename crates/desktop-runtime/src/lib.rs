@@ -3274,6 +3274,53 @@ pub trait DesktopRuntimeFacade: Send + Sync {
     async fn shutdown(&self) -> Result<(), VibexError>;
 }
 
+/// Composite [`vibex_remote::RemoteBotService`] routing Live Co-Pilot Remote v2
+/// actions to [`BotLiveCoPilotRuntime`] and all standard Bot RPCs to [`BotHandle`].
+struct DesktopRemoteBotService {
+    bots: BotHandle,
+    bot_live: Arc<std::sync::OnceLock<Arc<BotLiveCoPilotRuntime>>>,
+}
+
+#[async_trait::async_trait]
+impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
+    async fn execute_bot_action(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        match action {
+            RemoteBotAction::LiveCoPilotProbeCapabilities
+            | RemoteBotAction::LiveCoPilotGetSnapshot
+            | RemoteBotAction::LiveCoPilotStart(_)
+            | RemoteBotAction::LiveCoPilotStop { .. }
+            | RemoteBotAction::LiveCoPilotSendText { .. }
+            | RemoteBotAction::LiveCoPilotSetMode { .. }
+            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
+            | RemoteBotAction::LiveCoPilotSetMuted { .. }
+            | RemoteBotAction::LiveCoPilotPause
+            | RemoteBotAction::LiveCoPilotResume
+            | RemoteBotAction::LiveCoPilotHardStop { .. }
+            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
+            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
+            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
+            | RemoteBotAction::LiveCoPilotReplayDemo
+            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
+            | RemoteBotAction::LiveCoPilotClearDemo => {
+                let live = self.bot_live.get().ok_or_else(|| {
+                    VibexError::capability(
+                        vibex_core::bot_live_codes::NOT_ACTIVE,
+                        "Bot Live Co-Pilot runtime is still starting",
+                    )
+                })?;
+                live.execute_remote_action(action).await
+            }
+            other => self.bots.execute_remote_action(other, sender_label).await,
+        }
+    }
+}
+
 pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
     app_update: AppUpdateService,
@@ -3674,6 +3721,8 @@ impl DesktopRuntime {
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let agent_update_monitor_cell =
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
+        let bot_live_remote_cell =
+            Arc::new(std::sync::OnceLock::<Arc<BotLiveCoPilotRuntime>>::new());
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3749,7 +3798,10 @@ impl DesktopRuntime {
             }))
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
-            .with_bot_service(Arc::new(bots.clone()))
+            .with_bot_service(Arc::new(DesktopRemoteBotService {
+                bots: bots.clone(),
+                bot_live: Arc::clone(&bot_live_remote_cell),
+            }))
             .with_forge_service(Arc::new(forge.clone()))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
@@ -3952,6 +4004,7 @@ impl DesktopRuntime {
             model_gateway.clone(),
             providers.clone(),
         );
+        let _ = bot_live_remote_cell.set(Arc::clone(&bot_live));
         let runtime = Arc::new(Self {
             config,
             app_update,
@@ -4020,6 +4073,23 @@ impl DesktopRuntime {
                     match bot_events_rx.recv().await {
                         Ok(event) => {
                             let _ = remote_gateway.publish_bot_event(&event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+            let mut live_events_rx = runtime.bot_live.subscribe_events();
+            let live_remote_gateway = runtime.remote.gateway.clone();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    match live_events_rx.recv().await {
+                        Ok(event) => {
+                            let _ = live_remote_gateway.publish_bot_event(
+                                &vibex_core::BotEvent::LiveCoPilotEvent {
+                                    event: Box::new(event),
+                                },
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

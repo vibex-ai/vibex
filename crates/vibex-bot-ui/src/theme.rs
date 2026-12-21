@@ -15,6 +15,17 @@ pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     }
 }
 
+/// Multiply the existing opacity channel of an `Hsla` color by `factor`,
+/// matching GPUI's `Hsla::opacity(factor)` semantics for translucent tokens
+/// such as `theme.border`.
+#[inline]
+pub fn scale_alpha(color: Hsla, factor: f32) -> Hsla {
+    Hsla {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
 /// Pick a crisp light or dark foreground ink for an arbitrary fill color.
 #[inline]
 pub fn contrast_fg(bg: Hsla) -> Hsla {

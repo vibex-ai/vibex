@@ -9,6 +9,8 @@ mod appearance_background;
 pub mod appearance_theme;
 mod arena;
 pub mod assets;
+pub mod bot_live_overlay;
+pub mod bot_live_pill;
 pub mod browser_surface;
 pub mod browser_transport;
 pub mod code_workbench;
@@ -131,6 +133,7 @@ pub struct FirstFrameProbe {
     pub management_contract: testing::ManagementContractProbe,
     pub embedded_browser_contract: testing::EmbeddedBrowserContractProbe,
     pub computer_use_contract: testing::ComputerUseContractProbe,
+    pub bot_live_copilot_contract: testing::BotLiveCoPilotContractProbe,
 }
 
 pub fn first_frame_probe() -> FirstFrameProbe {
@@ -161,6 +164,7 @@ pub fn first_frame_probe() -> FirstFrameProbe {
         management_contract: testing::management_contract_probe(),
         embedded_browser_contract: testing::embedded_browser_contract_probe(),
         computer_use_contract: testing::computer_use_contract_probe(),
+        bot_live_copilot_contract: testing::bot_live_copilot_contract_probe(),
     }
 }
 

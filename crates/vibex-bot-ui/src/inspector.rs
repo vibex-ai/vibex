@@ -9,12 +9,14 @@ use vibex_bot::{build_smart_snooze_presets, is_item_stale, partition_bot_items};
 use vibex_core::{
     AgentSessionState, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotAvatarKind,
     BotExecutionPolicy, BotExpressionState, BotId, BotItemFilter, BotItemStatus,
-    BotManagedSessionOrigin, BotManagedSessionState, BotMemoryScope, BotPeerMessageKind,
-    BotRemoteDelegationKind, BotRemoteDelegationStatus, BotRemoteGrantKind, BotReplyStyle,
-    BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotStatusSnapshot, BotSuggestionStatus,
-    BotWaitKind, QualifiedBotRef, REMOTE_CAPABILITY_BOT_EVENTS_V1,
-    REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus, WorkspaceMode,
-    default_bot_silhouette, unix_timestamp_ms,
+    BotLiveBackendSelection, BotLiveBrainSource, BotLiveCapabilitySupport, BotLiveCaptureScope,
+    BotLiveCoPilotConfig, BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveSttConfig,
+    BotLiveTtsConfig, BotManagedSessionOrigin, BotManagedSessionState, BotMemoryScope,
+    BotPeerMessageKind, BotRemoteDelegationKind, BotRemoteDelegationStatus, BotRemoteGrantKind,
+    BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotSilhouetteSpec, BotStatusSnapshot,
+    BotSuggestionStatus, BotWaitKind, ComputerPlatform, QualifiedBotRef,
+    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus,
+    WorkspaceMode, default_bot_silhouette, unix_timestamp_ms,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
@@ -79,6 +81,13 @@ pub struct BotInspectorSignals {
     pub peer_target_bot: Signal<Option<BotId>>,
     pub peer_kind: Signal<BotPeerMessageKind>,
     pub peer_message: Signal<String>,
+    pub live_synced_bot: Signal<Option<BotId>>,
+    pub live_synced_backend_key: Signal<String>,
+    pub live_endpoint_draft: Signal<String>,
+    pub live_model_draft: Signal<String>,
+    pub live_stt_url_draft: Signal<String>,
+    pub live_stt_model_draft: Signal<String>,
+    pub live_tts_url_draft: Signal<String>,
 }
 
 impl BotInspectorSignals {
@@ -120,6 +129,13 @@ impl BotInspectorSignals {
             peer_target_bot: signal(None),
             peer_kind: signal(BotPeerMessageKind::Consult),
             peer_message: signal(String::new()),
+            live_synced_bot: signal(None),
+            live_synced_backend_key: signal(String::new()),
+            live_endpoint_draft: signal(String::new()),
+            live_model_draft: signal(String::new()),
+            live_stt_url_draft: signal(String::new()),
+            live_stt_model_draft: signal(String::new()),
+            live_tts_url_draft: signal(String::new()),
         }
     }
 
@@ -500,7 +516,13 @@ pub fn render_bot_inspector(
             bridge.clone(),
             sig,
         )),
-        _ => view().child(render_bot_computer_tab(snap, status, theme, bridge.clone())),
+        _ => view().child(render_bot_computer_tab(
+            snap,
+            status,
+            theme,
+            bridge.clone(),
+            sig,
+        )),
     };
 
     view()
@@ -2947,6 +2969,7 @@ fn render_bot_computer_tab(
     status: &BotStatusSnapshot,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
     let bot = &status.bot;
@@ -3851,7 +3874,14 @@ fn render_bot_computer_tab(
         container = container.child(traces_card);
     }
 
-    container = container.child(host_card).child(proj_card);
+    let live_copilot_card = render_bot_live_copilot_card(snap, status, theme, bridge.clone(), sig);
+    let live_readiness_card = render_bot_live_readiness_card(snap, theme, bridge.clone());
+
+    container = container
+        .child(host_card)
+        .child(live_copilot_card)
+        .child(live_readiness_card)
+        .child(proj_card);
 
     if !snap.peer_instances.is_empty() || !snap.remote_grants.is_empty() {
         let mut remote_card = card_box(theme)
@@ -5140,4 +5170,1582 @@ pub fn styled_input(
             .text_color(theme.fg)
             .on_change(move |s: &str| on_change(s.to_string())),
     )
+}
+
+const DEFAULT_LOCAL_STT_URL: &str = "http://127.0.0.1:8178";
+const DEFAULT_LOCAL_TTS_URL: &str = "http://127.0.0.1:8880";
+const DEFAULT_NATIVE_REALTIME_MODEL: &str = "gpt-realtime";
+const DEFAULT_COMPOSED_BRAIN_MODEL: &str = "default";
+const DEFAULT_PROVIDER_STT_MODEL: &str = "whisper-1";
+
+fn is_loopback_endpoint(url: &str) -> bool {
+    let trimmed = url.trim().to_ascii_lowercase();
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .unwrap_or(&trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if let Some(rest) = authority.strip_prefix('[') {
+        let host = rest.split(']').next().unwrap_or_default();
+        return host == "::1";
+    }
+    let host = authority.split(':').next().unwrap_or_default();
+    matches!(host, "127.0.0.1" | "localhost")
+}
+
+fn live_backend_privacy_hint(
+    backend: Option<&BotLiveBackendSelection>,
+    locale: crate::bridge::BotSpaceLocale,
+) -> &'static str {
+    match backend {
+        Some(BotLiveBackendSelection::NativeRealtime {
+            endpoint_url: Some(url),
+            ..
+        }) if is_loopback_endpoint(url) => locale.tr(
+            "Loopback only · audio stays on this machine",
+            "仅本机环回地址 · 音频不出本机",
+            "僅本機環回位址 · 音訊不出本機",
+        ),
+        Some(BotLiveBackendSelection::NativeRealtime { .. }) => locale.tr(
+            "Direct full-duplex WebSocket · lowest latency",
+            "直连全双工 WebSocket · 最低端到端延迟",
+            "直連全雙工 WebSocket · 最低端到端延遲",
+        ),
+        Some(BotLiveBackendSelection::Composed {
+            stt: BotLiveSttConfig::LocalLoopback { base_url, .. },
+            ..
+        }) if is_loopback_endpoint(base_url) => locale.tr(
+            "Local loopback STT · routes visual turns via Vibex",
+            "本机环回语音识别 · 视觉推理复用 Vibex 模型路由",
+            "本機環回語音辨識 · 視覺推理複用 Vibex 模型路由",
+        ),
+        Some(BotLiveBackendSelection::Composed { .. }) => locale.tr(
+            "Composed pipeline · works with any vision model",
+            "通用组合管线 · 兼容任意视觉模型",
+            "通用組合管線 · 相容任意視覺模型",
+        ),
+        None => locale.tr(
+            "Auto-detects Model Gateway or environment realtime URL",
+            "未指定时自动复用本机 Model Gateway 或环境变量端点",
+            "未指定時自動複用本機 Model Gateway 或環境變數端點",
+        ),
+    }
+}
+
+fn capability_status_label(
+    support: BotLiveCapabilitySupport,
+    locale: crate::bridge::BotSpaceLocale,
+) -> &'static str {
+    match support {
+        BotLiveCapabilitySupport::Full => locale.tr("Ready", "就绪", "就緒"),
+        BotLiveCapabilitySupport::Degraded => locale.tr("Degraded", "降级", "降級"),
+        BotLiveCapabilitySupport::Unavailable => locale.tr("Unavailable", "不可用", "不可用"),
+    }
+}
+
+fn capability_status_colors(
+    support: BotLiveCapabilitySupport,
+    theme: SpaceTheme,
+) -> (Hsla, Hsla, Hsla) {
+    match support {
+        BotLiveCapabilitySupport::Full => (
+            theme.success,
+            with_alpha(theme.success, 0.13),
+            theme.success,
+        ),
+        BotLiveCapabilitySupport::Degraded => (
+            theme.warning,
+            with_alpha(theme.warning, 0.14),
+            theme.warning,
+        ),
+        BotLiveCapabilitySupport::Unavailable => {
+            (theme.danger, with_alpha(theme.danger, 0.13), theme.danger)
+        }
+    }
+}
+
+fn display_server_label(
+    platform: ComputerPlatform,
+    locale: crate::bridge::BotSpaceLocale,
+) -> &'static str {
+    match platform {
+        ComputerPlatform::Macos => "macOS",
+        ComputerPlatform::Windows => "Windows",
+        ComputerPlatform::LinuxX11 => "Linux X11",
+        ComputerPlatform::LinuxWayland => "Linux Wayland",
+        ComputerPlatform::Unknown => locale.tr("Unknown", "未知", "未知"),
+    }
+}
+
+fn live_backend_fingerprint(backend: Option<&BotLiveBackendSelection>) -> String {
+    serde_json::to_string(&backend).unwrap_or_default()
+}
+
+fn default_native_backend(protocol: &str) -> BotLiveBackendSelection {
+    let model = match protocol {
+        "gemini_live" => "gemini-2.5-flash-native-audio",
+        "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
+        _ => DEFAULT_NATIVE_REALTIME_MODEL,
+    };
+    BotLiveBackendSelection::NativeRealtime {
+        protocol: protocol.to_string(),
+        provider_profile_id: None,
+        endpoint_url: None,
+        model: model.to_string(),
+    }
+}
+
+fn default_composed_backend(bot: &vibex_core::BotRecord) -> BotLiveBackendSelection {
+    let model = bot
+        .default_runtime
+        .as_ref()
+        .and_then(|sel| sel.model_id())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or(DEFAULT_COMPOSED_BRAIN_MODEL)
+        .to_string();
+    BotLiveBackendSelection::Composed {
+        brain_source: BotLiveBrainSource::Gateway { model },
+        stt: BotLiveSttConfig::LocalLoopback {
+            base_url: DEFAULT_LOCAL_STT_URL.to_string(),
+            language: None,
+        },
+        tts: BotLiveTtsConfig::Off,
+    }
+}
+
+fn sync_live_copilot_drafts(
+    bot: &vibex_core::BotRecord,
+    cfg: &BotLiveCoPilotConfig,
+    sig: BotInspectorSignals,
+) {
+    let fp = live_backend_fingerprint(cfg.backend.as_ref());
+    let bot_changed = sig.live_synced_bot.get().as_ref() != Some(&bot.id);
+    let backend_changed = sig.live_synced_backend_key.get() != fp;
+    if !bot_changed && !backend_changed {
+        return;
+    }
+    sig.live_synced_bot.set(Some(bot.id.clone()));
+    sig.live_synced_backend_key.set(fp);
+    match cfg.backend.as_ref() {
+        Some(BotLiveBackendSelection::NativeRealtime {
+            endpoint_url,
+            model,
+            ..
+        }) => {
+            sig.live_endpoint_draft
+                .set(endpoint_url.clone().unwrap_or_default());
+            sig.live_model_draft.set(model.clone());
+        }
+        Some(BotLiveBackendSelection::Composed {
+            brain_source,
+            stt,
+            tts,
+        }) => {
+            let model = match brain_source {
+                BotLiveBrainSource::Gateway { model }
+                | BotLiveBrainSource::Provider { model, .. } => model.clone(),
+            };
+            sig.live_model_draft.set(model);
+            match stt {
+                BotLiveSttConfig::LocalLoopback { base_url, .. } => {
+                    sig.live_stt_url_draft.set(base_url.clone());
+                    sig.live_stt_model_draft
+                        .set(DEFAULT_PROVIDER_STT_MODEL.to_string());
+                }
+                BotLiveSttConfig::Provider { model, .. } => {
+                    sig.live_stt_url_draft
+                        .set(DEFAULT_LOCAL_STT_URL.to_string());
+                    sig.live_stt_model_draft.set(model.clone());
+                }
+            }
+            match tts {
+                BotLiveTtsConfig::LocalLoopback { base_url, .. } => {
+                    sig.live_tts_url_draft.set(base_url.clone());
+                }
+                _ => {
+                    sig.live_tts_url_draft
+                        .set(DEFAULT_LOCAL_TTS_URL.to_string());
+                }
+            }
+        }
+        None => {
+            let fallback_model = bot
+                .default_runtime
+                .as_ref()
+                .and_then(|sel| sel.model_id())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .unwrap_or(DEFAULT_COMPOSED_BRAIN_MODEL);
+            sig.live_endpoint_draft.set(String::new());
+            sig.live_model_draft.set(fallback_model.to_string());
+            sig.live_stt_url_draft
+                .set(DEFAULT_LOCAL_STT_URL.to_string());
+            sig.live_stt_model_draft
+                .set(DEFAULT_PROVIDER_STT_MODEL.to_string());
+            sig.live_tts_url_draft
+                .set(DEFAULT_LOCAL_TTS_URL.to_string());
+        }
+    }
+}
+
+fn live_field_label(label: &str, theme: SpaceTheme) -> impl IntoElement {
+    text(label.to_string())
+        .text_size(px(11.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.fg_secondary)
+}
+
+fn live_key_chip(label: impl Into<String>, theme: SpaceTheme) -> impl IntoElement {
+    view()
+        .px(px(6.5))
+        .py(px(2.5))
+        .rounded(px(6.0))
+        .bg(theme.surface_subtle)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .child(
+            text(label.into())
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
+        )
+}
+
+fn render_bot_live_copilot_card(
+    snap: &BotSpaceSnapshot,
+    status: &BotStatusSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    sig: BotInspectorSignals,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let bot = &status.bot;
+    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+    let cfg = snap
+        .bot_live_configs
+        .get(&bot.id)
+        .cloned()
+        .unwrap_or_else(|| BotLiveCoPilotConfig::default_for_autonomy(bot.autonomy_preset));
+
+    sync_live_copilot_drafts(bot, &cfg, sig);
+
+    let active_for_this_bot = snap
+        .active_live_copilot
+        .as_ref()
+        .filter(|live| live.bot_id == bot.id && live.phase != BotLiveCoPilotPhase::Stopped);
+    let is_live = active_for_this_bot.is_some();
+
+    let b_launch = bridge.clone();
+    let bid_launch = bot.id.clone();
+
+    let mut card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(section_header(
+                        locale.tr("Live Co-Pilot", "实时协同配置", "即時協同設定"),
+                        theme,
+                    ))
+                    .child(badge_pill(
+                        if is_live {
+                            locale.tr("Active", "协同中", "協同中")
+                        } else if cfg.backend.is_some() {
+                            locale.tr("Configured", "已配置", "已設定")
+                        } else {
+                            locale.tr("Auto", "自动", "自動")
+                        },
+                        if is_live {
+                            with_alpha(theme.success, 0.14)
+                        } else {
+                            theme.surface_subtle
+                        },
+                        if is_live {
+                            theme.success
+                        } else {
+                            theme.fg_secondary
+                        },
+                    )),
+            )
+            .child(pill_button(
+                if is_live {
+                    locale.tr("Focus pill", "聚焦浮条", "聚焦浮條")
+                } else {
+                    locale.tr("Start live", "启动协同", "啟動協同")
+                },
+                Some(icons::mic()),
+                pal.soft_tint,
+                theme.surface_hover,
+                pal.accent,
+                None,
+                move || {
+                    b_launch.send(BotSpaceCommand::OpenLiveCoPilot {
+                        bot_id: bid_launch.clone(),
+                    });
+                },
+            )),
+    );
+
+    // 1. Backend tier selector (Tier 1 Native Realtime vs Tier 2 Composed)
+    let is_native = matches!(
+        cfg.backend,
+        Some(BotLiveBackendSelection::NativeRealtime { .. })
+    );
+    let is_composed = matches!(cfg.backend, Some(BotLiveBackendSelection::Composed { .. }));
+
+    let b_tier_native = bridge.clone();
+    let bid_tier_native = bot.id.clone();
+    let cfg_tier_native = cfg.clone();
+
+    let b_tier_composed = bridge.clone();
+    let bid_tier_composed = bot.id.clone();
+    let cfg_tier_composed = cfg.clone();
+    let bot_for_composed = bot.clone();
+
+    card = card
+        .child(live_field_label(
+            locale.tr("Live backend", "实时模型后端", "即時模型後端"),
+            theme,
+        ))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(choice_pill(
+                    locale.tr("Native full-duplex", "原生全双工", "原生全雙工"),
+                    is_native,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_tier_native.clone();
+                        if !matches!(
+                            next.backend,
+                            Some(BotLiveBackendSelection::NativeRealtime { .. })
+                        ) {
+                            next.backend = Some(default_native_backend("openai_realtime_compat"));
+                            b_tier_native.send(BotSpaceCommand::UpdateBotLiveConfig {
+                                bot_id: bid_tier_native.clone(),
+                                config: next,
+                            });
+                        }
+                    },
+                ))
+                .child(choice_pill(
+                    locale.tr("Composed (any model)", "通用模型组合", "通用模型組合"),
+                    is_composed || cfg.backend.is_none(),
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_tier_composed.clone();
+                        if !matches!(next.backend, Some(BotLiveBackendSelection::Composed { .. })) {
+                            next.backend = Some(default_composed_backend(&bot_for_composed));
+                            b_tier_composed.send(BotSpaceCommand::UpdateBotLiveConfig {
+                                bot_id: bid_tier_composed.clone(),
+                                config: next,
+                            });
+                        }
+                    },
+                )),
+        );
+
+    // 1b. Tier-specific settings (flat layout, no nested cards)
+    match cfg.backend.clone() {
+        Some(BotLiveBackendSelection::NativeRealtime {
+            protocol,
+            provider_profile_id,
+            endpoint_url,
+            model,
+        }) => {
+            let protocols = [
+                (
+                    "openai_realtime_compat",
+                    locale.tr("OpenAI compat", "OpenAI 兼容", "OpenAI 相容"),
+                ),
+                ("gemini_live", "Gemini Live"),
+                ("qwen_omni_dashscope", "Qwen-Omni"),
+            ];
+            let mut proto_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0));
+            for (proto_id, proto_label) in protocols {
+                let selected = protocol == proto_id;
+                let b_proto = bridge.clone();
+                let bid_proto = bot.id.clone();
+                let cfg_proto = cfg.clone();
+                let cur_profile = provider_profile_id.clone();
+                let cur_url = endpoint_url.clone();
+                proto_row = proto_row.child(choice_pill(
+                    proto_label,
+                    selected,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_proto.clone();
+                        let default_model = match proto_id {
+                            "gemini_live" => "gemini-2.5-flash-native-audio",
+                            "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
+                            _ => DEFAULT_NATIVE_REALTIME_MODEL,
+                        };
+                        next.backend = Some(BotLiveBackendSelection::NativeRealtime {
+                            protocol: proto_id.to_string(),
+                            provider_profile_id: cur_profile.clone(),
+                            endpoint_url: cur_url.clone(),
+                            model: default_model.to_string(),
+                        });
+                        b_proto.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_proto.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+            }
+            card = card.child(proto_row);
+
+            if !snap.live_provider_profiles.is_empty() {
+                let mut profile_row = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0));
+                let b_custom = bridge.clone();
+                let bid_custom = bot.id.clone();
+                let cfg_custom = cfg.clone();
+                let proto_custom = protocol.clone();
+                let url_custom = endpoint_url.clone();
+                let model_custom = model.clone();
+                profile_row = profile_row.child(choice_pill(
+                    locale.tr("Custom URL", "自定义端点", "自訂端點"),
+                    provider_profile_id.is_none(),
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_custom.clone();
+                        next.backend = Some(BotLiveBackendSelection::NativeRealtime {
+                            protocol: proto_custom.clone(),
+                            provider_profile_id: None,
+                            endpoint_url: url_custom.clone(),
+                            model: model_custom.clone(),
+                        });
+                        b_custom.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_custom.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+                for (pid, pname) in &snap.live_provider_profiles {
+                    let selected = provider_profile_id.as_deref() == Some(pid.as_str());
+                    let b_prof = bridge.clone();
+                    let bid_prof = bot.id.clone();
+                    let cfg_prof = cfg.clone();
+                    let proto_prof = protocol.clone();
+                    let url_prof = endpoint_url.clone();
+                    let model_prof = model.clone();
+                    let pid_clone = pid.clone();
+                    profile_row = profile_row.child(choice_pill(
+                        pname.clone(),
+                        selected,
+                        pal.accent,
+                        pal.soft_tint,
+                        theme,
+                        move || {
+                            let mut next = cfg_prof.clone();
+                            next.backend = Some(BotLiveBackendSelection::NativeRealtime {
+                                protocol: proto_prof.clone(),
+                                provider_profile_id: Some(pid_clone.clone()),
+                                endpoint_url: url_prof.clone(),
+                                model: model_prof.clone(),
+                            });
+                            b_prof.send(BotSpaceCommand::UpdateBotLiveConfig {
+                                bot_id: bid_prof.clone(),
+                                config: next,
+                            });
+                        },
+                    ));
+                }
+                card = card.child(profile_row);
+            }
+
+            let endpoint_draft = sig.live_endpoint_draft.get();
+            let model_draft = sig.live_model_draft.get();
+            let dirty = endpoint_draft.trim() != endpoint_url.as_deref().unwrap_or("").trim()
+                || model_draft.trim() != model.trim();
+
+            let b_save = bridge.clone();
+            let bid_save = bot.id.clone();
+            let cfg_save = cfg.clone();
+            let proto_save = protocol.clone();
+            let prof_save = provider_profile_id.clone();
+
+            card = card
+                .child(styled_input(
+                    endpoint_draft.clone(),
+                    locale.tr(
+                        "WebSocket URL (e.g. ws://127.0.0.1:8099/v1/realtime)",
+                        "WebSocket 地址（如 ws://127.0.0.1:8099/v1/realtime）",
+                        "WebSocket 位址（如 ws://127.0.0.1:8099/v1/realtime）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_endpoint_draft.set(v),
+                ))
+                .child(styled_input(
+                    model_draft.clone(),
+                    locale.tr(
+                        "Realtime model ID (e.g. gpt-realtime)",
+                        "实时模型名（如 gpt-realtime）",
+                        "即時模型名稱（如 gpt-realtime）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_model_draft.set(v),
+                ));
+
+            if dirty {
+                card = card.child(view().w_full().flex_row().justify_end().child(pill_button(
+                    locale.tr("Save backend", "保存后端", "儲存後端"),
+                    Some(icons::check()),
+                    pal.soft_tint,
+                    theme.surface_hover,
+                    pal.accent,
+                    None,
+                    move || {
+                        let ep = sig.live_endpoint_draft.get().trim().to_string();
+                        let mdl = sig.live_model_draft.get().trim().to_string();
+                        let mut next = cfg_save.clone();
+                        next.backend = Some(BotLiveBackendSelection::NativeRealtime {
+                            protocol: proto_save.clone(),
+                            provider_profile_id: prof_save.clone(),
+                            endpoint_url: (!ep.is_empty()).then_some(ep),
+                            model: if mdl.is_empty() {
+                                DEFAULT_NATIVE_REALTIME_MODEL.to_string()
+                            } else {
+                                mdl
+                            },
+                        });
+                        b_save.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_save.clone(),
+                            config: next,
+                        });
+                    },
+                )));
+            }
+        }
+        other_backend => {
+            let (brain_source, stt_cfg, tts_cfg) = match other_backend {
+                Some(BotLiveBackendSelection::Composed {
+                    brain_source,
+                    stt,
+                    tts,
+                }) => (brain_source, stt, tts),
+                _ => match default_composed_backend(bot) {
+                    BotLiveBackendSelection::Composed {
+                        brain_source,
+                        stt,
+                        tts,
+                    } => (brain_source, stt, tts),
+                    _ => unreachable!(),
+                },
+            };
+            let (brain_is_gateway, brain_profile_id, brain_model) = match &brain_source {
+                BotLiveBrainSource::Gateway { model } => (true, None, model.clone()),
+                BotLiveBrainSource::Provider {
+                    provider_profile_id,
+                    model,
+                } => (false, Some(provider_profile_id.clone()), model.clone()),
+            };
+
+            let b_gw = bridge.clone();
+            let bid_gw = bot.id.clone();
+            let cfg_gw = cfg.clone();
+            let stt_gw = stt_cfg.clone();
+            let tts_gw = tts_cfg.clone();
+            let mdl_gw = brain_model.clone();
+
+            let mut brain_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(choice_pill(
+                    "Model Gateway",
+                    brain_is_gateway,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_gw.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: BotLiveBrainSource::Gateway {
+                                model: mdl_gw.clone(),
+                            },
+                            stt: stt_gw.clone(),
+                            tts: tts_gw.clone(),
+                        });
+                        b_gw.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_gw.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+
+            for (pid, pname) in &snap.live_provider_profiles {
+                let selected =
+                    !brain_is_gateway && brain_profile_id.as_deref() == Some(pid.as_str());
+                let b_bp = bridge.clone();
+                let bid_bp = bot.id.clone();
+                let cfg_bp = cfg.clone();
+                let stt_bp = stt_cfg.clone();
+                let tts_bp = tts_cfg.clone();
+                let mdl_bp = brain_model.clone();
+                let pid_bp = pid.clone();
+                brain_row = brain_row.child(choice_pill(
+                    pname.clone(),
+                    selected,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_bp.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: BotLiveBrainSource::Provider {
+                                provider_profile_id: pid_bp.clone(),
+                                model: mdl_bp.clone(),
+                            },
+                            stt: stt_bp.clone(),
+                            tts: tts_bp.clone(),
+                        });
+                        b_bp.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_bp.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+            }
+
+            let stt_is_local = matches!(stt_cfg, BotLiveSttConfig::LocalLoopback { .. });
+            let b_stt_local = bridge.clone();
+            let bid_stt_local = bot.id.clone();
+            let cfg_stt_local = cfg.clone();
+            let brain_stt_local = brain_source.clone();
+            let tts_stt_local = tts_cfg.clone();
+
+            let mut stt_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(choice_pill(
+                    locale.tr("Local Whisper", "本机 Whisper", "本機 Whisper"),
+                    stt_is_local,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_stt_local.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: brain_stt_local.clone(),
+                            stt: BotLiveSttConfig::LocalLoopback {
+                                base_url: DEFAULT_LOCAL_STT_URL.to_string(),
+                                language: None,
+                            },
+                            tts: tts_stt_local.clone(),
+                        });
+                        b_stt_local.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_stt_local.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+
+            if let Some((first_pid, _)) = snap.live_provider_profiles.first() {
+                let first_pid = first_pid.clone();
+                let b_stt_prov = bridge.clone();
+                let bid_stt_prov = bot.id.clone();
+                let cfg_stt_prov = cfg.clone();
+                let brain_stt_prov = brain_source.clone();
+                let tts_stt_prov = tts_cfg.clone();
+                stt_row = stt_row.child(choice_pill(
+                    locale.tr("Provider STT", "服务商 STT", "服務商 STT"),
+                    !stt_is_local,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_stt_prov.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: brain_stt_prov.clone(),
+                            stt: BotLiveSttConfig::Provider {
+                                provider_profile_id: first_pid.clone(),
+                                model: DEFAULT_PROVIDER_STT_MODEL.to_string(),
+                                language: None,
+                            },
+                            tts: tts_stt_prov.clone(),
+                        });
+                        b_stt_prov.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_stt_prov.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+            }
+
+            let tts_kind = match tts_cfg {
+                BotLiveTtsConfig::Off => 0_u8,
+                BotLiveTtsConfig::SystemNative { .. } => 1_u8,
+                BotLiveTtsConfig::LocalLoopback { .. } => 2_u8,
+                BotLiveTtsConfig::Provider { .. } => 3_u8,
+            };
+            let b_tts_off = bridge.clone();
+            let bid_tts_off = bot.id.clone();
+            let cfg_tts_off = cfg.clone();
+            let brain_tts_off = brain_source.clone();
+            let stt_tts_off = stt_cfg.clone();
+
+            let b_tts_sys = bridge.clone();
+            let bid_tts_sys = bot.id.clone();
+            let cfg_tts_sys = cfg.clone();
+            let brain_tts_sys = brain_source.clone();
+            let stt_tts_sys = stt_cfg.clone();
+
+            let b_tts_loc = bridge.clone();
+            let bid_tts_loc = bot.id.clone();
+            let cfg_tts_loc = cfg.clone();
+            let brain_tts_loc = brain_source.clone();
+            let stt_tts_loc = stt_cfg.clone();
+
+            let tts_row = view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(choice_pill(
+                    locale.tr("TTS Off", "关闭语音", "關閉語音"),
+                    tts_kind == 0,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_tts_off.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: brain_tts_off.clone(),
+                            stt: stt_tts_off.clone(),
+                            tts: BotLiveTtsConfig::Off,
+                        });
+                        b_tts_off.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_tts_off.clone(),
+                            config: next,
+                        });
+                    },
+                ))
+                .child(choice_pill(
+                    locale.tr("System voice", "系统语音", "系統語音"),
+                    tts_kind == 1,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_tts_sys.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: brain_tts_sys.clone(),
+                            stt: stt_tts_sys.clone(),
+                            tts: BotLiveTtsConfig::SystemNative { voice: None },
+                        });
+                        b_tts_sys.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_tts_sys.clone(),
+                            config: next,
+                        });
+                    },
+                ))
+                .child(choice_pill(
+                    locale.tr("Local TTS", "本机 TTS", "本機 TTS"),
+                    tts_kind == 2,
+                    pal.accent,
+                    pal.soft_tint,
+                    theme,
+                    move || {
+                        let mut next = cfg_tts_loc.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: brain_tts_loc.clone(),
+                            stt: stt_tts_loc.clone(),
+                            tts: BotLiveTtsConfig::LocalLoopback {
+                                base_url: DEFAULT_LOCAL_TTS_URL.to_string(),
+                                voice: None,
+                            },
+                        });
+                        b_tts_loc.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_tts_loc.clone(),
+                            config: next,
+                        });
+                    },
+                ));
+
+            let model_draft = sig.live_model_draft.get();
+            let stt_url_draft = sig.live_stt_url_draft.get();
+            let stt_model_draft = sig.live_stt_model_draft.get();
+            let tts_url_draft = sig.live_tts_url_draft.get();
+
+            let cur_stt_val = match &stt_cfg {
+                BotLiveSttConfig::LocalLoopback { base_url, .. } => base_url.as_str(),
+                BotLiveSttConfig::Provider { model, .. } => model.as_str(),
+            };
+            let cur_tts_url = match &tts_cfg {
+                BotLiveTtsConfig::LocalLoopback { base_url, .. } => base_url.as_str(),
+                _ => DEFAULT_LOCAL_TTS_URL,
+            };
+            let stt_dirty = if stt_is_local {
+                stt_url_draft.trim() != cur_stt_val.trim()
+            } else {
+                stt_model_draft.trim() != cur_stt_val.trim()
+            };
+            let tts_dirty = tts_kind == 2 && tts_url_draft.trim() != cur_tts_url.trim();
+            let dirty = cfg.backend.is_none()
+                || model_draft.trim() != brain_model.trim()
+                || stt_dirty
+                || tts_dirty;
+
+            card = card
+                .child(brain_row)
+                .child(styled_input(
+                    model_draft.clone(),
+                    locale.tr(
+                        "Vision model ID (e.g. claude-sonnet-4-5, gpt-5.4)",
+                        "视觉模型名（如 claude-sonnet-4-5、gpt-5.4）",
+                        "視覺模型名稱（如 claude-sonnet-4-5、gpt-5.4）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_model_draft.set(v),
+                ))
+                .child(live_field_label(
+                    locale.tr(
+                        "Speech-to-text (STT)",
+                        "语音转文本 (STT)",
+                        "語音轉文字 (STT)",
+                    ),
+                    theme,
+                ))
+                .child(stt_row);
+
+            if stt_is_local {
+                card = card.child(styled_input(
+                    stt_url_draft.clone(),
+                    locale.tr(
+                        "Local Whisper URL (127.0.0.1 only)",
+                        "本机 Whisper 地址（仅限 127.0.0.1）",
+                        "本機 Whisper 位址（僅限 127.0.0.1）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_stt_url_draft.set(v),
+                ));
+            } else {
+                card = card.child(styled_input(
+                    stt_model_draft.clone(),
+                    locale.tr(
+                        "Provider STT model (e.g. whisper-1)",
+                        "服务商 STT 模型（如 whisper-1）",
+                        "服務商 STT 模型（如 whisper-1）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_stt_model_draft.set(v),
+                ));
+            }
+
+            card = card
+                .child(live_field_label(
+                    locale.tr(
+                        "Voice output (TTS)",
+                        "语音合成输出 (TTS)",
+                        "語音合成輸出 (TTS)",
+                    ),
+                    theme,
+                ))
+                .child(tts_row);
+
+            if tts_kind == 2 {
+                card = card.child(styled_input(
+                    tts_url_draft.clone(),
+                    locale.tr(
+                        "Local TTS URL (127.0.0.1 only)",
+                        "本机 TTS 地址（仅限 127.0.0.1）",
+                        "本機 TTS 位址（僅限 127.0.0.1）",
+                    ),
+                    pal.accent,
+                    theme,
+                    false,
+                    move |v| sig.live_tts_url_draft.set(v),
+                ));
+            }
+
+            if dirty {
+                let b_save = bridge.clone();
+                let bid_save = bot.id.clone();
+                let cfg_save = cfg.clone();
+                let brain_save = brain_source.clone();
+                let stt_save = stt_cfg.clone();
+                let tts_save = tts_cfg.clone();
+                card = card.child(view().w_full().flex_row().justify_end().child(pill_button(
+                    locale.tr("Save backend", "保存后端", "儲存後端"),
+                    Some(icons::check()),
+                    pal.soft_tint,
+                    theme.surface_hover,
+                    pal.accent,
+                    None,
+                    move || {
+                        let mdl = sig.live_model_draft.get().trim().to_string();
+                        let resolved_mdl = if mdl.is_empty() {
+                            DEFAULT_COMPOSED_BRAIN_MODEL.to_string()
+                        } else {
+                            mdl
+                        };
+                        let next_brain = match &brain_save {
+                            BotLiveBrainSource::Gateway { .. } => BotLiveBrainSource::Gateway {
+                                model: resolved_mdl,
+                            },
+                            BotLiveBrainSource::Provider {
+                                provider_profile_id,
+                                ..
+                            } => BotLiveBrainSource::Provider {
+                                provider_profile_id: provider_profile_id.clone(),
+                                model: resolved_mdl,
+                            },
+                        };
+                        let next_stt = match &stt_save {
+                            BotLiveSttConfig::LocalLoopback { language, .. } => {
+                                let url = sig.live_stt_url_draft.get().trim().to_string();
+                                BotLiveSttConfig::LocalLoopback {
+                                    base_url: if url.is_empty() {
+                                        DEFAULT_LOCAL_STT_URL.to_string()
+                                    } else {
+                                        url
+                                    },
+                                    language: language.clone(),
+                                }
+                            }
+                            BotLiveSttConfig::Provider {
+                                provider_profile_id,
+                                language,
+                                ..
+                            } => {
+                                let sm = sig.live_stt_model_draft.get().trim().to_string();
+                                BotLiveSttConfig::Provider {
+                                    provider_profile_id: provider_profile_id.clone(),
+                                    model: if sm.is_empty() {
+                                        DEFAULT_PROVIDER_STT_MODEL.to_string()
+                                    } else {
+                                        sm
+                                    },
+                                    language: language.clone(),
+                                }
+                            }
+                        };
+                        let next_tts = match &tts_save {
+                            BotLiveTtsConfig::LocalLoopback { voice, .. } => {
+                                let url = sig.live_tts_url_draft.get().trim().to_string();
+                                BotLiveTtsConfig::LocalLoopback {
+                                    base_url: if url.is_empty() {
+                                        DEFAULT_LOCAL_TTS_URL.to_string()
+                                    } else {
+                                        url
+                                    },
+                                    voice: voice.clone(),
+                                }
+                            }
+                            other => other.clone(),
+                        };
+                        let mut next = cfg_save.clone();
+                        next.backend = Some(BotLiveBackendSelection::Composed {
+                            brain_source: next_brain,
+                            stt: next_stt,
+                            tts: next_tts,
+                        });
+                        b_save.send(BotSpaceCommand::UpdateBotLiveConfig {
+                            bot_id: bid_save.clone(),
+                            config: next,
+                        });
+                    },
+                )));
+            }
+        }
+    }
+
+    // Calm privacy / latency hint
+    card = card.child(
+        text(live_backend_privacy_hint(cfg.backend.as_ref(), locale))
+            .text_size(px(10.5))
+            .text_color(theme.fg_muted),
+    );
+
+    // Divider
+    card = card.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+
+    // 2. Default mode (Guide | Co-op | Demonstrate)
+    let modes = [
+        (
+            BotLiveCoPilotMode::Guide,
+            locale.tr("Guide", "只指不点", "只指不點"),
+        ),
+        (
+            BotLiveCoPilotMode::CoOp,
+            locale.tr("Co-op", "协同操作", "協同操作"),
+        ),
+        (
+            BotLiveCoPilotMode::Demonstrate,
+            locale.tr("Demonstrate", "看我示范", "看我示範"),
+        ),
+    ];
+    let mut mode_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+    for (mode_val, mode_label) in modes {
+        let b_m = bridge.clone();
+        let bid_m = bot.id.clone();
+        let cfg_m = cfg.clone();
+        mode_row = mode_row.child(choice_pill(
+            mode_label,
+            cfg.default_mode == mode_val,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                let mut next = cfg_m.clone();
+                next.default_mode = mode_val;
+                b_m.send(BotSpaceCommand::UpdateBotLiveConfig {
+                    bot_id: bid_m.clone(),
+                    config: next,
+                });
+            },
+        ));
+    }
+
+    // 3. Default capture scope
+    let scopes = [
+        (
+            BotLiveCaptureScope::ActiveWindow,
+            locale.tr("Active window", "当前窗口", "目前視窗"),
+        ),
+        (
+            BotLiveCaptureScope::Display,
+            locale.tr("Full display", "整个屏幕", "整個螢幕"),
+        ),
+        (
+            BotLiveCaptureScope::VirtualDesktop,
+            locale.tr("Virtual desktop", "隔离虚拟桌面", "隔離虛擬桌面"),
+        ),
+    ];
+    let mut scope_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+    for (scope_val, scope_label) in scopes {
+        let b_s = bridge.clone();
+        let bid_s = bot.id.clone();
+        let cfg_s = cfg.clone();
+        scope_row = scope_row.child(choice_pill(
+            scope_label,
+            cfg.default_capture_scope == scope_val,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                let mut next = cfg_s.clone();
+                next.default_capture_scope = scope_val;
+                b_s.send(BotSpaceCommand::UpdateBotLiveConfig {
+                    bot_id: bid_s.clone(),
+                    config: next,
+                });
+            },
+        ));
+    }
+
+    // 4. Switches: pointer co-pilot & speak replies
+    let b_ptr = bridge.clone();
+    let bid_ptr = bot.id.clone();
+    let cfg_ptr = cfg.clone();
+
+    let b_spk = bridge.clone();
+    let bid_spk = bot.id.clone();
+    let cfg_spk = cfg.clone();
+
+    // 5. Idle auto-disconnect presets
+    let timeouts: &[(u32, &str)] = &[
+        (60, "1 min"),
+        (180, "3 min"),
+        (300, "5 min"),
+        (900, "15 min"),
+    ];
+    let mut timeout_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+    for &(secs, label_en) in timeouts {
+        let label = match secs {
+            60 => locale.tr(label_en, "1 分钟", "1 分鐘"),
+            180 => locale.tr(label_en, "3 分钟", "3 分鐘"),
+            300 => locale.tr(label_en, "5 分钟", "5 分鐘"),
+            _ => locale.tr(label_en, "15 分钟", "15 分鐘"),
+        };
+        let b_t = bridge.clone();
+        let bid_t = bot.id.clone();
+        let cfg_t = cfg.clone();
+        timeout_row = timeout_row.child(choice_pill(
+            label,
+            cfg.clamped_idle_timeout_secs() == secs,
+            pal.accent,
+            pal.soft_tint,
+            theme,
+            move || {
+                let mut next = cfg_t.clone();
+                next.idle_timeout_secs = secs;
+                b_t.send(BotSpaceCommand::UpdateBotLiveConfig {
+                    bot_id: bid_t.clone(),
+                    config: next,
+                });
+            },
+        ));
+    }
+
+    // 6. Read-only shortcut summary
+    let shortcuts_row = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(live_key_chip(
+            format!(
+                "{} {}",
+                locale.tr("Toggle", "启停", "啟停"),
+                cfg.hotkey_toggle
+            ),
+            theme,
+        ))
+        .child(live_key_chip(
+            format!("{} {}", locale.tr("Mute", "静音", "靜音"), cfg.hotkey_mute),
+            theme,
+        ))
+        .child(live_key_chip(
+            format!(
+                "{} {}+Drag",
+                locale.tr("Circle", "圈选", "圈選"),
+                cfg.hotkey_circle_modifier
+            ),
+            theme,
+        ))
+        .child(live_key_chip(
+            locale.tr("Hard stop Esc×2", "急停 Esc×2", "急停 Esc×2"),
+            theme,
+        ));
+
+    card.child(live_field_label(
+        locale.tr("Default mode", "默认协同模式", "預設協同模式"),
+        theme,
+    ))
+    .child(mode_row)
+    .child(live_field_label(
+        locale.tr("Default screen scope", "默认画面范围", "預設畫面範圍"),
+        theme,
+    ))
+    .child(scope_row)
+    .child(
+        view()
+            .w_full()
+            .py(px(2.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(locale.tr(
+                    "Pointer co-pilot (point & circle)",
+                    "人机鼠标协同（指向与圈选）",
+                    "人機滑鼠協同（指向與圈選）",
+                ))
+                .text_size(px(12.0))
+                .text_color(theme.fg),
+            )
+            .child(toggle_switch(
+                cfg.pointer_copilot_enabled,
+                pal.accent,
+                theme,
+                move || {
+                    let mut next = cfg_ptr.clone();
+                    next.pointer_copilot_enabled = !next.pointer_copilot_enabled;
+                    b_ptr.send(BotSpaceCommand::UpdateBotLiveConfig {
+                        bot_id: bid_ptr.clone(),
+                        config: next,
+                    });
+                },
+            )),
+    )
+    .child(
+        view()
+            .w_full()
+            .py(px(2.0))
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                text(locale.tr("Speak voice replies", "语音播报回复", "語音播報回覆"))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg),
+            )
+            .child(toggle_switch(
+                cfg.speak_replies,
+                pal.accent,
+                theme,
+                move || {
+                    let mut next = cfg_spk.clone();
+                    next.speak_replies = !next.speak_replies;
+                    b_spk.send(BotSpaceCommand::UpdateBotLiveConfig {
+                        bot_id: bid_spk.clone(),
+                        config: next,
+                    });
+                },
+            )),
+    )
+    .child(live_field_label(
+        locale.tr("Idle auto-disconnect", "空闲自动断开", "閒置自動斷開"),
+        theme,
+    ))
+    .child(timeout_row)
+    .child(live_field_label(
+        locale.tr("Shortcuts", "快捷键", "快速鍵"),
+        theme,
+    ))
+    .child(shortcuts_row)
+}
+
+fn readiness_row(
+    label: &str,
+    detail: Option<String>,
+    support: BotLiveCapabilitySupport,
+    locale: crate::bridge::BotSpaceLocale,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    let (dot_color, badge_bg, badge_fg) = capability_status_colors(support, theme);
+    let status_text = capability_status_label(support, locale);
+
+    let mut left = view().flex_1().min_w(px(0.0)).gap(px(1.0)).child(
+        text(label.to_string())
+            .text_size(px(12.0))
+            .text_color(theme.fg)
+            .truncate(),
+    );
+    if let Some(sub) = detail.filter(|s| !s.trim().is_empty()) {
+        left = left.child(
+            text(sub)
+                .text_size(px(10.5))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    view()
+        .w_full()
+        .py(px(3.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(left)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded_full()
+                .bg(badge_bg)
+                .child(view().size(px(6.0)).rounded_full().bg(dot_color))
+                .child(
+                    text(status_text)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(badge_fg),
+                ),
+        )
+}
+
+fn render_bot_live_readiness_card(
+    snap: &BotSpaceSnapshot,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let locale = snap.locale;
+    let b_refresh = bridge.clone();
+
+    let mut card = card_box(theme).child(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(section_header(
+                locale.tr("Host Readiness", "宿主机就绪状态", "宿主機就緒狀態"),
+                theme,
+            ))
+            .child(pill_button(
+                locale.tr("Check again", "重新检测", "重新檢測"),
+                Some(icons::refresh_cw()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                Some(theme.border_subtle),
+                move || {
+                    b_refresh.send(BotSpaceCommand::RefreshBotLiveCapabilities);
+                },
+            )),
+    );
+
+    let Some(caps) = snap.live_platform_capabilities.as_ref() else {
+        return card.child(
+            text(locale.tr(
+                "Run a host check to inspect desktop driver, audio devices, input monitoring, and overlay capabilities.",
+                "点击「重新检测」检查本机桌面驱动、音频设备、物理输入监听与点击穿透标注层能力。",
+                "點擊「重新檢測」檢查本機桌面驅動、音訊裝置、物理輸入監聽與點擊穿透標註層能力。",
+            ))
+            .text_size(px(11.0))
+            .text_color(theme.fg_muted),
+        );
+    };
+
+    card = card.child(info_row(
+        locale.tr("Display server", "显示会话", "顯示工作階段"),
+        display_server_label(caps.display_server, locale).to_string(),
+        theme,
+    ));
+
+    let cua_support = if caps.cua_driver_meets_floor {
+        BotLiveCapabilitySupport::Full
+    } else if caps.cua_driver_version.is_some() {
+        BotLiveCapabilitySupport::Degraded
+    } else {
+        BotLiveCapabilitySupport::Unavailable
+    };
+    let cua_detail = match caps.cua_driver_version.as_deref() {
+        Some(ver) if caps.cua_persistent_transport => Some(format!("cua-driver {ver} · MCP")),
+        Some(ver) => Some(format!("cua-driver {ver}")),
+        None => Some(
+            locale
+                .tr(
+                    "cua-driver >= 0.79.3 required",
+                    "需要 cua-driver >= 0.79.3",
+                    "需要 cua-driver >= 0.79.3",
+                )
+                .to_string(),
+        ),
+    };
+
+    let audio_support = match (caps.audio_capture, caps.audio_playback) {
+        (BotLiveCapabilitySupport::Full, BotLiveCapabilitySupport::Full) => {
+            BotLiveCapabilitySupport::Full
+        }
+        (BotLiveCapabilitySupport::Unavailable, BotLiveCapabilitySupport::Unavailable) => {
+            BotLiveCapabilitySupport::Unavailable
+        }
+        _ => BotLiveCapabilitySupport::Degraded,
+    };
+
+    card = card
+        .child(readiness_row(
+            locale.tr("Desktop driver", "桌面执行驱动", "桌面執行驅動"),
+            cua_detail,
+            cua_support,
+            locale,
+            theme,
+        ))
+        .child(readiness_row(
+            locale.tr(
+                "Audio capture & playback",
+                "音频采集与播放",
+                "音訊採集與播放",
+            ),
+            None,
+            audio_support,
+            locale,
+            theme,
+        ))
+        .child(readiness_row(
+            locale.tr(
+                "Global physical input monitor",
+                "全局物理输入监听",
+                "全域物理輸入監聽",
+            ),
+            None,
+            caps.physical_input_monitor,
+            locale,
+            theme,
+        ))
+        .child(readiness_row(
+            locale.tr("Click-through overlay", "点击穿透标注层", "點擊穿透標註層"),
+            None,
+            caps.click_through_overlay,
+            locale,
+            theme,
+        ))
+        .child(readiness_row(
+            locale.tr("HUD capture exclusion", "截屏隐藏浮条", "截圖隱藏浮條"),
+            None,
+            caps.capture_hud_exclusion,
+            locale,
+            theme,
+        ))
+        .child(readiness_row(
+            locale.tr(
+                "Virtual desktop fallback",
+                "隔离虚拟桌面回退",
+                "隔離虛擬桌面回退",
+            ),
+            None,
+            caps.virtual_desktop_fallback,
+            locale,
+            theme,
+        ));
+
+    if !caps.notes.is_empty() {
+        card = card.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+        for note in caps.notes.iter().take(4) {
+            card = card.child(
+                text(note.clone())
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted),
+            );
+        }
+    }
+
+    card
+}
+
+#[cfg(test)]
+mod live_copilot_inspector_tests {
+    use super::*;
+    use crate::bridge::BotSpaceLocale;
+
+    #[test]
+    fn loopback_endpoint_detection_matches_local_hosts_only() {
+        assert!(is_loopback_endpoint("http://127.0.0.1:8178"));
+        assert!(is_loopback_endpoint("ws://127.0.0.1:8099/v1/realtime"));
+        assert!(is_loopback_endpoint("http://[::1]:8880/v1/audio"));
+        assert!(is_loopback_endpoint("ws://localhost:8000/v1/realtime"));
+        assert!(!is_loopback_endpoint("wss://api.openai.com/v1/realtime"));
+        assert!(!is_loopback_endpoint("https://127.0.0.1.evil.example/v1"));
+    }
+
+    #[test]
+    fn readiness_and_privacy_copy_have_no_trailing_ellipses() {
+        let locales = [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ];
+        let backends: [Option<BotLiveBackendSelection>; 5] = [
+            None,
+            Some(BotLiveBackendSelection::NativeRealtime {
+                protocol: "openai_realtime_compat".to_string(),
+                provider_profile_id: None,
+                endpoint_url: Some("ws://127.0.0.1:8099/v1/realtime".to_string()),
+                model: "qwen2.5-omni".to_string(),
+            }),
+            Some(BotLiveBackendSelection::NativeRealtime {
+                protocol: "gemini_live".to_string(),
+                provider_profile_id: None,
+                endpoint_url: None,
+                model: "gemini-2.5-flash-native-audio".to_string(),
+            }),
+            Some(BotLiveBackendSelection::Composed {
+                brain_source: BotLiveBrainSource::Gateway {
+                    model: "claude-sonnet-4-5".to_string(),
+                },
+                stt: BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: None,
+                },
+                tts: BotLiveTtsConfig::Off,
+            }),
+            Some(BotLiveBackendSelection::Composed {
+                brain_source: BotLiveBrainSource::Provider {
+                    provider_profile_id: "p1".to_string(),
+                    model: "gpt-5.4".to_string(),
+                },
+                stt: BotLiveSttConfig::Provider {
+                    provider_profile_id: "p1".to_string(),
+                    model: "whisper-1".to_string(),
+                    language: None,
+                },
+                tts: BotLiveTtsConfig::SystemNative { voice: None },
+            }),
+        ];
+
+        for locale in locales {
+            for support in [
+                BotLiveCapabilitySupport::Full,
+                BotLiveCapabilitySupport::Degraded,
+                BotLiveCapabilitySupport::Unavailable,
+            ] {
+                let lbl = capability_status_label(support, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            for platform in [
+                ComputerPlatform::Macos,
+                ComputerPlatform::Windows,
+                ComputerPlatform::LinuxX11,
+                ComputerPlatform::LinuxWayland,
+                ComputerPlatform::Unknown,
+            ] {
+                let lbl = display_server_label(platform, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            for backend in &backends {
+                let hint = live_backend_privacy_hint(backend.as_ref(), locale);
+                assert!(!hint.is_empty());
+                assert!(!hint.ends_with('…') && !hint.ends_with("..."));
+            }
+        }
+    }
 }

@@ -11,18 +11,21 @@ use std::{
 
 use nsh_base::{button, input};
 use nsh_core::{LineHeight, prelude::*};
-use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
+use vibex_bot::{
+    BotRoomDraftAudience, BotRoomMember, build_smart_snooze_presets, preview_room_draft_audience,
+};
 use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotBtwResponse,
-    BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotNeedsYouEntry,
-    BotOfferCard, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution,
-    BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary,
-    CommandStatus, ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
+    BotExpressionState, BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotLiveCoPilotMode,
+    BotLiveSummary, BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage,
+    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
+    ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
     PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
     TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
-    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
-    split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, bot_live_codes, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, parse_live_summary_notice,
+    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -2305,25 +2308,27 @@ fn render_bot_tool_activity_bar(
     let pill_bg = with_alpha(theme.surface_elevated, 0.96);
     let pill_hover = theme.surface_hover;
 
-    let mut pill_content = view()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
+    let avatar_el = view().flex_shrink_0().child(bot_avatar_live_passive_motion(
+        bot_id.as_str(),
+        avatar,
+        expression,
+        mini_motion,
+        AvatarMood::Neutral,
+        None,
+        22.0,
+        theme.dark,
+        false,
+        avatar_clock,
+    ));
+    let headline_el = view()
+        .flex_col()
+        .flex_shrink(1.0)
         .min_w(px(0.0))
-        .child(bot_avatar_live_passive_motion(
-            bot_id.as_str(),
-            avatar,
-            expression,
-            mini_motion,
-            AvatarMood::Neutral,
-            None,
-            22.0,
-            theme.dark,
-            false,
-            avatar_clock,
-        ))
+        .max_w(px(320.0))
+        .overflow_hidden()
         .child(
             text(headline)
+                .min_w(px(0.0))
                 .max_w(px(320.0))
                 .text_size(px(12.0))
                 .font_weight(if is_running {
@@ -2339,7 +2344,7 @@ fn render_bot_tool_activity_bar(
                 .truncate(),
         );
 
-    if has_items {
+    let pill: AnyElement = if has_items {
         let count_text = if activity.running_count > 0 {
             format!(
                 "{}/{}",
@@ -2349,9 +2354,39 @@ fn render_bot_tool_activity_bar(
         } else {
             activity.items.len().to_string()
         };
-        pill_content = pill_content
+        button()
+            .pointer_events(PointerEvents::Auto)
+            .on_press(move || {
+                let next = !tool_drawer_open.get_untracked();
+                if next {
+                    on_open_drawer();
+                }
+                tool_drawer_open.set(next);
+            })
+            .h(px(30.0))
+            .max_w(max_w)
+            .min_w(px(0.0))
+            .pl(px(5.0))
+            .pr(px(10.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .border(px(1.0))
+            .border_color(pill_border)
+            .shadow_sm()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .cursor_pointer()
+            .transition_all()
+            .duration(130.0)
+            .ease_out()
+            .hover(move |s| s.bg(pill_hover))
+            .active(|s| s.scale(0.98))
+            .child(avatar_el)
+            .child(headline_el)
             .child(
                 view()
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .py(px(1.5))
                     .rounded_full()
@@ -2377,43 +2412,17 @@ fn render_bot_tool_activity_bar(
                 } else {
                     icons::chevron_up()
                 })
+                .flex_shrink_0()
                 .size(px(11.5))
                 .text_color(theme.fg_muted),
-            );
-    }
-
-    let pill: AnyElement = if has_items {
-        button()
-            .pointer_events(PointerEvents::Auto)
-            .on_press(move || {
-                let next = !tool_drawer_open.get_untracked();
-                if next {
-                    on_open_drawer();
-                }
-                tool_drawer_open.set(next);
-            })
-            .h(px(30.0))
-            .pl(px(5.0))
-            .pr(px(10.0))
-            .rounded_full()
-            .bg(pill_bg)
-            .border(px(1.0))
-            .border_color(pill_border)
-            .shadow_sm()
-            .flex_row()
-            .items_center()
-            .cursor_pointer()
-            .transition_all()
-            .duration(130.0)
-            .ease_out()
-            .hover(move |s| s.bg(pill_hover))
-            .active(|s| s.scale(0.98))
-            .child(pill_content)
+            )
             .into_element()
     } else {
         view()
             .pointer_events(PointerEvents::None)
             .h(px(30.0))
+            .max_w(max_w)
+            .min_w(px(0.0))
             .pl(px(5.0))
             .pr(px(11.0))
             .rounded_full()
@@ -2423,7 +2432,9 @@ fn render_bot_tool_activity_bar(
             .shadow_sm()
             .flex_row()
             .items_center()
-            .child(pill_content)
+            .gap(px(7.0))
+            .child(avatar_el)
+            .child(headline_el)
             .into_element()
     };
 
@@ -3527,6 +3538,8 @@ struct DirectHeaderMemo {
     active_topic_is_home: bool,
     active_topic_is_archived: bool,
     left_sidebar_visible: bool,
+    live_active_here: bool,
+    live_active_other_bot: Option<String>,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -3673,6 +3686,11 @@ enum DirectStreamEntry {
         target_visual: Option<BotVisualRef>,
         ts_ms: i64,
     },
+    LiveCoPilotSummary {
+        item_id: String,
+        summary: Box<BotLiveSummary>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -3692,9 +3710,10 @@ impl DirectStreamEntry {
                 DirectEntryKind::Bot
             }
             Self::UiSurface { .. } | Self::Elicitation { .. } => DirectEntryKind::Form,
-            Self::BotEvent { .. } | Self::AvatarUpdated { .. } | Self::Error { .. } => {
-                DirectEntryKind::System
-            }
+            Self::BotEvent { .. }
+            | Self::AvatarUpdated { .. }
+            | Self::LiveCoPilotSummary { .. }
+            | Self::Error { .. } => DirectEntryKind::System,
         }
     }
 
@@ -3707,6 +3726,7 @@ impl DirectStreamEntry {
             | Self::UiSurface { ts_ms, .. }
             | Self::BotEvent { ts_ms, .. }
             | Self::AvatarUpdated { ts_ms, .. }
+            | Self::LiveCoPilotSummary { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -3991,6 +4011,14 @@ fn direct_stream_memo(
                                     ts_ms,
                                 });
                             }
+                        } else if let Some(summary) =
+                            parse_live_summary_notice(correlation, &notice.message)
+                        {
+                            entries.push(DirectStreamEntry::LiveCoPilotSummary {
+                                item_id: item.id.as_str().to_string(),
+                                summary: Box::new(summary),
+                                ts_ms,
+                            });
                         }
                     }
                     TimelinePayload::ElicitationRequest(req) => {
@@ -4566,8 +4594,13 @@ pub fn render_direct_chat_stage(
     let tool_drawer_open = signal(false);
     let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
+    let live_summary_collapsed = signal(HashSet::<String>::new());
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
+    let reply_quote_item = signal(Option::<(BotId, BotItemId, VibexSessionId)>::None);
+    let needs_you_work_expanded = signal(Option::<bool>::None);
+    let expanded_needs_you_more = signal(Option::<String>::None);
+    let needs_you_tray_height = signal(0.0f32);
     let composer_history = stored(ComposerHistoryState::default());
     let inline_attachments = stored(BotComposerInlineAttachmentState::default());
     let inline_bindings_version = signal(0u64);
@@ -4620,6 +4653,8 @@ pub fn render_direct_chat_stage(
             if changed {
                 pending_outgoing.set(PendingOutgoingState::default());
                 reply_quote.set(None);
+                reply_quote_item.set(None);
+                expanded_needs_you_more.set(None);
                 bubble_context_menu.set(None);
                 bubble_selections.with(|map| map.clear());
                 bridge.clear_active_bubble_selection();
@@ -4894,6 +4929,11 @@ pub fn render_direct_chat_stage(
             } else {
                 None
             };
+            let active_quote_item = if active_quote.is_some() {
+                reply_quote_item.get_untracked()
+            } else {
+                None
+            };
             let is_btw = is_btw_command(trimmed) && active_quote.is_none();
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
@@ -4933,10 +4973,22 @@ pub fn render_direct_chat_stage(
             composer_caret_utf16.with(|c| c.set(0));
             composer_text.set(String::new());
             reply_quote.set(None);
+            reply_quote_item.set(None);
             quick_menu_open.set(false);
             runtime_menu_open.set(false);
             popover_dismissed_text.set(None);
             popover_selected_idx.set(0);
+
+            if let Some((q_bot_id, q_item_id, _)) = active_quote_item
+                && q_bot_id == bot_id
+                && !is_btw
+            {
+                bridge.send(BotSpaceCommand::UpdateItemStatus {
+                    bot_id: q_bot_id,
+                    item_id: q_item_id,
+                    status: BotItemStatus::Working,
+                });
+            }
 
             if is_generating && !is_btw {
                 bridge.send(BotSpaceCommand::EnqueueComposerMessage {
@@ -5058,6 +5110,14 @@ pub fn render_direct_chat_stage(
                     .count();
                 let home_session_count =
                     topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
+                let live_active_here = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .is_some_and(|live| live.bot_id == status.bot.id);
+                let live_active_other_bot = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .and_then(|live| (live.bot_id != status.bot.id).then(|| live.bot_name.clone()));
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -5078,6 +5138,8 @@ pub fn render_direct_chat_stage(
                     active_topic_is_home,
                     active_topic_is_archived,
                     left_sidebar_visible: snap.left_sidebar_visible,
+                    live_active_here,
+                    live_active_other_bot,
                     locale: snap.locale,
                     theme,
                 })
@@ -5508,6 +5570,82 @@ pub fn render_direct_chat_stage(
                             ),
                     );
                 }
+
+                let bridge_live = bridge_top_right.clone();
+                let bid_live = bid_top_right.clone();
+                let live_here = hdr.live_active_here;
+                let live_other = hdr.live_active_other_bot.is_some();
+                let live_pill_bg = if live_here {
+                    with_alpha(theme.success, 0.14)
+                } else {
+                    with_alpha(theme.surface_elevated, 0.94)
+                };
+                let live_pill_border = if live_here {
+                    with_alpha(theme.success, 0.34)
+                } else {
+                    theme.border_subtle
+                };
+                let live_pill_fg = if live_here {
+                    theme.success
+                } else {
+                    theme.fg_secondary
+                };
+                let live_label = if live_here {
+                    hdr.locale.tr("Live", "协同中", "協同中")
+                } else if live_other {
+                    hdr.locale.tr("Switch co-pilot", "切换协同", "切換協同")
+                } else {
+                    hdr.locale
+                        .tr("Start co-pilot", "开启实时协同", "開啟即時協同")
+                };
+                let mut live_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        history_menu_open.set(false);
+                        quick_menu_open.set(false);
+                        runtime_menu_open.set(false);
+                        bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
+                            bot_id: bid_live.clone(),
+                        });
+                    })
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(live_pill_bg)
+                    .border_1()
+                    .border_color(live_pill_border)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if live_here {
+                            with_alpha(theme.success, 0.20)
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.97));
+                if live_here {
+                    let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
+                    if !crate::effective_reduce_motion() {
+                        live_dot = live_dot.animate_pulse();
+                    }
+                    live_btn = live_btn.child(live_dot);
+                }
+                row = row.child(
+                    live_btn
+                        .child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg))
+                        .child(
+                            text(live_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(live_pill_fg),
+                        ),
+                );
 
                 let bridge_new_topic = bridge_top_right.clone();
                 let bid_new_topic = bid_top_right.clone();
@@ -6770,6 +6908,23 @@ pub fn render_direct_chat_stage(
                             ),
                         ));
                     }
+                    DirectStreamEntry::LiveCoPilotSummary {
+                        item_id, summary, ..
+                    } => {
+                        stream = stream.child(view().w_full().min_w(px(0.0)).pt(px(10.0)).child(
+                            render_live_copilot_summary_card(
+                                item_id,
+                                summary,
+                                &memo.bot_id,
+                                pal,
+                                bot_max_w,
+                                locale,
+                                theme,
+                                bridge.clone(),
+                                live_summary_collapsed,
+                            ),
+                        ));
+                    }
                     DirectStreamEntry::BotEvent {
                         event,
                         target_visual,
@@ -7264,10 +7419,11 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    // 2a. Isolated inline Needs-You cards (bot inbox items, worker approvals, and
-    //     cross-topic permission prompts) mounted directly below `stream_view`.
-    //     Decoupled from `DirectStreamMemo` so worker/cross-topic approval churn and
-    //     toggling tool details never unmount historical chat bubbles or clear selection.
+    // 2a. Isolated Needs-You tray (security approvals pinned expanded at top;
+    //     work-item input prompts grouped in a collapsible sticky dock above the
+    //     composer). Decoupled from `DirectStreamMemo` and mounted as a floating
+    //     overlay above `composer` so worker/cross-topic approval churn never
+    //     unmounts historical bubbles or shifts the scroll viewport height.
     let direct_needs_you_memo_sig = {
         let bot_id = bot_id.clone();
         computed(move || {
@@ -7275,6 +7431,15 @@ pub fn render_direct_chat_stage(
             snapshot.with(|snap| direct_needs_you_memo(snap, &bot_id, theme))
         })
     };
+
+    effect(move || {
+        let has_cards = direct_needs_you_memo_sig
+            .get()
+            .is_some_and(|memo| !memo.needs_you.is_empty());
+        if !has_cards && needs_you_tray_height.get_untracked() > 0.0 {
+            needs_you_tray_height.set(0.0);
+        }
+    });
 
     let direct_needs_you_view = {
         let bridge = bridge.clone();
@@ -7289,42 +7454,66 @@ pub fn render_direct_chat_stage(
             let locale = memo.locale;
             let pal = bot_palette(memo.tile_color, theme.dark);
             let expanded_tech = expanded_approval_tech.get();
-            let mut col = view()
+            let more_open_id = expanded_needs_you_more.get();
+
+            let mut approvals: Vec<&DirectNeedsYouCardMemo> = Vec::new();
+            let mut work_items: Vec<&DirectNeedsYouCardMemo> = Vec::new();
+            for card_memo in &memo.needs_you {
+                if card_memo.entry.approval_request_id.is_some() {
+                    approvals.push(card_memo);
+                } else {
+                    work_items.push(card_memo);
+                }
+            }
+
+            let mut tray = view()
                 .w_full()
                 .min_w(px(0.0))
                 .max_w(memo.content_max_w)
-                .px(px(24.0));
+                .gap(px(8.0))
+                .pointer_events(PointerEvents::Auto);
 
-            for card_memo in &memo.needs_you {
+            // A. Security / tool permission approval cards — always visible on top, never collapsed.
+            for card_memo in approvals {
                 let entry = &card_memo.entry;
-                let item_id = entry.item_id.clone();
-                let approval_request_id = entry.approval_request_id.clone();
+                let Some(req_id) = entry.approval_request_id.clone() else {
+                    continue;
+                };
                 let approval_session_id = entry
                     .worker_session_id
                     .clone()
                     .unwrap_or_else(|| entry.session_id.clone());
-                let (display_title, detail_text, tech_ref) = if approval_request_id.is_some() {
-                    humanize_permission_card(&memo.bot_name, &entry.title, &entry.detail, locale)
-                } else {
-                    (entry.title.clone(), entry.detail.clone(), None)
-                };
-                let tech_key = approval_request_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_string())
-                    .unwrap_or_else(|| entry.title.clone());
+                let (display_title, detail_text, tech_ref) =
+                    humanize_permission_card(&memo.bot_name, &entry.title, &entry.detail, locale);
+                let tech_key = req_id.clone();
                 let show_tech = expanded_tech.contains(&tech_key);
+                let is_remote = entry.source_instance_id.is_some();
+
+                let b_deny = bridge.clone();
+                let bid_deny = memo.bot_id.clone();
+                let sid_deny = approval_session_id.clone();
+                let rid_deny = req_id.clone();
+
+                let b_always = bridge.clone();
+                let bid_always = memo.bot_id.clone();
+                let sid_always = approval_session_id.clone();
+                let rid_always = req_id.clone();
+
+                let b_allow = bridge.clone();
+                let bid_allow = memo.bot_id.clone();
+                let sid_allow = approval_session_id;
+                let rid_allow = req_id;
 
                 let mut card = view()
-                    .flex_shrink(1.0)
                     .w_full()
                     .min_w(px(0.0))
-                    .max_w(px(540.0))
-                    .p(px(14.0))
-                    .rounded(px(18.0))
-                    .bg(theme.surface_card)
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .bg(with_alpha(theme.surface_elevated, 0.98))
                     .border(px(1.0))
-                    .border_color(with_alpha(pal.accent, 0.28))
-                    .gap(px(9.0))
+                    .border_color(with_alpha(theme.danger, 0.34))
+                    .shadow_md()
+                    .gap(px(8.0))
                     .child(
                         view()
                             .w_full()
@@ -7344,21 +7533,21 @@ pub fn render_direct_chat_stage(
                                         view()
                                             .size(px(22.0))
                                             .rounded(px(7.0))
-                                            .bg(pal.soft_tint)
+                                            .bg(with_alpha(theme.danger, 0.13))
                                             .items_center()
                                             .justify_center()
                                             .flex_shrink_0()
                                             .child(
                                                 svg(icons::shield_alert())
                                                     .size(px(12.5))
-                                                    .text_color(pal.accent),
+                                                    .text_color(theme.danger),
                                             ),
                                     )
                                     .child(
                                         text(display_title)
                                             .flex_1()
                                             .min_w(px(0.0))
-                                            .text_size(px(13.5))
+                                            .text_size(px(13.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.fg)
                                             .truncate(),
@@ -7401,9 +7590,9 @@ pub fn render_direct_chat_stage(
                                     ));
                                 }
                                 right.child(badge_pill(
-                                    locale.tr("Quick check", "请你确认", "請你確認"),
-                                    pal.soft_tint,
-                                    pal.accent,
+                                    locale.tr("Approval needed", "需要授权", "需要授權"),
+                                    with_alpha(theme.danger, 0.13),
+                                    theme.danger,
                                 ))
                             }),
                     );
@@ -7411,7 +7600,7 @@ pub fn render_direct_chat_stage(
                 if !detail_text.trim().is_empty() {
                     card = card.child(
                         text(detail_text)
-                            .text_size(px(12.5))
+                            .text_size(px(12.0))
                             .text_color(theme.fg_secondary),
                     );
                 }
@@ -7471,189 +7660,649 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
-                if let Some(req_id) = approval_request_id {
-                    let is_remote = entry.source_instance_id.is_some();
-
-                    let b_deny = bridge.clone();
-                    let bid_deny = memo.bot_id.clone();
-                    let sid_deny = approval_session_id.clone();
-                    let rid_deny = req_id.clone();
-
-                    let b_always = bridge.clone();
-                    let bid_always = memo.bot_id.clone();
-                    let sid_always = approval_session_id.clone();
-                    let rid_always = req_id.clone();
-
-                    let b_allow = bridge.clone();
-                    let bid_allow = memo.bot_id.clone();
-                    let sid_allow = approval_session_id;
-                    let rid_allow = req_id;
-
-                    card = card.child(
-                        view()
-                            .w_full()
-                            .pt(px(2.0))
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .child(pill_button(
-                                locale.tr("Not now", "暂时不用", "暫時不用"),
-                                Some(icons::x_mark()),
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.fg_secondary,
-                                None,
-                                move || {
-                                    if is_remote {
-                                        b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_deny.clone(),
-                                            local_approval_id: rid_deny.clone(),
-                                            response: vibex_core::PermissionResponseKind::Deny,
-                                        });
-                                    } else {
-                                        b_deny.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_deny.clone(),
-                                            session_id: sid_deny.clone(),
-                                            request_id: rid_deny.clone(),
-                                            response: vibex_core::PermissionResponseKind::Deny,
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(pill_button(
-                                locale.tr("Always in this chat", "本对话始终允许", "本對話始終允許"),
-                                None,
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.fg_secondary,
-                                None,
-                                move || {
-                                    if is_remote {
-                                        b_always.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_always.clone(),
-                                            local_approval_id: rid_always.clone(),
-                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
-                                        });
-                                    } else {
-                                        b_always.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_always.clone(),
-                                            session_id: sid_always.clone(),
-                                            request_id: rid_always.clone(),
-                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(gradient_button(
-                                locale.tr("Allow", "好的，允许", "好的，允許"),
-                                Some(icons::check()),
-                                pal.grad_from,
-                                pal.grad_to,
-                                pal.bubble_fg,
-                                false,
-                                move || {
-                                    if is_remote {
-                                        b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_allow.clone(),
-                                            local_approval_id: rid_allow.clone(),
-                                            response: vibex_core::PermissionResponseKind::Approve,
-                                        });
-                                    } else {
-                                        b_allow.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_allow.clone(),
-                                            session_id: sid_allow.clone(),
-                                            request_id: rid_allow.clone(),
-                                            response: vibex_core::PermissionResponseKind::Approve,
-                                        });
-                                    }
-                                },
-                            )),
-                    );
-                } else {
-                    let mut action_bar = view()
+                card = card.child(
+                    view()
                         .w_full()
                         .pt(px(2.0))
                         .flex_row()
                         .flex_wrap()
                         .items_center()
                         .justify_end()
-                        .gap(px(6.0));
-                    if entry.unread {
-                        let b_read = bridge.clone();
-                        let bid_read = memo.bot_id.clone();
-                        let key_read = entry.id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Mark read", "标记已读", "標記已讀"),
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Deny", "拒绝", "拒絕"),
+                            Some(icons::x_mark()),
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                if is_remote {
+                                    b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_deny.clone(),
+                                        local_approval_id: rid_deny.clone(),
+                                        response: vibex_core::PermissionResponseKind::Deny,
+                                    });
+                                } else {
+                                    b_deny.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_deny.clone(),
+                                        session_id: sid_deny.clone(),
+                                        request_id: rid_deny.clone(),
+                                        response: vibex_core::PermissionResponseKind::Deny,
+                                    });
+                                }
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Always in this chat", "本对话始终允许", "本對話始終允許"),
                             None,
                             theme.surface_subtle,
                             theme.surface_hover,
                             theme.fg_secondary,
                             None,
                             move || {
-                                b_read.send(BotSpaceCommand::MarkInboxState {
-                                    bot_id: bid_read.clone(),
-                                    item_key: key_read.clone(),
-                                    state: BotInboxMarkState::Read,
-                                })
+                                if is_remote {
+                                    b_always.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_always.clone(),
+                                        local_approval_id: rid_always.clone(),
+                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                    });
+                                } else {
+                                    b_always.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_always.clone(),
+                                        session_id: sid_always.clone(),
+                                        request_id: rid_always.clone(),
+                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                    });
+                                }
                             },
-                        ));
-                    }
-                    if let Some(iid) = item_id {
-                        let b_dismiss = bridge.clone();
-                        let bid = memo.bot_id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Mark resolved", "标记已处理", "標記已處理"),
+                        ))
+                        .child(gradient_button(
+                            locale.tr("Allow", "允许执行", "允許執行"),
                             Some(icons::check()),
-                            theme.surface_subtle,
-                            theme.surface_hover,
-                            theme.fg,
-                            None,
+                            pal.grad_from,
+                            pal.grad_to,
+                            pal.bubble_fg,
+                            false,
                             move || {
-                                b_dismiss.send(BotSpaceCommand::DismissNeedsYou {
-                                    bot_id: bid.clone(),
-                                    item_id: iid.clone(),
-                                })
+                                if is_remote {
+                                    b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_allow.clone(),
+                                        local_approval_id: rid_allow.clone(),
+                                        response: vibex_core::PermissionResponseKind::Approve,
+                                    });
+                                } else {
+                                    b_allow.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_allow.clone(),
+                                        session_id: sid_allow.clone(),
+                                        request_id: rid_allow.clone(),
+                                        response: vibex_core::PermissionResponseKind::Approve,
+                                    });
+                                }
                             },
-                        ));
-                    } else {
-                        let b_clear = bridge.clone();
-                        let bid_clear = memo.bot_id.clone();
-                        let key_clear = entry.id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Clear", "清除", "清除"),
-                            Some(icons::check()),
-                            pal.soft_tint,
-                            theme.surface_hover,
-                            pal.accent,
-                            None,
-                            move || {
-                                b_clear.send(BotSpaceCommand::MarkInboxState {
-                                    bot_id: bid_clear.clone(),
-                                    item_key: key_clear.clone(),
-                                    state: BotInboxMarkState::Cleared,
-                                })
-                            },
-                        ));
-                    }
-                    card = card.child(action_bar);
-                }
-
-                col = col.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(12.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(card),
+                        )),
                 );
+
+                tray = tray.child(card);
             }
 
-            col.into_element()
+            // B. Work-item input prompts — collapsible sticky dock above composer.
+            if !work_items.is_empty() {
+                let multi = work_items.len() >= 2;
+                let expanded = needs_you_work_expanded.get().unwrap_or(!multi);
+                let now_ms = unix_timestamp_ms();
+                let default_snooze_ms = build_smart_snooze_presets(now_ms, 0)
+                    .first()
+                    .map(|preset| preset.until_ms)
+                    .unwrap_or(now_ms + 2 * 60 * 60 * 1000);
+
+                let mut dock = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded(px(16.0))
+                    .bg(with_alpha(theme.surface_elevated, 0.98))
+                    .border(px(1.0))
+                    .border_color(with_alpha(pal.accent, 0.28))
+                    .shadow_md()
+                    .overflow_hidden();
+
+                if multi || !expanded {
+                    let count_str = work_items.len().to_string();
+                    let header_title = if work_items.len() == 1 {
+                        work_items[0].entry.title.clone()
+                    } else {
+                        locale.tr_fmt(
+                            "{count} items need your input",
+                            "{count} 项工作待你回复",
+                            "{count} 項工作待你回覆",
+                            &[("count", count_str)],
+                        )
+                    };
+                    let nums_preview: String = work_items
+                        .iter()
+                        .filter_map(|c| c.entry.item_number.map(|n| format!("#{n}")))
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let toggle_label = if expanded {
+                        locale.tr("Collapse", "收起", "收起")
+                    } else {
+                        locale.tr("Expand", "展开", "展開")
+                    };
+                    let next_expanded = !expanded;
+
+                    let mut left = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .size(px(20.0))
+                                .rounded(px(6.0))
+                                .bg(pal.soft_tint)
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    svg(icons::message_circle())
+                                        .size(px(11.5))
+                                        .text_color(pal.accent),
+                                ),
+                        )
+                        .child(
+                            text(header_title)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        );
+                    if multi && !nums_preview.is_empty() {
+                        left = left.child(badge_pill(
+                            nums_preview,
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    }
+
+                    dock = dock.child(
+                        button()
+                            .on_press(move || needs_you_work_expanded.set(Some(next_expanded)))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(12.0))
+                            .py(px(8.5))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(left)
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(toggle_label)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(
+                                        svg(if expanded {
+                                            icons::chevron_down()
+                                        } else {
+                                            icons::chevron_up()
+                                        })
+                                        .size(px(11.0))
+                                        .text_color(theme.fg_muted),
+                                    ),
+                            ),
+                    );
+                }
+
+                if expanded {
+                    if multi {
+                        dock = dock.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+                    }
+                    let mut list = view().w_full().min_w(px(0.0));
+                    for (idx, card_memo) in work_items.iter().enumerate() {
+                        let entry = &card_memo.entry;
+                        if idx > 0 {
+                            list = list.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+                        }
+                        let item_id = entry.item_id.clone();
+                        let is_more_open = more_open_id.as_deref() == Some(entry.id.as_str());
+
+                        let mut title_row_left = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0));
+                        if !multi {
+                            title_row_left = title_row_left.child(
+                                view()
+                                    .size(px(20.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.soft_tint)
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg(icons::message_circle())
+                                            .size(px(11.5))
+                                            .text_color(pal.accent),
+                                    ),
+                            );
+                        }
+                        title_row_left = title_row_left.child(
+                            button()
+                                .on_press(move || {
+                                    inspector_tab.set(0);
+                                    inspector_open.set(true);
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .cursor_pointer()
+                                .child(
+                                    text(entry.title.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        );
+
+                        let mut title_row_right = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0));
+                        if card_memo.is_other_topic {
+                            let b_jump = bridge.clone();
+                            let bid_jump = memo.bot_id.clone();
+                            let sid_jump = entry.session_id.clone();
+                            title_row_right = title_row_right.child(pill_button(
+                                locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
+                                None,
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_jump.send(BotSpaceCommand::SelectBotTopic {
+                                        bot_id: bid_jump.clone(),
+                                        session_id: sid_jump.clone(),
+                                    });
+                                },
+                            ));
+                        }
+                        if let Some(ref instance_label) = entry
+                            .source_instance_label
+                            .as_ref()
+                            .or(entry.source_instance_id.as_ref())
+                        {
+                            title_row_right = title_row_right.child(badge_pill(
+                                &format!("@{instance_label}"),
+                                theme.surface_subtle,
+                                theme.fg_secondary,
+                            ));
+                        }
+                        title_row_right = title_row_right.child(badge_pill(
+                            locale.tr("Needs input", "待你回复", "待你回覆"),
+                            pal.soft_tint,
+                            pal.accent,
+                        ));
+                        if !multi {
+                            title_row_right = title_row_right.child(icon_btn(
+                                icons::chevron_down(),
+                                22.0,
+                                11.0,
+                                theme.fg_muted,
+                                theme.surface_hover,
+                                None,
+                                move || needs_you_work_expanded.set(Some(false)),
+                            ));
+                        }
+
+                        let mut item_box = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .gap(px(7.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(title_row_left)
+                                    .child(title_row_right),
+                            );
+
+                        if !entry.detail.trim().is_empty() {
+                            item_box = item_box.child(
+                                text(entry.detail.clone())
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_secondary),
+                            );
+                        }
+
+                        // Primary reply actions (left) + honest lifecycle controls (right).
+                        let mut primary_group =
+                            view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                        let quote_title = entry.title.clone();
+                        let quote_excerpt = make_quote_excerpt(&entry.detail);
+                        let quote_bot_id = memo.bot_id.clone();
+                        let quote_item_id = item_id.clone();
+                        let quote_session_id = entry.session_id.clone();
+                        let quote_is_other_topic = card_memo.is_other_topic;
+                        let quote_bridge = bridge.clone();
+                        let quote_input_ref = composer_input_ref;
+
+                        if !entry.options.is_empty()
+                            && let Some(ref iid) = item_id
+                        {
+                            for (opt_idx, opt) in entry.options.iter().take(4).enumerate() {
+                                let b_opt = bridge.clone();
+                                let bid_opt = memo.bot_id.clone();
+                                let iid_opt = iid.clone();
+                                let sid_opt = entry.session_id.clone();
+                                let title_opt = entry.title.clone();
+                                let reply_opt = opt.clone();
+                                let (bg, hover_bg, fg) = if opt_idx == 0 {
+                                    (pal.soft_tint, theme.surface_hover, pal.accent)
+                                } else {
+                                    (theme.surface_subtle, theme.surface_hover, theme.fg)
+                                };
+                                primary_group = primary_group.child(pill_button(
+                                    opt.clone(),
+                                    None,
+                                    bg,
+                                    hover_bg,
+                                    fg,
+                                    None,
+                                    move || {
+                                        expanded_needs_you_more.set(None);
+                                        b_opt.send(BotSpaceCommand::ReplyNeedsYouItem {
+                                            bot_id: bid_opt.clone(),
+                                            item_id: iid_opt.clone(),
+                                            session_id: sid_opt.clone(),
+                                            item_title: title_opt.clone(),
+                                            reply_text: reply_opt.clone(),
+                                        });
+                                    },
+                                ));
+                            }
+                            primary_group = primary_group.child(pill_button(
+                                locale.tr("Custom reply", "自定义回复", "自訂回覆"),
+                                Some(icons::reply()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    if quote_is_other_topic {
+                                        quote_bridge.send(BotSpaceCommand::SelectBotTopic {
+                                            bot_id: quote_bot_id.clone(),
+                                            session_id: quote_session_id.clone(),
+                                        });
+                                    }
+                                    reply_quote
+                                        .set(Some((quote_title.clone(), quote_excerpt.clone())));
+                                    reply_quote_item.set(quote_item_id.clone().map(|iid| {
+                                        (quote_bot_id.clone(), iid, quote_session_id.clone())
+                                    }));
+                                    quote_input_ref.focus();
+                                },
+                            ));
+                        } else {
+                            primary_group = primary_group.child(pill_button(
+                                locale.tr("Reply", "回复此项", "回覆此項"),
+                                Some(icons::reply()),
+                                pal.soft_tint,
+                                theme.surface_hover,
+                                pal.accent,
+                                None,
+                                move || {
+                                    if quote_is_other_topic {
+                                        quote_bridge.send(BotSpaceCommand::SelectBotTopic {
+                                            bot_id: quote_bot_id.clone(),
+                                            session_id: quote_session_id.clone(),
+                                        });
+                                    }
+                                    reply_quote
+                                        .set(Some((quote_title.clone(), quote_excerpt.clone())));
+                                    reply_quote_item.set(quote_item_id.clone().map(|iid| {
+                                        (quote_bot_id.clone(), iid, quote_session_id.clone())
+                                    }));
+                                    quote_input_ref.focus();
+                                },
+                            ));
+                        }
+
+                        let mut secondary_group =
+                            view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        if let Some(ref iid) = item_id {
+                            let b_snz = bridge.clone();
+                            let bid_snz = memo.bot_id.clone();
+                            let iid_snz = iid.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Snooze", "稍后提醒", "稍後提醒"),
+                                Some(icons::clock()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    expanded_needs_you_more.set(None);
+                                    b_snz.send(BotSpaceCommand::SnoozeItem {
+                                        bot_id: bid_snz.clone(),
+                                        item_id: iid_snz.clone(),
+                                        until_ms: default_snooze_ms,
+                                    });
+                                },
+                            ));
+
+                            let b_done = bridge.clone();
+                            let bid_done = memo.bot_id.clone();
+                            let iid_done = iid.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Done", "完成任务", "完成任務"),
+                                Some(icons::check()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg,
+                                None,
+                                move || {
+                                    expanded_needs_you_more.set(None);
+                                    b_done.send(BotSpaceCommand::UpdateItemStatus {
+                                        bot_id: bid_done.clone(),
+                                        item_id: iid_done.clone(),
+                                        status: BotItemStatus::Done,
+                                    });
+                                },
+                            ));
+
+                            let entry_id_toggle = entry.id.clone();
+                            secondary_group = secondary_group.child(icon_btn(
+                                icons::more_horizontal(),
+                                28.0,
+                                13.0,
+                                if is_more_open {
+                                    pal.accent
+                                } else {
+                                    theme.fg_muted
+                                },
+                                theme.surface_hover,
+                                if is_more_open {
+                                    Some(pal.soft_tint)
+                                } else {
+                                    Some(theme.surface_subtle)
+                                },
+                                move || {
+                                    expanded_needs_you_more.update(|cur| {
+                                        if cur.as_deref() == Some(entry_id_toggle.as_str()) {
+                                            *cur = None;
+                                        } else {
+                                            *cur = Some(entry_id_toggle.clone());
+                                        }
+                                    });
+                                },
+                            ));
+                        } else {
+                            let b_clear = bridge.clone();
+                            let bid_clear = memo.bot_id.clone();
+                            let key_clear = entry.id.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Clear", "清除", "清除"),
+                                Some(icons::check()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_clear.send(BotSpaceCommand::MarkInboxState {
+                                        bot_id: bid_clear.clone(),
+                                        item_key: key_clear.clone(),
+                                        state: BotInboxMarkState::Cleared,
+                                    });
+                                },
+                            ));
+                        }
+
+                        item_box = item_box.child(
+                            view()
+                                .w_full()
+                                .pt(px(2.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(primary_group)
+                                .child(secondary_group),
+                        );
+
+                        if is_more_open && let Some(ref iid) = item_id {
+                            let b_cancel = bridge.clone();
+                            let bid_cancel = memo.bot_id.clone();
+                            let iid_cancel = iid.clone();
+                            let b_hide = bridge.clone();
+                            let bid_hide = memo.bot_id.clone();
+                            let iid_hide = iid.clone();
+                            item_box = item_box.child(
+                                view()
+                                    .w_full()
+                                    .pt(px(4.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(pill_button(
+                                        locale.tr("View in inspector", "在侧栏查看", "在側欄檢視"),
+                                        Some(icons::panel_right()),
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            inspector_tab.set(0);
+                                            inspector_open.set(true);
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        locale.tr("Hide reminder", "仅隐藏提醒", "僅隱藏提醒"),
+                                        None,
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            b_hide.send(BotSpaceCommand::DismissNeedsYou {
+                                                bot_id: bid_hide.clone(),
+                                                item_id: iid_hide.clone(),
+                                            });
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        locale.tr("Cancel item", "取消任务", "取消任務"),
+                                        Some(icons::x_mark()),
+                                        with_alpha(theme.danger, 0.11),
+                                        with_alpha(theme.danger, 0.19),
+                                        theme.danger,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            b_cancel.send(BotSpaceCommand::UpdateItemStatus {
+                                                bot_id: bid_cancel.clone(),
+                                                item_id: iid_cancel.clone(),
+                                                status: BotItemStatus::Canceled,
+                                            });
+                                        },
+                                    )),
+                            );
+                        }
+
+                        list = list.child(item_box);
+                    }
+                    if multi {
+                        dock = dock.child(
+                            scroll()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_h(px(230.0))
+                                .child(list),
+                        );
+                    } else {
+                        dock = dock.child(list);
+                    }
+                }
+
+                tray = tray.child(dock);
+            }
+
+            tray.into_element()
         })
     };
+
+    let direct_needs_you_tray_overlay = view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(move || px(composer_height.get() + 6.0))
+        .z_index(9)
+        .px(px(24.0))
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = if bounds.size.height.0 > 1.0 {
+                bounds.size.height.0 + 6.0
+            } else {
+                0.0
+            };
+            if (needs_you_tray_height.get_untracked() - h).abs() > 0.5 {
+                needs_you_tray_height.set(h);
+            }
+        })
+        .child(direct_needs_you_view);
 
     // 2b. Streaming-isolated inline offer cards mounted directly below `direct_needs_you_view`
     //     inside the scroll container. Keyed on a memo that omits streaming text deltas
@@ -8001,7 +8650,10 @@ pub fn render_direct_chat_stage(
                 memo.content_max_w,
                 memo.locale,
                 memo.theme,
-                move || reply_quote.set(None),
+                move || {
+                    reply_quote.set(None);
+                    reply_quote_item.set(None);
+                },
             ))
             .into_element()
     });
@@ -8190,7 +8842,9 @@ pub fn render_direct_chat_stage(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .bottom(move || px(composer_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX))
+        .bottom(move || {
+            px(composer_height.get() + needs_you_tray_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX)
+        })
         .z_index(8)
         .px(px(24.0))
         .items_center()
@@ -9067,6 +9721,10 @@ pub fn render_direct_chat_stage(
                                                 .set(Some(composer_text.get_untracked()));
                                             return;
                                         }
+                                        if expanded_needs_you_more.with_untracked(Option::is_some) {
+                                            expanded_needs_you_more.set(None);
+                                            return;
+                                        }
                                         if tool_drawer_open.get_untracked()
                                             && !history_menu_open.get_untracked()
                                             && bubble_context_menu.with_untracked(|m| m.is_none())
@@ -9633,6 +10291,7 @@ pub fn render_direct_chat_stage(
                                         move || {
                                             quick_menu_open.set(false);
                                             reply_quote.set(None);
+                                            reply_quote_item.set(None);
                                             pending_outgoing.update(PendingOutgoingState::clear);
                                             b_fresh.send(BotSpaceCommand::CreateDirectTopic {
                                                 bot_id: bid_fresh.clone(),
@@ -9734,10 +10393,11 @@ pub fn render_direct_chat_stage(
                         .w_full()
                         .min_w(px(0.0))
                         .items_center()
-                        .pb(px(DIRECT_STREAM_BOTTOM_PADDING_PX))
+                        .pb(move || {
+                            px(DIRECT_STREAM_BOTTOM_PADDING_PX + needs_you_tray_height.get())
+                        })
                         .child(direct_banners_view)
                         .child(stream_view)
-                        .child(direct_needs_you_view)
                         .child(direct_offers_view),
                 ),
         )
@@ -9747,6 +10407,7 @@ pub fn render_direct_chat_stage(
         .child(top_right_controls)
         .child(composer)
         .child(predicted_tab_binding)
+        .child(direct_needs_you_tray_overlay)
         .child(activity_pill_overlay)
         .child(composer_overlay)
         .child(history_popover_overlay)
@@ -13341,6 +14002,317 @@ fn render_context_reset_divider(
         .child(view().flex_1().h(px(1.0)).bg(line_color))
         .child(center)
         .child(view().flex_1().h(px(1.0)).bg(line_color))
+}
+
+fn format_live_summary_duration(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1_000;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3_600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs:02}s")
+        }
+    } else {
+        let hrs = total_secs / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        format!("{hrs}h {mins:02}m")
+    }
+}
+
+fn live_summary_mode_label(mode: BotLiveCoPilotMode, locale: BotSpaceLocale) -> &'static str {
+    match mode {
+        BotLiveCoPilotMode::Guide => locale.tr("Guide", "指导", "指導"),
+        BotLiveCoPilotMode::CoOp => locale.tr("Co-op", "协同", "協同"),
+        BotLiveCoPilotMode::Demonstrate => locale.tr("Demonstrate", "示范", "示範"),
+    }
+}
+
+fn live_summary_end_reason_label(end_reason: &str, locale: BotSpaceLocale) -> Option<&'static str> {
+    if end_reason == bot_live_codes::IDLE_TIMEOUT {
+        Some(locale.tr("Idle timeout", "空闲断开", "閒置中斷"))
+    } else if end_reason == "handover" {
+        Some(locale.tr("Handed over", "已移交", "已移交"))
+    } else if end_reason == bot_live_codes::HARD_STOPPED {
+        Some(locale.tr("Stopped", "已急停", "已急停"))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_copilot_summary_card(
+    item_id: &str,
+    summary: &BotLiveSummary,
+    current_bot_id: &BotId,
+    pal: BotPalette,
+    max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    collapsed_set: Signal<HashSet<String>>,
+) -> impl IntoElement {
+    let is_collapsed = collapsed_set.with(|set| set.contains(item_id));
+    let toggle_id = item_id.to_string();
+    let title = locale.tr("Live co-pilot summary", "实时协同摘要", "即時協同摘要");
+    let mode_label = live_summary_mode_label(summary.mode, locale);
+    let duration_label = format_live_summary_duration(summary.duration_ms);
+    let actions_label = locale.tr_fmt(
+        "{count} actions",
+        "{count} 步操作",
+        "{count} 步操作",
+        &[("count", summary.action_count.to_string())],
+    );
+    let end_reason_badge = live_summary_end_reason_label(&summary.end_reason, locale);
+
+    let mut header_meta = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(badge_pill(mode_label, pal.accent, pal.soft_tint))
+        .child(badge_pill(
+            duration_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ))
+        .child(badge_pill(
+            actions_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ));
+    if let Some(reason_text) = end_reason_badge {
+        header_meta = header_meta.child(badge_pill(
+            reason_text,
+            theme.warning,
+            with_alpha(theme.warning, 0.14),
+        ));
+    }
+
+    let header = button()
+        .on_press(move || {
+            let key = toggle_id.clone();
+            collapsed_set.update(move |set| {
+                if !set.remove(&key) {
+                    set.insert(key);
+                }
+            });
+        })
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::laptop())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(pal.accent),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(header_meta),
+        )
+        .child(
+            svg(if is_collapsed {
+                icons::chevron_down()
+            } else {
+                icons::chevron_up()
+            })
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_muted),
+        );
+
+    let mut content_col = view().flex_1().min_w(px(0.0)).child(header);
+
+    if !is_collapsed {
+        let mut body = view()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(12.0))
+            .pb(px(10.0))
+            .gap(px(5.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .pt(px(8.0));
+
+        for bullet in summary.bullets.iter().take(5) {
+            body = body.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .mt(px(6.0))
+                            .size(px(4.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(pal.accent),
+                    )
+                    .child(
+                        text(bullet.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .line_height(LineHeight::Multiple(1.45))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        let action_btn = |icon_src: nsh_core::element::ImageSrc,
+                          label: &'static str,
+                          accent_fg: Hsla,
+                          bg: Hsla,
+                          hover_bg: Hsla,
+                          on_press: Box<dyn Fn() + 'static>| {
+            button()
+                .on_press(on_press)
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .child(
+                    svg(icon_src)
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(accent_fg),
+                )
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                )
+        };
+
+        let mut footer = view()
+            .w_full()
+            .pt(px(6.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+
+        // 1. View desktop action audit ledger (Computer Panel).
+        {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::clipboard_list(),
+                locale.tr("View ledger", "查看账本", "檢視帳本"),
+                theme.fg_secondary,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenComputerPanel)),
+            ));
+        }
+
+        // 2. Open linked Worker session when delegated work exists.
+        if let Some(worker_sid) = summary.linked_worker_sessions.first().cloned() {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::terminal(),
+                locale.tr("Open Worker", "打开 Worker", "開啟 Worker"),
+                pal.accent,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenWorkerSession(worker_sid.clone()))),
+            ));
+        }
+
+        // 3. Undo owner-confirmed memory saved during this live session.
+        if let Some(journal_id) = summary.memory_journal_ids.first().cloned() {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::undo_ccw(),
+                locale.tr("Undo memory", "撤销记忆", "撤銷記憶"),
+                theme.warning,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || {
+                    b.send(BotSpaceCommand::UndoMemory {
+                        bot_id: bid.clone(),
+                        journal_id: journal_id.clone(),
+                    });
+                }),
+            ));
+        }
+
+        // 4. Resume Live Co-Pilot session with this Bot.
+        {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::mic(),
+                locale.tr("Resume live", "继续协同", "繼續協同"),
+                pal.accent,
+                pal.soft_tint,
+                with_alpha(pal.accent, 0.22),
+                Box::new(move || {
+                    b.send(BotSpaceCommand::OpenLiveCoPilot {
+                        bot_id: bid.clone(),
+                    });
+                }),
+            ));
+        }
+
+        body = body.child(footer);
+        content_col = content_col.child(body);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .justify_start()
+        .child(
+            view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .w_full()
+                .max_w(max_w)
+                .flex_row()
+                .items_stretch()
+                .rounded(px(14.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .overflow_hidden()
+                .child(view().w(px(2.0)).flex_shrink_0().bg(pal.accent))
+                .child(content_col),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19140,6 +20112,7 @@ mod tests {
             worker_session_id: None,
             title: "Needs approval on Beta".into(),
             detail: "Unrelated".into(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
@@ -19211,6 +20184,7 @@ mod tests {
             worker_session_id: None,
             title: "Approve push".into(),
             detail: "Waiting for confirmation".into(),
+            options: Vec::new(),
             approval_request_id: Some("req-1".into()),
             source_instance_id: None,
             source_instance_label: None,
@@ -22047,6 +23021,7 @@ mod tests {
             worker_session_id: Some(sid_worker_1),
             title: "Worker wants shell access".into(),
             detail: "cargo test".into(),
+            options: Vec::new(),
             approval_request_id: Some("req-worker-1".into()),
             source_instance_id: None,
             source_instance_label: None,
@@ -22063,6 +23038,7 @@ mod tests {
             worker_session_id: None,
             title: "Side topic check".into(),
             detail: "Please review".into(),
+            options: Vec::new(),
             approval_request_id: Some("req-side-1".into()),
             source_instance_id: None,
             source_instance_label: None,
@@ -22494,6 +23470,7 @@ mod tests {
                                                 worker_session_id: Some(sid_w1_ny.clone()),
                                                 title: "Approve worker tool".into(),
                                                 detail: "Run tests in worktree".into(),
+                                                options: Vec::new(),
                                                 approval_request_id: Some("req-mounted-1".into()),
                                                 source_instance_id: None,
                                                 source_instance_label: None,
@@ -22510,6 +23487,7 @@ mod tests {
                                                 worker_session_id: None,
                                                 title: "CROSS_TOPIC_NEEDS_YOU".into(),
                                                 detail: "Waiting in another topic".into(),
+                                                options: Vec::new(),
                                                 approval_request_id: None,
                                                 source_instance_id: None,
                                                 source_instance_label: None,
@@ -22869,5 +23847,523 @@ mod tests {
             tree.text_node("RefSessionV2").is_some(),
             "renaming a referenced session must update its rendered inline token"
         );
+    }
+
+    #[test]
+    fn live_copilot_summary_helpers_format_duration_and_avoid_trailing_ellipses() {
+        use super::{
+            BotLiveCoPilotMode, BotSpaceLocale, bot_live_codes, format_live_summary_duration,
+            live_summary_end_reason_label, live_summary_mode_label,
+        };
+        assert_eq!(format_live_summary_duration(0), "0s");
+        assert_eq!(format_live_summary_duration(42_500), "42s");
+        assert_eq!(format_live_summary_duration(120_000), "2m");
+        assert_eq!(format_live_summary_duration(135_000), "2m 15s");
+        assert_eq!(format_live_summary_duration(3_840_000), "1h 04m");
+
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for mode in [
+                BotLiveCoPilotMode::Guide,
+                BotLiveCoPilotMode::CoOp,
+                BotLiveCoPilotMode::Demonstrate,
+            ] {
+                let label = live_summary_mode_label(mode, locale);
+                assert!(!label.ends_with('…') && !label.ends_with("..."));
+            }
+            for reason in [
+                bot_live_codes::IDLE_TIMEOUT,
+                "handover",
+                bot_live_codes::HARD_STOPPED,
+            ] {
+                let badge = live_summary_end_reason_label(reason, locale).unwrap();
+                assert!(!badge.ends_with('…') && !badge.ends_with("..."));
+            }
+            assert!(live_summary_end_reason_label("owner_closed", locale).is_none());
+        }
+    }
+
+    #[test]
+    fn activity_pill_has_no_trailing_phantom_gap_when_headline_truncates() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Bounds, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{BotAvatar, BotExpressionState, BotId};
+
+        use super::{
+            BotSpaceLocale, BotToolActivityRow, BotToolActivityState, TurnToolActivitySummary,
+            render_bot_tool_activity_bar,
+        };
+        use crate::{
+            avatar::use_avatar_clock,
+            theme::{SpaceTheme, bot_palette},
+        };
+
+        #[derive(Default)]
+        struct MonoTextEngine;
+
+        impl TextEngine for MonoTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points(18.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn PillStage() -> impl IntoElement {
+            let bot_id = BotId::parse("bot_pill").unwrap();
+            let avatar = BotAvatar::default();
+            let theme = SpaceTheme::from_snapshot(&crate::bridge::BotSpaceSnapshot::default());
+            let pal = bot_palette(avatar.tile_color, theme.dark);
+            let clock = use_avatar_clock();
+            let activity = TurnToolActivitySummary {
+                turn_key: 1,
+                items: vec![
+                    BotToolActivityRow {
+                        key: "worker:1".into(),
+                        label: "后台 Agent 处理中：Fix 3 Bot UI bugs: sidebar close, card layout, composer height, and trailing width".into(),
+                        detail: None,
+                        state: BotToolActivityState::Running,
+                    },
+                    BotToolActivityRow {
+                        key: "tool:2".into(),
+                        label: "Checked status".into(),
+                        detail: None,
+                        state: BotToolActivityState::Completed,
+                    },
+                ],
+                running_count: 1,
+                failed_count: 0,
+            };
+            let drawer = signal(false);
+            view().size_full().child(render_bot_tool_activity_bar(
+                &bot_id,
+                &avatar,
+                BotExpressionState::Working,
+                &activity,
+                true,
+                pal,
+                theme,
+                BotSpaceLocale::ZhCn,
+                px(760.0).into(),
+                drawer,
+                || {},
+                clock,
+            ))
+        }
+
+        let mut core = Core::new(
+            MonoTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(400.0),
+            },
+        );
+        let root = Root::new::<PillStage>(|| ());
+        core.mount_root(&root);
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Create { id, kind } => {
+                        kinds.insert(id, kind);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                        children.entry(parent).or_default().push(child);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let badge_text = texts
+            .iter()
+            .find(|(_, txt)| txt.as_str() == "1/2")
+            .map(|(&id, _)| id)
+            .expect("count badge mounted");
+        let badge_box = *parents.get(&badge_text).expect("badge container");
+        let pill_id = *parents.get(&badge_box).expect("pill button");
+        let pill_frame = *frames.get(&pill_id).expect("pill frame");
+        let pill_children = children.get(&pill_id).expect("pill children");
+        let chevron_id = *pill_children.last().expect("trailing chevron");
+        let chevron_frame = *frames.get(&chevron_id).expect("chevron frame");
+        let chevron_right = chevron_frame.origin.x.0 + chevron_frame.size.width.0;
+        let trailing_space = pill_frame.size.width.0 - chevron_right;
+        assert!(
+            trailing_space <= 16.0,
+            "activity pill has phantom trailing gap ({trailing_space:.1}px): pill_w={}, chevron_right={chevron_right}",
+            pill_frame.size.width.0,
+        );
+    }
+
+    #[test]
+    fn needs_you_tray_separates_approvals_collapses_multi_items_and_dispatches_option_replies() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotItemStatus, BotLookAroundConfig,
+            BotMemoryConfig, BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_tray").unwrap();
+        let sid_main = VibexSessionId::parse("session_tray_main").unwrap();
+        let item_32 = BotItemId::new();
+        let item_30 = BotItemId::new();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![
+                BotNeedsYouEntry {
+                    id: "perm:req-push".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: None,
+                    item_number: None,
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "Run git push".into(),
+                    detail: "Approval required".into(),
+                    options: Vec::new(),
+                    approval_request_id: Some("req-push".into()),
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 3_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_32.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_32.clone()),
+                    item_number: Some(32),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#32 Issue #46 roadmap".into(),
+                    detail: "Pick Plan A or Plan B".into(),
+                    options: vec!["Plan A".into(), "Plan B".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 2_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_30.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_30.clone()),
+                    item_number: Some(30),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#30 Issue #101 rebase".into(),
+                    detail: "Should I dispatch the worker?".into(),
+                    options: Vec::new(),
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 1_500,
+                },
+            ],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        thread_local! {
+            static TRAY_SETUP: RefCell<Option<(BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+        TRAY_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn TrayStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = TRAY_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("tray setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<TrayStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut mounted: HashSet<NodeId> = HashSet::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    mounted: &mut HashSet<NodeId>| {
+            for _ in 0..6 {
+                let mut evs = Vec::new();
+                core.take_events(&mut evs);
+                for ev in evs {
+                    if let JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } = ev
+                    {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                }
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, .. } => {
+                            mounted.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                            mounted.insert(child);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            parents.remove(&id);
+                            mounted.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_pressable = |needle: &str,
+                              parents: &HashMap<NodeId, NodeId>,
+                              texts: &HashMap<NodeId, String>,
+                              pressable: &HashSet<NodeId>,
+                              mounted: &HashSet<NodeId>|
+         -> Option<NodeId> {
+            let mut cur = texts
+                .iter()
+                .find(|&(&id, txt)| mounted.contains(&id) && txt.as_str() == needle)
+                .map(|(&id, _)| id)?;
+            for _ in 0..24 {
+                if pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *parents.get(&cur)?;
+            }
+            None
+        };
+
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Approval card is immediately visible and labeled "Approval needed".
+        assert!(texts.values().any(|t| t == "Approval needed"));
+        // Multiple work items start collapsed into the compact dock summary bar.
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("2 items need your input"))
+        );
+        assert!(
+            !texts.values().any(|t| t == "Plan A"),
+            "multi-item work tray should start collapsed"
+        );
+        // Legacy "Mark read" button is gone.
+        assert!(!texts.values().any(|t| t == "Mark read"));
+
+        // Expand the work-item dock and click quick option "Plan A".
+        let expand_btn = find_pressable("Expand", &parents, &texts, &pressable, &mounted)
+            .expect("expand button");
+        core.component_event(expand_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        assert!(texts.values().any(|t| t == "Needs input"));
+        let plan_a_btn = find_pressable("Plan A", &parents, &texts, &pressable, &mounted)
+            .expect("Plan A option button");
+        core.component_event(plan_a_btn, EventKind::Press, &EventPayload::None);
+
+        let cmd = rx.try_recv().expect("option click emits ReplyNeedsYouItem");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::ReplyNeedsYouItem {
+                item_id,
+                reply_text,
+                ..
+            } if item_id == item_32 && reply_text == "Plan A"
+        ));
+
+        // Clicking Done on #30 emits UpdateItemStatus(Done) instead of misleading DismissNeedsYou.
+        let done_btn =
+            find_pressable("Done", &parents, &texts, &pressable, &mounted).expect("Done button");
+        core.component_event(done_btn, EventKind::Press, &EventPayload::None);
+        let cmd2 = rx.try_recv().expect("Done emits UpdateItemStatus");
+        assert!(matches!(
+            cmd2,
+            BotSpaceCommand::UpdateItemStatus {
+                status: BotItemStatus::Done,
+                ..
+            }
+        ));
     }
 }

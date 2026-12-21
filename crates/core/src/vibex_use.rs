@@ -1032,7 +1032,10 @@ pub enum VibexUseTool {
     BotOffer,
     BotCreate,
     BotMessagePeer,
+    BotRoutineList,
     BotRoutineCreate,
+    BotRoutineUpdate,
+    BotRoutineDelete,
     BotUpdateAvatar,
     BotTopicList,
     BotTopicCreate,
@@ -1071,7 +1074,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 76] = [
+    pub const ALL: [Self; 79] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1112,7 +1115,10 @@ impl VibexUseTool {
         Self::BotOffer,
         Self::BotCreate,
         Self::BotMessagePeer,
+        Self::BotRoutineList,
         Self::BotRoutineCreate,
+        Self::BotRoutineUpdate,
+        Self::BotRoutineDelete,
         Self::BotUpdateAvatar,
         Self::BotTopicList,
         Self::BotTopicCreate,
@@ -1192,7 +1198,10 @@ impl VibexUseTool {
             Self::BotOffer => "vibex_bot_offer",
             Self::BotCreate => "vibex_bot_create",
             Self::BotMessagePeer => "vibex_bot_message_peer",
+            Self::BotRoutineList => "vibex_bot_routine_list",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
+            Self::BotRoutineUpdate => "vibex_bot_routine_update",
+            Self::BotRoutineDelete => "vibex_bot_routine_delete",
             Self::BotUpdateAvatar => "vibex_bot_update_avatar",
             Self::BotTopicList => "vibex_bot_topic_list",
             Self::BotTopicCreate => "vibex_bot_topic_create",
@@ -1248,7 +1257,10 @@ impl VibexUseTool {
                 | Self::BotOffer
                 | Self::BotCreate
                 | Self::BotMessagePeer
+                | Self::BotRoutineList
                 | Self::BotRoutineCreate
+                | Self::BotRoutineUpdate
+                | Self::BotRoutineDelete
                 | Self::BotUpdateAvatar
                 | Self::BotTopicList
                 | Self::BotTopicCreate
@@ -1320,6 +1332,7 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::BotRoutineList
                 | Self::BotTopicList
                 | Self::ForgeGetStatus
                 | Self::ForgeListPrs
@@ -1675,10 +1688,25 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              slug, or display name, recording a visible inline peer-message notice in both \
              conversations."
         }
+        VibexUseTool::BotRoutineList => {
+            "List scheduled Routines for this Bot (or another named Bot on direct owner turns), \
+             including status, paused state, schedule, next/last run timestamps, prompt, and \
+             whether each entry is a built-in system routine such as look_around."
+        }
         VibexUseTool::BotRoutineCreate => {
             "Create a recurring or one-shot scheduled Routine for this Bot (or another named \
              Bot) such as a daily digest, periodic check, or reminder, and emit an inline \
              routine-created notice in the conversation."
+        }
+        VibexUseTool::BotRoutineUpdate => {
+            "Update an existing custom Bot Routine by taskId: pause or resume it, or modify its \
+             title, prompt, or schedule. Call vibex_bot_routine_list first to confirm the taskId. \
+             Built-in system routines (such as look_around) cannot be modified via this tool."
+        }
+        VibexUseTool::BotRoutineDelete => {
+            "Soft-delete an existing custom Bot Routine by taskId. Call vibex_bot_routine_list \
+             first to confirm the taskId. Built-in system routines (such as look_around) cannot \
+             be deleted via this tool."
         }
         VibexUseTool::BotUpdateAvatar => {
             "Update this Bot's (or another named Bot's) visual avatar — either by sculpting a \
@@ -2391,7 +2419,13 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "prNumber": { "type": "integer", "minimum": 1 },
                 "prUrl": string("Optional pull request URL."),
                 "questionPrompt": string("Blocking question shown to the user when status='needs_you'."),
-                "questionDetail": string("Optional extra context for the blocking question.")
+                "questionDetail": string("Optional extra context for the blocking question."),
+                "questionOptions": {
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": { "type": "string" },
+                    "description": "Optional 2-4 concise one-click reply options shown when status='needs_you' (for example ['Plan A', 'Plan B'] or ['Rebase and push', 'Hold for now'])."
+                }
             },
             "required": ["title", "status"]
         }),
@@ -2494,6 +2528,12 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["targetBot", "message"]
         }),
+        VibexUseTool::BotRoutineList => json!({
+            "type": "object",
+            "properties": {
+                "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot. Specifying another Bot requires a direct owner turn.")
+            }
+        }),
         VibexUseTool::BotRoutineCreate => json!({
             "type": "object",
             "properties": {
@@ -2512,6 +2552,38 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "timezone": string("Optional IANA timezone name (defaults to local/UTC).")
             },
             "required": ["title", "prompt"]
+        }),
+        VibexUseTool::BotRoutineUpdate => json!({
+            "type": "object",
+            "properties": {
+                "taskId": string("Target Bot routine taskId returned by vibex_bot_routine_list or vibex_bot_routine_create."),
+                "targetBot": string("Optional Bot ID, slug, or display name that owns the routine. Defaults to the current Bot. Specifying another Bot requires a direct owner turn."),
+                "paused": {
+                    "type": "boolean",
+                    "description": "Optional pause state: true to pause the routine, false to resume it."
+                },
+                "title": string("Optional new routine title shown in the Details panel."),
+                "prompt": string("Optional new instructions executed whenever the routine runs."),
+                "scheduleKind": {
+                    "type": "string",
+                    "enum": ["daily", "interval", "once"],
+                    "description": "Optional new schedule type ('daily', 'interval', or 'once')."
+                },
+                "hour": { "type": "integer", "minimum": 0, "maximum": 23, "description": "Hour of day (0-23) for daily schedules." },
+                "minute": { "type": "integer", "minimum": 0, "maximum": 59, "description": "Minute of hour (0-59) for daily schedules." },
+                "intervalMinutes": { "type": "integer", "minimum": 5, "maximum": 10080, "description": "Interval in minutes for interval schedules." },
+                "delayMinutes": { "type": "integer", "minimum": 1, "maximum": 129600, "description": "Minutes from now for one-shot schedules." },
+                "timezone": string("Optional IANA timezone name for daily schedules (defaults to existing timezone or UTC).")
+            },
+            "required": ["taskId"]
+        }),
+        VibexUseTool::BotRoutineDelete => json!({
+            "type": "object",
+            "properties": {
+                "taskId": string("Target Bot routine taskId returned by vibex_bot_routine_list or vibex_bot_routine_create."),
+                "targetBot": string("Optional Bot ID, slug, or display name that owns the routine. Defaults to the current Bot. Specifying another Bot requires a direct owner turn.")
+            },
+            "required": ["taskId"]
         }),
         VibexUseTool::BotUpdateAvatar => json!({
             "type": "object",
@@ -4508,6 +4580,10 @@ mod tests {
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
+        assert!(!names.contains(&"vibex_bot_routine_list"));
+        assert!(!names.contains(&"vibex_bot_routine_create"));
+        assert!(!names.contains(&"vibex_bot_routine_update"));
+        assert!(!names.contains(&"vibex_bot_routine_delete"));
         assert!(!names.contains(&"vibex_bot_update_avatar"));
         assert!(!names.contains(&"vibex_bot_topic_list"));
         assert!(!names.contains(&"vibex_bot_topic_create"));
@@ -4570,6 +4646,10 @@ mod tests {
             .collect();
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_list"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_create"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_update"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_delete"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_update_avatar"));
         assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_list"));
         assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_create"));
@@ -4711,6 +4791,54 @@ mod tests {
         assert_eq!(archive_schema["properties"]["sessionId"]["type"], "string");
         assert_eq!(archive_schema["properties"]["archived"]["type"], "boolean");
         assert_eq!(archive_schema["required"], json!(["sessionId"]));
+    }
+
+    #[test]
+    fn bot_routine_tool_schemas_and_classifiers_match_contract() {
+        for tool in [
+            VibexUseTool::BotRoutineList,
+            VibexUseTool::BotRoutineCreate,
+            VibexUseTool::BotRoutineUpdate,
+            VibexUseTool::BotRoutineDelete,
+        ] {
+            assert!(tool.is_bot_only());
+            assert!(!tool.is_bot_home_only());
+        }
+        assert!(VibexUseTool::BotRoutineList.is_read_only());
+        assert!(!VibexUseTool::BotRoutineCreate.is_read_only());
+        assert!(!VibexUseTool::BotRoutineUpdate.is_read_only());
+        assert!(!VibexUseTool::BotRoutineDelete.is_read_only());
+
+        let list_schema = tool_input_schema(VibexUseTool::BotRoutineList);
+        assert_eq!(list_schema["properties"]["targetBot"]["type"], "string");
+
+        let update_schema = tool_input_schema(VibexUseTool::BotRoutineUpdate);
+        assert_eq!(update_schema["properties"]["taskId"]["type"], "string");
+        assert_eq!(update_schema["properties"]["targetBot"]["type"], "string");
+        assert_eq!(update_schema["properties"]["paused"]["type"], "boolean");
+        assert_eq!(update_schema["properties"]["title"]["type"], "string");
+        assert_eq!(update_schema["properties"]["prompt"]["type"], "string");
+        assert_eq!(
+            update_schema["properties"]["scheduleKind"]["enum"],
+            json!(["daily", "interval", "once"])
+        );
+        assert_eq!(update_schema["properties"]["hour"]["type"], "integer");
+        assert_eq!(update_schema["properties"]["minute"]["type"], "integer");
+        assert_eq!(
+            update_schema["properties"]["intervalMinutes"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            update_schema["properties"]["delayMinutes"]["type"],
+            "integer"
+        );
+        assert_eq!(update_schema["properties"]["timezone"]["type"], "string");
+        assert_eq!(update_schema["required"], json!(["taskId"]));
+
+        let delete_schema = tool_input_schema(VibexUseTool::BotRoutineDelete);
+        assert_eq!(delete_schema["properties"]["taskId"]["type"], "string");
+        assert_eq!(delete_schema["properties"]["targetBot"]["type"], "string");
+        assert_eq!(delete_schema["required"], json!(["taskId"]));
     }
 
     #[test]

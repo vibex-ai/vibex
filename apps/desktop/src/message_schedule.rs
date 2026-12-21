@@ -1435,6 +1435,7 @@ impl VibexWorkbench {
                         this.delegated_sessions
                             .insert(session.id.to_string(), session.clone());
                         this.upsert_session_snapshot(session);
+                        this.sync_auto_continue_for_session(&session_id, cx);
                         this.mark_composer_queue_for_recheck(&session_id);
                         // The queue is one ordered list, so the session that was
                         // just loaded only advances the queue when its message
@@ -1487,6 +1488,7 @@ impl VibexWorkbench {
             .map(|message| message.session_id.clone())
             .collect::<BTreeSet<_>>();
         for session_id in session_ids {
+            self.sync_auto_continue_for_session(&session_id, cx);
             self.mark_composer_queue_for_recheck(&session_id);
         }
         // A message the reader lined up may have become sendable while Vibex

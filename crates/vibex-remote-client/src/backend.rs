@@ -10047,9 +10047,52 @@ impl vibex_backend::BotEventSubscription for RemoteBotEventSubscription {
     }
 }
 
+struct RemoteBotLiveEventSubscription {
+    transport: Arc<dyn RemoteTransport>,
+}
+
+impl vibex_backend::BotLiveEventSubscription for RemoteBotLiveEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotEvent>> {
+        let transport = Arc::clone(&self.transport);
+        Box::pin(async move {
+            loop {
+                match transport.next_bot_event().await? {
+                    None | Some(RemoteTransportEvent::Closed) => return Ok(None),
+                    Some(RemoteTransportEvent::Control(
+                        vibex_core::RemoteControlMessageV2::Close(_),
+                    )) => {
+                        return Ok(None);
+                    }
+                    Some(RemoteTransportEvent::Event(inbound))
+                        if inbound.event.channel == "bot" =>
+                    {
+                        let Some(payload) = inbound.event.payload else {
+                            continue;
+                        };
+                        if let Ok(vibex_core::BotEvent::LiveCoPilotEvent { event }) =
+                            serde_json::from_value::<vibex_core::BotEvent>(payload)
+                        {
+                            return Ok(Some(*event));
+                        }
+                    }
+                    Some(_) => continue,
+                }
+            }
+        })
+    }
+}
+
 impl vibex_backend::BotBackend for WebRemoteBackend {
     fn subscribe_bot_events(&self) -> BackendResult<Box<dyn vibex_backend::BotEventSubscription>> {
         Ok(Box::new(RemoteBotEventSubscription {
+            transport: Arc::clone(&self.transport),
+        }))
+    }
+
+    fn subscribe_bot_live_events(
+        &self,
+    ) -> BackendResult<Box<dyn vibex_backend::BotLiveEventSubscription>> {
+        Ok(Box::new(RemoteBotLiveEventSubscription {
             transport: Arc::clone(&self.transport),
         }))
     }
@@ -10678,6 +10721,123 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
         self.bot_rpc(vibex_core::RemoteBotAction::ListPeerWorkspaces { instance_id })
+    }
+
+    fn probe_bot_live_capabilities(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::BotLivePlatformCapabilities> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotProbeCapabilities)
+    }
+
+    fn get_bot_live_snapshot(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotSnapshot>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotGetSnapshot)
+    }
+
+    fn start_bot_live_copilot(
+        &self,
+        request: vibex_core::StartBotLiveCoPilotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotStart(Box::new(
+            request,
+        )))
+    }
+
+    fn stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotStop { reason })
+    }
+
+    fn send_bot_live_text(&self, text: String) -> BackendFuture<'_, ()> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSendText { text })
+    }
+
+    fn set_bot_live_mode(
+        &self,
+        mode: vibex_core::BotLiveCoPilotMode,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetMode { mode })
+    }
+
+    fn set_bot_live_capture_scope(
+        &self,
+        capture_scope: vibex_core::BotLiveCaptureScope,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetCaptureScope { capture_scope })
+    }
+
+    fn set_bot_live_muted(
+        &self,
+        muted: bool,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetMuted { muted })
+    }
+
+    fn pause_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotPause)
+    }
+
+    fn resume_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotResume)
+    }
+
+    fn hard_stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotHardStop { reason })
+    }
+
+    fn resolve_bot_live_confirm(
+        &self,
+        request_id: String,
+        approved: bool,
+        source: vibex_core::BotLiveConfirmSource,
+    ) -> BackendFuture<'_, vibex_core::BotLiveConfirmResolution> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotResolveConfirm {
+            request_id,
+            approved,
+            source,
+        })
+    }
+
+    fn set_bot_live_confirm_hover(&self, hovered: bool) -> BackendFuture<'_, ()> {
+        let fut = self.bot_rpc::<serde_json::Value>(
+            vibex_core::RemoteBotAction::LiveCoPilotSetConfirmHover { hovered },
+        );
+        Box::pin(async move {
+            let _ = fut.await?;
+            Ok(())
+        })
+    }
+
+    fn ingest_bot_live_pointer_click(&self, x: f64, y: f64) -> BackendFuture<'_, ()> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotIngestPointerClick { x, y })
+    }
+
+    fn ingest_bot_live_circle_region(
+        &self,
+        rect: vibex_core::ComputerRect,
+    ) -> BackendFuture<'_, vibex_core::DeicticPointerContext> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotIngestCircleRegion { rect })
+    }
+
+    fn replay_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotReplayDemo)
+    }
+
+    fn save_bot_live_demo(
+        &self,
+        topic: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSaveDemo { topic })
+    }
+
+    fn clear_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotClearDemo)
     }
 }
 

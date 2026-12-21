@@ -24,6 +24,8 @@ pub const BOT_LIVE_MAX_IDLE_TIMEOUT_SECS: u32 = 1_800;
 pub const BOT_LIVE_MAX_SUMMARY_BULLETS: usize = 5;
 /// Maximum number of simultaneous click-through Guide overlay shapes.
 pub const BOT_LIVE_MAX_OVERLAY_SHAPES: usize = 24;
+/// Maximum number of semantic workflow steps retained in one `Demonstrate` recording.
+pub const BOT_LIVE_MAX_DEMO_STEPS: usize = 32;
 /// Attribution header value sent to Model Gateway by Live Co-Pilot composed turns.
 pub const BOT_LIVE_GATEWAY_AGENT: &str = "vibex-bot-live";
 /// Correlation ID prefix used when archiving a redacted Live Co-Pilot summary
@@ -464,10 +466,114 @@ pub struct StartBotLiveCoPilotRequest {
     pub capture_scope: Option<BotLiveCaptureScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BotLiveBackendSelection>,
+    /// Optional inactivity timeout override (seconds, clamped to `30..=1800`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    /// Whether the Bot should speak replies aloud via TTS/audio output (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speak_replies: Option<bool>,
+    /// Whether human mouse dwell/click/circle pointer grounding & overlay compositing are enabled (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_copilot_enabled: Option<bool>,
     /// When `true`, atomically ends and archives any currently active Bot's live session
     /// before claiming the desktop write lease for `bot_id`.
     #[serde(default)]
     pub force_handover: bool,
+}
+
+/// Encodes a [`BotLiveSummary`] into a compact JSON string stored inside a
+/// `SystemNoticePayload` tagged with [`BOT_LIVE_SUMMARY_CORRELATION_PREFIX`].
+pub fn encode_live_summary_notice(summary: &BotLiveSummary) -> String {
+    serde_json::to_string(summary).unwrap_or_else(|_| {
+        format!(
+            "Live co-pilot session ended ({} actions): {}",
+            summary.action_count,
+            summary.bullets.join(" ")
+        )
+    })
+}
+
+/// Parses an archived [`BotLiveSummary`] from a Bot home-timeline `SystemNotice`
+/// whose correlation ID carries [`BOT_LIVE_SUMMARY_CORRELATION_PREFIX`].
+pub fn parse_live_summary_notice(
+    correlation_id: Option<&str>,
+    message: &str,
+) -> Option<BotLiveSummary> {
+    let corr = correlation_id?;
+    if !corr.starts_with(BOT_LIVE_SUMMARY_CORRELATION_PREFIX) {
+        return None;
+    }
+    serde_json::from_str::<BotLiveSummary>(message.trim()).ok()
+}
+
+/// Semantic kind of a recorded human step during `Demonstrate` ("show me") mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotLiveDemoStepKind {
+    Click,
+    CircleRegion,
+    KeyPress,
+    Note,
+}
+
+/// One semantic, privacy-bounded step captured while the owner demonstrates a workflow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotLiveDemoStep {
+    /// 1-based step order inside the active demonstration recording.
+    pub index: u32,
+    pub kind: BotLiveDemoStepKind,
+    pub captured_at_ms: i64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<ComputerRect>,
+    /// True when the step touched a credential app or secure text field.
+    #[serde(default)]
+    pub redacted: bool,
+}
+
+impl BotLiveDemoStep {
+    /// Strips any sensitive metadata when `redacted` is set and bounds summary length.
+    pub fn sanitize(&mut self) {
+        if self.redacted {
+            self.ax_name = None;
+            self.element_ref = None;
+            self.summary = "[Redacted sensitive step]".to_string();
+            return;
+        }
+        let trimmed = self.summary.trim();
+        self.summary = trimmed.chars().take(180).collect();
+    }
+}
+
+/// Authoritative snapshot of a `Demonstrate` ("show me") workflow recording.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotLiveDemoRecording {
+    pub recording_id: String,
+    pub title: String,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<BotLiveDemoStep>,
+    #[serde(default)]
+    pub replay_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_replay_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_memory_journal_id: Option<String>,
 }
 
 /// Authoritative snapshot of the active Bot Live Co-Pilot session.
@@ -492,6 +598,8 @@ pub struct BotLiveCoPilotSnapshot {
     pub pending_confirm: Option<BotLiveConfirmRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_shapes: Vec<BotLiveOverlayShape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub demo_recording: Option<BotLiveDemoRecording>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_worker_sessions: Vec<VibexSessionId>,
     pub capabilities: BotLivePlatformCapabilities,
@@ -535,6 +643,13 @@ pub enum BotLiveCoPilotEventKind {
     PointerAnchorUpdated {
         context: DeicticPointerContext,
     },
+    CircleModifierChanged {
+        active: bool,
+    },
+    CircleDragPreview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<ComputerRect>,
+    },
     OverlayShapesUpdated {
         shapes: Vec<BotLiveOverlayShape>,
     },
@@ -551,6 +666,12 @@ pub enum BotLiveCoPilotEventKind {
     CapabilitiesDegraded {
         reason: String,
         capabilities: BotLivePlatformCapabilities,
+    },
+    CaptureScopeChanged {
+        capture_scope: BotLiveCaptureScope,
+    },
+    DemoRecordingUpdated {
+        recording: Option<BotLiveDemoRecording>,
     },
     SessionEnded {
         summary: BotLiveSummary,
@@ -642,5 +763,67 @@ mod tests {
             serde_json::from_str::<BotLiveBackendSelection>(&encoded_c).unwrap(),
             composed
         );
+    }
+
+    #[test]
+    fn demo_step_redaction_and_recording_round_trip() {
+        let mut sensitive = BotLiveDemoStep {
+            index: 1,
+            kind: BotLiveDemoStepKind::Click,
+            captured_at_ms: 100,
+            summary: "Click password field".to_string(),
+            app_id: Some("1password".to_string()),
+            window_id: Some("w1".to_string()),
+            ax_role: Some("SecureTextField".to_string()),
+            ax_name: Some("Master Password".to_string()),
+            element_ref: Some("e1:9".to_string()),
+            point: Some((120.0, 200.0)),
+            bounds: None,
+            redacted: true,
+        };
+        sensitive.sanitize();
+        assert!(sensitive.ax_name.is_none());
+        assert!(sensitive.element_ref.is_none());
+        assert_eq!(sensitive.summary, "[Redacted sensitive step]");
+
+        let recording = BotLiveDemoRecording {
+            recording_id: "demo_1".to_string(),
+            title: "Deploy flow".to_string(),
+            started_at_ms: 100,
+            updated_at_ms: 200,
+            steps: vec![sensitive],
+            replay_running: false,
+            last_replay_summary: None,
+            saved_memory_journal_id: None,
+        };
+        let json = serde_json::to_string(&recording).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BotLiveDemoRecording>(&json).unwrap(),
+            recording
+        );
+
+        let summary = BotLiveSummary {
+            session_id: BotLiveSessionId::new(),
+            bot_id: BotId::new(),
+            mode: BotLiveCoPilotMode::CoOp,
+            capture_scope: BotLiveCaptureScope::ActiveWindow,
+            duration_ms: 95_000,
+            action_count: 4,
+            bullets: vec!["Submitted deploy checklist".to_string()],
+            created_item_ids: Vec::new(),
+            linked_worker_sessions: Vec::new(),
+            memory_journal_ids: vec!["mem_1".to_string()],
+            end_reason: "owner_closed".to_string(),
+        };
+        let encoded = encode_live_summary_notice(&summary);
+        let corr = format!(
+            "{BOT_LIVE_SUMMARY_CORRELATION_PREFIX}{}",
+            summary.session_id.as_str()
+        );
+        assert_eq!(
+            parse_live_summary_notice(Some(&corr), &encoded),
+            Some(summary)
+        );
+        assert!(parse_live_summary_notice(Some("other:1"), &encoded).is_none());
     }
 }

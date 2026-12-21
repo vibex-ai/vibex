@@ -1,7 +1,7 @@
 # Vibex Bot Live Co-Pilot Surface & Interaction Specification
 
 - **Status**: Proposal / Engineering Contract (ready for phased implementation)
-- **Primary Surfaces**: Desktop (`apps/desktop`, GPUI + `crates/vibex-bot-ui`), with compact projections for Mobile (`apps/mobile`, `crates/vibex-mobile-ui`) and TUI (`apps/tui`, `crates/vibex-tui`)
+- **Primary Surface**: Desktop (`apps/desktop`, GPUI + `crates/vibex-bot-ui`). Mobile (`apps/mobile`) and TUI (`apps/tui`) stay protocol-compatible only (no dedicated Live Co-Pilot UI surfaces).
 - **Related specs**:
   - [Bot Live Co-Pilot Runtime Specification](../runtime/bot-live-copilot.md)
   - [Architecture Baseline](../../architecture/baseline.md)
@@ -197,15 +197,14 @@ Replaces disruptive main-window popups for risk-gated desktop actions during Liv
 
 ---
 
-## 7. Mobile (`nsh`) & TUI Projection Boundaries
+## 7. Mobile (`nsh`) & TUI Scope Boundary (Non-Goal / Protocol-Compatible Only)
 
 Following [Architecture Baseline](../../architecture/baseline.md) and [UI Architecture Boundary](../../architecture/ui-boundary.md):
 
-- **Native Mobile (`apps/mobile`, `crates/vibex-mobile-ui`)**:
-  - **M1–M2**: Receives authoritative `BotLiveCoPilotEvent` projections over Remote v2 — displays compact `实时协同中` badge on the Bot row, renders archived `LiveCoPilotSummary` cards in the Bot chat stream, and surfaces pending `Confirm` approvals inside the global `待你处理` (`Needs you`) sheet for one-handed `允许` / `拒绝`.
-  - **M3**: Adds optional remote voice-and-pointer co-pilot sheet where tapping/circling on the live desktop preview transmits normalized `DeicticPointerContext` back to the host `DesktopRuntime` alongside mobile microphone audio.
-- **TUI (`apps/tui`, `crates/vibex-tui`)**:
-  - Renders compact Bot status indicator (`[LIVE: Listening]` / `[LIVE: Yielded]`), prints redacted action lines in the Bot timeline, and exposes `a` (Allow) / `d` (Deny) / `x` (Hard Stop) in the existing approval overlay. No floating graphical surfaces.
+- **Desktop (`apps/desktop`) is the sole Live Co-Pilot interaction surface.** Full-duplex voice, pointer grounding, click-through overlays, and `Demonstrate` recording are designed for an owner actively working at a desktop screen.
+- **Native Mobile (`apps/mobile`, `crates/vibex-mobile-ui`) & TUI (`apps/tui`, `crates/vibex-tui`)**:
+  - Dedicated Live Co-Pilot UI controls (floating voice overlays, remote pointer-tap preview sheets, TUI status bars, and approval hotkeys) are explicitly **out of scope**.
+  - Remote v2 (`RemoteBotAction::LiveCoPilot*` and `BotEvent::LiveCoPilotEvent`) remains backward-compatible and clean so paired clients never fail decoding and can passively display archived session summaries in the Bot chat stream if opened later.
 
 ---
 

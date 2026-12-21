@@ -5,11 +5,15 @@
 //! strictly onto outbound JPEG frames sent to the Live Cortex (never onto the
 //! user's physical display).
 
+use std::collections::VecDeque;
 use std::io::Cursor;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
+use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::{Rgb, RgbImage, imageops};
-use vibex_core::ComputerRect;
+use vibex_core::{BotLiveCaptureScope, ComputerRect, ComputerScreenshot};
 
 use crate::backend::EncodedVisualFrame;
 use crate::error::{RealtimeError, RealtimeResult};
@@ -483,6 +487,117 @@ fn draw_dashed_rect(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, colo
     }
 }
 
+/// Decodes a base64-encoded [`ComputerScreenshot`] (PNG or JPEG) into a
+/// [`RawRgbFrame`] with logical desktop bounds derived from `width / scale`
+/// and `height / scale`.
+pub fn decode_computer_screenshot(
+    shot: &ComputerScreenshot,
+    captured_at_ms: i64,
+) -> RealtimeResult<RawRgbFrame> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(shot.base64.trim())
+        .map_err(|e| RealtimeError::Internal(format!("invalid base64 screenshot payload: {e}")))?;
+    let scale = if shot.scale.is_finite() && shot.scale > 0.0 {
+        shot.scale
+    } else {
+        1.0
+    };
+    let logical_w = (f64::from(shot.width.max(1)) / scale).max(1.0);
+    let logical_h = (f64::from(shot.height.max(1)) / scale).max(1.0);
+    let bounds = ComputerRect {
+        x: 0.0,
+        y: 0.0,
+        width: logical_w,
+        height: logical_h,
+    };
+    RawRgbFrame::from_encoded_image(&bytes, bounds, captured_at_ms)
+}
+
+/// Pluggable visual frame capture source consumed by the runtime's
+/// change-gated frame pump.
+#[async_trait]
+pub trait ScreenFrameSource: Send + Sync {
+    async fn capture_frame(
+        &self,
+        scope: BotLiveCaptureScope,
+        active_app: Option<&str>,
+        active_window: Option<&str>,
+    ) -> RealtimeResult<Option<RawRgbFrame>>;
+}
+
+/// No-op frame source for offline tests that do not exercise periodic capture.
+#[derive(Debug, Default)]
+pub struct NullScreenFrameSource;
+
+#[async_trait]
+impl ScreenFrameSource for NullScreenFrameSource {
+    async fn capture_frame(
+        &self,
+        _scope: BotLiveCaptureScope,
+        _active_app: Option<&str>,
+        _active_window: Option<&str>,
+    ) -> RealtimeResult<Option<RawRgbFrame>> {
+        Ok(None)
+    }
+}
+
+/// Deterministic queue-backed frame source for integration tests.
+///
+/// Pops queued frames FIFO; once the queue drains, keeps returning the last
+/// frame (with updated capture timestamp) so tests can verify change-gating
+/// suppresses static screens while allowing pointer cues or new frames through.
+#[derive(Debug, Clone)]
+pub struct SimulatedScreenFrameSource {
+    queue: Arc<Mutex<VecDeque<RawRgbFrame>>>,
+    last_frame: Arc<Mutex<Option<RawRgbFrame>>>,
+}
+
+impl SimulatedScreenFrameSource {
+    pub fn new(initial: Vec<RawRgbFrame>) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(initial.into())),
+            last_frame: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn push(&self, frame: RawRgbFrame) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(frame);
+    }
+}
+
+#[async_trait]
+impl ScreenFrameSource for SimulatedScreenFrameSource {
+    async fn capture_frame(
+        &self,
+        _scope: BotLiveCaptureScope,
+        _active_app: Option<&str>,
+        _active_window: Option<&str>,
+    ) -> RealtimeResult<Option<RawRgbFrame>> {
+        if let Some(next) = self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+        {
+            *self.last_frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.clone());
+            return Ok(Some(next));
+        }
+        let repeated = self
+            .last_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .map(|mut frame| {
+                frame.captured_at_ms = vibex_core::unix_timestamp_ms();
+                frame
+            });
+        Ok(repeated)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,5 +688,56 @@ mod tests {
         assert_eq!(crop.width, 400);
         assert_eq!(crop.height, 200);
         assert!(crop.crop_bounds.is_some());
+    }
+
+    #[test]
+    fn decode_computer_screenshot_decodes_png_and_maps_hidpi_scale() {
+        let mut img = RgbImage::new(64, 32);
+        for p in img.pixels_mut() {
+            *p = Rgb([20, 120, 220]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let shot = ComputerScreenshot {
+            mime_type: "image/png".to_string(),
+            base64: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+            width: 64,
+            height: 32,
+            scale: 2.0,
+        };
+        let raw = decode_computer_screenshot(&shot, 4_200).unwrap();
+        assert_eq!(raw.width, 64);
+        assert_eq!(raw.height, 32);
+        assert_eq!(raw.logical_bounds.width, 32.0);
+        assert_eq!(raw.logical_bounds.height, 16.0);
+        assert_eq!(raw.captured_at_ms, 4_200);
+    }
+
+    #[test]
+    fn static_screen_still_emits_when_recent_click_ripple_is_present() {
+        let mut scheduler = FrameScheduler::default();
+        let f1 = solid_frame(640, 360, [40, 40, 40], 1_000);
+        let first = scheduler
+            .maybe_prepare_frame(&f1, &PointerOverlayState::default(), true, false)
+            .unwrap()
+            .expect("first frame");
+
+        // Identical screen 600 ms later WITH an active click ripple emits so the
+        // Live Cortex sees the composited red ripple and cursor immediately!
+        let f2 = solid_frame(640, 360, [40, 40, 40], 1_600);
+        let click_overlay = PointerOverlayState {
+            cursor: Some((320.0, 180.0)),
+            trail: vec![(300.0, 180.0, 1_500), (320.0, 180.0, 1_600)],
+            dwell_point: None,
+            recent_click: Some((320.0, 180.0, 1_550)),
+            circle_box: None,
+        };
+        let second = scheduler
+            .maybe_prepare_frame(&f2, &click_overlay, true, false)
+            .unwrap()
+            .expect("click ripple must bypass static diff gate");
+        assert_ne!(second.jpeg_bytes, first.jpeg_bytes);
     }
 }

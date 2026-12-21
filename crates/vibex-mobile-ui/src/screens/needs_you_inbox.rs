@@ -34,6 +34,7 @@ pub struct NeedsYouCardView {
     pub avatar_svg: Option<String>,
     pub title: String,
     pub detail: String,
+    pub options: Vec<String>,
     pub target_session_id: String,
     pub can_approve: bool,
     pub can_snooze: bool,
@@ -43,6 +44,7 @@ pub struct NeedsYouCardView {
 
 /// Callbacks and reactive state for the mobile `Needs you` inbox sheet.
 pub type SnoozeUntilCallback = Rc<dyn Fn(&str, i64)>;
+pub type ReplyOptionCallback = Rc<dyn Fn(&str, &str)>;
 
 #[derive(Clone)]
 pub struct NeedsYouInboxHost {
@@ -53,6 +55,7 @@ pub struct NeedsYouInboxHost {
     pub on_refresh: Rc<dyn Fn()>,
     pub on_open: Rc<dyn Fn(&str)>,
     pub on_approve: Rc<dyn Fn(&str)>,
+    pub on_reply_option: Option<ReplyOptionCallback>,
     pub on_snooze: Rc<dyn Fn(&str)>,
     pub on_snooze_until: Option<SnoozeUntilCallback>,
     pub on_dismiss: Rc<dyn Fn(&str)>,
@@ -158,6 +161,7 @@ pub fn needs_you_inbox(host: NeedsYouInboxHost) -> impl IntoElement {
                                 busy,
                                 host.on_open.clone(),
                                 host.on_approve.clone(),
+                                host.on_reply_option.clone(),
                                 host.on_snooze.clone(),
                                 host.on_snooze_until.clone(),
                                 host.on_dismiss.clone(),
@@ -168,11 +172,13 @@ pub fn needs_you_inbox(host: NeedsYouInboxHost) -> impl IntoElement {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn needs_you_row(
     item: ReadSignal<NeedsYouCardView>,
     busy: Signal<bool>,
     on_open: Rc<dyn Fn(&str)>,
     on_approve: Rc<dyn Fn(&str)>,
+    on_reply_option: Option<ReplyOptionCallback>,
     on_snooze: Rc<dyn Fn(&str)>,
     on_snooze_until: Option<SnoozeUntilCallback>,
     on_dismiss: Rc<dyn Fn(&str)>,
@@ -219,6 +225,41 @@ fn needs_you_row(
                     .text_size(px(theme::font_caption()))
                     .line_height(theme::line_height_for(theme::font_caption()))
                     .text_color(theme::text_secondary)
+            },
+        ))
+        .child(when(
+            {
+                let has_reply_option = on_reply_option.is_some();
+                move || has_reply_option && item.with(|i| !i.options.is_empty())
+            },
+            {
+                let cid = card_id.clone();
+                let on_reply_option = on_reply_option.clone();
+                move || {
+                    let cid = cid.clone();
+                    let on_reply_option = on_reply_option.clone();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(theme::SPACING_SM))
+                        .child(each(
+                            move || item.with(|i| i.options.clone()),
+                            |opt| opt.clone(),
+                            move |opt, _| {
+                                let cid = cid.clone();
+                                let on_reply_option = on_reply_option.clone();
+                                let label = opt.get();
+                                let reply_text = label.clone();
+                                action::tonal(SharedString::from(label), move || {
+                                    if let Some(cb) = &on_reply_option {
+                                        cb(&cid, &reply_text);
+                                    }
+                                })
+                                .h(px(theme::SEGMENT_HEIGHT))
+                                .disabled(move || busy.get())
+                            },
+                        ))
+                }
             },
         ))
         .child(
@@ -350,6 +391,7 @@ mod tests {
             avatar_svg: Some("<svg/>".to_string()),
             title: "Approve git push".to_string(),
             detail: "Worker finished tests and asks to push branch.".to_string(),
+            options: Vec::new(),
             target_session_id: "sess-worker-1".to_string(),
             can_approve: true,
             can_snooze: true,

@@ -1536,9 +1536,8 @@ impl SidebarBackend for NativeBackend {
             let state = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
-            snapshot.vibex_bot_enabled =
-                state.state.developer.vibex_bot_beta && state.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = state.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = state.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
             Ok(snapshot)
         })
     }
@@ -1802,9 +1801,8 @@ impl SidebarBackend for NativeBackend {
             let saved = store.load_read_only().map_err(sidebar_state_error)?;
             let mut snapshot =
                 SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
-            snapshot.vibex_bot_enabled =
-                saved.state.developer.vibex_bot_beta && saved.state.bot_sidebar.enabled;
-            snapshot.repo_hub_enabled = saved.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = saved.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
             Ok(snapshot)
         })
     }
@@ -6390,6 +6388,24 @@ impl crate::BotEventSubscription for NativeBotEventSubscription {
     }
 }
 
+struct NativeBotLiveEventSubscription {
+    rx: tokio::sync::broadcast::Receiver<vibex_core::BotLiveCoPilotEvent>,
+}
+
+impl crate::BotLiveEventSubscription for NativeBotLiveEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotEvent>> {
+        Box::pin(async move {
+            loop {
+                match self.rx.recv().await {
+                    Ok(event) => return Ok(Some(event)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(None),
+                }
+            }
+        })
+    }
+}
+
 async fn spawn_blocking_bot_query<T, F>(
     bots: vibex_desktop_runtime::BotHandle,
     error_code: &'static str,
@@ -7445,6 +7461,244 @@ impl crate::BotBackend for NativeBackend {
                 .map_err(Into::into)
         })
     }
+
+    fn subscribe_bot_live_events(&self) -> BackendResult<Box<dyn crate::BotLiveEventSubscription>> {
+        self.runtime.ensure_accepting_actions()?;
+        Ok(Box::new(NativeBotLiveEventSubscription {
+            rx: self.runtime.bot_live().subscribe_events(),
+        }))
+    }
+
+    fn probe_bot_live_capabilities(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::BotLivePlatformCapabilities> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.bot_live().probe_capabilities().await)
+        })
+    }
+
+    fn get_bot_live_snapshot(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotSnapshot>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            Ok(runtime.bot_live().snapshot().await)
+        })
+    }
+
+    fn start_bot_live_copilot(
+        &self,
+        request: vibex_core::StartBotLiveCoPilotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .start_session(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let reason = reason.as_deref().unwrap_or("owner_closed");
+            runtime
+                .bot_live()
+                .stop_session(reason)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn send_bot_live_text(&self, text: String) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .send_user_text(text)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_bot_live_mode(
+        &self,
+        mode: vibex_core::BotLiveCoPilotMode,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bot_live().set_mode(mode).await.map_err(Into::into)
+        })
+    }
+
+    fn set_bot_live_muted(
+        &self,
+        muted: bool,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .set_muted(muted)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn pause_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bot_live().pause().await.map_err(Into::into)
+        })
+    }
+
+    fn resume_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime.bot_live().resume().await.map_err(Into::into)
+        })
+    }
+
+    fn hard_stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let reason = reason.as_deref().unwrap_or("owner_hard_stop");
+            runtime
+                .bot_live()
+                .hard_stop(reason)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_bot_live_confirm(
+        &self,
+        request_id: String,
+        approved: bool,
+        source: vibex_core::BotLiveConfirmSource,
+    ) -> BackendFuture<'_, vibex_core::BotLiveConfirmResolution> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .resolve_confirm(&request_id, approved, source, false)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_bot_live_confirm_hover(&self, hovered: bool) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .set_confirm_hover_paused(hovered)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn ingest_bot_live_pointer_click(&self, x: f64, y: f64) -> BackendFuture<'_, ()> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            let _ = runtime
+                .bot_live()
+                .ingest_pointer_click((x, y), vibex_core::unix_timestamp_ms())
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn ingest_bot_live_circle_region(
+        &self,
+        rect: vibex_core::ComputerRect,
+    ) -> BackendFuture<'_, vibex_core::DeicticPointerContext> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .ingest_circle_region(rect, vibex_core::unix_timestamp_ms())
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn set_bot_live_capture_scope(
+        &self,
+        scope: vibex_core::BotLiveCaptureScope,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .set_capture_scope(scope)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn replay_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .replay_demo_recording()
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn save_bot_live_demo(
+        &self,
+        topic: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .save_demo_recording_to_memory(topic)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn clear_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bot_live()
+                .clear_demo_recording()
+                .await
+                .map_err(Into::into)
+        })
+    }
 }
 
 impl crate::ForgeBackend for NativeBackend {
@@ -8247,5 +8501,163 @@ mod tests {
             response.models
         );
         let _ = server.join();
+    }
+
+    #[tokio::test]
+    async fn native_bot_backend_round_trips_live_copilot_commands_and_events() {
+        use crate::BotBackend as _;
+
+        let root = tempfile::tempdir().expect("temp runtime home");
+        let runtime = DesktopRuntime::start(
+            vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(root.path()),
+        )
+        .await
+        .expect("isolated runtime starts");
+        let backend = NativeBackend::new(runtime);
+
+        let bot = backend
+            .create_bot(vibex_core::CreateBotRequest {
+                name: "Pilot".to_string(),
+                description: Some("Live co-pilot test bot".to_string()),
+                template_id: None,
+                avatar: None,
+                reply_style: None,
+                soul: Some("Concise and helpful.".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        let caps = backend
+            .probe_bot_live_capabilities()
+            .await
+            .expect("probe capabilities");
+        assert!(caps.cua_driver_version.is_none() || caps.cua_driver_version.is_some());
+        assert!(backend.get_bot_live_snapshot().await.unwrap().is_none());
+
+        let mut sub = backend
+            .subscribe_bot_live_events()
+            .expect("subscribe bot live events");
+
+        let started = backend
+            .start_bot_live_copilot(vibex_core::StartBotLiveCoPilotRequest {
+                bot_id: bot.id.clone(),
+                mode: Some(vibex_core::BotLiveCoPilotMode::CoOp),
+                capture_scope: None,
+                backend: Some(vibex_core::BotLiveBackendSelection::NativeRealtime {
+                    protocol: "mock".to_string(),
+                    provider_profile_id: None,
+                    endpoint_url: None,
+                    model: "mock-live".to_string(),
+                }),
+                idle_timeout_secs: None,
+                speak_replies: None,
+                pointer_copilot_enabled: None,
+                force_handover: false,
+            })
+            .await
+            .expect("start mock live co-pilot");
+        assert_eq!(started.bot_id, bot.id);
+        assert_eq!(started.phase, vibex_core::BotLiveCoPilotPhase::Listening);
+
+        let first_ev = tokio::time::timeout(std::time::Duration::from_secs(2), sub.next())
+            .await
+            .expect("event timely")
+            .expect("event ok")
+            .expect("event present");
+        assert_eq!(first_ev.session_id, started.session_id);
+
+        let muted = backend.set_bot_live_muted(true).await.expect("mute");
+        assert!(muted.muted);
+
+        let guide = backend
+            .set_bot_live_mode(vibex_core::BotLiveCoPilotMode::Guide)
+            .await
+            .expect("set guide mode");
+        assert_eq!(guide.mode, vibex_core::BotLiveCoPilotMode::Guide);
+        assert_eq!(guide.phase, vibex_core::BotLiveCoPilotPhase::Guide);
+
+        let paused = backend.pause_bot_live_copilot().await.expect("pause");
+        assert_eq!(paused.phase, vibex_core::BotLiveCoPilotPhase::Paused);
+
+        let resumed = backend.resume_bot_live_copilot().await.expect("resume");
+        assert_eq!(resumed.phase, vibex_core::BotLiveCoPilotPhase::Guide);
+
+        let circled = backend
+            .ingest_bot_live_circle_region(vibex_core::ComputerRect {
+                x: 40.0,
+                y: 50.0,
+                width: 120.0,
+                height: 60.0,
+            })
+            .await
+            .expect("circle region");
+        assert_eq!(
+            circled.gesture,
+            vibex_core::BotLivePointerGesture::CircleRegion
+        );
+        assert!(circled.bounds.is_some());
+
+        let scoped = backend
+            .set_bot_live_capture_scope(vibex_core::BotLiveCaptureScope::Display)
+            .await
+            .expect("set capture scope");
+        assert_eq!(
+            scoped.capture_scope,
+            vibex_core::BotLiveCaptureScope::Display
+        );
+
+        let demo_mode = backend
+            .set_bot_live_mode(vibex_core::BotLiveCoPilotMode::Demonstrate)
+            .await
+            .expect("enter demonstrate mode");
+        assert!(demo_mode.demo_recording.is_some());
+
+        let _ = backend
+            .ingest_bot_live_circle_region(vibex_core::ComputerRect {
+                x: 10.0,
+                y: 20.0,
+                width: 80.0,
+                height: 40.0,
+            })
+            .await
+            .expect("record demo circle step");
+        let saved_demo = backend
+            .save_bot_live_demo(Some("live-demo".to_string()))
+            .await
+            .expect("save demo to memory");
+        assert!(
+            saved_demo
+                .demo_recording
+                .as_ref()
+                .and_then(|r| r.saved_memory_journal_id.as_ref())
+                .is_some()
+        );
+        let cleared_demo = backend.clear_bot_live_demo().await.expect("clear demo");
+        assert!(
+            cleared_demo
+                .demo_recording
+                .as_ref()
+                .is_some_and(|r| r.steps.is_empty())
+        );
+
+        backend
+            .send_bot_live_text("Hello pilot".to_string())
+            .await
+            .expect("send text");
+
+        let summary = backend
+            .stop_bot_live_copilot(Some("test_done".to_string()))
+            .await
+            .expect("stop")
+            .expect("summary returned");
+        assert_eq!(summary.end_reason, "test_done");
+        assert!(backend.get_bot_live_snapshot().await.unwrap().is_none());
     }
 }

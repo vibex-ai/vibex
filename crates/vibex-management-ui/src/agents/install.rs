@@ -265,7 +265,7 @@ pub fn has_agent_install_footer(detail: &SelectedAgentDetailView) -> bool {
     let install = &detail.install;
     !install.resolved_origin_summary.trim().is_empty()
         || install.rollback_version.is_some()
-        || install.is_builtin
+        || install.can_switch_program_preference
         || (install.managed
             && install.current_version.is_some()
             && install.can_configure_update_policy)
@@ -353,8 +353,8 @@ pub fn render_agent_install_card(
         );
     }
 
-    // Runtime preference segmented control for built-in agents
-    if install.is_builtin {
+    // Runtime preference segmented control for non-custom agents with a Vibex-managed runtime
+    if install.can_switch_program_preference {
         let active_idx = match install.program_preference {
             AgentProgramPreference::PreferUser | AgentProgramPreference::CustomCommand => 0,
             AgentProgramPreference::PreferManaged => 1,

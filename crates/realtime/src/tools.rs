@@ -319,16 +319,48 @@ pub fn parse_owner_confirm_phrase(text: &str) -> Option<bool> {
     }
 }
 
+/// Unambiguous local high-frequency commands executed in `< 30 ms` without
+/// waiting for cloud inference (Runtime Spec §4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstantLocalCommand {
+    HardStop,
+    ClearOverlay,
+    ScrollDown,
+    ScrollUp,
+}
+
 /// Matches unambiguous spoken emergency stop phrases (Spec §5.2).
 pub fn is_spoken_hard_stop_phrase(text: &str) -> bool {
+    matches!(
+        parse_instant_local_command(text),
+        Some(InstantLocalCommand::HardStop)
+    )
+}
+
+/// Parses an unambiguous short local command (`< 30 ms` fast-path).
+///
+/// Deliberately matches only exact short utterances (stripped of punctuation)
+/// so longer natural sentences like `"please don't scroll down yet"` are never
+/// intercepted locally.
+pub fn parse_instant_local_command(text: &str) -> Option<InstantLocalCommand> {
     let normalized = text
         .trim()
-        .trim_matches(|c: char| matches!(c, '.' | '!' | '。' | '！' | ',' | '，'))
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '。' | '！' | ',' | '，' | '?' | '？'))
         .to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "停止" | "别动" | "停下" | "马上停" | "stop" | "hard stop" | "freeze"
-    )
+    match normalized.as_str() {
+        "停止" | "别动" | "停下" | "马上停" | "stop" | "hard stop" | "freeze" => {
+            Some(InstantLocalCommand::HardStop)
+        }
+        "清掉标注" | "清除标注" | "清空标注" | "去掉标注" | "clear overlay"
+        | "clear annotations" | "clear highlights" => Some(InstantLocalCommand::ClearOverlay),
+        "往下滚" | "向下滚" | "往下翻" | "scroll down" | "page down" => {
+            Some(InstantLocalCommand::ScrollDown)
+        }
+        "往上滚" | "向上滚" | "往上翻" | "scroll up" | "page up" => {
+            Some(InstantLocalCommand::ScrollUp)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -439,6 +471,36 @@ mod tests {
                 "live_check",
                 "live_say",
             ]
+        );
+    }
+
+    #[test]
+    fn instant_local_command_matches_exact_short_commands_without_false_positives() {
+        assert_eq!(
+            parse_instant_local_command("别动！"),
+            Some(InstantLocalCommand::HardStop)
+        );
+        assert_eq!(
+            parse_instant_local_command("清掉标注。"),
+            Some(InstantLocalCommand::ClearOverlay)
+        );
+        assert_eq!(
+            parse_instant_local_command("Clear overlay"),
+            Some(InstantLocalCommand::ClearOverlay)
+        );
+        assert_eq!(
+            parse_instant_local_command("往下滚"),
+            Some(InstantLocalCommand::ScrollDown)
+        );
+        assert_eq!(
+            parse_instant_local_command("scroll up!"),
+            Some(InstantLocalCommand::ScrollUp)
+        );
+        // Longer conversational sentences must pass through to the model.
+        assert_eq!(parse_instant_local_command("等一下再往下滚看看"), None);
+        assert_eq!(
+            parse_instant_local_command("please don't clear overlay yet"),
+            None
         );
     }
 }
