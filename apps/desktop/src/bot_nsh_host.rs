@@ -6074,19 +6074,20 @@ impl VibexWorkbench {
         let fixed_region_mode = cfg!(target_os = "windows") || use_wayland_layer_shell;
         let canvas_overlay_mode = use_wayland_layer_shell;
 
+        if use_wayland_layer_shell {
+            crate::bot_live_overlay::ensure_hyprland_layer_rules();
+        }
+
         // On Linux Wayland LayerShell, use a full-display transparent overlay
-        // canvas shaped via `wl_surface::set_input_region` so the floating Bot
-        // supports 60 fps dragging across the whole screen plus Left/Right/Top
-        // edge-snap collapse with zero compositor blur, border, or flash.
-        // On Windows, keep a fixed `352 × 486` frameless `WS_POPUP` shaped via
-        // `SetWindowRgn` and dragged via `SetWindowPos(SWP_NOSIZE)`.
+        // canvas (`size(0, 0)` per `zwlr_layer_shell_v1` so the compositor
+        // matches landscape/portrait/HiDPI monitor geometry accurately) shaped
+        // via `wl_surface::set_input_region`. On Windows, keep a fixed
+        // `352 × 486` frameless `WS_POPUP` shaped via `SetWindowRgn`.
         let initial_bounds = if canvas_overlay_mode {
-            cx.primary_display().map(|d| d.bounds()).unwrap_or_else(|| {
-                gpui::Bounds::new(
-                    gpui::point(gpui::px(0.0), gpui::px(0.0)),
-                    gpui::size(gpui::px(1920.0), gpui::px(1080.0)),
-                )
-            })
+            gpui::Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(0.0), gpui::px(0.0)),
+            )
         } else {
             let initial_size = if fixed_region_mode || initial_error.is_some() {
                 gpui::size(

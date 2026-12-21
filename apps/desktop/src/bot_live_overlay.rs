@@ -73,6 +73,49 @@ pub fn is_wayland_session() -> bool {
     }
 }
 
+/// Registers `blur = false, ignore_alpha = 0, no_anim = true` for Vibex's
+/// Wayland LayerShell namespaces (`vibex-bot-live-pill`, `vibex-bot-live-overlay`)
+/// when running under Hyprland so global wildcard `layerrule = blur` themes
+/// never turn transparent full-screen overlays into blurred glass walls.
+pub fn ensure_hyprland_layer_rules() {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_wayland_session() {
+            return;
+        }
+        let has_hyprland = std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !has_hyprland {
+            return;
+        }
+        static APPLIED: std::sync::Once = std::sync::Once::new();
+        APPLIED.call_once(|| {
+            // Hyprland 0.57+ Lua config runtime (`hyprctl eval`).
+            let lua_rule = r#"hl.layer_rule({ match = { namespace = "^vibex-bot-live-(pill|overlay)$" }, blur = false, ignore_alpha = 0, no_anim = true })"#;
+            let lua_ok = std::process::Command::new("hyprctl")
+                .args(["eval", lua_rule])
+                .output()
+                .ok()
+                .is_some_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout)
+                            .trim()
+                            .eq_ignore_ascii_case("ok")
+                });
+            if !lua_ok {
+                // Classic Hyprland (< 0.57) keyword runtime fallback.
+                let _ = std::process::Command::new("hyprctl")
+                    .args([
+                        "--batch",
+                        "keyword layerrule unset,^vibex-bot-live-pill$ ; keyword layerrule unset,^vibex-bot-live-overlay$ ; keyword layerrule noanim,^vibex-bot-live-pill$ ; keyword layerrule noanim,^vibex-bot-live-overlay$",
+                    ])
+                    .output();
+            }
+        });
+    }
+}
+
 /// Builds platform-appropriate [`WindowOptions`] for the transparent,
 /// non-focus-stealing live overlay window.
 pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowOptions {
@@ -82,8 +125,17 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
         .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0))));
 
     #[cfg(target_os = "linux")]
+    let is_wayland = is_wayland_session();
+    #[cfg(not(target_os = "linux"))]
+    let is_wayland = false;
+
+    if is_wayland {
+        ensure_hyprland_layer_rules();
+    }
+
+    #[cfg(target_os = "linux")]
     let kind = {
-        if is_wayland_session() {
+        if is_wayland {
             // Place the full-screen overlay on `Layer::Top` so the interactive
             // Companion Bot Mascot on `Layer::Overlay` always stays strictly above it.
             WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
@@ -109,8 +161,17 @@ pub fn overlay_window_options(app_id: Option<String>, cx: &gpui::App) -> WindowO
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let kind = WindowKind::Floating;
 
+    // Per `zwlr_layer_shell_v1`, full-edge anchored surfaces must pass `(0, 0)`
+    // so the compositor configures them to the exact active monitor geometry
+    // (including rotated portrait and HiDPI displays).
+    let window_bounds = if is_wayland {
+        Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)))
+    } else {
+        primary_bounds
+    };
+
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(primary_bounds)),
+        window_bounds: Some(WindowBounds::Windowed(window_bounds)),
         kind,
         titlebar: None,
         window_decorations: Some(WindowDecorations::Client),

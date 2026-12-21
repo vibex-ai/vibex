@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Task, Window, WindowControlArea, div,
-    prelude::FluentBuilder as _, px, size,
+    Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window,
+    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -238,26 +238,29 @@ impl BotLivePillSurface {
     fn effective_canvas_origin(&mut self, window: &Window) -> (f32, f32) {
         let vp_w: f32 = window.viewport_size().width.into();
         let vp_h: f32 = window.viewport_size().height.into();
-        let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
-        let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+        if vp_w <= 1.0 || vp_h <= 1.0 {
+            // Wait for the compositor's initial `configure` dimensions before
+            // caching `canvas_origin` (critical for portrait/ultrawide monitors).
+            return (0.0, 12.0);
+        }
 
         let (raw_x, raw_y) = *self
             .canvas_origin
-            .get_or_insert_with(|| (((w - PILL_EXPANDED_WIDTH_PX) * 0.5).max(0.0), 12.0));
+            .get_or_insert_with(|| (((vp_w - PILL_EXPANDED_WIDTH_PX) * 0.5).max(0.0), 12.0));
 
         // When expanded near the bottom or edges of the display, keep the More
         // drawer comfortably inside the visible viewport.
         let eff_x = if self.snapshot.expanded {
-            raw_x.clamp(0.0, (w - PILL_EXPANDED_WIDTH_PX).max(0.0))
+            raw_x.clamp(0.0, (vp_w - PILL_EXPANDED_WIDTH_PX).max(0.0))
         } else {
             raw_x
         };
         let eff_y = if self.snapshot.expanded {
-            raw_y.clamp(0.0, (h - PILL_EXPANDED_HEIGHT_PX).max(0.0))
+            raw_y.clamp(0.0, (vp_h - PILL_EXPANDED_HEIGHT_PX).max(0.0))
         } else if self.snapshot.hovered {
-            raw_y.clamp(0.0, (h - PILL_HOVER_HEIGHT_PX).max(0.0))
+            raw_y.clamp(0.0, (vp_h - PILL_HOVER_HEIGHT_PX).max(0.0))
         } else {
-            raw_y.clamp(0.0, (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0))
+            raw_y.clamp(0.0, (vp_h - PILL_COLLAPSED_HEIGHT_PX).max(0.0))
         };
         (eff_x, eff_y)
     }
@@ -1053,35 +1056,104 @@ impl Render for BotLivePillSurface {
             div().size_full().child(self.nsh_view.clone())
         };
 
+        let handle_abs_x = origin_x + handle_x;
+        let handle_abs_y = origin_y + handle_y;
+        let surface_weak = cx.weak_entity();
+
+        // Register window-level Capture mouse listeners for custom dragging so
+        // presses on the Bot mascot / docked tab run BEFORE `nsh_view`'s own
+        // `window.on_mouse_event` bubble handler (which calls `stop_propagation`),
+        // and so `MouseMove` / `MouseUp` continue receiving Win32 `SetCapture`
+        // events even when the cursor moves outside the window bounds mid-drag.
+        let drag_capture_layer = canvas(
+            |_, _, _| (),
+            move |_, _, window, _cx| {
+                if !use_custom_drag {
+                    return;
+                }
+                let entity_down = surface_weak.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let px_x = f32::from(event.position.x);
+                    let px_y = f32::from(event.position.y);
+                    let in_handle = px_x >= handle_abs_x
+                        && px_x <= handle_abs_x + handle_w
+                        && px_y >= handle_abs_y
+                        && px_y <= handle_abs_y + handle_h;
+                    if !in_handle {
+                        return;
+                    }
+                    let _ = entity_down.update(cx, |this, cx| {
+                        this.handle_drag_mouse_down(event, window, cx);
+                    });
+                    cx.stop_propagation();
+                });
+
+                let entity_move = surface_weak.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let handled = entity_move
+                        .update(cx, |this, cx| {
+                            if this.drag_state.is_some() {
+                                this.handle_drag_mouse_move(event, window, cx);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                });
+
+                let entity_up = surface_weak.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                        return;
+                    }
+                    let handled = entity_up
+                        .update(cx, |this, cx| {
+                            if this.drag_state.is_some() {
+                                this.handle_drag_mouse_up(event, window, cx);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0();
+
         div()
             .id("bot-live-pill-window")
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_move(cx.listener(Self::handle_drag_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_drag_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_drag_mouse_up))
+            .child(drag_capture_layer)
             .child(content_layer)
             .child(
-                // Drag & hover hitbox strictly aligned to the 3D Bot mascot or
-                // edge-docked peeking tab: supports click-to-toggle, smooth
-                // dragging with Left/Right/Top edge-snap collapse, and hover
-                // reveal without obstructing action buttons or text inputs.
+                // Hover (and macOS/X11 native drag) hitbox aligned strictly to
+                // the 3D Bot mascot or edge-docked peeking tab.
                 div()
                     .id("bot-live-pill-drag-handle")
                     .absolute()
-                    .top(px(origin_y + handle_y))
-                    .left(px(origin_x + handle_x))
+                    .top(px(handle_abs_y))
+                    .left(px(handle_abs_x))
                     .w(px(handle_w))
                     .h(px(handle_h))
                     .on_hover(cx.listener(Self::handle_mascot_hover))
-                    .when(use_custom_drag, |el| {
-                        el.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(Self::handle_drag_mouse_down),
-                        )
-                    })
                     .when(!use_custom_drag, |el| {
                         el.window_control_area(WindowControlArea::Drag)
                     }),
