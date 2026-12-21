@@ -23927,6 +23927,19 @@ impl VibexWorkbench {
                                     );
                                 }
                                 this.schedule_sidebar_mirror_flush(cx);
+                                if !this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&task_runtime_id)
+                                    && this
+                                        .sidebar_store
+                                        .take_deferred_snapshot_refresh(&task_runtime_id)
+                                {
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        task_runtime_id,
+                                        authority,
+                                        cx,
+                                    );
+                                }
                                 cx.notify();
                             } else {
                                 this.sidebar_store.set_organization_revision(
@@ -24065,7 +24078,9 @@ impl VibexWorkbench {
                     let is_focal = this.active_remote_runtime_id().as_deref()
                         == Some(task_runtime_id.as_str())
                         && this.ui_state.sidebar.active_authority() == authority;
-                    if let Ok(Ok(snapshot)) = outcome {
+                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                    } else if let Ok(Ok(snapshot)) = outcome {
                         if is_focal {
                             this.apply_remote_sidebar_organization_snapshot(&snapshot);
                             this.acknowledge_remote_actively_viewed_unread(&snapshot, cx);
@@ -24079,9 +24094,6 @@ impl VibexWorkbench {
                         }
                         this.schedule_sidebar_mirror_flush(cx);
                         cx.notify();
-                    }
-                    if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
-                        this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
                     }
                 });
             },
@@ -39087,7 +39099,26 @@ impl VibexWorkbench {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
                                 this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
+                                this.sidebar_store
+                                    .take_deferred_snapshot_refresh(&overview_runtime_id);
                                 sidebar_installed = true;
+                            } else if !sidebar_installed
+                                && remote_sidebar_organization.is_some()
+                                && this.remote_client.is_some()
+                            {
+                                if this
+                                    .sidebar_store
+                                    .has_in_flight_mutations(&overview_runtime_id)
+                                {
+                                    this.sidebar_store
+                                        .mark_deferred_snapshot_refresh(&overview_runtime_id);
+                                } else {
+                                    this.refresh_runtime_sidebar_organization_snapshot(
+                                        overview_runtime_id.clone(),
+                                        authority.clone(),
+                                        cx,
+                                    );
+                                }
                             }
                             // Rows, workspaces and (when flagged) the sidebar
                             // organisation are installed: the revision they
@@ -58110,7 +58141,7 @@ impl VibexWorkbench {
         } else {
             self.composer_queue_synced_remote_message_ids
                 .remove(&message_id);
-            if self.remote_client.is_some() && !self.remote_authority_dispatches_composer_queue() {
+            if self.remote_client.is_some() {
                 self.enqueue_remote_queue_mutation(
                     vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
                         session_id: session_id.as_str().to_string(),
@@ -58841,6 +58872,17 @@ impl VibexWorkbench {
             .find(|message| message.id == message_id)
         {
             message.scheduled_at_ms = None;
+        }
+        if self.remote_authority_dispatches_composer_queue() {
+            self.enqueue_remote_queue_mutation(
+                vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow {
+                    session_id: session_id.as_str().to_string(),
+                    message_id,
+                },
+                cx,
+            );
+            cx.notify();
+            return;
         }
         if self.agent_session_is_active(&session_id) {
             // The turn in the way has to stop first. The intent remembers
@@ -63580,9 +63622,7 @@ impl VibexWorkbench {
                     this.composer_queue.retain(|queued| queued.id != message_id);
                     this.composer_queue_synced_remote_message_ids
                         .remove(&message_id);
-                    if this.remote_client.is_some()
-                        && !this.remote_authority_dispatches_composer_queue()
-                    {
+                    if this.remote_client.is_some() {
                         this.enqueue_remote_queue_mutation(
                             vibex_core::RemoteSidebarOrganizationMutation::RemoveQueuedSend {
                                 session_id: session_id.as_str().to_string(),
@@ -182550,6 +182590,127 @@ mod route_picker_tests {
             !overview.contains("this.composer_queue_manual_session_ids.clear();"),
             "routine overview refreshes must not wipe per-session manual queue overrides"
         );
+    }
+
+    #[test]
+    fn remote_manual_send_and_steer_sync_queue_removal_with_authority() {
+        let source = include_str!("app.rs");
+
+        // Clicking the pre-send queue's Send button (`steer_composer_queue_message`)
+        // on a remote authority that owns queue dispatch must delegate via
+        // `SendQueuedSendNow` rather than dispatching locally and leaving the
+        // remote authority's queue untouched.
+        let steer = source
+            .split_once("    fn steer_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn toggle_composer_queue_send_mode("))
+            .map(|(body, _)| body)
+            .expect("steer_composer_queue_message should remain inspectable");
+        assert!(steer.contains("if self.remote_authority_dispatches_composer_queue()"));
+        assert!(steer.contains("RemoteSidebarOrganizationMutation::SendQueuedSendNow"));
+
+        // Any path that locally pops and dispatches or natively steers a queued
+        // message while driving a remote runtime must always enqueue
+        // `RemoveQueuedSend` — never gating it on `!remote_authority_dispatches_composer_queue()`.
+        let explicit_dispatch = source
+            .split_once("    fn dispatch_explicit_queue_message(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Whether the pre-send queue is still waiting")
+            })
+            .map(|(body, _)| body)
+            .expect("dispatch_explicit_queue_message should remain inspectable");
+        assert!(explicit_dispatch.contains("if self.remote_client.is_some() {"));
+        assert!(explicit_dispatch.contains("RemoteSidebarOrganizationMutation::RemoveQueuedSend"));
+        assert!(!explicit_dispatch.contains("!self.remote_authority_dispatches_composer_queue()"));
+
+        let native_steer = source
+            .split_once("    fn native_steer_composer_queue_message(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn continue_session("))
+            .map(|(body, _)| body)
+            .expect("native_steer_composer_queue_message should remain inspectable");
+        assert!(native_steer.contains("if this.remote_client.is_some() {"));
+        assert!(native_steer.contains("RemoteSidebarOrganizationMutation::RemoveQueuedSend"));
+        assert!(!native_steer.contains("!this.remote_authority_dispatches_composer_queue()"));
+
+        // If an overview refresh fetches a newer remote sidebar snapshot while a
+        // sidebar mutation (such as `SendQueuedSendNow`) is in flight, it must
+        // schedule a follow-up refresh rather than dropping the post-dispatch
+        // queue update on the floor.
+        let overview = source
+            .split_once("    fn load_agent_overview(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn load_agent_runtime_catalog("))
+            .map(|(body, _)| body)
+            .expect("load_agent_overview should remain inspectable");
+        assert!(overview.contains("mark_deferred_snapshot_refresh"));
+
+        let drain = source
+            .split_once("    fn drain_runtime_sidebar_mutations(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn refresh_runtime_sidebar_organization_snapshot(")
+            })
+            .map(|(body, _)| body)
+            .expect("drain_runtime_sidebar_mutations should remain inspectable");
+        assert!(drain.contains("take_deferred_snapshot_refresh"));
+    }
+
+    #[gpui::test]
+    fn remote_empty_queue_snapshot_clears_last_dispatched_queued_message(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let ui_state = DesktopUiStateV1::default();
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let session = VibexSessionId::parse("session_remote_single_queued").unwrap();
+        let runtime = SessionRuntimeSelection::agent_default(
+            AgentId::parse("codex").unwrap(),
+            vibex_core::AgentAuthContextId::new(),
+        );
+
+        workbench.update(cx, |this, cx| {
+            this.activate_sidebar_authority("server:remote-single", cx);
+            this.composer_queue.push(ComposerQueueMessage {
+                id: 7,
+                session_id: session.clone(),
+                desired_runtime: runtime,
+                text: "send me manually".to_string(),
+                attachments: Vec::new(),
+                command_invocation: None,
+                scheduled_at_ms: None,
+                mentions: Vec::new(),
+                dispatch_key: "dispatch-single".to_string(),
+            });
+            this.composer_queue_synced_remote_message_ids.insert(7);
+            this.composer_queue_serial = 7;
+
+            // Once the remote authority dispatches the sole queued message and
+            // publishes an empty queue snapshot, the local queue must become
+            // empty so the pre-send queue surface disappears completely.
+            let empty_snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+                revision: 44,
+                queued_sends: Vec::new(),
+                ..Default::default()
+            };
+            this.apply_remote_sidebar_organization_snapshot(&empty_snapshot);
+
+            assert!(
+                this.composer_queue.is_empty(),
+                "dispatched last remote queued message must disappear from the pre-send queue"
+            );
+            assert!(this.composer_queue_synced_remote_message_ids.is_empty());
+        });
     }
 
     #[test]
