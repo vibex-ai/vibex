@@ -12,7 +12,6 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-use tracing::debug;
 use url::Url;
 use vibex_core::BOT_LIVE_GATEWAY_AGENT;
 
@@ -914,7 +913,7 @@ pub async fn synthesize_system_native_tts_24k(
             ];
             return run_wav_file_command(&bin, &args, &out_path, timeout).await;
         }
-        debug!("no Linux native TTS binary (espeak-ng/espeak/pico2wave) found on PATH");
+        tracing::debug!("no Linux native TTS binary (espeak-ng/espeak/pico2wave) found on PATH");
         None
     }
 

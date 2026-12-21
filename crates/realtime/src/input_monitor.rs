@@ -1343,11 +1343,6 @@ mod windows_impl {
     const WH_MOUSE_LL: i32 = 14;
     const WM_QUIT: u32 = 0x0012;
 
-    /// Win32 `MSLLHOOKSTRUCT.flags` bit indicating software-injected pointer input.
-    pub const LLMHF_INJECTED: u32 = 0x0000_0001;
-    /// Win32 `KBDLLHOOKSTRUCT.flags` bit indicating software-injected key input.
-    pub const LLKHF_INJECTED: u32 = 0x0000_0010;
-
     #[repr(C)]
     struct Point {
         x: i32,
