@@ -1,22 +1,16 @@
 //! Native mobile Config Center (`配置中心`) screen.
 //!
-//! Mobile-adapted counterpart to desktop `vibex-management-ui`:
-//! - Five sections accessible via a compact horizontal tab strip:
+//! Mobile-adapted counterpart to desktop `vibex-management-ui` using borderless
+//! layered tonal cards, brand logos, and bottom-sheet inspection/editing:
+//! - Five sections inside a sleek recessed horizontal tab strip:
 //!   `Agents`, `Providers`, `MCP`, `Skills`, and `Prompts`.
-//! - Supports high-value remote operations from a phone:
-//!   - Enable/disable Agents, refresh Agent status, check/install Vibex-managed
-//!     Agent updates.
-//!   - Monitor and toggle the Model Gateway, inspect Route Groups and Shared
-//!     Providers (masked credentials only), toggle Provider status, and run live
-//!     Provider connection tests.
-//!   - Toggle MCP servers & Skills, manage per-Agent enablement matrices, run
-//!     validations, inspect Skill content, and remove entries with two-step
-//!     confirmation.
-//!   - View, create, edit, copy, enable/disable, and delete reusable Prompts.
-//! - Trims desktop-only workflows unsuitable for phone screens (raw API key
-//!   secret editing/reveal, custom stdio env/header JSON forms, local CLI binary
-//!   & interactive terminal OAuth setup, local native imports, and marketplace
-//!   browsing).
+//! - Clean Agent rows (brand logo, name, runtime origin/version, status pill,
+//!   and toggle switch — no verbose Agent descriptions).
+//! - Hero Model Gateway card with 3-column live telemetry, Route Groups, and
+//!   Shared Model Providers with vendor brand icons and live connection testing.
+//! - MCP & Skills management with enable toggles, validation, per-Agent
+//!   enablement matrices, and two-step delete confirmation.
+//! - Reusable Prompts list with inline create/edit/copy/delete bottom sheet.
 
 use std::rc::Rc;
 
@@ -27,7 +21,7 @@ use crate::{
     copy, theme,
     ui::{
         action, field,
-        sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header},
+        sheet::{bottom_sheet, sheet_body, sheet_header},
         surface,
     },
 };
@@ -82,6 +76,16 @@ impl ManagementTabView {
             Self::Mcp => copy::text("MCP", "MCP", "MCP"),
             Self::Skills => copy::text("Skills", "Skills", "Skills"),
             Self::Prompts => copy::text("Prompts", "提示词", "提示詞"),
+        }
+    }
+
+    fn icon(self) -> ImageSrc {
+        match self {
+            Self::Agents => icon!("bot"),
+            Self::Providers => icon!("server"),
+            Self::Mcp => icon!("plug-zap"),
+            Self::Skills => icon!("sparkles"),
+            Self::Prompts => icon!("file-text"),
         }
     }
 }
@@ -391,7 +395,6 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
     let prompt_body = signal(String::new());
     let prompt_enabled = signal(true);
 
-    // Clear search and delete-confirm when switching tabs.
     let last_tab = stored(active_tab.get_untracked());
     effect(move || {
         let current = active_tab.get();
@@ -516,96 +519,130 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                     .test_id("management-refresh-button"),
                 ),
         )
-        // 5-tab scrollable segmented bar
+        // Recessed 5-tab pill strip matching desktop NSH Config Center aesthetic
         .child(
             scroll()
                 .horizontal()
                 .flex_shrink_0()
                 .px(px(theme::SPACING_MD))
                 .pb(px(theme::SPACING_SM))
-                .child(view().flex_row().items_center().gap(px(6.0)).children(
-                    ManagementTabView::ALL.into_iter().map({
-                        let on_select_tab = on_select_tab.clone();
-                        move |tab| {
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.0))
+                        .p(px(3.0))
+                        .rounded(px(12.0))
+                        .bg(theme::fill)
+                        .children(ManagementTabView::ALL.into_iter().map({
                             let on_select_tab = on_select_tab.clone();
-                            let selected = move || active_tab.get() == tab;
-                            let count = move || match tab {
-                                ManagementTabView::Agents => {
-                                    agents.with(|v| v.iter().filter(|a| a.enabled).count())
-                                }
-                                ManagementTabView::Providers => {
-                                    providers.with(Vec::len) + routes.with(Vec::len)
-                                }
-                                ManagementTabView::Mcp => mcp_servers.with(Vec::len),
-                                ManagementTabView::Skills => skills.with(Vec::len),
-                                ManagementTabView::Prompts => prompts.with(Vec::len),
-                            };
-                            let gw_dot = move || {
-                                tab == ManagementTabView::Providers && gateway.with(|g| g.running)
-                            };
-                            button()
-                                .test_id(match tab {
-                                    ManagementTabView::Agents => "management-tab-agents",
-                                    ManagementTabView::Providers => "management-tab-providers",
-                                    ManagementTabView::Mcp => "management-tab-mcp",
-                                    ManagementTabView::Skills => "management-tab-skills",
-                                    ManagementTabView::Prompts => "management-tab-prompts",
-                                })
-                                .h(px(34.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .bg(move || {
-                                    if selected() {
-                                        theme::action_primary()
-                                    } else {
-                                        theme::fill()
+                            move |tab| {
+                                let on_select_tab = on_select_tab.clone();
+                                let selected = move || active_tab.get() == tab;
+                                let count = move || match tab {
+                                    ManagementTabView::Agents => {
+                                        agents.with(|v| v.iter().filter(|a| a.enabled).count())
                                     }
-                                })
-                                .active(|s| s.opacity(0.75))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    on_select_tab(tab);
-                                })
-                                .child(
-                                    text(tab.label())
-                                        .text_size(px(theme::font_caption()))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if selected() {
-                                                theme::action_primary_label()
-                                            } else {
-                                                theme::text_secondary()
-                                            }
-                                        }),
-                                )
-                                .child(when(gw_dot, move || {
-                                    view()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(theme::accent_success)
-                                }))
-                                .child(when(
-                                    move || count() > 0,
-                                    move || {
-                                        text(move || count().to_string())
-                                            .text_size(px(theme::font_hint()))
-                                            .tabular_nums()
-                                            .text_color(move || {
+                                    ManagementTabView::Providers => {
+                                        providers.with(Vec::len) + routes.with(Vec::len)
+                                    }
+                                    ManagementTabView::Mcp => mcp_servers.with(Vec::len),
+                                    ManagementTabView::Skills => skills.with(Vec::len),
+                                    ManagementTabView::Prompts => prompts.with(Vec::len),
+                                };
+                                let gw_dot = move || {
+                                    tab == ManagementTabView::Providers
+                                        && gateway.with(|g| g.running)
+                                };
+                                button()
+                                    .test_id(match tab {
+                                        ManagementTabView::Agents => "management-tab-agents",
+                                        ManagementTabView::Providers => "management-tab-providers",
+                                        ManagementTabView::Mcp => "management-tab-mcp",
+                                        ManagementTabView::Skills => "management-tab-skills",
+                                        ManagementTabView::Prompts => "management-tab-prompts",
+                                    })
+                                    .h(px(32.0))
+                                    .px(px(11.0))
+                                    .rounded(px(9.0))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .bg(move || {
+                                        if selected() {
+                                            theme::block_surface()
+                                        } else {
+                                            clear_bg()
+                                        }
+                                    })
+                                    .active(|s| s.opacity(0.75))
+                                    .on_press(move || {
+                                        dismiss_keyboard();
+                                        on_select_tab(tab);
+                                    })
+                                    .child(
+                                        svg(tab.icon()).size(px(13.5)).flex_shrink_0().text_color(
+                                            move || {
                                                 if selected() {
-                                                    theme::action_primary_label().alpha(0.75)
+                                                    theme::foreground()
                                                 } else {
                                                     theme::text_muted()
                                                 }
-                                            })
-                                    },
-                                ))
-                        }
-                    }),
-                )),
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        text(tab.label())
+                                            .text_size(px(theme::font_caption()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if selected() {
+                                                    theme::foreground()
+                                                } else {
+                                                    theme::text_secondary()
+                                                }
+                                            }),
+                                    )
+                                    .child(when(gw_dot, move || {
+                                        view()
+                                            .size(px(5.5))
+                                            .rounded_full()
+                                            .bg(theme::accent_success)
+                                    }))
+                                    .child(when(
+                                        move || count() > 0,
+                                        move || {
+                                            view()
+                                                .px(px(5.0))
+                                                .h(px(16.0))
+                                                .rounded_full()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(move || {
+                                                    if selected() {
+                                                        theme::fill()
+                                                    } else {
+                                                        theme::block_inset()
+                                                    }
+                                                })
+                                                .child(
+                                                    text(move || count().to_string())
+                                                        .text_size(px(10.5))
+                                                        .tabular_nums()
+                                                        .text_color(move || {
+                                                            if selected() {
+                                                                theme::foreground()
+                                                            } else {
+                                                                theme::text_muted()
+                                                            }
+                                                        }),
+                                                )
+                                        },
+                                    ))
+                            }
+                        })),
+                ),
         )
         // Main scrollable section content
         .child(
@@ -613,7 +650,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                 view()
                     .w_full()
                     .flex_col()
-                    .gap(px(theme::SPACING_MD))
+                    .gap(px(12.0))
                     .px(px(theme::SPACING_MD))
                     .pb_safe_area_plus(px(theme::SPACING_XL))
                     .child(when(move || error.with(Option::is_some), {
@@ -666,7 +703,7 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
                     })),
             ),
         )
-        // Detail / Editor Bottom Sheets
+        // Detail & Editor Bottom Sheets
         .child(detail_sheet(
             host,
             active_sheet,
@@ -679,8 +716,31 @@ pub fn management_page(host: ManagementHost) -> impl IntoElement {
         ))
 }
 
+/// Borderless tonal card matching desktop `vibex-management-ui`.
+fn tonal_card() -> View {
+    view()
+        .w_full()
+        .flex_col()
+        .rounded(px(theme::RADIUS_GROUP))
+        .bg(theme::block_surface)
+        .overflow_hidden()
+}
+
+fn card_row_divider() -> View {
+    view()
+        .h(px(1.0))
+        .flex_shrink_0()
+        .ml(px(62.0))
+        .mr(px(14.0))
+        .bg(theme::hairline)
+}
+
+fn clear_bg() -> Hsla {
+    rgba(0x00000000).into()
+}
+
 // ---------------------------------------------------------------------------
-// Section 1: Agents
+// Section 1: Agents (clean list — NO Agent descriptions!)
 // ---------------------------------------------------------------------------
 
 fn render_agents_tab(
@@ -707,10 +767,7 @@ fn render_agents_tab(
         .filter(|a| {
             let matches_query = query.is_empty()
                 || a.label.to_ascii_lowercase().contains(&query)
-                || a.id.to_ascii_lowercase().contains(&query)
-                || a.description
-                    .as_deref()
-                    .is_some_and(|d| d.to_ascii_lowercase().contains(&query));
+                || a.id.to_ascii_lowercase().contains(&query);
             if !matches_query {
                 return false;
             }
@@ -725,50 +782,45 @@ fn render_agents_tab(
     let (enabled_items, other_items): (Vec<_>, Vec<_>) =
         filtered.into_iter().partition(|a| a.added && a.enabled);
 
-    let mut col = view()
-        .w_full()
-        .flex_col()
-        .gap(px(theme::SPACING_MD))
-        // Search + filter bar
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(theme::SPACING_SM))
-                .child(search_pill(
-                    search_query,
-                    copy::text("Search Agents", "搜索 Agent", "搜尋 Agent"),
-                ))
-                .child(
-                    view()
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(filter_chip(
-                            copy::text("All", "全部", "全部"),
-                            mode == AgentFilterMode::All,
-                            move || filter_mode.set(AgentFilterMode::All),
-                        ))
-                        .child(filter_chip(
-                            copy::text("Enabled", "已启用", "已啟用"),
-                            mode == AgentFilterMode::Enabled,
-                            move || filter_mode.set(AgentFilterMode::Enabled),
-                        ))
-                        .children((update_count > 0).then(|| {
-                            filter_chip_string(
-                                copy::fill(
-                                    "Updates ({n})",
-                                    "有更新 ({n})",
-                                    "有更新 ({n})",
-                                    &[("n", update_count.to_string())],
-                                ),
-                                mode == AgentFilterMode::Updates,
-                                move || filter_mode.set(AgentFilterMode::Updates),
-                            )
-                        })),
-                ),
-        );
+    let mut col = view().w_full().flex_col().gap(px(12.0)).child(
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(8.0))
+            .child(search_pill(
+                search_query,
+                copy::text("Search Agents", "搜索 Agent", "搜尋 Agent"),
+            ))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(filter_chip(
+                        copy::text("All", "全部", "全部"),
+                        mode == AgentFilterMode::All,
+                        move || filter_mode.set(AgentFilterMode::All),
+                    ))
+                    .child(filter_chip(
+                        copy::text("Enabled", "已启用", "已啟用"),
+                        mode == AgentFilterMode::Enabled,
+                        move || filter_mode.set(AgentFilterMode::Enabled),
+                    ))
+                    .children((update_count > 0).then(|| {
+                        filter_chip_string(
+                            copy::fill(
+                                "Updates ({n})",
+                                "有更新 ({n})",
+                                "有更新 ({n})",
+                                &[("n", update_count.to_string())],
+                            ),
+                            mode == AgentFilterMode::Updates,
+                            move || filter_mode.set(AgentFilterMode::Updates),
+                        )
+                    })),
+            ),
+    );
 
     if enabled_items.is_empty() && other_items.is_empty() {
         col = col.child(empty_section_card(
@@ -821,10 +873,10 @@ fn agent_group_card(
     active_sheet: Signal<ActiveSheet>,
     on_toggle_agent: ToggleAction,
 ) -> impl IntoElement {
-    let mut card = surface::card();
+    let mut card = tonal_card();
     for (idx, item) in items.into_iter().enumerate() {
         if idx > 0 {
-            card = card.child(surface::row_divider());
+            card = card.child(card_row_divider());
         }
         let id_for_detail = item.id.clone();
         let id_for_toggle = item.id.clone();
@@ -832,42 +884,40 @@ fn agent_group_card(
         let can_quick_toggle = item.added || item.installed;
         let on_toggle = on_toggle_agent.clone();
 
-        let mut subtitle_parts = Vec::new();
+        // Keep Agent rows strictly scannable: only structured origin/version
+        // metadata (never verbose descriptions).
+        let mut meta_parts = Vec::new();
         if !item.origin_summary.is_empty() {
-            subtitle_parts.push(item.origin_summary.clone());
+            meta_parts.push(item.origin_summary.clone());
         }
         if let Some(ver) = item.installed_version.as_deref()
             && !ver.is_empty()
         {
-            subtitle_parts.push(format!("v{ver}"));
+            meta_parts.push(format!("v{ver}"));
         }
         if item.has_update
             && let Some(avail) = item.available_version.as_deref()
         {
-            subtitle_parts.push(format!("→ v{avail}"));
+            meta_parts.push(format!("→ v{avail}"));
         }
-        let subtitle = if subtitle_parts.is_empty() {
-            item.description.clone().unwrap_or_default()
-        } else {
-            subtitle_parts.join(" · ")
-        };
+        let meta_line = meta_parts.join(" · ");
 
         card = card.child(
             view()
                 .w_full()
-                .min_h(px(58.0))
-                .px(px(surface::ROW_INSET))
+                .min_h(px(60.0))
+                .px(px(14.0))
                 .py(px(10.0))
                 .flex_row()
                 .items_center()
-                .gap(px(theme::SPACING_MD))
+                .gap(px(12.0))
                 .child(
                     button()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex_row()
                         .items_center()
-                        .gap(px(theme::SPACING_MD))
+                        .gap(px(12.0))
                         .active(|s| s.opacity(0.7))
                         .on_press(move || {
                             dismiss_keyboard();
@@ -875,13 +925,13 @@ fn agent_group_card(
                         })
                         .child(
                             view()
-                                .size(px(theme::TILE_SIZE))
+                                .size(px(36.0))
                                 .flex_shrink_0()
-                                .rounded(px(theme::RADIUS_TILE))
-                                .bg(theme::fill)
+                                .rounded(px(10.0))
+                                .bg(theme::block_inset)
                                 .items_center()
                                 .justify_center()
-                                .child(agent_brand_icon(&item.id, 18.0)),
+                                .child(agent_brand_icon(&item.id, 20.0)),
                         )
                         .child(
                             view()
@@ -909,10 +959,11 @@ fn agent_group_card(
                                             item.status_tone,
                                         )),
                                 )
-                                .children((!subtitle.is_empty()).then(|| {
-                                    text(subtitle)
+                                .children((!meta_line.is_empty()).then(|| {
+                                    text(meta_line)
                                         .truncate()
-                                        .text_size(px(theme::font_hint()))
+                                        .text_size(px(11.5))
+                                        .tabular_nums()
                                         .text_color(theme::text_muted)
                                 })),
                         ),
@@ -953,48 +1004,40 @@ fn render_providers_tab(
         return loading_cards().into_element();
     }
 
-    let mut col = view().w_full().flex_col().gap(px(theme::SPACING_MD));
+    let mut col = view().w_full().flex_col().gap(px(12.0));
 
-    // 1. Model Gateway Card
+    // 1. Hero Model Gateway Card with 3-column live telemetry
     if gw.available {
         let next_gw_enabled = !gw.enabled;
+        let gw_color = gw.status_tone.color();
         let port_line = match gw.port {
-            Some(port) if gw.running => format!(
-                "127.0.0.1:{port} · {} {} · {} {}",
-                gw.route_count,
-                copy::text("routes", "路由组", "路由組"),
-                gw.model_count,
-                copy::text("models", "模型", "模型")
-            ),
+            Some(port) if gw.running => format!("127.0.0.1:{port}"),
             _ => copy::text(
-                "Local model routing listener on your host",
-                "宿主机的本地模型网关监听服务",
-                "主機端的本機模型閘道監聽服務",
+                "Local host routing listener",
+                "宿主机本地模型网关",
+                "主機端本機模型閘道",
             )
             .to_string(),
         };
 
-        let key_summary = copy::fill(
-            "Keys: {ready} ready · {cooling} cooling · {invalid} invalid",
-            "密钥：{ready} 就绪 · {cooling} 冷却 · {invalid} 失效",
-            "金鑰：{ready} 就緒 · {cooling} 冷卻 · {invalid} 失效",
-            &[
-                ("ready", gw.ready_keys.to_string()),
-                ("cooling", gw.cooling_keys.to_string()),
-                ("invalid", gw.invalid_keys.to_string()),
-            ],
-        );
+        let keys_tone = if gw.invalid_keys > 0 {
+            ManagementTone::Danger
+        } else if gw.cooling_keys > 0 {
+            ManagementTone::Warning
+        } else {
+            ManagementTone::Success
+        };
 
-        let mut gw_card = surface::card()
-            .p(px(theme::SPACING_MD))
-            .gap(px(8.0))
+        let mut gw_card = tonal_card()
+            .p(px(14.0))
+            .gap(px(12.0))
             .child(
                 view()
                     .w_full()
                     .flex_row()
                     .items_center()
-                    .gap(px(theme::SPACING_SM))
-                    .child(surface::tile(icon!("zap")))
+                    .gap(px(12.0))
+                    .child(tinted_icon_tile(icon!("zap"), gw_color))
                     .child(
                         view()
                             .flex_1()
@@ -1018,6 +1061,7 @@ fn render_providers_tab(
                                 text(port_line)
                                     .truncate()
                                     .text_size(px(theme::font_hint()))
+                                    .tabular_nums()
                                     .text_color(theme::text_muted),
                             ),
                     )
@@ -1030,10 +1074,33 @@ fn render_providers_tab(
                     )),
             )
             .child(
-                text(key_summary)
-                    .text_size(px(theme::font_hint()))
-                    .tabular_nums()
-                    .text_color(theme::text_secondary),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(mini_stat_well(
+                        copy::text("Routes", "路由组", "路由組"),
+                        gw.route_count.to_string(),
+                        ManagementTone::Accent,
+                    ))
+                    .child(mini_stat_well(
+                        copy::text("Models", "模型", "模型"),
+                        gw.model_count.to_string(),
+                        ManagementTone::Neutral,
+                    ))
+                    .child(mini_stat_well(
+                        copy::text("Ready keys", "就绪密钥", "就緒金鑰"),
+                        if gw.cooling_keys > 0 || gw.invalid_keys > 0 {
+                            format!(
+                                "{}/{}",
+                                gw.ready_keys,
+                                gw.ready_keys + gw.cooling_keys + gw.invalid_keys
+                            )
+                        } else {
+                            gw.ready_keys.to_string()
+                        },
+                        keys_tone,
+                    )),
             );
 
         if let Some(note) = gw.notice
@@ -1051,16 +1118,15 @@ fn render_providers_tab(
 
     // 2. Model Route Groups
     if !route_items.is_empty() {
-        let mut route_card = surface::card();
+        let mut route_card = tonal_card();
         for (idx, route) in route_items.into_iter().enumerate() {
             if idx > 0 {
-                route_card = route_card.child(surface::row_divider());
+                route_card = route_card.child(card_row_divider());
             }
             let rid = route.id.clone();
             let member_count = route.members.len();
             let active_members = route.members.iter().filter(|m| m.enabled).count();
-            let mut sub_parts = vec![route.strategy_label.clone()];
-            sub_parts.push(copy::fill(
+            let mut sub_parts = vec![copy::fill(
                 "{active}/{total} members",
                 "{active}/{total} 成员",
                 "{active}/{total} 成員",
@@ -1068,20 +1134,57 @@ fn render_providers_tab(
                     ("active", active_members.to_string()),
                     ("total", member_count.to_string()),
                 ],
-            ));
+            )];
             if let Some(model_id) = route.agent_model_id.as_deref()
                 && !model_id.is_empty()
             {
                 sub_parts.push(model_id.to_string());
             }
             route_card = route_card.child(
-                surface::row_captioned(
-                    icon!("layers"),
-                    route.display_name,
-                    sub_parts.join(" · "),
-                    move || active_sheet.set(ActiveSheet::Route(rid.clone())),
-                )
-                .child(surface::chevron()),
+                button()
+                    .w_full()
+                    .min_h(px(60.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .active(|s| s.bg(theme::row_pressed_bg()))
+                    .on_press(move || active_sheet.set(ActiveSheet::Route(rid.clone())))
+                    .child(tinted_icon_tile(icon!("layers"), theme::accent_purple()))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text(route.display_name)
+                                            .flex_shrink(1.0)
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(theme::font_detail()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::foreground),
+                                    )
+                                    .child(status_pill(
+                                        route.strategy_label,
+                                        ManagementTone::Accent,
+                                    )),
+                            )
+                            .child(
+                                text(sub_parts.join(" · "))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_muted),
+                            ),
+                    )
+                    .child(surface::chevron()),
             );
         }
         col = col
@@ -1110,10 +1213,10 @@ fn render_providers_tab(
             ),
         ));
     } else {
-        let mut prov_card = surface::card();
+        let mut prov_card = tonal_card();
         for (idx, item) in provider_items.into_iter().enumerate() {
             if idx > 0 {
-                prov_card = prov_card.child(surface::row_divider());
+                prov_card = prov_card.child(card_row_divider());
             }
             let pid = item.id.clone();
             let mut sub_parts = vec![
@@ -1138,15 +1241,29 @@ fn render_providers_tab(
             prov_card = prov_card.child(
                 button()
                     .w_full()
-                    .min_h(px(58.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(60.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
-                    .gap(px(theme::SPACING_MD))
+                    .gap(px(12.0))
                     .active(|s| s.bg(theme::row_pressed_bg()))
                     .on_press(move || active_sheet.set(ActiveSheet::Provider(pid.clone())))
-                    .child(surface::tile(icon!("server")))
+                    .child(
+                        view()
+                            .size(px(36.0))
+                            .flex_shrink_0()
+                            .rounded(px(10.0))
+                            .bg(theme::block_inset)
+                            .items_center()
+                            .justify_center()
+                            .child(provider_brand_icon(
+                                &item.display_name,
+                                item.vendor_hint.as_deref(),
+                                item.default_model_id.as_deref(),
+                                19.0,
+                            )),
+                    )
                     .child(
                         view()
                             .flex_1()
@@ -1172,7 +1289,7 @@ fn render_providers_tab(
                             .child(
                                 text(sub_parts.join(" · "))
                                     .truncate()
-                                    .text_size(px(theme::font_hint()))
+                                    .text_size(px(11.5))
                                     .text_color(theme::text_muted),
                             ),
                     )
@@ -1223,14 +1340,10 @@ fn render_mcp_tab(
         })
         .collect();
 
-    let mut col = view()
-        .w_full()
-        .flex_col()
-        .gap(px(theme::SPACING_MD))
-        .child(search_pill(
-            search_query,
-            copy::text("Search MCP servers", "搜索 MCP 服务", "搜尋 MCP 服務"),
-        ));
+    let mut col = view().w_full().flex_col().gap(px(12.0)).child(search_pill(
+        search_query,
+        copy::text("Search MCP servers", "搜索 MCP 服务", "搜尋 MCP 服務"),
+    ));
 
     if filtered.is_empty() {
         col = col.child(empty_section_card(
@@ -1238,47 +1351,47 @@ fn render_mcp_tab(
             copy::text("No MCP servers", "暂无 MCP 服务", "暫無 MCP 服務"),
         ));
     } else {
-        let mut card = surface::card();
+        let mut card = tonal_card();
         for (idx, item) in filtered.into_iter().enumerate() {
             if idx > 0 {
-                card = card.child(surface::row_divider());
+                card = card.child(card_row_divider());
             }
             let id_detail = item.id.clone();
             let id_toggle = item.id.clone();
             let next_enabled = !item.enabled;
             let on_toggle = on_toggle_mcp.clone();
 
-            let mut sub = format!("{} · {}", item.transport_label, item.scope_label);
+            let mut sub_parts = vec![item.scope_label.clone()];
             if item.enabled_agent_count > 0 {
-                sub.push_str(&format!(" · {} Agent", item.enabled_agent_count));
+                sub_parts.push(format!("{} Agent", item.enabled_agent_count));
             }
             if !item.endpoint_summary.is_empty() {
-                sub.push_str(&format!(" · {}", item.endpoint_summary));
+                sub_parts.push(item.endpoint_summary.clone());
             }
 
             card = card.child(
                 view()
                     .w_full()
-                    .min_h(px(58.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(60.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
-                    .gap(px(theme::SPACING_MD))
+                    .gap(px(12.0))
                     .child(
                         button()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex_row()
                             .items_center()
-                            .gap(px(theme::SPACING_MD))
+                            .gap(px(12.0))
                             .active(|s| s.opacity(0.7))
                             .on_press(move || {
                                 dismiss_keyboard();
                                 confirm_delete_id.set(None);
                                 active_sheet.set(ActiveSheet::Mcp(id_detail.clone()));
                             })
-                            .child(surface::tile(icon!("plug-zap")))
+                            .child(tinted_icon_tile(icon!("plug-zap"), theme::accent_blue()))
                             .child(
                                 view()
                                     .flex_1()
@@ -1286,16 +1399,28 @@ fn render_mcp_tab(
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
-                                        text(item.display_name)
-                                            .truncate()
-                                            .text_size(px(theme::font_detail()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::foreground),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text(item.display_name)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_size(px(theme::font_detail()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::foreground),
+                                            )
+                                            .child(status_pill(
+                                                item.transport_label,
+                                                ManagementTone::Accent,
+                                            )),
                                     )
                                     .child(
-                                        text(sub)
+                                        text(sub_parts.join(" · "))
                                             .truncate()
-                                            .text_size(px(theme::font_hint()))
+                                            .text_size(px(11.5))
                                             .text_color(theme::text_muted),
                                     ),
                             ),
@@ -1352,14 +1477,10 @@ fn render_skills_tab(
         })
         .collect();
 
-    let mut col = view()
-        .w_full()
-        .flex_col()
-        .gap(px(theme::SPACING_MD))
-        .child(search_pill(
-            search_query,
-            copy::text("Search Skills", "搜索 Skills", "搜尋 Skills"),
-        ));
+    let mut col = view().w_full().flex_col().gap(px(12.0)).child(search_pill(
+        search_query,
+        copy::text("Search Skills", "搜索 Skills", "搜尋 Skills"),
+    ));
 
     if filtered.is_empty() {
         col = col.child(empty_section_card(
@@ -1371,17 +1492,17 @@ fn render_skills_tab(
             ),
         ));
     } else {
-        let mut card = surface::card();
+        let mut card = tonal_card();
         for (idx, item) in filtered.into_iter().enumerate() {
             if idx > 0 {
-                card = card.child(surface::row_divider());
+                card = card.child(card_row_divider());
             }
             let id_detail = item.id.clone();
             let id_toggle = item.id.clone();
             let next_enabled = !item.enabled;
             let on_toggle = on_toggle_skill.clone();
 
-            let mut sub_parts = vec![item.source_label.clone()];
+            let mut sub_parts = Vec::new();
             if item.enabled_agent_count > 0 {
                 sub_parts.push(format!("{} Agent", item.enabled_agent_count));
             }
@@ -1394,26 +1515,26 @@ fn render_skills_tab(
             card = card.child(
                 view()
                     .w_full()
-                    .min_h(px(58.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(60.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
-                    .gap(px(theme::SPACING_MD))
+                    .gap(px(12.0))
                     .child(
                         button()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex_row()
                             .items_center()
-                            .gap(px(theme::SPACING_MD))
+                            .gap(px(12.0))
                             .active(|s| s.opacity(0.7))
                             .on_press(move || {
                                 dismiss_keyboard();
                                 confirm_delete_id.set(None);
                                 active_sheet.set(ActiveSheet::Skill(id_detail.clone()));
                             })
-                            .child(surface::tile(icon!("sparkles")))
+                            .child(tinted_icon_tile(icon!("sparkles"), theme::accent_purple()))
                             .child(
                                 view()
                                     .flex_1()
@@ -1421,18 +1542,30 @@ fn render_skills_tab(
                                     .flex_col()
                                     .gap(px(2.0))
                                     .child(
-                                        text(item.display_name)
-                                            .truncate()
-                                            .text_size(px(theme::font_detail()))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::foreground),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text(item.display_name)
+                                                    .flex_shrink(1.0)
+                                                    .min_w(px(0.0))
+                                                    .truncate()
+                                                    .text_size(px(theme::font_detail()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::foreground),
+                                            )
+                                            .child(status_pill(
+                                                item.source_label,
+                                                ManagementTone::Neutral,
+                                            )),
                                     )
-                                    .child(
+                                    .children((!sub_parts.is_empty()).then(|| {
                                         text(sub_parts.join(" · "))
                                             .truncate()
-                                            .text_size(px(theme::font_hint()))
-                                            .text_color(theme::text_muted),
-                                    ),
+                                            .text_size(px(11.5))
+                                            .text_color(theme::text_muted)
+                                    })),
                             ),
                     )
                     .child(inline_switch(
@@ -1485,12 +1618,12 @@ fn render_prompts_tab(
         .collect();
 
     let open_new = open_prompt_editor.clone();
-    let mut col = view().w_full().flex_col().gap(px(theme::SPACING_MD)).child(
+    let mut col = view().w_full().flex_col().gap(px(12.0)).child(
         view()
             .w_full()
             .flex_row()
             .items_center()
-            .gap(px(theme::SPACING_SM))
+            .gap(px(8.0))
             .child(view().flex_1().min_w(px(0.0)).child(search_pill(
                 search_query,
                 copy::text("Search Prompts", "搜索提示词", "搜尋提示詞"),
@@ -1499,7 +1632,7 @@ fn render_prompts_tab(
                 button()
                     .test_id("management-new-prompt-button")
                     .h(px(40.0))
-                    .px(px(12.0))
+                    .px(px(14.0))
                     .rounded(px(theme::RADIUS_BUTTON))
                     .bg(theme::action_primary)
                     .flex_row()
@@ -1530,10 +1663,10 @@ fn render_prompts_tab(
             copy::text("No reusable Prompts", "暂无常用提示词", "暫無常用提示詞"),
         ));
     } else {
-        let mut card = surface::card();
+        let mut card = tonal_card();
         for (idx, item) in filtered.into_iter().enumerate() {
             if idx > 0 {
-                card = card.child(surface::row_divider());
+                card = card.child(card_row_divider());
             }
             let open_edit = open_prompt_editor.clone();
             let item_clone = item.clone();
@@ -1544,25 +1677,25 @@ fn render_prompts_tab(
             card = card.child(
                 view()
                     .w_full()
-                    .min_h(px(58.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(60.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
-                    .gap(px(theme::SPACING_MD))
+                    .gap(px(12.0))
                     .child(
                         button()
                             .flex_1()
                             .min_w(px(0.0))
                             .flex_row()
                             .items_center()
-                            .gap(px(theme::SPACING_MD))
+                            .gap(px(12.0))
                             .active(|s| s.opacity(0.7))
                             .on_press(move || {
                                 dismiss_keyboard();
                                 open_edit(Some(&item_clone));
                             })
-                            .child(surface::tile(icon!("file-text")))
+                            .child(tinted_icon_tile(icon!("file-text"), theme::accent_cyan()))
                             .child(
                                 view()
                                     .flex_1()
@@ -1579,7 +1712,7 @@ fn render_prompts_tab(
                                     .child(
                                         text(item.preview)
                                             .truncate()
-                                            .text_size(px(theme::font_hint()))
+                                            .text_size(px(11.5))
                                             .text_color(theme::text_muted),
                                     ),
                             ),
@@ -1691,18 +1824,27 @@ fn render_agent_detail_sheet(
     let next_enabled = !item.enabled;
 
     let mut body = sheet_body()
-        // Summary card
+        // Clean structured metadata card (no description prose)
         .child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
-                .gap(px(8.0))
+            tonal_card()
+                .p(px(14.0))
+                .gap(px(10.0))
                 .child(
                     view()
                         .w_full()
                         .flex_row()
                         .items_center()
-                        .gap(px(10.0))
-                        .child(agent_brand_icon(&item.id, 24.0))
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .size(px(40.0))
+                                .rounded(px(12.0))
+                                .bg(theme::block_inset)
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(agent_brand_icon(&item.id, 22.0)),
+                        )
                         .child(
                             view()
                                 .flex_1()
@@ -1716,20 +1858,15 @@ fn render_agent_detail_sheet(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::foreground),
                                 )
-                                .child(
+                                .children((!item.origin_summary.is_empty()).then(|| {
                                     text(item.origin_summary.clone())
                                         .truncate()
                                         .text_size(px(theme::font_hint()))
-                                        .text_color(theme::text_muted),
-                                ),
+                                        .text_color(theme::text_muted)
+                                })),
                         )
                         .child(status_pill(item.status_label.clone(), item.status_tone)),
                 )
-                .children(item.description.clone().map(|desc| {
-                    text(desc)
-                        .text_size(px(theme::font_caption()))
-                        .text_color(theme::text_secondary)
-                }))
                 .children(item.installed_version.clone().map(|ver| {
                     kv_line(
                         copy::text("Installed version", "已安装版本", "已安裝版本"),
@@ -1750,11 +1887,11 @@ fn render_agent_detail_sheet(
         )
         // Enable toggle card
         .child(
-            sheet_card().child(
+            tonal_card().child(
                 view()
                     .w_full()
-                    .min_h(px(52.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(54.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
@@ -1776,7 +1913,6 @@ fn render_agent_detail_sheet(
             ),
         );
 
-    // Managed install / update + refresh actions
     let mut actions = view().w_full().flex_row().gap(px(theme::SPACING_SM));
     if item.can_install_managed {
         let install_label = if item.has_update {
@@ -1823,8 +1959,8 @@ fn render_agent_detail_sheet(
             chips = chips.child(muted_tag(format!("+{extra}")));
         }
         body = body.child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(8.0))
                 .child(
                     text(copy::text("Known models", "可用模型", "可用模型"))
@@ -1875,11 +2011,11 @@ fn render_provider_detail_sheet(
 
     body = body
         .child(
-            sheet_card().child(
+            tonal_card().child(
                 view()
                     .w_full()
-                    .min_h(px(52.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(54.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
@@ -1910,7 +2046,7 @@ fn render_provider_detail_sheet(
         );
 
     if !item.endpoints.is_empty() {
-        let mut ep_card = sheet_card().p(px(theme::SPACING_MD)).gap(px(6.0)).child(
+        let mut ep_card = tonal_card().p(px(14.0)).gap(px(6.0)).child(
             text(copy::text("Endpoints", "接口地址", "端點位址"))
                 .text_size(px(theme::font_hint()))
                 .font_weight(FontWeight::MEDIUM)
@@ -1938,7 +2074,7 @@ fn render_provider_detail_sheet(
     }
 
     if !item.credentials.is_empty() {
-        let mut cred_card = sheet_card().p(px(theme::SPACING_MD)).gap(px(8.0)).child(
+        let mut cred_card = tonal_card().p(px(14.0)).gap(px(8.0)).child(
             text(copy::text(
                 "Credentials (masked)",
                 "凭据（已脱敏）",
@@ -1993,8 +2129,8 @@ fn render_provider_detail_sheet(
             chips = chips.child(muted_tag(format!("+{extra}")));
         }
         body = body.child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(8.0))
                 .child(
                     text(copy::text("Configured models", "已配置模型", "已配置模型"))
@@ -2029,8 +2165,8 @@ fn render_route_detail_sheet(
     };
 
     let mut body = sheet_body().child(
-        sheet_card()
-            .p(px(theme::SPACING_MD))
+        tonal_card()
+            .p(px(14.0))
             .gap(px(6.0))
             .child(kv_line(
                 copy::text("Strategy", "调度策略", "排程策略"),
@@ -2054,7 +2190,7 @@ fn render_route_detail_sheet(
     );
 
     if !route.members.is_empty() {
-        let mut mem_card = sheet_card().p(px(theme::SPACING_MD)).gap(px(8.0)).child(
+        let mut mem_card = tonal_card().p(px(14.0)).gap(px(10.0)).child(
             text(copy::text("Route members", "路由成员", "路由成員"))
                 .text_size(px(theme::font_hint()))
                 .font_weight(FontWeight::MEDIUM)
@@ -2068,11 +2204,18 @@ fn render_route_detail_sheet(
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        text(format!("{}", i + 1))
-                            .w(px(18.0))
-                            .text_size(px(theme::font_hint()))
-                            .tabular_nums()
-                            .text_color(theme::text_muted),
+                        view()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(theme::block_inset)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(format!("{}", i + 1))
+                                    .text_size(px(11.0))
+                                    .tabular_nums()
+                                    .text_color(theme::text_muted),
+                            ),
                     )
                     .child(
                         view()
@@ -2090,7 +2233,7 @@ fn render_route_detail_sheet(
                             .child(
                                 text(m.provider_name)
                                     .truncate()
-                                    .text_size(px(theme::font_hint()))
+                                    .text_size(px(11.0))
                                     .text_color(theme::text_muted),
                             ),
                     )
@@ -2155,8 +2298,8 @@ fn render_mcp_detail_sheet(
 
     body = body
         .child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(6.0))
                 .child(kv_line(
                     copy::text("Transport", "协议类型", "傳輸協定"),
@@ -2175,11 +2318,11 @@ fn render_mcp_detail_sheet(
                 })),
         )
         .child(
-            sheet_card().child(
+            tonal_card().child(
                 view()
                     .w_full()
-                    .min_h(px(52.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(54.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
@@ -2290,8 +2433,8 @@ fn render_skill_detail_sheet(
 
     body = body
         .child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(6.0))
                 .child(kv_line(
                     copy::text("Source", "来源", "來源"),
@@ -2304,11 +2447,11 @@ fn render_skill_detail_sheet(
                 })),
         )
         .child(
-            sheet_card().child(
+            tonal_card().child(
                 view()
                     .w_full()
-                    .min_h(px(52.0))
-                    .px(px(surface::ROW_INSET))
+                    .min_h(px(54.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .flex_row()
                     .items_center()
@@ -2343,8 +2486,8 @@ fn render_skill_detail_sheet(
         && !preview.trim().is_empty()
     {
         body = body.child(
-            sheet_card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(6.0))
                 .child(
                     text(copy::text("Content preview", "内容预览", "內容預覽"))
@@ -2479,11 +2622,11 @@ fn render_prompt_editor_sheet(
                 ),
         )
         .child(
-            sheet_card().child(
+            tonal_card().child(
                 view()
                     .w_full()
                     .min_h(px(50.0))
-                    .px(px(surface::ROW_INSET))
+                    .px(px(14.0))
                     .py(px(8.0))
                     .flex_row()
                     .items_center()
@@ -2582,35 +2725,72 @@ fn render_prompt_editor_sheet(
 // Reusable mobile Config Center widgets
 // ---------------------------------------------------------------------------
 
+fn tinted_icon_tile(icon: ImageSrc, accent: Hsla) -> View {
+    view()
+        .size(px(36.0))
+        .flex_shrink_0()
+        .rounded(px(10.0))
+        .bg(theme::tint(accent))
+        .items_center()
+        .justify_center()
+        .child(svg(icon).size(px(17.0)).text_color(accent))
+}
+
+fn mini_stat_well(label: &'static str, value: String, tone: ManagementTone) -> impl IntoElement {
+    let val_color = match tone {
+        ManagementTone::Neutral => theme::foreground(),
+        other => other.color(),
+    };
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
+        .bg(theme::block_inset)
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(label)
+                .truncate()
+                .text_size(px(10.5))
+                .text_color(theme::text_muted),
+        )
+        .child(
+            text(value)
+                .truncate()
+                .text_size(px(theme::font_detail()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .tabular_nums()
+                .text_color(val_color),
+        )
+}
+
 fn agent_matrix_card(
     resource_id: &str,
     rows: Vec<AgentMatrixRowView>,
     busy: Signal<bool>,
     on_toggle_agent: MatrixToggleAction,
 ) -> impl IntoElement {
-    let mut card = sheet_card().child(
-        view()
-            .w_full()
-            .px(px(surface::ROW_INSET))
-            .pt(px(12.0))
-            .pb(px(6.0))
-            .child(
-                text(copy::text(
-                    "Enabled Agents",
-                    "按 Agent 启用",
-                    "依 Agent 啟用",
-                ))
-                .text_size(px(theme::font_hint()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_muted),
-            ),
+    let mut card = tonal_card().child(
+        view().w_full().px(px(14.0)).pt(px(12.0)).pb(px(6.0)).child(
+            text(copy::text(
+                "Enabled Agents",
+                "按 Agent 启用",
+                "依 Agent 啟用",
+            ))
+            .text_size(px(theme::font_hint()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text_muted),
+        ),
     );
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
             card = card.child(
                 view()
                     .h(px(1.0))
-                    .mx(px(surface::ROW_INSET))
+                    .ml(px(52.0))
+                    .mr(px(14.0))
                     .bg(theme::hairline),
             );
         }
@@ -2621,13 +2801,22 @@ fn agent_matrix_card(
         card = card.child(
             view()
                 .w_full()
-                .min_h(px(48.0))
-                .px(px(surface::ROW_INSET))
+                .min_h(px(50.0))
+                .px(px(14.0))
                 .py(px(8.0))
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
-                .child(agent_brand_icon(&row.agent_id, 18.0))
+                .child(
+                    view()
+                        .size(px(28.0))
+                        .rounded(px(8.0))
+                        .bg(theme::block_inset)
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(agent_brand_icon(&row.agent_id, 16.0)),
+                )
                 .child(
                     text(row.agent_label)
                         .flex_1()
@@ -2665,7 +2854,7 @@ fn inline_switch(
         .flex_row()
         .items_center()
         .bg(if enabled {
-            theme::foreground()
+            theme::accent_success()
         } else {
             theme::block_inset()
         })
@@ -2677,7 +2866,7 @@ fn inline_switch(
                 .h(px(22.0))
                 .rounded(px(11.0))
                 .bg(if enabled {
-                    theme::background()
+                    rgb(0xFFFFFF).into()
                 } else {
                     theme::text_muted()
                 })
@@ -2754,8 +2943,8 @@ fn status_banner(
     let col = tone.color();
     view()
         .w_full()
-        .px(px(theme::SPACING_MD))
-        .py(px(theme::SPACING_SM))
+        .px(px(14.0))
+        .py(px(10.0))
         .rounded(px(theme::RADIUS_CARD))
         .bg(theme::tint(col))
         .flex_row()
@@ -2783,8 +2972,8 @@ fn inline_feedback_banner(message: String, tone: ManagementTone) -> impl IntoEle
     let col = tone.color();
     view()
         .w_full()
-        .px(px(theme::SPACING_MD))
-        .py(px(theme::SPACING_SM))
+        .px(px(14.0))
+        .py(px(10.0))
         .rounded(px(theme::RADIUS_CARD))
         .bg(theme::tint(col))
         .child(
@@ -2804,7 +2993,7 @@ fn status_pill(label: String, tone: ManagementTone) -> impl IntoElement {
         .bg(theme::tint(fg))
         .child(
             text(label)
-                .text_size(px(theme::font_hint()))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fg),
         )
@@ -2813,12 +3002,12 @@ fn status_pill(label: String, tone: ManagementTone) -> impl IntoElement {
 fn muted_tag(label: String) -> impl IntoElement {
     view()
         .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(theme::fill)
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(theme::block_inset)
         .child(
             text(label)
-                .text_size(px(theme::font_hint()))
+                .text_size(px(11.5))
                 .text_color(theme::text_secondary),
         )
 }
@@ -2847,16 +3036,16 @@ fn kv_line(label: &'static str, value: String) -> impl IntoElement {
 }
 
 fn empty_section_card(icon: ImageSrc, label: &'static str) -> impl IntoElement {
-    surface::card()
-        .p(px(theme::SPACING_XL))
+    tonal_card()
+        .p(px(28.0))
         .items_center()
         .justify_center()
-        .gap(px(theme::SPACING_SM))
+        .gap(px(8.0))
         .child(
             view()
-                .size(px(44.0))
-                .rounded_full()
-                .bg(theme::fill)
+                .size(px(46.0))
+                .rounded(px(14.0))
+                .bg(theme::block_inset)
                 .items_center()
                 .justify_center()
                 .child(svg(icon).size(px(20.0)).text_color(theme::text_muted)),
@@ -2869,11 +3058,11 @@ fn empty_section_card(icon: ImageSrc, label: &'static str) -> impl IntoElement {
 }
 
 fn loading_cards() -> impl IntoElement {
-    let mut col = view().w_full().flex_col().gap(px(theme::SPACING_SM));
+    let mut col = view().w_full().flex_col().gap(px(10.0));
     for _ in 0..4 {
         col = col.child(
-            surface::card()
-                .p(px(theme::SPACING_MD))
+            tonal_card()
+                .p(px(14.0))
                 .gap(px(8.0))
                 .child(
                     view()
@@ -2895,10 +3084,10 @@ fn loading_cards() -> impl IntoElement {
 }
 
 fn mobile_trim_note(note: &'static str) -> impl IntoElement {
-    view().w_full().px(px(theme::SPACING_XS)).child(
+    view().w_full().px(px(6.0)).child(
         text(note)
-            .text_size(px(theme::font_hint()))
-            .line_height(theme::line_height_for(theme::font_hint()))
+            .text_size(px(11.5))
+            .line_height(theme::line_height_for(11.5))
             .text_color(theme::text_muted),
     )
 }
@@ -2909,6 +3098,31 @@ fn agent_brand_icon(agent_id: &str, size: f32) -> impl IntoElement {
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .map(ImageSrc::svg_markup)
         .unwrap_or_else(|| icon!("bot"));
+    svg(src)
+        .size(px(size))
+        .flex_shrink_0()
+        .text_color(theme::foreground)
+}
+
+fn provider_brand_icon(
+    display_name: &str,
+    vendor_hint: Option<&str>,
+    default_model_id: Option<&str>,
+    size: f32,
+) -> impl IntoElement {
+    let identity = format!(
+        "{} {} {}",
+        vendor_hint.unwrap_or_default(),
+        display_name,
+        default_model_id.unwrap_or_default()
+    );
+    let src = vibex_brands::agent_mark(&identity)
+        .or_else(|| default_model_id.and_then(vibex_brands::model_mark))
+        .or_else(|| vibex_brands::model_mark(&identity))
+        .and_then(|mark| vibex_brands::mark_bytes(mark.path))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(ImageSrc::svg_markup)
+        .unwrap_or_else(|| icon!("server"));
     svg(src)
         .size(px(size))
         .flex_shrink_0()

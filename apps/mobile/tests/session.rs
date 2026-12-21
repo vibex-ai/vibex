@@ -6735,8 +6735,10 @@ fn sidebar_header_opens_config_center_and_usage_statistics() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("id:sessions-header-management").unwrap();
     app.wait_for("id:sessions-header-usage").unwrap();
+    app.wait_for("id:sidebar-more-options").unwrap();
 
-    // Verify both entry buttons fit cleanly inside a 390px phone header without overlap.
+    // Verify top header buttons stay within 390px and Config Center sits left of Usage,
+    // while Sidebar options (`...`) sits lower on the Projects header row.
     let mgmt_bounds = app
         .screen()
         .layout("id:sessions-header-management")
@@ -6749,14 +6751,25 @@ fn sidebar_header_opens_config_center_and_usage_statistics() {
         .unwrap()
         .unwrap()
         .bounds;
+    let more_bounds = app
+        .screen()
+        .layout("id:sidebar-more-options")
+        .unwrap()
+        .unwrap()
+        .bounds;
     assert!(
         mgmt_bounds.origin.x.0 >= 0.0
             && mgmt_bounds.origin.x.0 + mgmt_bounds.size.width.0 <= usage_bounds.origin.x.0
             && usage_bounds.origin.x.0 + usage_bounds.size.width.0 <= 390.0,
         "header entry buttons should sit side-by-side within 390px: mgmt={mgmt_bounds:?}, usage={usage_bounds:?}"
     );
+    assert!(
+        more_bounds.origin.y.0 > mgmt_bounds.origin.y.0 + 40.0,
+        "sidebar options button should sit on the Projects row below the top header: more={more_bounds:?}, mgmt={mgmt_bounds:?}"
+    );
 
-    // Tapping Config Center opens the mobile Config Center page and switches tabs cleanly.
+    // Tapping Config Center opens the mobile Config Center page, switches tabs cleanly,
+    // and pressing Back returns directly to the left screen.
     app.press("id:sessions-header-management").unwrap();
     app.wait_for("id:management-page").unwrap();
     app.press("id:management-tab-providers").unwrap();
@@ -6767,9 +6780,7 @@ fn sidebar_header_opens_config_center_and_usage_statistics() {
     app.wait_for_gone("id:management-page", std::time::Duration::from_secs(3))
         .unwrap();
 
-    // Open left screen again and tap Usage Statistics.
-    app.wait_for("role:button[Sessions]").unwrap();
-    app.press("role:button[Sessions]").unwrap();
+    // Returning from Config Center lands back on the left sessions screen directly.
     app.wait_for("id:sessions-header-usage").unwrap();
     app.press("id:sessions-header-usage").unwrap();
     app.wait_for("id:usage-page").unwrap();
@@ -6781,4 +6792,7 @@ fn sidebar_header_opens_config_center_and_usage_statistics() {
     app.press("id:usage-back-button").unwrap();
     app.wait_for_gone("id:usage-page", std::time::Duration::from_secs(3))
         .unwrap();
+
+    // Returning from Usage Statistics also lands back on the left sessions screen.
+    app.wait_for("id:sessions-header-management").unwrap();
 }

@@ -3,31 +3,42 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     rc::Rc,
     sync::Arc,
 };
 
-use chrono::{Datelike as _, Local, TimeZone as _};
+use chrono::{Datelike as _, Local, NaiveDate, TimeZone as _};
 use nsh_core::prelude::*;
 use vibex_backend::AgentBackend;
 use vibex_core::{
-    AgentId, AgentQuotaStatus, AgentSubscriptionQuota, AgentUsageDimension, AgentUsageRange,
+    AgentId, AgentQuotaStatus, AgentSubscriptionQuota, AgentUsageAnnualDay,
+    AgentUsageAnnualProjection, AgentUsageDailyModelUsage, AgentUsageDimension, AgentUsageRange,
     AgentUsageRankedEntry, AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
-    AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendMetric, ProjectId,
-    unix_timestamp_ms,
+    AgentUsageStatisticsRequest, AgentUsageTimeZone, AgentUsageTrendBucket, AgentUsageTrendMetric,
+    ProjectId, unix_timestamp_ms,
 };
 use vibex_mobile_ui::{
     copy,
     screens::usage::{
         UsageActiveFilterChipView, UsageActiveFiltersView, UsageCompositionSliceView,
-        UsageFilterKindView, UsageFilterOptionView, UsageFilterOptionsView, UsageHost,
-        UsageQuotaBalanceView, UsageQuotaCardView, UsageQuotaWindowView, UsageRangeView,
-        UsageRankedRowView, UsageSnapshotView, UsageSummaryKpisView, UsageTone,
+        UsageFilterKindView, UsageFilterOptionView, UsageFilterOptionsView, UsageHeatmapDayView,
+        UsageHeatmapView, UsageHost, UsageModelShareDayView, UsageModelShareSeriesView,
+        UsageModelShareView, UsageQuotaBalanceView, UsageQuotaCardView, UsageQuotaWindowView,
+        UsageRangeView, UsageRankedRowView, UsageSnapshotView, UsageSummaryKpisView, UsageTone,
         UsageTrendBucketView,
     },
 };
 
 use crate::session::detach;
+
+/// Earliest plausible timestamp (`2000-01-01T00:00:00Z`) so epoch-0 (`1970-01-01`)
+/// sentinel values sent for `AllTime` are never formatted as literal dates.
+const MIN_VALID_TIMESTAMP_MS: i64 = 946_684_800_000;
+const MOBILE_MODEL_SHARE_DAYS: usize = 30;
+const MOBILE_MODEL_SHARE_SERIES_LIMIT: usize = 8;
+const OTHER_MODELS_ID: &str = "__vibex_other_models__";
+const DEFAULT_MODEL_ID: &str = "__vibex_agent_default_model__";
 
 #[derive(Default)]
 struct UsageCache {
@@ -225,6 +236,7 @@ impl UsageController {
     }
 
     fn refresh_statistics(&self) {
+        let active_range = self.range.get_untracked();
         let (request, req_gen) = {
             let mut cache = self.cache.borrow_mut();
             cache.generation = cache.generation.wrapping_add(1);
@@ -248,7 +260,7 @@ impl UsageController {
             match res {
                 Ok(Ok(stats)) => {
                     ctrl.stale.set(false);
-                    let projected = project_snapshot(&stats);
+                    let projected = project_snapshot(&stats, active_range);
                     ctrl.cache.borrow_mut().statistics = Some(stats);
                     ctrl.snapshot.set(projected);
                     ctrl.project_active_filters();
@@ -461,7 +473,7 @@ fn toggle_vec<T: PartialEq>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
+fn project_snapshot(stats: &AgentUsageStatistics, range: UsageRangeView) -> UsageSnapshotView {
     let has_data = stats.totals.requests > 0;
     let totals = &stats.totals;
 
@@ -491,6 +503,16 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
             .map(format_compact_number)
             .unwrap_or_else(|| "—".to_string()),
     );
+
+    let (trend_delta_text, trend_delta_positive) =
+        match compute_period_trend_delta(&stats.trend_buckets) {
+            Some(delta) if delta.is_finite() && delta.abs() >= 1.0 => {
+                let clamped = delta.clamp(-999.0, 999.0);
+                let sign = if clamped >= 0.0 { "+" } else { "" };
+                (Some(format!("{sign}{clamped:.0}%")), clamped >= 0.0)
+            }
+            _ => (None, true),
+        };
 
     let turns_text = if totals.api_requests_are_complete()
         && let Some(api_reqs) = totals.api_requests
@@ -559,7 +581,6 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
         copy::text("Completion tokens", "生成输出", "生成輸出").to_string()
     };
 
-    // Token composition slices (avoid double-counting thought tokens when output_raw includes them)
     let visible_output = visible_output_without_thought(
         total_tokens_val,
         input_val,
@@ -578,12 +599,13 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
                 if value == 0 {
                     return;
                 }
-                let pct = (value as f64 / comp_total as f64) * 100.0;
+                let ratio = value as f32 / comp_total as f32;
                 out.push(UsageCompositionSliceView {
                     label: label.to_string(),
                     value,
                     value_text: format_compact_number(value),
-                    share_text: format!("{pct:.0}%"),
+                    share_ratio: ratio,
+                    share_text: format!("{:.0}%", ratio * 100.0),
                     tone,
                 });
             };
@@ -636,6 +658,18 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
         })
         .collect();
 
+    let heatmap = stats
+        .annual
+        .as_ref()
+        .map(project_heatmap)
+        .unwrap_or_default();
+
+    let model_share = stats
+        .annual
+        .as_ref()
+        .map(project_model_share)
+        .unwrap_or_default();
+
     let (ranked_models, ranked_agents, ranked_projects) =
         if let Some(bd) = stats.breakdowns.as_ref() {
             (
@@ -667,13 +701,12 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
 
     UsageSnapshotView {
         has_data,
-        range_subtitle: format_effective_range(
-            stats.effective_range.start_at_ms,
-            stats.effective_range.end_at_ms,
-        ),
+        range_subtitle: format_effective_range(range, stats),
         kpis: UsageSummaryKpisView {
             total_tokens: total_tokens_text,
             total_tokens_detail,
+            trend_delta_text,
+            trend_delta_positive,
             turns: turns_text,
             turns_detail,
             cache_hit_rate,
@@ -682,6 +715,8 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
             output_detail,
         },
         trend_buckets,
+        heatmap,
+        model_share,
         composition,
         ranked_models,
         ranked_agents,
@@ -689,6 +724,194 @@ fn project_snapshot(stats: &AgentUsageStatistics) -> UsageSnapshotView {
         ranked_sources,
         filter_options,
     }
+}
+
+fn compute_period_trend_delta(buckets: &[AgentUsageTrendBucket]) -> Option<f64> {
+    if buckets.len() < 2 {
+        return None;
+    }
+    let split = buckets.len() / 2;
+    let earlier: u64 = buckets[..split]
+        .iter()
+        .filter_map(|b| b.aggregate.total_tokens.value)
+        .sum();
+    let recent: u64 = buckets[split..]
+        .iter()
+        .filter_map(|b| b.aggregate.total_tokens.value)
+        .sum();
+    if earlier == 0 {
+        return None;
+    }
+    Some(((recent as f64 - earlier as f64) / earlier as f64) * 100.0)
+}
+
+fn project_heatmap(annual: &AgentUsageAnnualProjection) -> UsageHeatmapView {
+    if annual.days.is_empty() {
+        return UsageHeatmapView::default();
+    }
+    let start_weekday = annual
+        .days
+        .first()
+        .and_then(|d| NaiveDate::parse_from_str(&d.label, "%Y-%m-%d").ok())
+        .map(|d| d.weekday().num_days_from_monday() as usize)
+        .unwrap_or(0);
+
+    let mut max_tokens = 0_u64;
+    let mut max_turns = 0_u64;
+    let mut active_days = 0_usize;
+    let mut prev_month: Option<u32> = None;
+
+    let days: Vec<UsageHeatmapDayView> = annual
+        .days
+        .iter()
+        .map(|day| {
+            let tokens = day.total_tokens.value.unwrap_or(0);
+            let turns = day.requests;
+            max_tokens = max_tokens.max(tokens);
+            max_turns = max_turns.max(turns);
+            if tokens > 0 || turns > 0 {
+                active_days += 1;
+            }
+            let month_label = NaiveDate::parse_from_str(&day.label, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| {
+                    let m = d.month();
+                    if prev_month != Some(m) {
+                        prev_month = Some(m);
+                        Some(short_month_label(m))
+                    } else {
+                        None
+                    }
+                });
+            UsageHeatmapDayView {
+                date_label: day.label.clone(),
+                month_label,
+                tokens,
+                turns,
+                tokens_text: format_compact_number(tokens),
+            }
+        })
+        .collect();
+
+    UsageHeatmapView {
+        start_weekday,
+        days,
+        max_tokens,
+        max_turns,
+        active_days,
+    }
+}
+
+fn project_model_share(annual: &AgentUsageAnnualProjection) -> UsageModelShareView {
+    let start = annual.days.len().saturating_sub(MOBILE_MODEL_SHARE_DAYS);
+    let recent: &[AgentUsageAnnualDay] = &annual.days[start..];
+    if recent.is_empty() {
+        return UsageModelShareView::default();
+    }
+
+    let model_key = |m: &AgentUsageDailyModelUsage| -> String {
+        m.model_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string())
+    };
+
+    let mut totals = BTreeMap::<String, (String, u64, u64)>::new();
+    for day in recent {
+        for m in &day.models {
+            let entry = totals
+                .entry(model_key(m))
+                .or_insert_with(|| (m.label.clone(), 0, 0));
+            entry.1 = entry.1.saturating_add(m.total_tokens.value.unwrap_or(0));
+            entry.2 = entry.2.saturating_add(m.requests);
+        }
+    }
+    if totals.is_empty() {
+        return UsageModelShareView::default();
+    }
+
+    let mut ranked: Vec<(String, String, u64, u64)> = totals
+        .into_iter()
+        .map(|(id, (label, tok, req))| (id, label, tok, req))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+
+    let needs_other = ranked.len() > MOBILE_MODEL_SHARE_SERIES_LIMIT;
+    let keep = if needs_other {
+        MOBILE_MODEL_SHARE_SERIES_LIMIT - 1
+    } else {
+        ranked.len()
+    };
+
+    let sum_tokens: u64 = ranked.iter().map(|r| r.2).sum::<u64>().max(1);
+    let sum_turns: u64 = ranked.iter().map(|r| r.3).sum::<u64>().max(1);
+
+    let mut visible_ids = BTreeSet::new();
+    let mut series: Vec<UsageModelShareSeriesView> = ranked
+        .iter()
+        .take(keep)
+        .enumerate()
+        .map(|(idx, (id, label, tok, req))| {
+            visible_ids.insert(id.clone());
+            UsageModelShareSeriesView {
+                id: id.clone(),
+                label: label.clone(),
+                is_other: false,
+                color_index: idx,
+                total_tokens: *tok,
+                total_turns: *req,
+                tokens_share_pct: (*tok as f32 / sum_tokens as f32) * 100.0,
+                turns_share_pct: (*req as f32 / sum_turns as f32) * 100.0,
+            }
+        })
+        .collect();
+
+    if needs_other {
+        let other_tok: u64 = ranked.iter().skip(keep).map(|r| r.2).sum();
+        let other_req: u64 = ranked.iter().skip(keep).map(|r| r.3).sum();
+        series.push(UsageModelShareSeriesView {
+            id: OTHER_MODELS_ID.to_string(),
+            label: copy::text("Other", "其他", "其他").to_string(),
+            is_other: true,
+            color_index: 9,
+            total_tokens: other_tok,
+            total_turns: other_req,
+            tokens_share_pct: (other_tok as f32 / sum_tokens as f32) * 100.0,
+            turns_share_pct: (other_req as f32 / sum_turns as f32) * 100.0,
+        });
+    }
+
+    let days: Vec<UsageModelShareDayView> = recent
+        .iter()
+        .map(|day| {
+            let mut token_values = vec![0_u64; series.len()];
+            let mut turn_values = vec![0_u64; series.len()];
+            for m in &day.models {
+                let key = model_key(m);
+                let target_idx = if visible_ids.contains(&key) {
+                    series.iter().position(|s| !s.is_other && s.id == key)
+                } else {
+                    series.iter().position(|s| s.is_other)
+                };
+                if let Some(si) = target_idx {
+                    token_values[si] =
+                        token_values[si].saturating_add(m.total_tokens.value.unwrap_or(0));
+                    turn_values[si] = turn_values[si].saturating_add(m.requests);
+                }
+            }
+            UsageModelShareDayView {
+                date_label: day.label.clone(),
+                short_label: shorten_bucket_label(&day.label),
+                token_values,
+                turn_values,
+            }
+        })
+        .collect();
+
+    UsageModelShareView { series, days }
 }
 
 fn project_ranked_entries(
@@ -804,19 +1027,20 @@ fn project_quota_card(q: &AgentSubscriptionQuota, now_ms: i64) -> UsageQuotaCard
     };
     let active = q.status.has_account_presence() || !q.windows.is_empty() || !q.balances.is_empty();
 
-    let windows = q
+    let windows: Vec<UsageQuotaWindowView> = q
         .windows
         .iter()
         .map(|w| {
             let used = w.effective_used_percent().unwrap_or(0.0) as f32;
             let remaining = w
                 .effective_remaining_percent()
-                .unwrap_or(100.0 - used as f64);
+                .unwrap_or(100.0 - used as f64)
+                .clamp(0.0, 100.0) as f32;
             let tone = if w.unlimited {
                 UsageTone::Success
-            } else if remaining <= 10.0 {
+            } else if remaining <= 15.0 {
                 UsageTone::Danger
-            } else if remaining <= 25.0 {
+            } else if remaining <= 35.0 {
                 UsageTone::Warning
             } else {
                 UsageTone::Success
@@ -828,7 +1052,7 @@ fn project_quota_card(q: &AgentSubscriptionQuota, now_ms: i64) -> UsageQuotaCard
                     "{pct}% left",
                     "剩余 {pct}%",
                     "剩餘 {pct}%",
-                    &[("pct", format!("{:.0}", remaining.clamp(0.0, 100.0)))],
+                    &[("pct", format!("{remaining:.0}"))],
                 )
             };
             let reset_text = w
@@ -837,6 +1061,7 @@ fn project_quota_card(q: &AgentSubscriptionQuota, now_ms: i64) -> UsageQuotaCard
             UsageQuotaWindowView {
                 label: w.label.clone(),
                 used_percent: used,
+                remaining_percent: remaining,
                 remaining_text,
                 reset_text,
                 tone,
@@ -844,6 +1069,12 @@ fn project_quota_card(q: &AgentSubscriptionQuota, now_ms: i64) -> UsageQuotaCard
             }
         })
         .collect();
+
+    let lowest_remaining_percent = windows
+        .iter()
+        .filter(|w| !w.unlimited)
+        .map(|w| w.remaining_percent)
+        .min_by(|a, b| a.total_cmp(b));
 
     let balances = q
         .balances
@@ -860,6 +1091,7 @@ fn project_quota_card(q: &AgentSubscriptionQuota, now_ms: i64) -> UsageQuotaCard
         status_label: status_label.to_string(),
         status_tone,
         active,
+        lowest_remaining_percent,
         account_label: q.account_label.clone(),
         plan_label: q.plan_label.clone(),
         windows,
@@ -890,7 +1122,6 @@ fn visible_output_without_thought(
 }
 
 fn shorten_bucket_label(raw: &str) -> String {
-    // Convert "2026-12-21" -> "12-21" for compact phone X-axis labels.
     if raw.len() == 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
         raw[5..].to_string()
     } else {
@@ -898,7 +1129,73 @@ fn shorten_bucket_label(raw: &str) -> String {
     }
 }
 
-fn format_effective_range(start_ms: i64, end_ms: i64) -> String {
+fn short_month_label(month: u32) -> String {
+    match copy::language() {
+        copy::Language::SimplifiedChinese
+        | copy::Language::TraditionalChinese
+        | copy::Language::Japanese => format!("{month}月"),
+        copy::Language::Korean => format!("{month}월"),
+        _ => match month {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            12 => "Dec",
+            _ => "",
+        }
+        .to_string(),
+    }
+}
+
+/// Formats the header date span without ever showing Unix epoch (`1970-01-01`)
+/// when `AllTime` returns `start_at_ms == 0`.
+fn format_effective_range(range: UsageRangeView, stats: &AgentUsageStatistics) -> String {
+    let raw_start = stats.effective_range.start_at_ms;
+    let raw_end = stats.effective_range.end_at_ms;
+
+    let effective_start = if range == UsageRangeView::AllTime || raw_start < MIN_VALID_TIMESTAMP_MS
+    {
+        stats
+            .trend_buckets
+            .iter()
+            .filter(|b| b.aggregate.requests > 0 && b.start_at_ms >= MIN_VALID_TIMESTAMP_MS)
+            .map(|b| b.start_at_ms)
+            .min()
+            .or_else(|| {
+                stats.annual.as_ref().and_then(|annual| {
+                    annual
+                        .days
+                        .iter()
+                        .filter(|d| d.requests > 0 && d.start_at_ms >= MIN_VALID_TIMESTAMP_MS)
+                        .map(|d| d.start_at_ms)
+                        .min()
+                })
+            })
+    } else {
+        Some(raw_start)
+    };
+
+    let effective_end = if raw_end >= MIN_VALID_TIMESTAMP_MS {
+        Some(raw_end)
+    } else {
+        None
+    };
+
+    let (Some(start_ms), Some(end_ms)) = (effective_start, effective_end) else {
+        return if range == UsageRangeView::AllTime {
+            copy::text("All time", "全部时间", "全部時間").to_string()
+        } else {
+            String::new()
+        };
+    };
+
     let (Some(start), Some(end)) = (
         Local.timestamp_millis_opt(start_ms).single(),
         Local.timestamp_millis_opt(end_ms).single(),
@@ -972,5 +1269,64 @@ fn format_balance(currency: &str, amount: f64) -> String {
         "EUR" | "€" => format!("€{amount:.2}"),
         "" => format!("{amount:.2}"),
         other => format!("{amount:.2} {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        AgentUsageAggregate, AgentUsageCacheHitRate, AgentUsageCoverageSummary,
+        AgentUsageEffectiveRange, AgentUsageFilterOptions, AgentUsageMetricCoverage,
+        AgentUsageMetricValue,
+    };
+
+    fn dummy_aggregate(requests: u64) -> AgentUsageAggregate {
+        AgentUsageAggregate {
+            requests,
+            api_requests: None,
+            api_requests_reported_turns: 0,
+            total_tokens: AgentUsageMetricValue::unknown(requests),
+            input_tokens: AgentUsageMetricValue::unknown(requests),
+            output_tokens: AgentUsageMetricValue::unknown(requests),
+            cached_tokens: AgentUsageMetricValue::unknown(requests),
+            thought_tokens: AgentUsageMetricValue::unknown(requests),
+            cached_write_tokens: AgentUsageMetricValue::unknown(requests),
+            cache_hit_rate: AgentUsageCacheHitRate {
+                basis_points: None,
+                cached_read_tokens: 0,
+                denominator_tokens: 0,
+                eligible_requests: 0,
+                total_requests: requests,
+                coverage: AgentUsageMetricCoverage::Unknown,
+            },
+            coverage: AgentUsageCoverageSummary::default(),
+            last_activity_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn all_time_range_never_displays_epoch_1970() {
+        copy::set_preference(copy::LanguagePreference::English);
+        let stats = AgentUsageStatistics {
+            generated_at_ms: 1_797_845_875_000,
+            effective_range: AgentUsageEffectiveRange {
+                start_at_ms: 0,
+                end_at_ms: 1_797_845_875_000,
+                bucket_kind: "day".to_string(),
+            },
+            totals: dummy_aggregate(0),
+            trend_buckets: Vec::new(),
+            dimension_rows: Vec::new(),
+            filter_options: AgentUsageFilterOptions::default(),
+            annual: None,
+            breakdowns: None,
+        };
+        let label = format_effective_range(UsageRangeView::AllTime, &stats);
+        assert!(
+            !label.contains("1970"),
+            "AllTime range subtitle must never show 1970 epoch date, got `{label}`"
+        );
+        assert!(!label.is_empty());
     }
 }

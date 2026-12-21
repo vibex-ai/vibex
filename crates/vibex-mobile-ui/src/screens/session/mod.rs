@@ -1340,17 +1340,20 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                     (host.forge.on_back_detail)();
                 } else {
                     (host.forge.on_close)();
+                    pager.open(ShellPage::Sessions);
                 }
                 true
             }
             ShellPage::Home if host.management.open.get_untracked() => {
                 dismiss_keyboard();
                 (host.management.on_close)();
+                pager.open(ShellPage::Sessions);
                 true
             }
             ShellPage::Home if host.usage.open.get_untracked() => {
                 dismiss_keyboard();
                 (host.usage.on_close)();
+                pager.open(ShellPage::Sessions);
                 true
             }
             // Backing out of a session being written puts its Agent settings
@@ -1764,12 +1767,33 @@ fn shell(
         on_create_worktree: host.on_create_worktree_session.clone(),
     };
 
-    let forge_host = host.forge.clone();
+    let mut forge_host = host.forge.clone();
     let repo_hub_open = forge_host.open;
-    let management_host = host.management.clone();
+    {
+        let raw_close = forge_host.on_close.clone();
+        forge_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
+    let mut management_host = host.management.clone();
     let management_open = management_host.open;
-    let usage_host = host.usage.clone();
+    {
+        let raw_close = management_host.on_close.clone();
+        management_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
+    let mut usage_host = host.usage.clone();
     let usage_open = usage_host.open;
+    {
+        let raw_close = usage_host.on_close.clone();
+        usage_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
     let aux_page_open =
         computed(move || repo_hub_open.get() || management_open.get() || usage_open.get());
 
@@ -11585,7 +11609,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         },
                     )
                     .otherwise({
-                        let root_menu = root_menu.clone();
                         let creating = host.new_session_open;
                         let stop_creating = host.on_close_new_session.clone();
                         let repo_hub_enabled = host.forge.feature_enabled;
@@ -11601,7 +11624,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let on_open_usage = host.usage.on_open.clone();
                         let on_close_usage = host.usage.on_close.clone();
                         move || {
-                            let root_menu = root_menu.clone();
                             let stop_creating_mgmt = stop_creating.clone();
                             let stop_creating_usage = stop_creating.clone();
                             let stop_creating_forge = stop_creating.clone();
@@ -11617,7 +11639,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(theme::SPACING_SM))
                                 .child(
                                     view()
                                         .relative()
@@ -11657,27 +11679,6 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                     .test_id("sessions-header-management-dot")
                                             },
                                         )),
-                                )
-                                .child(
-                                    surface::round_button(
-                                        icon!("chart-column"),
-                                        copy::text("Usage Statistics", "用量统计", "用量統計"),
-                                        move || {
-                                            dismiss_keyboard();
-                                            if creating.get_untracked() {
-                                                stop_creating_usage();
-                                            }
-                                            if forge_open.get_untracked() {
-                                                on_close_repo_hub_for_usage();
-                                            }
-                                            if management_open.get_untracked() {
-                                                on_close_management_for_usage();
-                                            }
-                                            on_open_usage();
-                                            pager.close();
-                                        },
-                                    )
-                                    .test_id("sessions-header-usage"),
                                 )
                                 .child(when(
                                     move || repo_hub_enabled.get(),
@@ -11733,16 +11734,27 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             ))
                                     },
                                 ))
-                                .child(surface::ghost_button(
-                                    icon!("ellipsis"),
-                                    copy::text("Sidebar options", "侧栏选项", "側欄選項"),
-                                    move || {
-                                        root_menu(
-                                            safe_area().top.0 + theme::SPACING_XL,
-                                            MenuSide::Trailing,
-                                        )
-                                    },
-                                ))
+                                .child(
+                                    surface::round_button(
+                                        icon!("chart-column"),
+                                        copy::text("Usage Statistics", "用量统计", "用量統計"),
+                                        move || {
+                                            dismiss_keyboard();
+                                            if creating.get_untracked() {
+                                                stop_creating_usage();
+                                            }
+                                            if forge_open.get_untracked() {
+                                                on_close_repo_hub_for_usage();
+                                            }
+                                            if management_open.get_untracked() {
+                                                on_close_management_for_usage();
+                                            }
+                                            on_open_usage();
+                                            pager.close();
+                                        },
+                                    )
+                                    .test_id("sessions-header-usage"),
+                                )
                                 // The page fills the screen, so the way back
                                 // is a control of its own, where the
                                 // conversation lies.
@@ -12128,7 +12140,9 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             )
         })
         // The tree's name, and the way to add to its top level.
-        .child(
+        .child({
+            let projects_row_y = signal(safe_area().top.0 + 160.0);
+            let root_menu_btn = root_menu.clone();
             view()
                 .flex_shrink_0()
                 .pl(px(theme::SPACING_XL + theme::SPACING_XS))
@@ -12137,6 +12151,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 .pb(px(2.0))
                 .flex_row()
                 .items_center()
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let y = bounds.origin.y.0;
+                    if y.is_finite() && y > 0.0 {
+                        projects_row_y.set(y);
+                    }
+                })
                 .child(
                     view()
                         .flex_1()
@@ -12235,6 +12255,36 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         }),
                                 ),
                         )
+                        .child(
+                            button()
+                                .test_id("sidebar-more-options")
+                                .accessibility_label(copy::text(
+                                    "Sidebar options",
+                                    "侧栏选项",
+                                    "側欄選項",
+                                ))
+                                .h(px(32.0))
+                                .min_w(px(32.0))
+                                .px(px(theme::SPACING_SM))
+                                .flex_shrink_0()
+                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move || {
+                                    dismiss_keyboard();
+                                    root_menu_btn(
+                                        projects_row_y.get_untracked(),
+                                        MenuSide::Trailing,
+                                    );
+                                })
+                                .child(
+                                    svg(icon!("ellipsis"))
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .text_color(theme::text_secondary),
+                                ),
+                        )
                         .child({
                             let new_project = host.on_new_project.clone();
                             drawer_text_action(
@@ -12244,8 +12294,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             )
                             .accessibility_label(copy::text("New project", "新建项目", "新增專案"))
                         }),
-                ),
-        )
+                )
+        })
         // The rows run out under the foot rather than being cut by a rule, the
         // way the transcript runs out under the conversation's header.
         .child(
