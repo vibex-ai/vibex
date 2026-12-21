@@ -2461,14 +2461,6 @@ impl SessionService {
                         })
                     })
                 },
-                on_start_prompt: {
-                    let service = self.clone();
-                    Rc::new(move |title: String, prompt: String| {
-                        service.open_new_session();
-                        service.new_title.set(title);
-                        service.new_prompt.set(prompt);
-                    })
-                },
                 on_open_session: {
                     let service = self.clone();
                     Rc::new(move |id: String| service.open(&id))
