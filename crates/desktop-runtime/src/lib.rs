@@ -13,6 +13,7 @@ mod agent_update;
 mod auth_catalog;
 mod bot;
 pub mod bot_live;
+mod bot_live_agent;
 mod browser;
 mod catalog;
 pub mod composer;

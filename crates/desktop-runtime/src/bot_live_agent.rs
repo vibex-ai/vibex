@@ -1,0 +1,711 @@
+//! Default [`LiveCortexBackend`] implementation backed directly by the Bot's
+//! own configured `AgentManager` runtime (`bot.default_runtime` / direct-topic
+//! runtime selection).
+//!
+//! This allows Live Co-Pilot to work out of the box with zero extra realtime or
+//! gateway model configuration across every supported Agent (`antigravity`,
+//! `claude`, `codex`, `opencode`, `gemini`, etc.) and every `RuntimeAuthSource`
+//! (`AgentAccount`, `ProviderProfile`, `ModelRoute`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
+use vibex_core::{
+    BotId, BotWaitId, CreateAgentSessionRequest, MessageAttachment, MessageProvenance,
+    SendAgentMessageRequest, SessionRuntimeSelection, TimelinePayload, UserMessageDelivery,
+    VibexSessionId, WorkspaceMode, unix_timestamp_ms,
+};
+use vibex_realtime::{
+    CAPTURE_SAMPLE_RATE_HZ, ComposedSttEndpoint, EchoGate, EncodedVisualFrame, LiveCortexBackend,
+    LiveCortexEvent, LiveCortexEventStream, LiveCortexInit, LiveCortexTier, LiveToolCall,
+    LiveToolResult, LocalVadConfig, RealtimeError, RealtimeResult, pcm16_rms, transcribe_utterance,
+    validate_loopback_base_url,
+};
+
+use crate::BotHandle;
+
+const LIVE_TOOLS_OPEN_TAG: &str = "<vibex_live_tools>";
+const LIVE_TOOLS_CLOSE_TAG: &str = "</vibex_live_tools>";
+const MAX_RETAINED_TEMP_FRAMES: usize = 4;
+
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+struct BotAgentLiveState {
+    session_id: Option<VibexSessionId>,
+    desired_runtime: Option<SessionRuntimeSelection>,
+    home_dir: Option<PathBuf>,
+    system_prompt: String,
+    latest_frame: Option<EncodedVisualFrame>,
+    temp_frame_paths: Vec<PathBuf>,
+}
+
+/// [`LiveCortexBackend`] that delegates vision + reasoning turns directly to
+/// the Bot's configured Vibex Agent runtime (`AgentManager`), attaching the
+/// latest screen frame as a JPEG image and reusing optional global STT.
+pub(crate) struct BotAgentLiveBackend {
+    bots: BotHandle,
+    bot_id: BotId,
+    stt: Option<ComposedSttEndpoint>,
+    vad: LocalVadConfig,
+    echo_gate: EchoGate,
+    speech_buffer: Vec<i16>,
+    speech_chunks: usize,
+    silence_chunks: usize,
+    in_speech: bool,
+    clock_ms: i64,
+    event_tx: Option<mpsc::Sender<LiveCortexEvent>>,
+    state: Arc<Mutex<BotAgentLiveState>>,
+    in_flight_turn: Option<JoinHandle<()>>,
+}
+
+impl BotAgentLiveBackend {
+    pub(crate) fn new(
+        bots: BotHandle,
+        bot_id: BotId,
+        stt: Option<ComposedSttEndpoint>,
+        vad: LocalVadConfig,
+    ) -> RealtimeResult<Self> {
+        if let Some(stt_cfg) = stt.as_ref()
+            && stt_cfg.local_loopback_only
+        {
+            validate_loopback_base_url(&stt_cfg.base_url)?;
+        }
+        Ok(Self {
+            bots,
+            bot_id,
+            stt,
+            vad,
+            echo_gate: EchoGate::default(),
+            speech_buffer: Vec::new(),
+            speech_chunks: 0,
+            silence_chunks: 0,
+            in_speech: false,
+            clock_ms: 0,
+            event_tx: None,
+            state: Arc::new(Mutex::new(BotAgentLiveState::default())),
+            in_flight_turn: None,
+        })
+    }
+
+    fn cancel_in_flight(&mut self) -> bool {
+        if let Some(handle) = self.in_flight_turn.take() {
+            handle.abort();
+            return true;
+        }
+        false
+    }
+
+    fn spawn_agent_turn(&mut self, prompt_text: String, attach_frame: bool) -> RealtimeResult<()> {
+        let Some(event_tx) = self.event_tx.clone() else {
+            return Err(RealtimeError::Closed(
+                "bot default live backend is not started".to_string(),
+            ));
+        };
+        self.cancel_in_flight();
+
+        let bots = self.bots.clone();
+        let state = Arc::clone(&self.state);
+        let handle = tokio::spawn(async move {
+            if let Err(err) =
+                execute_agent_turn(&bots, &state, prompt_text, attach_frame, &event_tx).await
+            {
+                let _ = event_tx
+                    .send(LiveCortexEvent::Error {
+                        code: err.code().to_string(),
+                        message: err.to_string(),
+                        fatal: false,
+                    })
+                    .await;
+                let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
+            }
+        });
+        self.in_flight_turn = Some(handle);
+        Ok(())
+    }
+
+    fn spawn_stt_then_agent(&mut self, utterance_pcm: Vec<i16>) -> RealtimeResult<()> {
+        let Some(stt_cfg) = self.stt.clone() else {
+            return Ok(());
+        };
+        let Some(event_tx) = self.event_tx.clone() else {
+            return Err(RealtimeError::Closed(
+                "bot default live backend is not started".to_string(),
+            ));
+        };
+        self.cancel_in_flight();
+
+        let bots = self.bots.clone();
+        let state = Arc::clone(&self.state);
+        let handle = tokio::spawn(async move {
+            match transcribe_utterance(&stt_cfg, &utterance_pcm).await {
+                Ok(transcript) => {
+                    let trimmed = transcript.trim().to_string();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let _ = event_tx
+                        .send(LiveCortexEvent::InputTranscriptDelta {
+                            text: trimmed.clone(),
+                            is_final: true,
+                        })
+                        .await;
+                    if let Err(err) =
+                        execute_agent_turn(&bots, &state, trimmed, true, &event_tx).await
+                    {
+                        let _ = event_tx
+                            .send(LiveCortexEvent::Error {
+                                code: err.code().to_string(),
+                                message: err.to_string(),
+                                fatal: false,
+                            })
+                            .await;
+                        let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx
+                        .send(LiveCortexEvent::Error {
+                            code: err.code().to_string(),
+                            message: err.to_string(),
+                            fatal: false,
+                        })
+                        .await;
+                }
+            }
+        });
+        self.in_flight_turn = Some(handle);
+        Ok(())
+    }
+}
+
+impl Drop for BotAgentLiveBackend {
+    fn drop(&mut self) {
+        self.cancel_in_flight();
+        if let Ok(mut st) = self.state.try_lock() {
+            let sid = st.session_id.take();
+            let paths = std::mem::take(&mut st.temp_frame_paths);
+            cleanup_temp_frames_sync(&paths);
+            if let Some(session_id) = sid
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let manager = self.bots.agent_manager();
+                handle.spawn(async move {
+                    let _ = manager.interrupt(&session_id).await;
+                    let _ = manager.delete_session(&session_id).await;
+                });
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl LiveCortexBackend for BotAgentLiveBackend {
+    fn tier(&self) -> LiveCortexTier {
+        LiveCortexTier::ComposedStreaming
+    }
+
+    async fn start(&mut self, init: LiveCortexInit) -> RealtimeResult<LiveCortexEventStream> {
+        self.cancel_in_flight();
+
+        let (bot, desired_runtime, home_dir) = self
+            .bots
+            .resolve_live_copilot_agent_target(&self.bot_id)
+            .await
+            .map_err(|e| RealtimeError::Connection(e.to_string()))?;
+
+        let manager = self.bots.agent_manager();
+        let ephemeral = manager
+            .create_session(CreateAgentSessionRequest {
+                runtime: desired_runtime.clone(),
+                workspace_root: home_dir.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some(format!("{} Live Co-Pilot", bot.name)),
+                safety: Some(bot.safety.clone()),
+                session_id: None,
+                defer_runtime_materialization: true,
+                tools: bot.tools.clone(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .map_err(|e| RealtimeError::Connection(e.to_string()))?;
+
+        self.bots
+            .link_ephemeral_live_session(&self.bot_id, &ephemeral.id);
+
+        let tool_names: Vec<&str> = init.tools.iter().map(|t| t.name.as_str()).collect();
+        let system_prompt = build_agent_live_prompt(&init.instructions, &tool_names);
+
+        let (tx, rx) = mpsc::channel(256);
+        self.event_tx = Some(tx);
+
+        let mut st = self.state.lock().await;
+        st.session_id = Some(ephemeral.id);
+        st.desired_runtime = Some(desired_runtime);
+        st.home_dir = Some(home_dir);
+        st.system_prompt = system_prompt;
+        st.latest_frame = None;
+        st.temp_frame_paths.clear();
+
+        Ok(LiveCortexEventStream::new(rx))
+    }
+
+    async fn send_audio_16k(&mut self, pcm: Vec<i16>) -> RealtimeResult<()> {
+        if self.event_tx.is_none() {
+            return Err(RealtimeError::Closed(
+                "bot default live backend is not started".to_string(),
+            ));
+        }
+        if pcm.is_empty() || self.stt.is_none() {
+            return Ok(());
+        }
+
+        let chunk_ms =
+            ((pcm.len() as u64 * 1_000) / u64::from(CAPTURE_SAMPLE_RATE_HZ)).max(1) as i64;
+        self.clock_ms += chunk_ms;
+
+        let gate = self.echo_gate.evaluate_mic_frame(&pcm, self.clock_ms);
+        if gate.barge_in_detected {
+            self.echo_gate.flush_playback();
+            self.cancel_in_flight();
+            if let Some(tx) = &self.event_tx {
+                let _ = tx.send(LiveCortexEvent::SpeechStarted).await;
+                let _ = tx.send(LiveCortexEvent::Interrupted).await;
+            }
+        }
+        if !gate.forward_audio {
+            return Ok(());
+        }
+
+        let rms = pcm16_rms(&pcm);
+        if rms >= self.vad.speech_rms_threshold {
+            if !self.in_speech {
+                self.in_speech = true;
+                self.speech_chunks = 0;
+                self.silence_chunks = 0;
+                self.speech_buffer.clear();
+                let cancelled = self.cancel_in_flight();
+                if let Some(tx) = &self.event_tx {
+                    let _ = tx.send(LiveCortexEvent::SpeechStarted).await;
+                    if cancelled {
+                        let _ = tx.send(LiveCortexEvent::Interrupted).await;
+                    }
+                }
+            }
+            self.speech_chunks += 1;
+            self.silence_chunks = 0;
+            self.speech_buffer.extend_from_slice(&pcm);
+            if self.speech_chunks >= self.vad.max_utterance_chunks {
+                let utterance = std::mem::take(&mut self.speech_buffer);
+                self.in_speech = false;
+                self.speech_chunks = 0;
+                self.silence_chunks = 0;
+                self.spawn_stt_then_agent(utterance)?;
+            }
+        } else if self.in_speech {
+            self.silence_chunks += 1;
+            self.speech_buffer.extend_from_slice(&pcm);
+            if self.silence_chunks >= self.vad.silence_commit_chunks {
+                let utterance = std::mem::take(&mut self.speech_buffer);
+                let enough = self.speech_chunks >= self.vad.min_utterance_chunks;
+                self.in_speech = false;
+                self.speech_chunks = 0;
+                self.silence_chunks = 0;
+                if enough {
+                    self.spawn_stt_then_agent(utterance)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_frame(&mut self, frame: EncodedVisualFrame) -> RealtimeResult<()> {
+        if self.event_tx.is_none() {
+            return Err(RealtimeError::Closed(
+                "bot default live backend is not started".to_string(),
+            ));
+        }
+        self.state.lock().await.latest_frame = Some(frame);
+        Ok(())
+    }
+
+    async fn send_text(&mut self, text: String) -> RealtimeResult<()> {
+        self.spawn_agent_turn(text, true)
+    }
+
+    async fn send_tool_results(&mut self, results: Vec<LiveToolResult>) -> RealtimeResult<()> {
+        let encoded: Vec<Value> = results
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "call_id": r.call_id,
+                    "name": r.name,
+                    "ok": !r.is_error,
+                    "output": r.output,
+                })
+            })
+            .collect();
+        let summary_json = serde_json::to_string(&encoded).unwrap_or_else(|_| "[]".to_string());
+        let prompt = format!(
+            "<vibex_live_tool_results>\n{summary_json}\n</vibex_live_tool_results>\nRespond concisely to the user based on the tool outcome."
+        );
+        self.spawn_agent_turn(prompt, true)
+    }
+
+    async fn interrupt(&mut self) -> RealtimeResult<()> {
+        self.echo_gate.flush_playback();
+        self.cancel_in_flight();
+        self.speech_buffer.clear();
+        self.in_speech = false;
+        self.speech_chunks = 0;
+        self.silence_chunks = 0;
+        let sid = self.state.lock().await.session_id.clone();
+        if let Some(session_id) = sid {
+            let manager = self.bots.agent_manager();
+            tokio::spawn(async move {
+                let _ = manager.interrupt(&session_id).await;
+            });
+        }
+        if let Some(tx) = &self.event_tx {
+            let _ = tx.send(LiveCortexEvent::Interrupted).await;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> RealtimeResult<()> {
+        self.cancel_in_flight();
+        self.event_tx = None;
+        let (sid, paths) = {
+            let mut st = self.state.lock().await;
+            (
+                st.session_id.take(),
+                std::mem::take(&mut st.temp_frame_paths),
+            )
+        };
+        cleanup_temp_frames_sync(&paths);
+        if let Some(session_id) = sid {
+            let manager = self.bots.agent_manager();
+            let _ = manager.interrupt(&session_id).await;
+            let _ = manager.delete_session(&session_id).await;
+        }
+        Ok(())
+    }
+}
+
+fn build_agent_live_prompt(base_instructions: &str, tool_names: &[&str]) -> String {
+    let tool_list = if tool_names.is_empty() {
+        "live_draw, live_act, live_find, live_delegate_work, live_memory_save, live_check, live_say"
+            .to_string()
+    } else {
+        tool_names.join(", ")
+    };
+    format!(
+        "{base_instructions}\n\n\
+         <vibex_live_tools_protocol>\n\
+         You are running inside Vibex Bot Live Co-Pilot using the Bot's default Agent runtime.\n\
+         - Keep replies concise, grounded in the attached screenshot when present, and direct (1-3 sentences).\n\
+         - If you need to invoke Live Co-Pilot overlay or action tools ({tool_list}), append ONE XML block at the very end of your message:\n\
+         {LIVE_TOOLS_OPEN_TAG}\n\
+         [{{\"name\":\"live_draw\",\"arguments\":{{\"shapes\":[{{\"kind\":\"box\",\"rect\":{{\"x\":100,\"y\":120,\"width\":200,\"height\":48}},\"label\":\"Target\"}}]}}}}]\n\
+         {LIVE_TOOLS_CLOSE_TAG}\n\
+         - Omit {LIVE_TOOLS_OPEN_TAG} when no Live Co-Pilot tool call is needed.\n\
+         </vibex_live_tools_protocol>"
+    )
+}
+
+async fn execute_agent_turn(
+    bots: &BotHandle,
+    state: &Arc<Mutex<BotAgentLiveState>>,
+    prompt_text: String,
+    attach_frame: bool,
+    event_tx: &mpsc::Sender<LiveCortexEvent>,
+) -> RealtimeResult<()> {
+    let (session_id, desired_runtime, system_prompt, attachments) = {
+        let mut st = state.lock().await;
+        let session_id = st.session_id.clone().ok_or_else(|| {
+            RealtimeError::Closed("live agent session not initialized".to_string())
+        })?;
+        let desired_runtime = st.desired_runtime.clone().ok_or_else(|| {
+            RealtimeError::Closed("live agent runtime not initialized".to_string())
+        })?;
+        let system_prompt = st.system_prompt.clone();
+
+        let mut attachments = Vec::new();
+        if attach_frame
+            && let Some(home_dir) = st.home_dir.clone()
+            && let Some(frame) = st.latest_frame.clone()
+            && !frame.jpeg_bytes.is_empty()
+            && let Ok(frame_path) = write_temp_live_frame(&home_dir, &frame.jpeg_bytes)
+        {
+            let uri = url::Url::from_file_path(&frame_path)
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| format!("file://{}", frame_path.display()));
+            attachments.push(MessageAttachment {
+                label: if frame.crop_bounds.is_some() {
+                    "live-circle-crop.jpg".to_string()
+                } else {
+                    "live-screen.jpg".to_string()
+                },
+                mime_type: Some("image/jpeg".to_string()),
+                uri: Some(uri),
+                inline_text_offset: None,
+            });
+            st.temp_frame_paths.push(frame_path);
+            if st.temp_frame_paths.len() > MAX_RETAINED_TEMP_FRAMES {
+                let overflow = st.temp_frame_paths.len() - MAX_RETAINED_TEMP_FRAMES;
+                let stale: Vec<PathBuf> = st.temp_frame_paths.drain(0..overflow).collect();
+                cleanup_temp_frames_sync(&stale);
+            }
+        }
+        (session_id, desired_runtime, system_prompt, attachments)
+    };
+
+    let manager = bots.agent_manager();
+    let mut live_rx = manager.subscribe();
+    let stream_sid = session_id.clone();
+    let stream_tx = event_tx.clone();
+    let streamed_raw_buf = Arc::new(Mutex::new(String::new()));
+    let streamed_raw_clone = Arc::clone(&streamed_raw_buf);
+
+    // Stream visible prose chunks to the floating pill while holding back the
+    // trailing `<vibex_live_tools>` tag prefix so raw JSON never flashes on screen.
+    let forwarder = tokio::spawn(async move {
+        let mut raw = String::new();
+        let mut emitted_bytes = 0usize;
+        let mut tools_started = false;
+        let holdback = LIVE_TOOLS_OPEN_TAG.len();
+
+        loop {
+            match live_rx.recv().await {
+                Ok(ev) => {
+                    if ev.session_id != stream_sid {
+                        continue;
+                    }
+                    if let TimelinePayload::AgentMessageDelta(delta) = ev.item.payload {
+                        if delta.text_delta.is_empty() {
+                            continue;
+                        }
+                        raw.push_str(&delta.text_delta);
+                        *streamed_raw_clone.lock().await = raw.clone();
+
+                        if tools_started {
+                            continue;
+                        }
+                        if let Some(tag_pos) = raw.find(LIVE_TOOLS_OPEN_TAG) {
+                            tools_started = true;
+                            if tag_pos > emitted_bytes {
+                                let chunk = raw[emitted_bytes..tag_pos].to_string();
+                                emitted_bytes = tag_pos;
+                                if !chunk.is_empty() {
+                                    let _ = stream_tx
+                                        .send(LiveCortexEvent::OutputTextDelta {
+                                            text: chunk,
+                                            is_final: false,
+                                        })
+                                        .await;
+                                }
+                            }
+                            continue;
+                        }
+                        let mut safe_end = raw.len().saturating_sub(holdback);
+                        while safe_end > emitted_bytes && !raw.is_char_boundary(safe_end) {
+                            safe_end -= 1;
+                        }
+                        if safe_end > emitted_bytes {
+                            let chunk = raw[emitted_bytes..safe_end].to_string();
+                            emitted_bytes = safe_end;
+                            if !chunk.is_empty() {
+                                let _ = stream_tx
+                                    .send(LiveCortexEvent::OutputTextDelta {
+                                        text: chunk,
+                                        is_final: false,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let reasoning_effort = desired_runtime.reasoning_effort.clone();
+    let send_res = manager
+        .send_message(SendAgentMessageRequest {
+            session_id,
+            message_idempotency_key: format!("bot-live-{}", BotWaitId::new().as_str()),
+            desired_runtime,
+            text: prompt_text,
+            attachments,
+            mentions: Vec::new(),
+            reasoning_effort,
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: Some(system_prompt),
+            provenance: MessageProvenance::human_input(),
+        })
+        .await;
+
+    forwarder.abort();
+
+    let items = send_res.map_err(|e| RealtimeError::Connection(e.to_string()))?;
+    let final_raw = items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.payload {
+            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
+                Some(msg.text.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            streamed_raw_buf
+                .try_lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        });
+
+    let (visible_text, tool_calls) = parse_live_tool_blocks(&final_raw);
+    if !visible_text.is_empty() {
+        let _ = event_tx
+            .send(LiveCortexEvent::OutputTextDelta {
+                text: visible_text,
+                is_final: true,
+            })
+            .await;
+    }
+
+    if !tool_calls.is_empty() {
+        let _ = event_tx.send(LiveCortexEvent::ToolCalls(tool_calls)).await;
+    } else {
+        let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
+    }
+
+    Ok(())
+}
+
+fn write_temp_live_frame(home_dir: &Path, jpeg_bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let dir = home_dir.join(".vibex-live");
+    std::fs::create_dir_all(&dir)?;
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("frame-{}-{seq}.jpg", unix_timestamp_ms()));
+    std::fs::write(&path, jpeg_bytes)?;
+    Ok(path)
+}
+
+fn cleanup_temp_frames_sync(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Extracts structured `<vibex_live_tools>...</vibex_live_tools>` JSON tool calls
+/// from an Agent reply and returns `(clean_visible_prose, tool_calls)`.
+pub(crate) fn parse_live_tool_blocks(raw: &str) -> (String, Vec<LiveToolCall>) {
+    let mut visible = String::with_capacity(raw.len());
+    let mut calls = Vec::new();
+    let mut cursor = raw;
+    let mut seq = 1usize;
+
+    while let Some(start) = cursor.find(LIVE_TOOLS_OPEN_TAG) {
+        visible.push_str(&cursor[..start]);
+        let after_open = &cursor[start + LIVE_TOOLS_OPEN_TAG.len()..];
+        let Some(end) = after_open.find(LIVE_TOOLS_CLOSE_TAG) else {
+            // Unclosed tag — keep remaining text only if it does not look like raw JSON.
+            let remainder = after_open.trim();
+            if !remainder.starts_with('[') && !remainder.starts_with('{') {
+                visible.push_str(&cursor[start..]);
+            }
+            cursor = "";
+            break;
+        };
+        let inner = strip_code_fences(after_open[..end].trim());
+        if let Ok(parsed) = serde_json::from_str::<Value>(inner) {
+            let items: Vec<Value> = match parsed {
+                Value::Array(arr) => arr,
+                obj @ Value::Object(_) => vec![obj],
+                _ => Vec::new(),
+            };
+            for item in items {
+                if let Some(name) = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("agent_live_tc_{seq}"));
+                    seq += 1;
+                    let arguments = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    calls.push(LiveToolCall {
+                        call_id,
+                        name: name.to_string(),
+                        arguments,
+                    });
+                }
+            }
+        }
+        cursor = &after_open[end + LIVE_TOOLS_CLOSE_TAG.len()..];
+    }
+
+    visible.push_str(cursor);
+    (visible.trim().to_string(), calls)
+}
+
+fn strip_code_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
+    after_lang
+        .trim()
+        .strip_suffix("```")
+        .map(str::trim)
+        .unwrap_or(after_lang.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_live_tool_blocks_handles_prose_only_array_object_and_fences() {
+        let (text, calls) = parse_live_tool_blocks("I see the Submit button on the right.");
+        assert_eq!(text, "I see the Submit button on the right.");
+        assert!(calls.is_empty());
+
+        let (text, calls) = parse_live_tool_blocks(
+            "Pointing to the Save button now.\n<vibex_live_tools>\n[{\"name\":\"live_draw\",\"arguments\":{\"shapes\":[{\"kind\":\"label\",\"point\":[10,20],\"text\":\"Save\"}]}}]\n</vibex_live_tools>",
+        );
+        assert_eq!(text, "Pointing to the Save button now.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "live_draw");
+        assert_eq!(calls[0].call_id, "agent_live_tc_1");
+
+        let (text, calls) = parse_live_tool_blocks(
+            "Done.\n<vibex_live_tools>\n```json\n{\"name\":\"live_memory_save\",\"arguments\":{\"scope\":\"long_term\",\"text\":\"Prefers dark mode\"}}\n```\n</vibex_live_tools>",
+        );
+        assert_eq!(text, "Done.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "live_memory_save");
+
+        let (text, calls) = parse_live_tool_blocks(
+            "Safe fallback.<vibex_live_tools>not valid json</vibex_live_tools>",
+        );
+        assert_eq!(text, "Safe fallback.");
+        assert!(calls.is_empty());
+    }
+}

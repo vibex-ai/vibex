@@ -191,6 +191,12 @@ impl DeicticPointerContext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotLiveBackendSelection {
+    /// Reuses the Bot's own configured default Agent/Provider/Model Route runtime
+    /// (zero extra model configuration) with optional STT inherited from global Speech settings.
+    BotDefault {
+        #[serde(default)]
+        stt: BotLiveSttConfig,
+    },
     /// Tier 1: single-connection native multimodal WebSocket (300–600 ms latency).
     NativeRealtime {
         /// Protocol family: `"openai_realtime_compat"` | `"gemini_live"` | `"qwen_omni_dashscope"` | `"mock"`.
@@ -207,7 +213,9 @@ pub enum BotLiveBackendSelection {
     Composed {
         /// Any vision-capable target routed through Model Gateway or saved Provider Profile.
         brain_source: BotLiveBrainSource,
+        #[serde(default)]
         stt: BotLiveSttConfig,
+        #[serde(default)]
         tts: BotLiveTtsConfig,
     },
 }
@@ -225,10 +233,13 @@ pub enum BotLiveBrainSource {
     },
 }
 
-/// Speech-to-text source for Tier 2 `ComposedStreamingBackend`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Speech-to-text source for `BotDefault` and Tier 2 `ComposedStreamingBackend`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BotLiveSttConfig {
+    /// Speech-to-text disabled (text input and visual screen co-pilot only).
+    #[default]
+    Off,
     /// Local loopback Whisper/ONNX server (`127.0.0.1` / `::1` only; refuses proxies & redirects).
     LocalLoopback {
         base_url: String,
@@ -277,7 +288,7 @@ pub struct BotLiveCoPilotConfig {
     pub default_mode: BotLiveCoPilotMode,
     #[serde(default)]
     pub default_capture_scope: BotLiveCaptureScope,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub speak_replies: bool,
     #[serde(default = "default_true")]
     pub pointer_copilot_enabled: bool,
@@ -327,7 +338,7 @@ impl BotLiveCoPilotConfig {
             backend: None,
             default_mode: BotLiveCoPilotMode::default_for_autonomy(preset),
             default_capture_scope: BotLiveCaptureScope::ActiveWindow,
-            speak_replies: true,
+            speak_replies: false,
             pointer_copilot_enabled: true,
             idle_timeout_secs: BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS,
             hotkey_toggle: default_hotkey_toggle(),
@@ -746,6 +757,15 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<BotLiveBackendSelection>(&encoded).unwrap(),
             native
+        );
+
+        let bot_default = BotLiveBackendSelection::BotDefault {
+            stt: BotLiveSttConfig::Off,
+        };
+        let encoded_d = serde_json::to_string(&bot_default).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BotLiveBackendSelection>(&encoded_d).unwrap(),
+            bot_default
         );
 
         let composed = BotLiveBackendSelection::Composed {

@@ -1233,6 +1233,7 @@ impl VibexWorkbench {
             bot_live_configs,
             live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
             live_provider_profiles,
+            global_speech_stt: self.ui_state.speech.to_bot_live_stt_config(),
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
@@ -1868,6 +1869,16 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::OpenComputerPanel => {
                 self.open_computer_panel(cx);
+            }
+            BotSpaceCommand::OpenSpeechSettings => {
+                if let Some(window_handle) = self.window_handle {
+                    let entity = cx.entity().downgrade();
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.open_settings_section(super::SettingsSection::Speech, window, cx);
+                        });
+                    });
+                }
             }
             BotSpaceCommand::CreateBot {
                 name,
@@ -5762,16 +5773,40 @@ impl VibexWorkbench {
         }
 
         // Read persisted per-Bot Live Co-Pilot preferences before falling back
-        // to env / local Model Gateway defaults so Inspector choices take effect.
+        // to BotDefault (reusing this Bot's own configured Agent/Provider) +
+        // global Speech STT settings.
         let saved_cfg = self
             .ui_state
             .bot_live_config_for(&bot.id, bot.autonomy_preset);
         let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
-        let speak_replies = saved_cfg.speak_replies;
         let pointer_copilot_enabled = saved_cfg.pointer_copilot_enabled;
-        let backend_selection = saved_cfg
-            .backend
-            .or_else(|| self.default_bot_live_backend_selection(&bot));
+        let global_stt = self.ui_state.speech.to_bot_live_stt_config();
+        let backend_selection = match saved_cfg.backend {
+            None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {
+                self.default_bot_live_backend_selection()
+            }
+            Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source, stt, ..
+            }) => {
+                let effective_stt = if matches!(stt, vibex_core::BotLiveSttConfig::Off) {
+                    global_stt
+                } else {
+                    stt
+                };
+                Some(vibex_core::BotLiveBackendSelection::Composed {
+                    brain_source,
+                    stt: effective_stt,
+                    tts: vibex_core::BotLiveTtsConfig::Off,
+                })
+            }
+            Some(native @ vibex_core::BotLiveBackendSelection::NativeRealtime { .. }) => {
+                Some(native)
+            }
+        };
+        let speak_replies = matches!(
+            backend_selection,
+            Some(vibex_core::BotLiveBackendSelection::NativeRealtime { .. })
+        ) && saved_cfg.speak_replies;
         let request = vibex_core::StartBotLiveCoPilotRequest {
             bot_id: bot.id.clone(),
             mode: Some(saved_cfg.default_mode),
@@ -5928,10 +5963,7 @@ impl VibexWorkbench {
         .detach();
     }
 
-    fn default_bot_live_backend_selection(
-        &self,
-        bot: &BotRecord,
-    ) -> Option<vibex_core::BotLiveBackendSelection> {
+    fn default_bot_live_backend_selection(&self) -> Option<vibex_core::BotLiveBackendSelection> {
         let env_ws = std::env::var("VIBEX_BOT_LIVE_REALTIME_URL")
             .ok()
             .map(|s| s.trim().to_string())
@@ -5952,27 +5984,9 @@ impl VibexWorkbench {
                 model,
             });
         }
-        if let Some(runtime) = self.local_authority()
-            && runtime.model_gateway().base_url().is_some()
-        {
-            let model = bot
-                .default_runtime
-                .as_ref()
-                .and_then(|sel| sel.model_id())
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| "default".to_string());
-            return Some(vibex_core::BotLiveBackendSelection::Composed {
-                brain_source: vibex_core::BotLiveBrainSource::Gateway { model },
-                stt: vibex_core::BotLiveSttConfig::LocalLoopback {
-                    base_url: "http://127.0.0.1:8178".to_string(),
-                    language: None,
-                },
-                tts: vibex_core::BotLiveTtsConfig::Off,
-            });
-        }
-        None
+        Some(vibex_core::BotLiveBackendSelection::BotDefault {
+            stt: self.ui_state.speech.to_bot_live_stt_config(),
+        })
     }
 
     fn prompt_bot_live_handover_dialog(

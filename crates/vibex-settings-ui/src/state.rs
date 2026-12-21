@@ -231,6 +231,10 @@ pub struct SettingsUiSignals {
     // Phone device rename
     pub phone_rename_draft: Signal<String>,
 
+    // Speech drafts
+    pub speech_local_url_draft: Signal<String>,
+    pub speech_provider_model_draft: Signal<String>,
+
     // Shortcuts editor
     pub shortcut_draft: Signal<String>,
 
@@ -297,6 +301,8 @@ impl SettingsUiSignals {
             custom_shell_draft: signal(String::new()),
             custom_shell_error: signal(None),
             phone_rename_draft: signal(String::new()),
+            speech_local_url_draft: signal(String::new()),
+            speech_provider_model_draft: signal(String::new()),
             shortcut_draft: signal(String::new()),
             conn_manual_host: signal(String::new()),
             conn_selected_host: signal(None),

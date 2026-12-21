@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy};
 use vibex_desktop_model::{
     BrowserSearchEngine, BrowserStartPage, ComputerPanelMode, PhoneLivePreviewRoute,
-    TerminalOpenMode, TerminalWorkingDirectory,
+    SpeechSttSource, TerminalOpenMode, TerminalWorkingDirectory,
 };
 
 use crate::{
@@ -1700,4 +1700,333 @@ fn render_paired_phone_row(
     };
 
     card_block(inner.into_element(), highlighted, theme)
+}
+
+// ---------------------------------------------------------------------------
+// 12. Speech
+// ---------------------------------------------------------------------------
+
+pub fn render_speech_page(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let locale = snap.locale;
+    let speech = &snap.speech;
+    let speech_title = locale.tr("Speech input", "语音输入", "語音輸入");
+
+    let status_chip = if !speech.enabled || speech.stt_source == SpeechSttSource::Off {
+        status_badge(locale.tr("Text only", "仅文字", "僅文字"), theme.fg_muted)
+    } else {
+        status_badge(locale.tr("Enabled", "已启用", "已啟用"), theme.success)
+    };
+
+    let speech_enabled = speech.enabled;
+    let b_en = bridge.clone();
+    let enabled_row = setting_row(
+        locale.tr("Voice input", "启用语音输入", "啟用語音輸入"),
+        Some(
+            locale
+                .tr(
+                    "Share one speech-to-text configuration across Bot Live Co-Pilot and voice input surfaces.",
+                    "为 Bot 实时协同与后续语音输入入口统一配置语音转文字能力。",
+                    "為 Bot 即時協同與後續語音輸入入口統一設定語音轉文字能力。",
+                )
+                .to_string(),
+        ),
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(status_chip)
+            .child(toggle_switch(speech_enabled, false, theme, move || {
+                b_en.send(SettingsCommand::SetSpeechEnabled(!speech_enabled));
+            }))
+            .into_element(),
+        stacked,
+        is_highlighted(signals, speech_title),
+        theme,
+    );
+
+    let source_idx = match speech.stt_source {
+        SpeechSttSource::Off => 0,
+        SpeechSttSource::LocalLoopback => 1,
+        SpeechSttSource::Provider => 2,
+    };
+    let b_src = bridge.clone();
+    let source_row = setting_row(
+        locale.tr("Recognition engine", "识别引擎", "辨識引擎"),
+        Some(
+            locale
+                .tr(
+                    "Keep Off for text-only co-pilot, connect a local Whisper server, or reuse a saved Provider Profile.",
+                    "保持关闭可仅用文字协同，也可连接本机 Whisper 服务或复用已保存的服务商配置。",
+                    "保持關閉可僅用文字協同，亦可連接本機 Whisper 服務或重複使用已儲存的服務商設定。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                SegmentItem::text(locale.tr("Local Whisper", "本机 Whisper", "本機 Whisper")),
+                SegmentItem::text(locale.tr("Provider STT", "服务商 STT", "服務商 STT")),
+            ],
+            source_idx,
+            true,
+            30.0,
+            !speech.enabled,
+            theme,
+            move |idx| {
+                let next = match idx {
+                    1 => SpeechSttSource::LocalLoopback,
+                    2 => SpeechSttSource::Provider,
+                    _ => SpeechSttSource::Off,
+                };
+                b_src.send(SettingsCommand::SetSpeechSttSource(next));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let mut rows: Vec<AnyElement> = vec![enabled_row, source_row];
+
+    if speech.enabled && speech.stt_source == SpeechSttSource::LocalLoopback {
+        let url_draft = signals.speech_local_url_draft.get();
+        let dirty = url_draft.trim() != speech.local_base_url.trim();
+        let b_url = bridge.clone();
+        let local_url_row = setting_row(
+            locale.tr("Local Whisper URL", "本机 Whisper 地址", "本機 Whisper 位址"),
+            Some(
+                locale
+                    .tr(
+                        "Loopback OpenAI-compatible transcription server (127.0.0.1 or localhost only).",
+                        "本机 OpenAI 兼容语音转写服务地址（仅限 127.0.0.1 或 localhost）。",
+                        "本機 OpenAI 相容語音轉寫服務位址（僅限 127.0.0.1 或 localhost）。",
+                    )
+                    .to_string(),
+            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(text_field(
+                    signals.speech_local_url_draft,
+                    "http://127.0.0.1:8178",
+                    true,
+                    false,
+                    true,
+                    Some(220.0),
+                    theme,
+                    move |v| signals.speech_local_url_draft.set(v),
+                ))
+                .child(primary_btn(
+                    locale.tr("Save", "保存", "儲存"),
+                    Some(icons::check()),
+                    !dirty,
+                    32.0,
+                    theme,
+                    move || {
+                        let next = signals.speech_local_url_draft.get().trim().to_string();
+                        b_url.send(SettingsCommand::SetSpeechLocalBaseUrl(next));
+                    },
+                ))
+                .into_element(),
+            stacked,
+            false,
+            theme,
+        );
+        rows.push(local_url_row);
+    } else if speech.enabled && speech.stt_source == SpeechSttSource::Provider {
+        let current_pid = speech.provider_profile_id.as_deref().unwrap_or("");
+        let none_label = locale.tr("Select provider", "选择服务商", "選擇服務商");
+        let mut provider_opts = vec![DropdownOption::new("", none_label)];
+        for (pid, pname) in snap.speech_provider_profiles.iter() {
+            provider_opts.push(DropdownOption::new(pid.clone(), pname.clone()));
+        }
+        let current_provider_label = if current_pid.is_empty() {
+            none_label.to_string()
+        } else {
+            snap.speech_provider_profiles
+                .iter()
+                .find(|(pid, _)| pid == current_pid)
+                .map(|(_, pname)| pname.clone())
+                .unwrap_or_else(|| current_pid.to_string())
+        };
+        let b_prov = bridge.clone();
+        let cur_model_for_select = speech.provider_model.clone();
+        let provider_row = setting_row(
+            locale.tr("STT provider", "转写服务商", "轉寫服務商"),
+            Some(
+                locale
+                    .tr(
+                        "Reuse an OpenAI-compatible Provider Profile for /v1/audio/transcriptions.",
+                        "复用支持 /v1/audio/transcriptions 的 OpenAI 兼容服务商配置。",
+                        "重複使用支援 /v1/audio/transcriptions 的 OpenAI 相容服務商設定。",
+                    )
+                    .to_string(),
+            ),
+            select_dropdown(
+                "speech-provider",
+                current_provider_label,
+                current_pid,
+                provider_opts,
+                false,
+                snap.speech_provider_profiles.is_empty(),
+                210.0,
+                signals.open_dropdown,
+                signals.dropdown_search,
+                locale,
+                theme,
+                move |v| {
+                    b_prov.send(SettingsCommand::SetSpeechProvider {
+                        profile_id: (!v.is_empty()).then_some(v),
+                        model: cur_model_for_select.clone(),
+                    });
+                },
+            ),
+            stacked,
+            false,
+            theme,
+        );
+        rows.push(provider_row);
+
+        let model_draft = signals.speech_provider_model_draft.get();
+        let dirty = model_draft.trim() != speech.provider_model.trim();
+        let b_model = bridge.clone();
+        let cur_pid_for_save = speech.provider_profile_id.clone();
+        let model_row = setting_row(
+            locale.tr("STT model", "转写模型", "轉寫模型"),
+            Some(
+                locale
+                    .tr(
+                        "Transcription model identifier sent to the provider (default whisper-1).",
+                        "发送给服务商的语音转写模型标识（默认 whisper-1）。",
+                        "傳送給服務商的語音轉寫模型識別碼（預設 whisper-1）。",
+                    )
+                    .to_string(),
+            ),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(text_field(
+                    signals.speech_provider_model_draft,
+                    "whisper-1",
+                    true,
+                    false,
+                    true,
+                    Some(180.0),
+                    theme,
+                    move |v| signals.speech_provider_model_draft.set(v),
+                ))
+                .child(primary_btn(
+                    locale.tr("Save", "保存", "儲存"),
+                    Some(icons::check()),
+                    !dirty,
+                    32.0,
+                    theme,
+                    move || {
+                        let next_model =
+                            signals.speech_provider_model_draft.get().trim().to_string();
+                        b_model.send(SettingsCommand::SetSpeechProvider {
+                            profile_id: cur_pid_for_save.clone(),
+                            model: next_model,
+                        });
+                    },
+                ))
+                .into_element(),
+            stacked,
+            false,
+            theme,
+        );
+        rows.push(model_row);
+    }
+
+    let current_lang = speech.language.as_deref().unwrap_or("");
+    let lang_opts = vec![
+        DropdownOption::new("", locale.tr("Auto detect", "自动识别", "自動辨識")),
+        DropdownOption::new("zh", locale.tr("Chinese (zh)", "中文 (zh)", "中文 (zh)")),
+        DropdownOption::new("en", "English (en)"),
+        DropdownOption::new("ja", "日本語 (ja)"),
+    ];
+    let current_lang_label = match current_lang {
+        "zh" => locale
+            .tr("Chinese (zh)", "中文 (zh)", "中文 (zh)")
+            .to_string(),
+        "en" => "English (en)".to_string(),
+        "ja" => "日本語 (ja)".to_string(),
+        "" => locale.tr("Auto detect", "自动识别", "自動辨識").to_string(),
+        other => other.to_string(),
+    };
+    let b_lang = bridge.clone();
+    let language_row = setting_row(
+        locale.tr("Language hint", "识别语言", "辨識語言"),
+        Some(
+            locale
+                .tr(
+                    "Optional language hint passed to the speech-to-text engine.",
+                    "传递给语音识别引擎的可选语言提示，留空则自动识别。",
+                    "傳遞給語音辨識引擎的可選語言提示，留空則自動辨識。",
+                )
+                .to_string(),
+        ),
+        select_dropdown(
+            "speech-language",
+            current_lang_label,
+            current_lang,
+            lang_opts,
+            false,
+            !speech.enabled || speech.stt_source == SpeechSttSource::Off,
+            170.0,
+            signals.open_dropdown,
+            signals.dropdown_search,
+            locale,
+            theme,
+            move |v| {
+                b_lang.send(SettingsCommand::SetSpeechLanguage(
+                    (!v.is_empty()).then_some(v),
+                ));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+    rows.push(language_row);
+
+    let main_card = settings_card(Some(speech_title), None, None, rows, theme);
+
+    let offline_card = settings_card(
+        Some(locale.tr(
+            "Built-in offline speech",
+            "内置离线语音模型",
+            "內建離線語音模型",
+        )),
+        None,
+        None,
+        vec![callout_banner(
+            icons::mic(),
+            locale.tr(
+                "One-click offline speech recognition (SenseVoice Small GGUF with Silero VAD) will be managed here so Project Chat, Bot Chat, and Bot Live Co-Pilot can transcribe locally with zero external services.",
+                "后续将在此提供一键下载与管理内置离线语音模型（SenseVoice Small GGUF + Silero VAD），支持项目对话、Bot 对话与实时协同全本地零配置语音输入。",
+                "後續將在此提供一鍵下載與管理內建離線語音模型（SenseVoice Small GGUF + Silero VAD），支援專案對話、Bot 對話與即時協同全本機零設定語音輸入。",
+            ),
+            theme.primary,
+            None,
+            theme,
+        )],
+        theme,
+    );
+
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(16.0))
+        .child(main_card)
+        .child(offline_card)
+        .into_element()
 }

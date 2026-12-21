@@ -100,6 +100,7 @@ fn section_icon(section: SettingsSection) -> ImageSrc {
         SettingsSection::Browser => icons::globe(),
         SettingsSection::Computer => icons::monitor(),
         SettingsSection::Phone => icons::smartphone(),
+        SettingsSection::Speech => icons::mic(),
         SettingsSection::ComputeWorkers => icons::layers(),
         SettingsSection::Connections => icons::network(),
         SettingsSection::OperatorAccess => icons::key_round(),
@@ -192,6 +193,12 @@ pub fn SettingsRoot() -> impl IntoElement {
     signals
         .browser_search_url_draft
         .set(initial.browser.search_engine_url.clone());
+    signals
+        .speech_local_url_draft
+        .set(initial.speech.local_base_url.clone());
+    signals
+        .speech_provider_model_draft
+        .set(initial.speech.provider_model.clone());
 
     let root_width = signal(960.0_f32);
     let wide_layout_sig = signal(true);
@@ -238,6 +245,8 @@ pub fn SettingsRoot() -> impl IntoElement {
     let last_proxy_bypass = signal(initial.network_proxy.bypass.clone());
     let last_browser_start = signal(initial.browser.start_page_url.clone());
     let last_browser_search = signal(initial.browser.search_engine_url.clone());
+    let last_speech_local_url = signal(initial.speech.local_base_url.clone());
+    let last_speech_provider_model = signal(initial.speech.provider_model.clone());
 
     // Keep lightweight shell signals, sequences, and drafts synchronized
     // without tearing down the persistent sidebar or search input.
@@ -386,6 +395,18 @@ pub fn SettingsRoot() -> impl IntoElement {
                 signals
                     .browser_search_url_draft
                     .set(snap.browser.search_engine_url.clone());
+            }
+            if snap.speech.local_base_url != last_speech_local_url.get_untracked() {
+                last_speech_local_url.set(snap.speech.local_base_url.clone());
+                signals
+                    .speech_local_url_draft
+                    .set(snap.speech.local_base_url.clone());
+            }
+            if snap.speech.provider_model != last_speech_provider_model.get_untracked() {
+                last_speech_provider_model.set(snap.speech.provider_model.clone());
+                signals
+                    .speech_provider_model_draft
+                    .set(snap.speech.provider_model.clone());
             }
 
             let next_theme_key = (snap.dark_mode, snap.theme_palette);
@@ -774,6 +795,13 @@ pub fn SettingsRoot() -> impl IntoElement {
                                     b_inner.clone(),
                                 ),
                                 SettingsSection::Phone => sections_tools::render_phone_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Speech => sections_tools::render_speech_page(
                                     &snap,
                                     stacked_rows,
                                     signals,
@@ -1770,13 +1798,13 @@ mod tests {
     }
 
     #[test]
-    fn all_twenty_sections_covered_by_nav_groups() {
+    fn all_sections_covered_by_nav_groups() {
         let mut count = 0;
         for group in NAV_GROUPS {
             count += group.sections.len();
         }
         assert_eq!(count, SettingsSection::ALL.len());
-        assert_eq!(SettingsSection::ALL.len(), 20);
+        assert_eq!(SettingsSection::ALL.len(), 21);
     }
 
     #[test]

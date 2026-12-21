@@ -676,6 +676,8 @@ pub struct BotSpaceSnapshot {
     pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
     /// Saved Provider Profiles `(profile_id, display_name)` selectable for Live Co-Pilot.
     pub live_provider_profiles: Vec<(String, String)>,
+    /// Effective global Speech / STT setting inherited by Bot Default Live Co-Pilot.
+    pub global_speech_stt: vibex_core::BotLiveSttConfig,
     /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
     pub multi_instance_mode: BotSidebarMultiInstanceMode,
     /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
@@ -969,6 +971,7 @@ impl BotSpaceSnapshot {
             bot_live_configs: self.bot_live_configs.clone(),
             live_platform_capabilities: self.live_platform_capabilities.clone(),
             live_provider_profiles: self.live_provider_profiles.clone(),
+            global_speech_stt: self.global_speech_stt.clone(),
             ..Self::default()
         }
     }
@@ -1198,6 +1201,8 @@ pub enum BotSpaceCommand {
     RefreshBotLiveCapabilities,
     /// Opens the desktop Computer panel / action audit ledger window.
     OpenComputerPanel,
+    /// Opens the desktop Settings dialog directly to the Speech input page.
+    OpenSpeechSettings,
 
     CreateBot {
         name: String,

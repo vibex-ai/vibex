@@ -42,8 +42,8 @@ pub use backend::{
 };
 pub use composed::{
     ComposedBackendConfig, ComposedBrainEndpoint, ComposedStreamingBackend, ComposedSttEndpoint,
-    ComposedTtsEndpoint, LocalVadConfig, synthesize_system_native_tts_24k,
-    validate_loopback_base_url,
+    ComposedTtsEndpoint, LocalVadConfig, join_openai_v1_path, synthesize_system_native_tts_24k,
+    transcribe_utterance, validate_loopback_base_url,
 };
 pub use demo::{DemoRecorder, DemoReplayStep};
 pub use error::{RealtimeError, RealtimeResult};
@@ -394,14 +394,14 @@ mod tests {
                 via_model_gateway: true,
                 timeout: Duration::from_secs(5),
             },
-            stt: ComposedSttEndpoint {
+            stt: Some(ComposedSttEndpoint {
                 base_url: base,
                 model: "whisper-local".to_string(),
                 language: Some("zh".to_string()),
                 bearer_token: None,
                 local_loopback_only: true,
                 timeout: Duration::from_secs(5),
-            },
+            }),
             tts: ComposedTtsEndpoint::Off,
             vad: LocalVadConfig {
                 speech_rms_threshold: 0.05,
@@ -639,14 +639,14 @@ mod tests {
                 via_model_gateway: true,
                 timeout: Duration::from_secs(5),
             },
-            stt: ComposedSttEndpoint {
+            stt: Some(ComposedSttEndpoint {
                 base_url: format!("http://{addr}"),
                 model: "whisper-1".to_string(),
                 language: None,
                 bearer_token: None,
                 local_loopback_only: true,
                 timeout: Duration::from_secs(5),
-            },
+            }),
             tts: ComposedTtsEndpoint::SystemNative {
                 voice: Some("default".to_string()),
                 timeout: Duration::from_secs(5),
@@ -681,5 +681,86 @@ mod tests {
         backend.close().await.unwrap();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_openai_v1_path_deduplicates_v1_suffix() {
+        assert_eq!(
+            join_openai_v1_path("http://127.0.0.1:45833", "chat/completions"),
+            "http://127.0.0.1:45833/v1/chat/completions"
+        );
+        assert_eq!(
+            join_openai_v1_path("http://127.0.0.1:3425/v1", "chat/completions"),
+            "http://127.0.0.1:3425/v1/chat/completions"
+        );
+        assert_eq!(
+            join_openai_v1_path("http://127.0.0.1:3425/v1/", "/v1/audio/transcriptions"),
+            "http://127.0.0.1:3425/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            join_openai_v1_path("https://api.example.com/openai/V1/", "audio/speech"),
+            "https://api.example.com/openai/V1/audio/speech"
+        );
+        assert_eq!(
+            join_openai_v1_path("https://api.example.com/v10", "chat/completions"),
+            "https://api.example.com/v10/v1/chat/completions"
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_backend_accepts_v1_base_url_and_works_with_stt_disabled() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{
+                        "message": { "role": "assistant", "content": "Text-only reply ok." }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Base URL already carries `/v1` — must not double-append `/v1/v1/...`.
+        let mut backend = ComposedStreamingBackend::new(ComposedBackendConfig {
+            brain: ComposedBrainEndpoint {
+                base_url: format!("http://{addr}/v1"),
+                model: "vision-model".to_string(),
+                bearer_token: None,
+                via_model_gateway: false,
+                timeout: Duration::from_secs(5),
+            },
+            stt: None,
+            tts: ComposedTtsEndpoint::Off,
+            vad: LocalVadConfig::default(),
+        })
+        .unwrap();
+
+        let mut events = backend.start(sample_init()).await.unwrap();
+        // Audio frames are silently ignored when STT is disabled.
+        backend.send_audio_16k(vec![8_000i16; 320]).await.unwrap();
+        backend.send_text("hello".to_string()).await.unwrap();
+
+        let mut saw_reply = false;
+        for _ in 0..4 {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(3), events.recv()).await
+            {
+                match ev {
+                    LiveCortexEvent::OutputTextDelta { text, .. } => {
+                        assert_eq!(text, "Text-only reply ok.");
+                        saw_reply = true;
+                    }
+                    LiveCortexEvent::TurnComplete => break,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_reply);
+        backend.close().await.unwrap();
+        server.abort();
     }
 }

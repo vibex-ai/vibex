@@ -19,9 +19,9 @@ use vibex_desktop_model::{
     LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
     ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
-    SidebarHierarchyMode, StartupDestination, TerminalOpenMode, TerminalPreferencesUiState,
-    TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference, WorkbenchUiState,
-    WorkspaceStateScope,
+    SidebarHierarchyMode, SpeechSttSource, SpeechUiState, StartupDestination, TerminalOpenMode,
+    TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference,
+    WorkbenchUiState, WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -54,6 +54,7 @@ pub enum SettingsSection {
     Browser,
     Computer,
     Phone,
+    Speech,
     ComputeWorkers,
     Shortcuts,
     Data,
@@ -62,7 +63,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
@@ -76,6 +77,7 @@ impl SettingsSection {
         Self::Browser,
         Self::Computer,
         Self::Phone,
+        Self::Speech,
         Self::ComputeWorkers,
         Self::Connections,
         Self::OperatorAccess,
@@ -100,6 +102,7 @@ impl SettingsSection {
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
             Self::Phone => locale.tr("Phone control", "手机控制", "手機控制"),
+            Self::Speech => locale.tr("Speech", "语音输入", "語音輸入"),
             Self::ComputeWorkers => locale.tr("Compute workers", "计算节点", "運算節點"),
             Self::Connections => locale.tr("Remote instances", "远端实例", "遠端實例"),
             Self::OperatorAccess => locale.tr("External control", "外部控制", "外部控制"),
@@ -144,6 +147,7 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::Speech,
             SettingsSection::ComputeWorkers,
         ],
     },
@@ -1077,6 +1081,8 @@ pub struct SettingsSnapshot {
     pub browser: BrowserUiState,
     pub computer: ComputerUiState,
     pub phone: PhoneUiState,
+    pub speech: SpeechUiState,
+    pub speech_provider_profiles: Arc<[(String, String)]>,
     pub helper_ai: HelperAiUiState,
     pub developer: DeveloperUiState,
 
@@ -1153,6 +1159,8 @@ impl Default for SettingsSnapshot {
             browser: BrowserUiState::default(),
             computer: ComputerUiState::default(),
             phone: PhoneUiState::default(),
+            speech: SpeechUiState::default(),
+            speech_provider_profiles: Arc::from([]),
             helper_ai: HelperAiUiState::default(),
             developer: DeveloperUiState::default(),
             available_font_families: Arc::from([]),
@@ -1383,6 +1391,16 @@ pub enum SettingsCommand {
     SetPhoneLivePreviewEnabled(bool),
     SetPhoneLivePreviewRoute(PhoneLivePreviewRoute),
     SetPhoneLivePreviewMaxWidth(u32),
+
+    // Speech
+    SetSpeechEnabled(bool),
+    SetSpeechSttSource(SpeechSttSource),
+    SetSpeechLocalBaseUrl(String),
+    SetSpeechProvider {
+        profile_id: Option<String>,
+        model: String,
+    },
+    SetSpeechLanguage(Option<String>),
 
     // Shortcuts
     SaveShortcut {

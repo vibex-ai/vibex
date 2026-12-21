@@ -158,6 +158,36 @@ impl BotHandle {
         &self.service.memory
     }
 
+    pub(crate) fn agent_manager(&self) -> Arc<AgentManager> {
+        Arc::clone(&self.service.manager)
+    }
+
+    pub(crate) async fn resolve_live_copilot_agent_target(
+        &self,
+        bot_id: &BotId,
+    ) -> VibexResult<(BotRecord, SessionRuntimeSelection, PathBuf)> {
+        let bot = self.get_bot(bot_id)?;
+        let runtime = self.service.resolve_direct_topic_runtime(&bot).await?;
+        let paths = self.service.home_fs.paths_for_slug(&bot.slug);
+        Ok((bot, runtime, paths.home_dir))
+    }
+
+    pub(crate) fn link_ephemeral_live_session(&self, bot_id: &BotId, session_id: &VibexSessionId) {
+        if let Ok(conn) = self.service.open() {
+            let _ = BotSessionRepository::link(
+                &conn,
+                &BotSessionLink {
+                    bot_id: bot_id.clone(),
+                    session_id: session_id.clone(),
+                    kind: BotSessionKind::LookAroundRun,
+                    external_ref: Some("ephemeral_live_copilot".to_string()),
+                    is_home: false,
+                    created_at_ms: unix_timestamp_ms(),
+                },
+            );
+        }
+    }
+
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
         if let Ok(mut guard) = self.service.forge.lock() {
             *guard = Some(forge);

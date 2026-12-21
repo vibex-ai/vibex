@@ -2751,6 +2751,9 @@ pub struct DesktopUiStateV1 {
     /// which route.
     #[serde(default)]
     pub phone: crate::PhoneUiState,
+    /// Global speech-to-text preferences shared by Bot Live Co-Pilot and voice input surfaces.
+    #[serde(default)]
+    pub speech: crate::SpeechUiState,
     /// Utility / Helper AI preferences: where one-shot helper calls go and how
     /// they run. Off until the user picks a source.
     #[serde(default)]
@@ -2809,6 +2812,7 @@ impl Default for DesktopUiStateV1 {
             terminal_preferences: TerminalPreferencesUiState::default(),
             browser: crate::BrowserUiState::default(),
             phone: crate::PhoneUiState::default(),
+            speech: crate::SpeechUiState::default(),
             computer: crate::ComputerUiState::default(),
             helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
@@ -2842,6 +2846,7 @@ impl DesktopUiStateV1 {
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
         self.computer.normalize();
+        self.speech.normalize();
         self.helper_ai.normalize();
         self.arena.normalize();
         self.bot_sidebar.normalize();

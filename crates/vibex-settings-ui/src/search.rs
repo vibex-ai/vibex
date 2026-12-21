@@ -694,6 +694,29 @@ pub fn settings_search_candidates_with_visibility(
                 "预览",
             ],
         },
+        // Speech
+        SettingsSearchCandidate {
+            section: SettingsSection::Speech,
+            title: t("Speech input", "语音输入", "語音輸入"),
+            description: t(
+                "Voice-to-text source, local Whisper, provider STT, and language",
+                "语音转文字引擎、本机 Whisper、服务商 STT 与识别语言",
+                "語音轉文字引擎、本機 Whisper、服務商 STT 與辨識語言",
+            ),
+            keywords: &[
+                "speech",
+                "voice",
+                "stt",
+                "whisper",
+                "microphone",
+                "dictation",
+                "live",
+                "语音",
+                "语音输入",
+                "转写",
+                "麦克风",
+            ],
+        },
         // Compute workers
         SettingsSearchCandidate {
             section: SettingsSection::ComputeWorkers,

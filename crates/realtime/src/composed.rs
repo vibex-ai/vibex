@@ -24,6 +24,24 @@ use crate::backend::{
 };
 use crate::error::{RealtimeError, RealtimeResult};
 
+/// Joins an OpenAI-compatible `base_url` with a `/v1`-relative path segment
+/// (e.g. `"chat/completions"`, `"audio/transcriptions"`, `"audio/speech"`)
+/// without duplicating `/v1` when `base_url` already ends in `/v1`.
+pub fn join_openai_v1_path(base_url: &str, v1_relative_path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let rel = v1_relative_path.trim().trim_start_matches('/');
+    let rel = rel
+        .strip_prefix("v1/")
+        .or_else(|| rel.strip_prefix("V1/"))
+        .unwrap_or(rel);
+    let has_v1_suffix = base.as_bytes().ends_with(b"/v1") || base.as_bytes().ends_with(b"/V1");
+    if has_v1_suffix {
+        format!("{base}/{rel}")
+    } else {
+        format!("{base}/v1/{rel}")
+    }
+}
+
 /// Validates that a local-loopback STT or TTS URL strictly targets `127.0.0.1`,
 /// `::1`, or `localhost` over `http://` or `https://`.
 pub fn validate_loopback_base_url(raw: &str) -> RealtimeResult<Url> {
@@ -126,7 +144,9 @@ impl Default for LocalVadConfig {
 #[derive(Debug, Clone)]
 pub struct ComposedBackendConfig {
     pub brain: ComposedBrainEndpoint,
-    pub stt: ComposedSttEndpoint,
+    /// Optional speech-to-text endpoint; `None` disables voice transcription cleanly
+    /// while keeping text input and visual screen co-pilot fully operational.
+    pub stt: Option<ComposedSttEndpoint>,
     pub tts: ComposedTtsEndpoint,
     pub vad: LocalVadConfig,
 }
@@ -155,8 +175,10 @@ pub struct ComposedStreamingBackend {
 
 impl ComposedStreamingBackend {
     pub fn new(config: ComposedBackendConfig) -> RealtimeResult<Self> {
-        if config.stt.local_loopback_only {
-            validate_loopback_base_url(&config.stt.base_url)?;
+        if let Some(stt) = config.stt.as_ref()
+            && stt.local_loopback_only
+        {
+            validate_loopback_base_url(&stt.base_url)?;
         }
         if config.brain.via_model_gateway {
             validate_loopback_base_url(&config.brain.base_url)?;
@@ -223,6 +245,9 @@ impl ComposedStreamingBackend {
     }
 
     fn spawn_stt_then_brain(&mut self, utterance_pcm: Vec<i16>) -> RealtimeResult<()> {
+        let Some(stt_cfg) = self.config.stt.clone() else {
+            return Ok(());
+        };
         let Some(event_tx) = self.event_tx.clone() else {
             return Err(RealtimeError::Closed(
                 "composed backend is not started".to_string(),
@@ -230,7 +255,6 @@ impl ComposedStreamingBackend {
         };
         self.cancel_in_flight();
 
-        let stt_cfg = self.config.stt.clone();
         let brain_cfg = self.config.brain.clone();
         let tts_cfg = self.config.tts.clone();
         let conversation = Arc::clone(&self.conversation);
@@ -314,7 +338,7 @@ impl LiveCortexBackend for ComposedStreamingBackend {
                 "composed backend is not started".to_string(),
             ));
         }
-        if pcm.is_empty() {
+        if pcm.is_empty() || self.config.stt.is_none() {
             return Ok(());
         }
         let chunk_ms =
@@ -431,7 +455,10 @@ impl LiveCortexBackend for ComposedStreamingBackend {
     }
 }
 
-async fn transcribe_utterance(cfg: &ComposedSttEndpoint, pcm: &[i16]) -> RealtimeResult<String> {
+pub async fn transcribe_utterance(
+    cfg: &ComposedSttEndpoint,
+    pcm: &[i16],
+) -> RealtimeResult<String> {
     if cfg.local_loopback_only {
         validate_loopback_base_url(&cfg.base_url)?;
     }
@@ -451,10 +478,7 @@ async fn transcribe_utterance(cfg: &ComposedSttEndpoint, pcm: &[i16]) -> Realtim
         .build()
         .map_err(|e| RealtimeError::SttUnavailable(format!("STT client error: {e}")))?;
 
-    let url = format!(
-        "{}/v1/audio/transcriptions",
-        cfg.base_url.trim_end_matches('/')
-    );
+    let url = join_openai_v1_path(&cfg.base_url, "audio/transcriptions");
     let mut req = client
         .post(url)
         .header(
@@ -609,10 +633,7 @@ async fn execute_brain_turn(
         .build()
         .map_err(|e| RealtimeError::Connection(format!("brain HTTP client error: {e}")))?;
 
-    let url = format!(
-        "{}/v1/chat/completions",
-        brain_cfg.base_url.trim_end_matches('/')
-    );
+    let url = join_openai_v1_path(&brain_cfg.base_url, "chat/completions");
     let mut req = client.post(url).json(&body);
     if brain_cfg.via_model_gateway {
         req = req.header("x-vibex-agent", BOT_LIVE_GATEWAY_AGENT);
@@ -764,7 +785,7 @@ async fn maybe_synthesize_tts(
             let Ok(client) = builder.build() else {
                 return;
             };
-            let url = format!("{}/v1/audio/speech", base_url.trim_end_matches('/'));
+            let url = join_openai_v1_path(base_url, "audio/speech");
             let mut req = client.post(url).json(&json!({
                 "model": model,
                 "voice": voice,

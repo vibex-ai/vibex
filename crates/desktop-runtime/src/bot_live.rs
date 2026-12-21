@@ -373,18 +373,19 @@ impl BotLiveCoPilotRuntime {
     }
 
     /// Starts a Live Co-Pilot session for `request.bot_id`, resolving the configured
-    /// vendor-agnostic [`BotLiveBackendSelection`] (Tier 1 Native Realtime or Tier 2 Composed).
+    /// [`BotLiveBackendSelection`] (defaulting to [`BotLiveBackendSelection::BotDefault`]
+    /// so the Bot's own configured Agent/Provider runtime works with zero extra setup).
     pub async fn start_session(
         self: &Arc<Self>,
         request: StartBotLiveCoPilotRequest,
     ) -> VibexResult<BotLiveCoPilotSnapshot> {
-        let selection = request.backend.clone().ok_or_else(|| {
-            VibexError::validation(
-                bot_live_codes::PROVIDER_NOT_CONFIGURED,
-                "select a Native Realtime endpoint or Composed Model Gateway backend before starting Live Co-Pilot",
-            )
-        })?;
-        let backend = self.resolve_backend(&selection)?;
+        let selection = request
+            .backend
+            .clone()
+            .unwrap_or(BotLiveBackendSelection::BotDefault {
+                stt: BotLiveSttConfig::Off,
+            });
+        let backend = self.resolve_backend(&request.bot_id, &selection)?;
         let (audio, input_monitor, frame_source): (
             Box<dyn AudioBackend>,
             Box<dyn InputMonitor>,
@@ -399,11 +400,28 @@ impl BotLiveCoPilotRuntime {
                     Arc::new(NullScreenFrameSource),
                 )
             }
-            _ => (
-                Box::new(SystemAudioBackend::discover()),
-                Box::new(SystemInputMonitor::new()),
-                Arc::new(ComputerScreenFrameSource::new(Arc::clone(&self.computer))),
-            ),
+            _ => {
+                let needs_audio = match &selection {
+                    BotLiveBackendSelection::NativeRealtime { .. } => true,
+                    BotLiveBackendSelection::BotDefault { stt } => {
+                        !matches!(stt, BotLiveSttConfig::Off)
+                    }
+                    BotLiveBackendSelection::Composed { stt, tts, .. } => {
+                        !matches!(stt, BotLiveSttConfig::Off)
+                            || !matches!(tts, BotLiveTtsConfig::Off)
+                    }
+                };
+                let audio: Box<dyn AudioBackend> = if needs_audio {
+                    Box::new(SystemAudioBackend::discover())
+                } else {
+                    Box::new(NullAudioBackend::default())
+                };
+                (
+                    audio,
+                    Box::new(SystemInputMonitor::new()),
+                    Arc::new(ComputerScreenFrameSource::new(Arc::clone(&self.computer))),
+                )
+            }
         };
         self.start_session_with_frame_source(
             request,
@@ -515,7 +533,7 @@ impl BotLiveCoPilotRuntime {
             .home_session_id
             .clone()
             .unwrap_or_else(VibexSessionId::new);
-        let speak_replies = request.speak_replies.unwrap_or(true);
+        let speak_replies = request.speak_replies.unwrap_or(false);
         let pointer_copilot_enabled = request.pointer_copilot_enabled.unwrap_or(true);
         let capabilities_note =
             (!capabilities.notes.is_empty()).then(|| capabilities.notes.join(" "));
@@ -3531,12 +3549,60 @@ impl BotLiveCoPilotRuntime {
         ctx
     }
 
+    fn resolve_stt_endpoint(
+        &self,
+        provider_service: &ProviderConfigService,
+        stt: &BotLiveSttConfig,
+    ) -> VibexResult<Option<ComposedSttEndpoint>> {
+        match stt {
+            BotLiveSttConfig::Off => Ok(None),
+            BotLiveSttConfig::LocalLoopback { base_url, language } => {
+                Ok(Some(ComposedSttEndpoint {
+                    base_url: base_url.clone(),
+                    model: "whisper-1".to_string(),
+                    language: language.clone(),
+                    bearer_token: None,
+                    local_loopback_only: true,
+                    timeout: DEFAULT_HTTP_TURN_TIMEOUT,
+                }))
+            }
+            BotLiveSttConfig::Provider {
+                provider_profile_id,
+                model,
+                language,
+            } => {
+                let (base_url, bearer_token) =
+                    resolve_provider_http_endpoint(provider_service, provider_profile_id)?;
+                Ok(Some(ComposedSttEndpoint {
+                    base_url,
+                    model: model.clone(),
+                    language: language.clone(),
+                    bearer_token,
+                    local_loopback_only: false,
+                    timeout: DEFAULT_HTTP_TURN_TIMEOUT,
+                }))
+            }
+        }
+    }
+
     fn resolve_backend(
         &self,
+        bot_id: &BotId,
         selection: &BotLiveBackendSelection,
     ) -> VibexResult<Box<dyn LiveCortexBackend>> {
         let provider_service = self.providers.service();
         match selection {
+            BotLiveBackendSelection::BotDefault { stt } => {
+                let stt_endpoint = self.resolve_stt_endpoint(&provider_service, stt)?;
+                let backend = crate::bot_live_agent::BotAgentLiveBackend::new(
+                    self.bots.clone(),
+                    bot_id.clone(),
+                    stt_endpoint,
+                    LocalVadConfig::default(),
+                )
+                .map_err(VibexError::from)?;
+                Ok(Box::new(backend))
+            }
             BotLiveBackendSelection::NativeRealtime {
                 protocol,
                 provider_profile_id,
@@ -3600,32 +3666,7 @@ impl BotLiveCoPilotRuntime {
                     }
                 };
 
-                let stt_endpoint = match stt {
-                    BotLiveSttConfig::LocalLoopback { base_url, language } => ComposedSttEndpoint {
-                        base_url: base_url.clone(),
-                        model: "whisper-1".to_string(),
-                        language: language.clone(),
-                        bearer_token: None,
-                        local_loopback_only: true,
-                        timeout: DEFAULT_HTTP_TURN_TIMEOUT,
-                    },
-                    BotLiveSttConfig::Provider {
-                        provider_profile_id,
-                        model,
-                        language,
-                    } => {
-                        let (base_url, bearer_token) =
-                            resolve_provider_http_endpoint(&provider_service, provider_profile_id)?;
-                        ComposedSttEndpoint {
-                            base_url,
-                            model: model.clone(),
-                            language: language.clone(),
-                            bearer_token,
-                            local_loopback_only: false,
-                            timeout: DEFAULT_HTTP_TURN_TIMEOUT,
-                        }
-                    }
-                };
+                let stt_endpoint = self.resolve_stt_endpoint(&provider_service, stt)?;
 
                 let tts_endpoint = match tts {
                     BotLiveTtsConfig::Off => ComposedTtsEndpoint::Off,
@@ -4681,6 +4722,52 @@ mod tests {
         assert!(saw_anchor_event);
 
         let _ = live.stop_session("test_done").await;
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bot_default_backend_resolves_without_extra_provider_and_validates_loopback_stt() {
+        let (_tmp, runtime) = test_runtime().await;
+        let bot = create_test_bot(&runtime, "Milu").await;
+        let live = runtime.bot_live();
+
+        // Zero-config BotDefault with STT Off resolves cleanly.
+        assert!(
+            live.resolve_backend(
+                &bot.id,
+                &super::BotLiveBackendSelection::BotDefault {
+                    stt: super::BotLiveSttConfig::Off,
+                },
+            )
+            .is_ok()
+        );
+
+        // LocalLoopback STT validates loopback host strictly.
+        assert!(
+            live.resolve_backend(
+                &bot.id,
+                &super::BotLiveBackendSelection::BotDefault {
+                    stt: super::BotLiveSttConfig::LocalLoopback {
+                        base_url: "http://127.0.0.1:8178/v1".to_string(),
+                        language: Some("zh".to_string()),
+                    },
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            live.resolve_backend(
+                &bot.id,
+                &super::BotLiveBackendSelection::BotDefault {
+                    stt: super::BotLiveSttConfig::LocalLoopback {
+                        base_url: "https://evil.example.com".to_string(),
+                        language: None,
+                    },
+                },
+            )
+            .is_err()
+        );
+
         let _ = runtime.shutdown().await;
     }
 }

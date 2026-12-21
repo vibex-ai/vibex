@@ -129597,6 +129597,7 @@ impl SettingsSectionScopeExt for SettingsSection {
             | Self::Bot
             | Self::RepoHub
             | Self::Connections
+            | Self::Speech
             | Self::Shortcuts
             | Self::Developer
             | Self::About => ConfigScopeTier::ClientLocal,
@@ -130449,6 +130450,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
         SettingsSection::Phone => locale::text("Phone control", "手机控制", "手機控制"),
+        SettingsSection::Speech => locale::text("Speech", "语音输入", "語音輸入"),
         SettingsSection::ComputeWorkers => locale::text("Compute workers", "计算节点", "運算節點"),
         SettingsSection::Shortcuts => locale::text("Shortcuts", "快捷键", "快速鍵"),
         SettingsSection::Data => locale::text("Data & Diagnostics", "数据与诊断", "資料與診斷"),
@@ -134707,6 +134709,13 @@ impl FoundationSettings {
                 let computer_status = wb.computer_status();
                 let computer_local = wb.computer_runtime.is_some();
                 let phone = wb.ui_state.phone.clone();
+                let speech = wb.ui_state.speech.clone();
+                let speech_provider_profiles: Arc<[(String, String)]> = Arc::from(
+                    wb.runtime_provider_profiles
+                        .iter()
+                        .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
+                        .collect::<Vec<_>>(),
+                );
                 let relay_server_allows_live_preview = wb
                     .local_authority()
                     .is_none_or(|runtime| runtime.relay_server_allows_live_preview());
@@ -134791,7 +134800,7 @@ impl FoundationSettings {
                     computer,
                     computer_status,
                     computer_local,
-                    phone,
+                    (phone, speech, speech_provider_profiles),
                     relay_server_allows_live_preview,
                     has_data_dir,
                     rc_import_available,
@@ -134848,7 +134857,7 @@ impl FoundationSettings {
             computer,
             computer_status,
             computer_local,
-            phone,
+            (phone, speech, speech_provider_profiles),
             relay_server_allows_live_preview,
             has_data_dir,
             rc_import_available,
@@ -135199,6 +135208,8 @@ impl FoundationSettings {
             browser,
             computer,
             phone,
+            speech,
+            speech_provider_profiles,
             helper_ai,
             developer,
             available_font_families: self.font_families.clone(),
@@ -136098,6 +136109,61 @@ impl FoundationSettings {
                     let mut next = wb.ui_state.phone.clone();
                     next.live_preview_max_width = width;
                     wb.set_phone_preferences(next, cx);
+                });
+                cx.notify();
+            }
+
+            // Speech
+            SettingsCommand::SetSpeechEnabled(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.enabled = enabled;
+                    if enabled
+                        && wb.ui_state.speech.stt_source
+                            == vibex_desktop_model::SpeechSttSource::Off
+                    {
+                        wb.ui_state.speech.stt_source =
+                            vibex_desktop_model::SpeechSttSource::LocalLoopback;
+                    }
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechSttSource(source) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.stt_source = source;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechLocalBaseUrl(url) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.local_base_url = url;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechProvider { profile_id, model } => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.provider_profile_id = profile_id;
+                    wb.ui_state.speech.provider_model = model;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechLanguage(language) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.language = language;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
                 });
                 cx.notify();
             }
@@ -173063,6 +173129,7 @@ Intro paragraph.
             SettingsSection::Bot,
             SettingsSection::RepoHub,
             SettingsSection::Connections,
+            SettingsSection::Speech,
             SettingsSection::Shortcuts,
             SettingsSection::Developer,
             SettingsSection::About,
