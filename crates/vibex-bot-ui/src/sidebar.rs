@@ -54,6 +54,25 @@ pub enum SidebarDropTarget {
     Ungrouped,
 }
 
+/// Active pointer drag payload for reordering multi-instance runtime sections
+/// in the grouped Bots sidebar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeSectionDragPayload {
+    pub runtime_id: String,
+    pub label: String,
+    pub is_local: bool,
+    pub is_online: bool,
+    pub start_x: f32,
+    pub start_y: f32,
+}
+
+/// Drop slot targeted while dragging a multi-instance runtime section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSectionDropTarget {
+    pub runtime_id: String,
+    pub after: bool,
+}
+
 /// Target of a right-click context menu in the Bot sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarContextTarget {
@@ -64,6 +83,7 @@ pub enum SidebarContextTarget {
     },
     Room(String),
     Group(String),
+    RuntimeSection(String),
     BlankArea,
 }
 
@@ -108,6 +128,9 @@ pub struct BotSidebarSignals {
     pub drag_active: Signal<bool>,
     pub drag_cursor: Signal<(f32, f32)>,
     pub drop_target: Signal<Option<SidebarDropTarget>>,
+    pub runtime_drag_payload: Signal<Option<RuntimeSectionDragPayload>>,
+    pub runtime_drag_active: Signal<bool>,
+    pub runtime_drop_target: Signal<Option<RuntimeSectionDropTarget>>,
     pub suppress_next_click: Signal<bool>,
     pub context_menu: Signal<Option<SidebarContextMenuState>>,
     pub sidebar_size: Signal<(f32, f32)>,
@@ -148,6 +171,9 @@ impl BotSidebarSignals {
             drag_active: signal(false),
             drag_cursor: signal((0.0_f32, 0.0_f32)),
             drop_target: signal(None),
+            runtime_drag_payload: signal(None),
+            runtime_drag_active: signal(false),
+            runtime_drop_target: signal(None),
             suppress_next_click: signal(false),
             context_menu: signal(None),
             sidebar_size: signal((260.0_f32, 680.0_f32)),
@@ -228,7 +254,51 @@ impl BotSidebarSignals {
         if self.drop_target.get_untracked().is_some() {
             self.drop_target.set(None);
         }
+        if self.runtime_drag_payload.get_untracked().is_some() {
+            self.runtime_drag_payload.set(None);
+        }
+        if self.runtime_drag_active.get_untracked() {
+            self.runtime_drag_active.set(false);
+        }
+        if self.runtime_drop_target.get_untracked().is_some() {
+            self.runtime_drop_target.set(None);
+        }
     }
+}
+
+/// Resolves the ordered insertion slot when dragging `dragged_id` over
+/// `target_id` in the multi-instance grouped Bots sidebar. Matches the desktop
+/// Projects sidebar's `resolve_runtime_drop_target` rules so adjacent-neighbor
+/// drags flip cleanly and no-op moves return `None`.
+pub fn resolve_runtime_section_drop_target(
+    visible_order: &[String],
+    dragged_id: &str,
+    target_id: &str,
+    prefer_after: bool,
+    allow_flip: bool,
+) -> Option<RuntimeSectionDropTarget> {
+    if dragged_id == target_id {
+        return None;
+    }
+    let from = visible_order.iter().position(|id| id == dragged_id)?;
+    let target = visible_order.iter().position(|id| id == target_id)?;
+    let slot_is_noop = |after: bool| {
+        let insert_at = if after { target + 1 } else { target };
+        insert_at == from || insert_at == from + 1
+    };
+    if !slot_is_noop(prefer_after) {
+        return Some(RuntimeSectionDropTarget {
+            runtime_id: target_id.to_string(),
+            after: prefer_after,
+        });
+    }
+    if allow_flip && !slot_is_noop(!prefer_after) {
+        return Some(RuntimeSectionDropTarget {
+            runtime_id: target_id.to_string(),
+            after: !prefer_after,
+        });
+    }
+    None
 }
 
 /// Splits a Bot's direct topic summaries into `(pinned_main_topic, active_subtopics, archived_subtopics)`.
@@ -2813,6 +2883,7 @@ fn render_context_menu_overlay(
         SidebarContextTarget::Topic { .. } => 86.0,
         SidebarContextTarget::Room(_) => 128.0,
         SidebarContextTarget::Group(_) => 126.0,
+        SidebarContextTarget::RuntimeSection(_) => 236.0,
         SidebarContextTarget::BlankArea => 82.0,
     };
     let (sw, sh) = signals.sidebar_size.get_untracked();
@@ -3396,6 +3467,167 @@ fn render_context_menu_overlay(
                 ));
             }
         }
+        SidebarContextTarget::RuntimeSection(runtime_id) => {
+            if let Some((section_idx, section)) = snap
+                .runtime_sections
+                .iter()
+                .enumerate()
+                .find(|(_, sec)| sec.runtime_id == *runtime_id)
+            {
+                let can_create = section.is_online;
+                let can_move_top = section_idx > 0;
+                let rt_new_bot = runtime_id.clone();
+                let b_new_bot = bridge.clone();
+                if can_create {
+                    card = card.child(render_menu_row(
+                        locale.tr(
+                            "New Bot on this instance",
+                            "在此实例新建 Bot",
+                            "在此執行個體新建 Bot",
+                        ),
+                        Some(icons::plus()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            signals.context_menu.set(None);
+                            b_new_bot.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                                runtime_id: rt_new_bot.clone(),
+                            });
+                        },
+                    ));
+                    let rt_new_group = runtime_id.clone();
+                    let b_new_group = bridge.clone();
+                    card = card.child(render_menu_row(
+                        locale.tr(
+                            "New group on this instance",
+                            "在此实例新建群聊",
+                            "在此執行個體新建群聊",
+                        ),
+                        Some(icons::users()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            signals.context_menu.set(None);
+                            b_new_group.send(BotSpaceCommand::OpenNewGroupForRuntime {
+                                runtime_id: rt_new_group.clone(),
+                            });
+                        },
+                    ));
+                }
+
+                let rt_toggle = runtime_id.clone();
+                let b_toggle = bridge.clone();
+                card = card.child(render_menu_row(
+                    if section.collapsed {
+                        locale.tr("Expand", "展开分组", "展開分組")
+                    } else {
+                        locale.tr("Collapse", "折叠分组", "摺疊分組")
+                    },
+                    Some(if section.collapsed {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    }),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.context_menu.set(None);
+                        b_toggle.send(BotSpaceCommand::ToggleRuntimeSectionCollapsed {
+                            runtime_id: rt_toggle.clone(),
+                        });
+                    },
+                ));
+
+                card = card.child(render_menu_divider(theme));
+
+                let rt_focus = runtime_id.clone();
+                let b_focus = bridge.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Focus this instance", "仅看此实例", "僅看此執行個體"),
+                    Some(icons::eye()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.context_menu.set(None);
+                        b_focus.send(BotSpaceCommand::FocusRuntime {
+                            runtime_id: rt_focus.clone(),
+                        });
+                    },
+                ));
+
+                let rt_details = runtime_id.clone();
+                let b_details = bridge.clone();
+                card = card.child(render_menu_row(
+                    locale.tr("Instance details", "实例详情", "執行個體詳情"),
+                    Some(icons::settings()),
+                    false,
+                    false,
+                    theme,
+                    move || {
+                        signals.context_menu.set(None);
+                        b_details.send(BotSpaceCommand::OpenRuntimeDetails {
+                            runtime_id: rt_details.clone(),
+                        });
+                    },
+                ));
+
+                if !section.is_local {
+                    let rt_conn = runtime_id.clone();
+                    let b_conn = bridge.clone();
+                    if !section.is_online || section.needs_attention_home_conflict {
+                        card = card.child(render_menu_row(
+                            locale.tr("Reconnect", "重新连接", "重新連線"),
+                            Some(icons::refresh_cw()),
+                            false,
+                            false,
+                            theme,
+                            move || {
+                                signals.context_menu.set(None);
+                                b_conn.send(BotSpaceCommand::ReconnectRuntime {
+                                    runtime_id: rt_conn.clone(),
+                                });
+                            },
+                        ));
+                    } else {
+                        card = card.child(render_menu_row(
+                            locale.tr("Disconnect", "断开连接", "中斷連線"),
+                            Some(icons::x_mark()),
+                            false,
+                            false,
+                            theme,
+                            move || {
+                                signals.context_menu.set(None);
+                                b_conn.send(BotSpaceCommand::DisconnectRuntime {
+                                    runtime_id: rt_conn.clone(),
+                                });
+                            },
+                        ));
+                    }
+                }
+
+                if can_move_top {
+                    let rt_top = runtime_id.clone();
+                    let b_top = bridge;
+                    card = card.child(render_menu_row(
+                        locale.tr("Move to top", "置顶此实例", "置頂此執行個體"),
+                        Some(icons::arrow_up()),
+                        false,
+                        false,
+                        theme,
+                        move || {
+                            signals.context_menu.set(None);
+                            b_top.send(BotSpaceCommand::MoveRuntimeSectionToTop {
+                                runtime_id: rt_top.clone(),
+                            });
+                        },
+                    ));
+                }
+            }
+        }
         SidebarContextTarget::BlankArea => {
             card = card.child(render_menu_row(
                 locale.tr("Create group", "创建分组", "建立分組"),
@@ -3649,9 +3881,11 @@ fn render_runtime_section_header(
     section: &BotRuntimeSectionSnapshot,
     total_items: usize,
     is_expanded: bool,
+    can_reorder: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
+    signals: BotSidebarSignals,
 ) -> impl IntoElement {
     let dot_color = match section.health_tone {
         BotRuntimeHealthTone::Ready => theme.success,
@@ -3699,12 +3933,21 @@ fn render_runtime_section_header(
     };
 
     let hovered = signal(false);
-    let show_hover_action =
+    let show_create_action =
         section.is_online && !section.needs_attention_home_conflict && !section.is_connecting;
     let rt_toggle = section.runtime_id.clone();
+    let rt_ctx = section.runtime_id.clone();
+    let rt_ctx_border = section.runtime_id.clone();
+    let rt_ctx_bg = section.runtime_id.clone();
     let b_toggle = bridge.clone();
-    let mut main_btn = button()
-        .on_press(move || {
+    let b_ctx = bridge.clone();
+    let mut main_btn = view()
+        .on_press(move |_ev: &PressEvent| {
+            if signals.suppress_next_click.get_untracked() {
+                signals.suppress_next_click.set(false);
+                return;
+            }
+            signals.close_menus();
             b_toggle.send(BotSpaceCommand::ToggleRuntimeSectionCollapsed {
                 runtime_id: rt_toggle.clone(),
             });
@@ -3762,29 +4005,72 @@ fn render_runtime_section_header(
                 ),
         );
 
+    if can_reorder {
+        let rt_drag = section.runtime_id.clone();
+        let label_drag = section.display_name.clone();
+        let is_local_drag = section.is_local;
+        let is_online_drag = section.is_online;
+        main_btn = main_btn.on_press_down(move |ev: &PressEvent| {
+            signals
+                .runtime_drag_payload
+                .set(Some(RuntimeSectionDragPayload {
+                    runtime_id: rt_drag.clone(),
+                    label: label_drag.clone(),
+                    is_local: is_local_drag,
+                    is_online: is_online_drag,
+                    start_x: ev.page_position.x.0,
+                    start_y: ev.page_position.y.0,
+                }));
+            signals
+                .drag_cursor
+                .set((ev.page_position.x.0, ev.page_position.y.0));
+        });
+    }
+
     let trailing: AnyElement = if section.needs_attention_home_conflict {
-        text(locale.tr("Needs action", "待处理", "待處理"))
+        view()
             .flex_shrink_0()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.warning)
+            .child(when(
+                move || !hovered.get() || signals.runtime_drag_active.get(),
+                move || {
+                    text(locale.tr("Needs action", "待处理", "待處理"))
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.warning)
+                },
+            ))
             .into_element()
     } else if section.is_connecting {
-        text(locale.tr("Connecting", "连接中", "連線中"))
+        view()
             .flex_shrink_0()
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.warning)
+            .child(when(
+                move || !hovered.get() || signals.runtime_drag_active.get(),
+                move || {
+                    text(locale.tr("Connecting", "连接中", "連線中"))
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.warning)
+                },
+            ))
             .into_element()
     } else if !section.is_online {
         let label = section
             .offline_relative_label
             .clone()
             .unwrap_or_else(|| locale.tr("Offline", "离线", "離線").to_string());
-        text(label)
+        view()
             .flex_shrink_0()
-            .text_size(px(11.0))
-            .text_color(scale_alpha(theme.fg_muted, 0.68))
+            .child(when(
+                move || !hovered.get() || signals.runtime_drag_active.get(),
+                move || {
+                    text(label.clone())
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(scale_alpha(theme.fg_muted, 0.68))
+                },
+            ))
             .into_element()
     } else {
         let route_label = section.route_label.clone();
@@ -3793,7 +4079,7 @@ fn render_runtime_section_header(
             .flex_row()
             .items_center()
             .child(when(
-                move || !hovered.get(),
+                move || !hovered.get() || signals.runtime_drag_active.get(),
                 move || {
                     let mut meta = view()
                         .flex_shrink_0()
@@ -3831,15 +4117,45 @@ fn render_runtime_section_header(
 
     main_btn = main_btn.child(trailing);
 
-    let mut row = view()
+    let rt_focus_btn = section.runtime_id.clone();
+    let rt_more_btn = section.runtime_id.clone();
+    let rt_create_btn = section.runtime_id.clone();
+    let b_hover_actions = bridge;
+    view()
         .relative()
         .w_full()
         .h(px(30.0))
         .px(px(8.0))
         .rounded(px(8.0))
-        .bg(header_bg)
+        .bg(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::RuntimeSection(id),
+                        ..
+                    }) if id == &rt_ctx_bg
+                )
+            });
+            if is_ctx { header_hover } else { header_bg }
+        })
         .border_1()
-        .border_color(header_border)
+        .border_color(move || {
+            let is_ctx = signals.context_menu.with(|m| {
+                matches!(
+                    m,
+                    Some(SidebarContextMenuState {
+                        target: SidebarContextTarget::RuntimeSection(id),
+                        ..
+                    }) if id == &rt_ctx_border
+                )
+            });
+            if is_ctx {
+                scale_alpha(theme.fg, 0.16)
+            } else {
+                header_border
+            }
+        })
         .flex_row()
         .items_center()
         .gap(px(6.0))
@@ -3849,16 +4165,28 @@ fn render_runtime_section_header(
         .hover(move |s| s.bg(header_hover))
         .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
-        .child(main_btn);
-
-    if show_hover_action {
-        let rt_create = section.runtime_id.clone();
-        row = row.child(when(
-            move || hovered.get(),
+        .on_context_menu(move |ev: &ContextMenuEvent| {
+            signals.cancel_drag();
+            b_ctx.dismiss_overlays(OverlayDismissScope::Main);
+            signals.filter_menu_open.set(false);
+            signals.context_menu.set(Some(SidebarContextMenuState {
+                target: SidebarContextTarget::RuntimeSection(rt_ctx.clone()),
+                x: ev.page_position.x.0,
+                y: ev.page_position.y.0,
+                delete_armed: false,
+            }));
+        })
+        .child(main_btn)
+        .child(when(
+            move || hovered.get() && !signals.runtime_drag_active.get(),
             move || {
-                let rt_click = rt_create.clone();
-                let b_click = bridge.clone();
-                view()
+                let rt_focus = rt_focus_btn.clone();
+                let rt_more = rt_more_btn.clone();
+                let rt_create = rt_create_btn.clone();
+                let b_focus = b_hover_actions.clone();
+                let b_more = b_hover_actions.clone();
+                let b_create = b_hover_actions.clone();
+                let mut actions = view()
                     .absolute()
                     .right(px(4.0))
                     .top(px(4.0))
@@ -3868,7 +4196,48 @@ fn render_runtime_section_header(
                     .bg(header_hover)
                     .flex_row()
                     .items_center()
+                    .gap(px(1.0))
                     .child(icon_btn(
+                        icons::eye(),
+                        20.0,
+                        12.0,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || {
+                            signals.close_menus();
+                            b_focus.send(BotSpaceCommand::FocusRuntime {
+                                runtime_id: rt_focus.clone(),
+                            });
+                        },
+                    ))
+                    .child(
+                        view()
+                            .on_press(move |ev: &PressEvent| {
+                                signals.cancel_drag();
+                                b_more.dismiss_overlays(OverlayDismissScope::Main);
+                                signals.filter_menu_open.set(false);
+                                signals.context_menu.set(Some(SidebarContextMenuState {
+                                    target: SidebarContextTarget::RuntimeSection(rt_more.clone()),
+                                    x: ev.page_position.x.0,
+                                    y: ev.page_position.y.0,
+                                    delete_armed: false,
+                                }));
+                            })
+                            .size(px(20.0))
+                            .rounded(px(5.0))
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(
+                                svg(icons::more_horizontal())
+                                    .size(px(12.0))
+                                    .text_color(theme.fg_muted),
+                            ),
+                    );
+                if show_create_action {
+                    actions = actions.child(icon_btn(
                         icons::plus(),
                         20.0,
                         12.0,
@@ -3876,16 +4245,16 @@ fn render_runtime_section_header(
                         theme.surface_hover,
                         None,
                         move || {
-                            b_click.send(BotSpaceCommand::OpenCreateBotForRuntime {
-                                runtime_id: rt_click.clone(),
+                            signals.close_menus();
+                            b_create.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                                runtime_id: rt_create.clone(),
                             });
                         },
-                    ))
+                    ));
+                }
+                actions
             },
-        ));
-    }
-
-    row
+        ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4898,8 +5267,22 @@ fn render_grouped_multi_instance_sidebar(
                 )),
         );
 
+    let runtime_drag_active = signals.runtime_drag_active.get();
+    let dragging_runtime_id = runtime_drag_active
+        .then(|| {
+            signals
+                .runtime_drag_payload
+                .get_untracked()
+                .map(|p| p.runtime_id)
+        })
+        .flatten();
+    let current_runtime_drop = runtime_drag_active
+        .then(|| signals.runtime_drop_target.get())
+        .flatten();
+
     let mut sections_col = view().w_full().px(px(10.0)).pb(px(16.0)).gap(px(10.0));
-    let mut any_rendered = false;
+    let mut visible_runtime_ids: Vec<String> = Vec::new();
+    let mut prepared_sections = Vec::new();
 
     for section in &snap.runtime_sections {
         let mut matching_bots: Vec<&BotStatusSnapshot> = if active_filter == 2 {
@@ -4951,17 +5334,29 @@ fn render_grouped_multi_instance_sidebar(
         if !query.is_empty() && matching_bots.is_empty() && matching_rooms.is_empty() {
             continue;
         }
-        any_rendered = true;
+        visible_runtime_ids.push(section.runtime_id.clone());
+        prepared_sections.push((section, matching_bots, matching_rooms));
+    }
 
+    let can_reorder = visible_runtime_ids.len() > 1 && query.is_empty();
+    let any_rendered = !prepared_sections.is_empty();
+
+    for (section, matching_bots, matching_rooms) in prepared_sections {
         let total_items = if section.is_focal {
             snap.statuses.len() + snap.rooms.len()
         } else {
             section.statuses.len() + section.rooms.len()
         };
         let is_expanded = !section.collapsed || !query.is_empty();
+        let is_dragging_self = dragging_runtime_id.as_deref() == Some(section.runtime_id.as_str());
+        let drop_after = current_runtime_drop
+            .as_ref()
+            .filter(|t| t.runtime_id == section.runtime_id)
+            .map(|t| t.after);
 
         let mut section_box =
             view()
+                .relative()
                 .w_full()
                 .gap(px(6.0))
                 .child(
@@ -4972,11 +5367,60 @@ fn render_grouped_multi_instance_sidebar(
                             section,
                             total_items,
                             is_expanded,
+                            can_reorder,
                             locale,
                             theme,
                             bridge.clone(),
+                            signals,
                         )),
                 );
+        if is_dragging_self {
+            section_box = section_box.opacity(0.45);
+        }
+        if can_reorder {
+            let visible_for_move = visible_runtime_ids.clone();
+            let target_rt_id = section.runtime_id.clone();
+            section_box = section_box.on_mouse_move(move |ev: &MouseEvent| {
+                if !signals.runtime_drag_active.get_untracked() {
+                    return;
+                }
+                let Some(payload) = signals.runtime_drag_payload.get_untracked() else {
+                    return;
+                };
+                let in_header = ev.position.y.0 < 30.0;
+                let prefer_after = if in_header {
+                    ev.position.y.0 >= 15.0
+                } else {
+                    true
+                };
+                let next = resolve_runtime_section_drop_target(
+                    &visible_for_move,
+                    &payload.runtime_id,
+                    &target_rt_id,
+                    prefer_after,
+                    in_header,
+                );
+                if signals.runtime_drop_target.get_untracked() != next {
+                    signals.runtime_drop_target.set(next);
+                }
+            });
+        }
+        if let Some(after) = drop_after {
+            let mut line = view()
+                .absolute()
+                .left(px(4.0))
+                .right(px(4.0))
+                .h(px(2.0))
+                .rounded_full()
+                .bg(theme.primary)
+                .pointer_events(PointerEvents::None);
+            line = if after {
+                line.bottom(px(-2.0))
+            } else {
+                line.top(px(-2.0))
+            };
+            section_box = section_box.child(line);
+        }
 
         if is_expanded {
             let mut body = view().w_full().gap(px(2.0));
@@ -5126,6 +5570,33 @@ fn render_grouped_multi_instance_sidebar(
         sections_col = sections_col.child(section_box);
     }
 
+    if can_reorder
+        && runtime_drag_active
+        && let Some(last_rt_id) = visible_runtime_ids.last().cloned()
+    {
+        let visible_trailing = visible_runtime_ids.clone();
+        sections_col = sections_col.child(view().w_full().min_h(px(28.0)).on_mouse_move(
+            move |_ev: &MouseEvent| {
+                if !signals.runtime_drag_active.get_untracked() {
+                    return;
+                }
+                let Some(payload) = signals.runtime_drag_payload.get_untracked() else {
+                    return;
+                };
+                let next = resolve_runtime_section_drop_target(
+                    &visible_trailing,
+                    &payload.runtime_id,
+                    &last_rt_id,
+                    true,
+                    false,
+                );
+                if signals.runtime_drop_target.get_untracked() != next {
+                    signals.runtime_drop_target.set(next);
+                }
+            },
+        ));
+    }
+
     if !any_rendered {
         sections_col = sections_col.child(
             view()
@@ -5143,8 +5614,9 @@ fn render_grouped_multi_instance_sidebar(
         );
     }
 
+    let b_drop = bridge.clone();
     let b_dismiss_main = bridge;
-    view()
+    let mut root = view()
         .relative()
         .w_full()
         .h_full()
@@ -5157,8 +5629,86 @@ fn render_grouped_multi_instance_sidebar(
                 .sidebar_size
                 .set((bounds.size.width.0, bounds.size.height.0));
         })
+        .on_mouse_move(move |ev: &MouseEvent| {
+            let Some(payload) = signals.runtime_drag_payload.get_untracked() else {
+                return;
+            };
+            if ev.pressed_button != Some(MouseButton::Left) {
+                signals.cancel_drag();
+                return;
+            }
+            let cx = ev.page_position.x.0;
+            let cy = ev.page_position.y.0;
+            signals.drag_cursor.set((cx, cy));
+            if !signals.runtime_drag_active.get_untracked() {
+                let dx = cx - payload.start_x;
+                let dy = cy - payload.start_y;
+                if (dx * dx + dy * dy).sqrt() >= DRAG_ACTIVATION_PX {
+                    signals.close_menus();
+                    signals.suppress_next_click.set(true);
+                    signals.runtime_drag_active.set(true);
+                }
+            }
+        })
+        .on_mouse_up(move |ev: &MouseEvent| {
+            b_drop.dismiss_overlays(OverlayDismissScope::Main);
+            if ev.button != Some(MouseButton::Left) {
+                return;
+            }
+            let Some(payload) = signals.runtime_drag_payload.get_untracked() else {
+                return;
+            };
+            let was_active = signals.runtime_drag_active.get_untracked();
+            let target = signals.runtime_drop_target.get_untracked();
+            signals.cancel_drag();
+            if was_active && let Some(drop_t) = target {
+                b_drop.send(BotSpaceCommand::ReorderRuntimeSection {
+                    runtime_id: payload.runtime_id,
+                    target_runtime_id: drop_t.runtime_id,
+                    after: drop_t.after,
+                });
+            }
+        })
         .child(header)
-        .child(scroll().flex_1().min_h(px(0.0)).child(sections_col))
+        .child(scroll().flex_1().min_h(px(0.0)).child(sections_col));
+
+    if runtime_drag_active && let Some(payload) = signals.runtime_drag_payload.get_untracked() {
+        let icon = if payload.is_local {
+            icons::monitor()
+        } else {
+            icons::server()
+        };
+        let ghost = view()
+            .absolute()
+            .z_index(45)
+            .left(move || px((signals.drag_cursor.get().0 + 10.0).max(6.0)))
+            .top(move || px((signals.drag_cursor.get().1 - 14.0).max(6.0)))
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(8.0))
+            .bg(theme.surface_elevated)
+            .border_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .pointer_events(PointerEvents::None)
+            .child(svg(icon).size(px(13.0)).text_color(if payload.is_online {
+                scale_alpha(theme.fg, 0.82)
+            } else {
+                scale_alpha(theme.fg_muted, 0.65)
+            }))
+            .child(
+                text(payload.label)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+            );
+        root = root.child(ghost);
+    }
+
+    root
 }
 
 pub fn render_sidebar(
@@ -6318,5 +6868,52 @@ mod tests {
             &expanded,
             &collapsed
         ));
+    }
+
+    #[test]
+    fn resolve_runtime_section_drop_target_matches_projects_reorder_semantics() {
+        let order = vec![
+            "local".to_string(),
+            "dev-home".to_string(),
+            "txy".to_string(),
+        ];
+
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "local", "local", false, true),
+            None
+        );
+        // Dragging first onto top half of second flips to after second when flip is allowed.
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "local", "dev-home", false, true),
+            Some(RuntimeSectionDropTarget {
+                runtime_id: "dev-home".to_string(),
+                after: true,
+            })
+        );
+        // Without flip, a no-op slot returns None.
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "local", "dev-home", false, false),
+            None
+        );
+        // Non-adjacent drop preserves explicit before/after slot.
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "txy", "local", false, true),
+            Some(RuntimeSectionDropTarget {
+                runtime_id: "local".to_string(),
+                after: false,
+            })
+        );
+        // Trailing drop below last item works for earlier sections and no-ops for last.
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "local", "txy", true, false),
+            Some(RuntimeSectionDropTarget {
+                runtime_id: "txy".to_string(),
+                after: true,
+            })
+        );
+        assert_eq!(
+            resolve_runtime_section_drop_target(&order, "txy", "txy", true, false),
+            None
+        );
     }
 }

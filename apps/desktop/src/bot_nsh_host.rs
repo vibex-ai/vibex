@@ -1538,6 +1538,45 @@ impl VibexWorkbench {
             BotSpaceCommand::ConnectRuntime { runtime_id } => {
                 self.switch_to_runtime(runtime_id, cx);
             }
+            BotSpaceCommand::FocusRuntime { runtime_id } => {
+                self.select_single_runtime_scope(runtime_id, cx);
+            }
+            BotSpaceCommand::OpenRuntimeDetails { runtime_id } => {
+                self.open_runtime_manager(cx);
+                self.open_runtime_detail(runtime_id, cx);
+            }
+            BotSpaceCommand::ReconnectRuntime { runtime_id } => {
+                self.reconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::DisconnectRuntime { runtime_id } => {
+                self.disconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::MoveRuntimeSectionToTop { runtime_id } => {
+                let avail = self.all_registered_runtime_ids();
+                self.ui_state
+                    .sidebar
+                    .move_runtime_to_front(&runtime_id, &avail);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ReorderRuntimeSection {
+                runtime_id,
+                target_runtime_id,
+                after,
+            } => {
+                let avail = self.all_registered_runtime_ids();
+                if self.ui_state.sidebar.reorder_runtime_relative(
+                    &runtime_id,
+                    &target_runtime_id,
+                    after,
+                    &avail,
+                ) {
+                    self.queue_ui_state();
+                    self.publish_sidebar_invalidation();
+                }
+                cx.notify();
+            }
             BotSpaceCommand::CreateDirectTopic { bot_id, title } => {
                 self.create_direct_topic_from_ui(bot_id, title, cx);
             }

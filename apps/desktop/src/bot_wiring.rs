@@ -296,6 +296,7 @@ fn reconcile_status_after_needs_you_change(
 /// runtime switch delivers the incoming runtime's Bot snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PendingScopedBotTarget {
+    Default,
     Bot(BotId),
     BotTopic {
         bot_id: BotId,
@@ -1949,6 +1950,13 @@ impl VibexWorkbench {
         }
 
         if self.bot_shell.bot_mode {
+            let preserved_non_focal_tab = if self.is_sidebar_instance_tabs_view_active() {
+                self.sidebar_multi_instance_selected_tab_id
+                    .clone()
+                    .filter(|id| id != &active_rt_id)
+            } else {
+                None
+            };
             let valid = match &self.bot_shell.space_target {
                 Some(BotSpaceTarget::Bot(id)) => {
                     self.bot_shell.statuses.iter().any(|s| &s.bot.id == id)
@@ -1973,6 +1981,9 @@ impl VibexWorkbench {
                     self.select_session(active_sid, cx);
                 }
                 self.auto_mark_visible_needs_you_read(&bot_id, cx);
+            }
+            if let Some(tab_id) = preserved_non_focal_tab {
+                self.sidebar_multi_instance_selected_tab_id = Some(tab_id);
             }
         } else {
             // Never allow a Bot home session to remain selected in Projects mode
@@ -4129,10 +4140,33 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.sync_agent_streaming_surface_visibility();
         self.bot_shell.action_error = None;
-        self.refresh_bots_snapshot(cx);
         if self.runtime_catalog.is_none() {
             self.load_agent_runtime_catalog(cx);
         }
+
+        // In multi-instance `Tabs` view, if the user already switched the
+        // sidebar instance tab to a non-focal runtime before clicking `Bots`,
+        // keep that selected instance instead of snapping back to the previous
+        // focal runtime. When that target instance is already online, switch
+        // focal authority to it so both sidebar and Bot conversation show it.
+        if self.is_sidebar_instance_tabs_view_active()
+            && !self.runtime_registry.runtimes.is_empty()
+            && let Some(target_rt) = self
+                .sidebar_multi_instance_selected_tab_id
+                .clone()
+                .filter(|id| id != self.runtime_registry.active_runtime_id())
+        {
+            let target_online = target_rt == crate::remote_client::LOCAL_RUNTIME_ID
+                || self.runtime_pool.has_online_client(&target_rt);
+            if target_online && self.runtime_switch_pending.is_none() {
+                self.select_scoped_bot_target(target_rt, PendingScopedBotTarget::Default, cx);
+                return;
+            }
+            cx.notify();
+            return;
+        }
+
+        self.refresh_bots_snapshot(cx);
 
         if self.bot_shell.space_target.is_none() {
             if let Some(bot_id) = self
@@ -4155,6 +4189,14 @@ impl VibexWorkbench {
     /// Returns the workbench to the `Projects` tab, restoring the previous
     /// non-Bot session so a Bot home session never stays active in Projects.
     pub(super) fn exit_bot_mode(&mut self, cx: &mut Context<Self>) {
+        let active_rt_id = self.runtime_registry.active_runtime_id().to_string();
+        let preserved_non_focal_tab = if self.is_sidebar_instance_tabs_view_active() {
+            self.sidebar_multi_instance_selected_tab_id
+                .clone()
+                .filter(|id| id != &active_rt_id)
+        } else {
+            None
+        };
         self.bot_shell.bot_mode = false;
         self.bot_shell.nsh_subview = None;
         self.bot_shell.nsh_file_preview = None;
@@ -4179,6 +4221,9 @@ impl VibexWorkbench {
             && self.mark_project_session_read(&session_id)
         {
             self.publish_sidebar_invalidation();
+        }
+        if let Some(tab_id) = preserved_non_focal_tab {
+            self.sidebar_multi_instance_selected_tab_id = Some(tab_id);
         }
         cx.notify();
     }
@@ -4319,6 +4364,23 @@ impl VibexWorkbench {
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.action_error = None;
         match target {
+            PendingScopedBotTarget::Default => {
+                if let Some(bot_id) = self
+                    .bot_shell
+                    .selected_bot_id
+                    .clone()
+                    .filter(|id| self.bot_shell.statuses.iter().any(|s| &s.bot.id == id))
+                    .or_else(|| self.bot_shell.statuses.first().map(|s| s.bot.id.clone()))
+                {
+                    self.select_bot_space_bot(bot_id, cx);
+                } else if let Some(room_id) = self.bot_shell.bot_rooms.first().map(|r| r.id.clone())
+                {
+                    self.select_bot_space_room(room_id, cx);
+                } else {
+                    self.bot_shell.space_target = None;
+                    cx.notify();
+                }
+            }
             PendingScopedBotTarget::Bot(bot_id) => {
                 if self.bot_shell.statuses.iter().any(|s| s.bot.id == bot_id) {
                     self.select_bot_space_bot(bot_id, cx);

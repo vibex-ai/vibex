@@ -1007,6 +1007,33 @@ pub enum BotSpaceCommand {
     ConnectRuntime {
         runtime_id: String,
     },
+    /// Switches the sidebar to single-instance scope focused on `runtime_id`.
+    FocusRuntime {
+        runtime_id: String,
+    },
+    /// Opens the desktop Runtime Manager detail sheet for `runtime_id`.
+    OpenRuntimeDetails {
+        runtime_id: String,
+    },
+    /// Reconnects an offline or conflicted pooled remote runtime.
+    ReconnectRuntime {
+        runtime_id: String,
+    },
+    /// Disconnects a pooled remote runtime.
+    DisconnectRuntime {
+        runtime_id: String,
+    },
+    /// Moves `runtime_id` to the first slot in the shared sidebar instance order.
+    MoveRuntimeSectionToTop {
+        runtime_id: String,
+    },
+    /// Reorders `runtime_id` before or after `target_runtime_id` in the shared
+    /// sidebar instance order.
+    ReorderRuntimeSection {
+        runtime_id: String,
+        target_runtime_id: String,
+        after: bool,
+    },
     CreateDirectTopic {
         bot_id: BotId,
         title: Option<String>,
