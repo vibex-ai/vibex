@@ -41,7 +41,8 @@ pub use crate::bridge::{
 pub use crate::live_pill::{
     BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
     BotLivePillTranscriptLine, PILL_COLLAPSED_HEIGHT_PX, PILL_COLLAPSED_WIDTH_PX,
-    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
+    PILL_MASCOT_DRAG_HEIGHT_PX, PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX,
 };
 
 use crate::{

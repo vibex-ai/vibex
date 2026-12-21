@@ -165,6 +165,151 @@ pub fn exclude_window_from_capture(window: &Window) {
     }
 }
 
+/// Removes native rectangular window borders, DWM non-client frames, and OS
+/// rectangular drop shadows from transparent floating HUD surfaces.
+///
+/// On Windows 10 (build < 22000) and Windows 11, `gpui-fast-windows` creates
+/// `WindowKind::PopUp` with `WS_CAPTION | WS_EX_WINDOWEDGE` and sets
+/// `ACCENT_ENABLE_TRANSPARENTGRADIENT` for `Transparent` windows, which leaves
+/// a faint 1 px rectangular outline and rectangular DWM shadow around floating
+/// mascots and rounded capsules. Converting the HWND to pure `WS_POPUP`,
+/// disabling DWM non-client rendering (`DWMNCRP_DISABLED`), and clearing the
+/// accent policy when DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) is active
+/// yields clean per-pixel alpha transparency with zero rectangular box.
+pub fn configure_frameless_transparent_window(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::{c_char, c_void};
+
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER,
+            WS_CAPTION, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+            WS_EX_NOREDIRECTIONBITMAP, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_POPUP, WS_THICKFRAME,
+        };
+
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            pv_data: *mut c_void,
+            cb_data: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+        }
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+            // SAFETY: valid HWND borrowed from the active GPUI window.
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                let frame_bits =
+                    (WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0 | WS_DLGFRAME.0) as isize;
+                let next_style = (style & !frame_bits) | (WS_POPUP.0 | WS_CLIPSIBLINGS.0) as isize;
+                if next_style != style {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
+                }
+
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                let edge_bits = (WS_EX_WINDOWEDGE.0
+                    | WS_EX_DLGMODALFRAME.0
+                    | WS_EX_CLIENTEDGE.0
+                    | WS_EX_STATICEDGE.0) as isize;
+                let next_ex = ex_style & !edge_bits;
+                if next_ex != ex_style {
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
+                }
+
+                let policy = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    (&raw const policy).cast(),
+                    std::mem::size_of_val(&policy) as u32,
+                );
+
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const corner).cast(),
+                    std::mem::size_of_val(&corner) as u32,
+                );
+
+                // DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) already handles
+                // premultiplied per-pixel alpha natively; reset any Win10
+                // `ACCENT_ENABLE_TRANSPARENTGRADIENT` policy that would otherwise
+                // outline the rectangular HWND bounds.
+                if (next_ex & (WS_EX_NOREDIRECTIONBITMAP.0 as isize)) != 0 {
+                    let user32 = GetModuleHandleA(c"user32.dll".as_ptr());
+                    if !user32.is_null() {
+                        let proc_ptr =
+                            GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr());
+                        if !proc_ptr.is_null() {
+                            let set_wca: unsafe extern "system" fn(
+                                HWND,
+                                *mut WindowCompositionAttribData,
+                            )
+                                -> i32 = std::mem::transmute(proc_ptr);
+                            let mut accent = AccentPolicy {
+                                accent_state: 0,
+                                accent_flags: 0,
+                                gradient_color: 0,
+                                animation_id: 0,
+                            };
+                            let mut data = WindowCompositionAttribData {
+                                attrib: 0x13,
+                                pv_data: (&raw mut accent).cast(),
+                                cb_data: std::mem::size_of::<AccentPolicy>(),
+                            };
+                            let _ = set_wca(hwnd, &raw mut data);
+                        }
+                    }
+                }
+
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_native::set_ns_window_has_shadow(window, false);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+    }
+}
+
 /// Applies or clears OS-level click-through transparency on the overlay window.
 pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]
@@ -278,6 +423,19 @@ mod macos_native {
             let send: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
                 std::mem::transmute(objc_msgSend as *const ());
             send(ns_window, sel, i8::from(click_through));
+        }
+    }
+
+    pub(super) fn set_ns_window_has_shadow(window: &Window, has_shadow: bool) {
+        // SAFETY: `setHasShadow:` takes Objective-C `BOOL` (`i8`).
+        unsafe {
+            let Some(ns_window) = ns_window_from_gpui(window) else {
+                return;
+            };
+            let sel = sel_registerName(c"setHasShadow:".as_ptr());
+            let send: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                std::mem::transmute(objc_msgSend as *const ());
+            send(ns_window, sel, i8::from(has_shadow));
         }
     }
 }
@@ -468,6 +626,7 @@ impl BotLiveOverlaySurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        configure_frameless_transparent_window(window);
         exclude_window_from_capture(window);
         let initial_confirm = initial_live
             .as_ref()
