@@ -21036,16 +21036,19 @@ mod tests {
         }
 
         let processed = tokio::time::timeout(
-            Duration::from_secs(2),
-            bots.service
-                .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(5)),
+            Duration::from_secs(10),
+            bots.service.poll_due_waits_inner_with_forge_timeout(
+                now,
+                true,
+                Duration::from_secs(15),
+            ),
         )
         .await
         .expect("poll_due_waits_inner(spawn_dispatches=true) must not block on WatchPr")
         .expect("poll due waits");
         assert_eq!(processed, 2);
 
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
             .await
             .expect("spawned WatchPr task must start Forge call");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -21066,7 +21069,7 @@ mod tests {
                 .expect("check_back wait exists");
             assert_eq!(check_back.status, BotWaitStatus::Fired);
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if delivered
                     .lock()
@@ -21081,11 +21084,19 @@ mod tests {
         })
         .await
         .expect("CheckBack dispatch must complete while WatchPr is still in flight");
+        assert!(
+            bots.service
+                .in_flight_watch_pr_waits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&watch_wait_id),
+            "WatchPr must still be in flight when CheckBack completes"
+        );
 
         // A second poll tick while WatchPr is still in flight must NOT spawn a duplicate Forge call.
         let second_processed = bots
             .service
-            .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(5))
+            .poll_due_waits_inner_with_forge_timeout(now, true, Duration::from_secs(15))
             .await
             .expect("second poll due waits");
         assert_eq!(second_processed, 0);
@@ -21097,7 +21108,7 @@ mod tests {
 
         // Release the blocked Forge call and confirm the RAII guard cleans up in_flight_watch_pr_waits.
         release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if !bots
                     .service

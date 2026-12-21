@@ -344,7 +344,7 @@ impl AgentUpdateMonitor {
     }
 
     pub fn shutdown(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.stopped.store(true, Ordering::SeqCst);
         self.wakeup.notify_waiters();
     }
 
@@ -1160,14 +1160,20 @@ impl AgentUpdateMonitor {
     /// Sleeps for `duration` or until `wakeup` fires. Returns `true` if the
     /// monitor is shutting down.
     async fn sleep_interruptible(&self, duration: Duration) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
+        let notified = self.wakeup.notified();
+        tokio::pin!(notified);
+        // Register the waiter before checking `stopped` so a concurrent
+        // `shutdown()` (`stopped = true` + `notify_waiters()`) can never lose
+        // its wakeup between the check and entering `select!`.
+        notified.as_mut().enable();
+        if self.stopped.load(Ordering::SeqCst) {
             return true;
         }
         tokio::select! {
             _ = tokio::time::sleep(duration) => {},
-            _ = self.wakeup.notified() => {},
+            _ = &mut notified => {},
         }
-        self.stopped.load(Ordering::Acquire)
+        self.stopped.load(Ordering::SeqCst)
     }
 
     async fn active_sessions_for_agent(&self, agent_id: &AgentId) -> u32 {

@@ -6,6 +6,9 @@ use vibex_desktop_model::{EditorBufferModel, EditorCloseGuard};
 use vibex_desktop_runtime::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
 
 fn files_panel(cx: &mut TestAppContext) -> (Entity<CodeRightRail>, &mut VisualTestContext) {
+    // CodeWorkbenchFixture starts a background `vibex-dir-watch` OS thread
+    // whose teardown can wake a GPUI local task across threads.
+    cx.executor().allow_parking();
     cx.update(gpui_component::init);
     cx.update(crate::hint_layer::init);
     let captured = Rc::new(std::cell::RefCell::new(None));
