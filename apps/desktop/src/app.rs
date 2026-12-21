@@ -7332,6 +7332,10 @@ impl SidebarAnimationState {
         {
             self.render_child = false;
             self.hide_scheduled = false;
+            self.from_value = self.target_value;
+            self.from_opacity = self.target_opacity;
+            self.settle_scheduled = false;
+            self.settle_request = self.settle_request.wrapping_add(1);
             true
         } else {
             false
@@ -116216,17 +116220,18 @@ impl VibexWorkbench {
             window.use_keyed_state("agent-inline-sidebar-animation", cx, |_, _| {
                 SidebarAnimationState::new(sidebar_width, 0.0, visible)
             });
-        let hide_request =
-            if animation_state
-                .read(cx)
-                .needs_update(sidebar_width, 0.0, visible, animate)
-            {
-                animation_state.update(cx, |state, _| {
-                    state.update_target(sidebar_width, 0.0, visible, animate)
-                })
-            } else {
-                None
-            };
+        let needs_update = {
+            let state = animation_state.read(cx);
+            state.needs_update(sidebar_width, 0.0, visible, animate)
+                || (!animate && state.is_travelling())
+        };
+        let hide_request = if needs_update {
+            animation_state.update(cx, |state, _| {
+                state.update_target(sidebar_width, 0.0, visible, animate)
+            })
+        } else {
+            None
+        };
         if let Some(hide_request) = hide_request {
             cx.spawn({
                 let animation_state = animation_state.clone();
@@ -116236,6 +116241,30 @@ impl VibexWorkbench {
                         .await;
                     animation_state.update(cx, |state, cx| {
                         if state.finish_hide(hide_request) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+        let settle_request = {
+            let state = animation_state.read(cx);
+            if !state.settle_scheduled && !state.hide_scheduled && state.is_travelling() {
+                animation_state.update(cx, |state, _| state.schedule_settle())
+            } else {
+                None
+            }
+        };
+        if let Some(settle_request) = settle_request {
+            cx.spawn({
+                let animation_state = animation_state.clone();
+                async move |_, cx| {
+                    cx.background_executor()
+                        .timer(SIDEBAR_INLINE_TRANSITION_DURATION)
+                        .await;
+                    animation_state.update(cx, |state, cx| {
+                        if state.finish_settle(settle_request) {
                             cx.notify();
                         }
                     });
@@ -116328,10 +116357,12 @@ impl VibexWorkbench {
             window.use_keyed_state("agent-floating-sidebar-animation", cx, |_, _| {
                 SidebarFloatingAnimationState::new(width, presentation)
             });
-        let hide_request = if animation_state
-            .read(cx)
-            .needs_update(width, presentation, animate)
-        {
+        let needs_update = {
+            let state = animation_state.read(cx);
+            state.needs_update(width, presentation, animate)
+                || (!animate && state.animation.is_travelling())
+        };
+        let hide_request = if needs_update {
             animation_state.update(cx, |state, _| {
                 state.update_target(width, presentation, animate)
             })
@@ -150239,6 +150270,31 @@ mod tests {
         assert!(!state.finish_hide(request.wrapping_add(1)));
         assert!(state.finish_hide(request));
         assert!(!state.render_child);
+        assert_eq!(state.from_value, 0.0);
+        assert_eq!(state.target_value, 0.0);
+        assert_eq!(state.from_opacity, 0.0);
+        assert_eq!(state.target_opacity, 0.0);
+        assert!(!state.is_travelling());
+    }
+
+    #[test]
+    fn floating_sidebar_hover_preview_does_not_replay_collapsed_inline_sidebar_width() {
+        let mut state = SidebarAnimationState::new(320.0, 0.0, true);
+        let hide_request = state
+            .update_target(320.0, 0.0, false, true)
+            .expect("collapsing inline sidebar should schedule hide");
+        assert!(state.finish_hide(hide_request));
+
+        // Opening hover preview sets `animate = false` on the collapsed inline
+        // slot; closing hover preview flips `animate` back to `true`. Because
+        // `finish_hide` settled the endpoints to 0, neither frame can restart a
+        // 320 -> 0 width transition that bounces the main page.
+        assert!(!state.needs_update(320.0, 0.0, false, false));
+        assert!(!state.is_travelling());
+        assert!(!state.needs_update(320.0, 0.0, false, true));
+        assert!(!state.is_travelling());
+        assert_eq!(state.from_value, 0.0);
+        assert_eq!(state.target_value, 0.0);
     }
 
     #[test]
