@@ -24292,7 +24292,7 @@ mod tests {
          -> Option<NodeId> {
             let mut cur = texts
                 .iter()
-                .find(|&(&id, ref txt)| mounted.contains(&id) && txt.as_str() == needle)
+                .find(|&(&id, txt)| mounted.contains(&id) && txt.as_str() == needle)
                 .map(|(&id, _)| id)?;
             for _ in 0..24 {
                 if pressable.contains(&cur) {
