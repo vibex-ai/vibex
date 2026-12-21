@@ -25254,20 +25254,62 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Routes `hint` to the active window when it mounts a [`hint_layer`],
+    /// falling back to this workbench's main window (and any other window with
+    /// a `Base Root`) so focused frameless floating windows like the Bot Live
+    /// Co-Pilot companion pill or overlay never panic on `Root::read`.
+    ///
+    /// When `allow_inactive_fallback` is `false`, returns `false` immediately
+    /// if no Vibex window is active so backgrounded notifications still route
+    /// to OS-level system notifications.
+    fn push_hint_to_mounted_window(
+        &self,
+        mut hint: hint_layer::Hint,
+        allow_inactive_fallback: bool,
+        cx: &mut App,
+    ) -> bool {
+        let active = cx.active_window();
+        if active.is_none() && !allow_inactive_fallback {
+            return false;
+        }
+        let mut candidates = Vec::new();
+        if let Some(handle) = active {
+            candidates.push(handle);
+        }
+        if let Some(main_handle) = self.window_handle
+            && !candidates.contains(&main_handle)
+        {
+            candidates.push(main_handle);
+        }
+        for handle in cx.windows() {
+            if !candidates.contains(&handle) {
+                candidates.push(handle);
+            }
+        }
+        for handle in candidates {
+            let mut slot = Some(hint);
+            match cx.update_window(handle, |_, window, cx| {
+                let candidate = slot.take().expect("hint slot populated");
+                hint_layer::try_push(window, candidate, cx)
+            }) {
+                Ok(Ok(())) => return true,
+                Ok(Err(returned)) => hint = *returned,
+                Err(_) => match slot.take() {
+                    Some(returned) => hint = returned,
+                    None => return false,
+                },
+            }
+        }
+        false
+    }
+
     fn push_agent_update_toast(
         &self,
         tone: NotificationType,
         message: String,
         cx: &mut Context<Self>,
     ) {
-        let target_window = cx
-            .active_window()
-            .or_else(|| cx.windows().into_iter().next());
-        if let Some(handle) = target_window {
-            let _ = cx.update_window(handle, move |_, window, cx| {
-                hint_layer::push(window, hint_notification(tone, message), cx);
-            });
-        }
+        let _ = self.push_hint_to_mounted_window(hint_notification(tone, message), true, cx);
     }
 
     fn sync_agent_update_settings(&mut self, cx: &mut Context<Self>) {
@@ -52788,7 +52830,7 @@ impl VibexWorkbench {
         // outside the window. Windows Focus Assist (and the macOS/Linux
         // equivalents) still suppress the system notification on their own.
         if let Some(kind) = kind
-            && let Some(handle) = cx.active_window()
+            && cx.active_window().is_some()
         {
             let failure_detail = timeline_failure_detail(&fresh)
                 .filter(|_| matches!(kind, NotificationKind::Failed));
@@ -52796,12 +52838,7 @@ impl VibexWorkbench {
                 Some(detail) => agent_failure_hint(session_id.as_str(), &agent_label, detail),
                 None => hint_notification(timeline_notification_tone(kind), body.clone()),
             };
-            let delivered = cx
-                .update_window(handle, move |_, window, cx| {
-                    hint_layer::push(window, hint, cx);
-                })
-                .is_ok();
-            if delivered {
+            if self.push_hint_to_mounted_window(hint, false, cx) {
                 return;
             }
         }
@@ -75239,14 +75276,9 @@ impl VibexWorkbench {
             vibex_core::AgentQuotaLimitNoticeKind::Recovered => NotificationType::Success,
         };
         let message = format!("{title} — {body}");
-        if let Some(handle) = cx.active_window() {
+        if cx.active_window().is_some() {
             let hint = hint_notification(tone, message.clone());
-            let delivered = cx
-                .update_window(handle, move |_, window, cx| {
-                    hint_layer::push(window, hint, cx);
-                })
-                .is_ok();
-            if delivered {
+            if self.push_hint_to_mounted_window(hint, false, cx) {
                 return;
             }
         }

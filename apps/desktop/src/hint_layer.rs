@@ -258,8 +258,20 @@ pub fn hint_notification(tone: NotificationType, message: impl Into<SharedString
 ///
 /// The `id` a hint carries decides replace-by-id, so a newer hint of the same
 /// kind replaces the older one instead of stacking on it.
+///
+/// Bare windows that intentionally omit `gpui_base::Root` (such as frameless
+/// transparent floating companion or overlay windows) have no hint layer; those
+/// calls are skipped with a warning rather than panicking the process. Callers
+/// routing across multiple windows should prefer [`try_push`] so undelivered
+/// hints can fall back to the main workbench window.
 pub fn push(window: &mut Window, hint: Hint, cx: &mut App) {
-    let layer = Root::read(window, cx).plugin::<HintLayer>().expect(
+    let Some(root) = window.root::<Root>().flatten() else {
+        tracing::warn!(
+            "hint_layer::push called on a window without a Base Root; dropping hint instead of panicking"
+        );
+        return;
+    };
+    let layer = root.read(cx).plugin::<HintLayer>().expect(
         "the hint layer is not registered on this window; call hint_layer::init before opening it",
     );
     layer.update(cx, |layer, cx| {
@@ -267,6 +279,25 @@ pub fn push(window: &mut Window, hint: Hint, cx: &mut App) {
             .list
             .update(cx, |list, cx| list.push(hint, window, cx));
     });
+}
+
+/// Pushes `hint` when `window` mounts a `Base Root` with [`HintLayer`],
+/// returning `Err(Box::new(hint))` untouched otherwise so callers can route the
+/// exact same hint to a fallback window without cloning.
+pub fn try_push(window: &mut Window, hint: Hint, cx: &mut App) -> Result<(), Box<Hint>> {
+    let Some(layer) = window
+        .root::<Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).plugin::<HintLayer>())
+    else {
+        return Err(Box::new(hint));
+    };
+    layer.update(cx, |layer, cx| {
+        layer
+            .list
+            .update(cx, |list, cx| list.push(hint, window, cx));
+    });
+    Ok(())
 }
 
 /// Pushes `hint` when `window` mounts the hint layer, and drops it otherwise.
@@ -277,19 +308,7 @@ pub fn push(window: &mut Window, hint: Hint, cx: &mut App) {
 /// built without the layer (a bare test window) loses the note, not the
 /// gesture. A result the reader must see goes through [`push`].
 pub fn push_if_mounted(window: &mut Window, hint: Hint, cx: &mut App) -> bool {
-    let Some(layer) = window
-        .root::<Root>()
-        .flatten()
-        .and_then(|root| root.read(cx).plugin::<HintLayer>())
-    else {
-        return false;
-    };
-    layer.update(cx, |layer, cx| {
-        layer
-            .list
-            .update(cx, |list, cx| list.push(hint, window, cx));
-    });
-    true
+    try_push(window, hint, cx).is_ok()
 }
 
 /// The hint list mounted on `window`'s layer, if that window has one.
@@ -297,8 +316,10 @@ pub fn push_if_mounted(window: &mut Window, hint: Hint, cx: &mut App) -> bool {
 /// Deliver hints through [`push`]; this is for reading the mounted set — how
 /// many hints are on screen.
 pub fn list(window: &Window, cx: &App) -> Option<Entity<HintList>> {
-    Root::read(window, cx)
-        .plugin::<HintLayer>()
+    window
+        .root::<Root>()
+        .flatten()
+        .and_then(|root| root.read(cx).plugin::<HintLayer>())
         .map(|layer| layer.read(cx).list.clone())
 }
 
@@ -755,4 +776,94 @@ fn hint_shadow(strength: f32) -> Vec<BoxShadow> {
             .blur_radius(px(3.))
             .spread_radius(px(-4.)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, px, size};
+    use gpui_base::Root;
+    use gpui_component::notification::NotificationType;
+
+    use super::*;
+
+    struct BareFloatingSurface;
+
+    impl Render for BareFloatingSurface {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    fn bare_floating_window_without_base_root_does_not_panic_and_try_push_routes_to_fallback(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(init);
+
+        let bare_window = cx.open_window(size(px(352.0), px(486.0)), |_window, _cx| {
+            BareFloatingSurface
+        });
+        let root_window = cx.open_window(size(px(800.0), px(600.0)), |window, cx| {
+            let content = cx.new(|_| BareFloatingSurface);
+            Root::new(content, window, cx)
+        });
+
+        let bare_handle: gpui::AnyWindowHandle = bare_window.into();
+        let root_handle: gpui::AnyWindowHandle = root_window.into();
+
+        // `list` and `push` must not panic when given a bare floating window
+        // without a `Base Root` (e.g. `BotLivePillSurface`).
+        let bare_list = cx.update(|cx| {
+            cx.update_window(bare_handle, |_, window, cx| list(window, cx))
+                .expect("bare window update")
+        });
+        assert!(bare_list.is_none());
+
+        cx.update(|cx| {
+            cx.update_window(bare_handle, |_, window, cx| {
+                push(
+                    window,
+                    hint_notification(NotificationType::Info, "ignored on bare window"),
+                    cx,
+                );
+            })
+            .expect("bare push should not panic");
+        });
+
+        // `try_push` returns the hint untouched on the bare window so callers
+        // can immediately deliver it to the `Base Root` workbench window.
+        let returned_hint = *cx.update(|cx| {
+            cx.update_window(bare_handle, |_, window, cx| {
+                try_push(
+                    window,
+                    hint_notification(NotificationType::Success, "routed to workbench"),
+                    cx,
+                )
+            })
+            .expect("bare try_push update")
+            .expect_err("bare window must decline hint without panicking")
+        });
+
+        cx.update(|cx| {
+            let mut slot = Some(returned_hint);
+            let accepted = cx
+                .update_window(root_handle, |_, window, cx| {
+                    try_push(window, slot.take().expect("hint"), cx).is_ok()
+                })
+                .expect("root window update");
+            assert!(accepted, "root window must accept fallback hint");
+        });
+
+        let root_list = cx.update(|cx| {
+            cx.update_window(root_handle, |_, window, cx| list(window, cx))
+                .expect("root list update")
+                .expect("root window should mount HintLayer")
+        });
+        assert_eq!(root_list.read_with(cx, |l, _| l.hints().len()), 1);
+        assert_eq!(
+            root_list.read_with(cx, |l, _| l.hints()[0].message().to_string()),
+            "routed to workbench"
+        );
+    }
 }
