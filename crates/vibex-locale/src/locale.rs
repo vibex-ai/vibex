@@ -720,10 +720,15 @@ mod tests {
             Locale::Ru,
         ];
         let keys = [
+            "A session in this split already belongs to a session group.",
             "Close pane",
             "Close split pane",
+            "New chat here",
             "Open in split",
             "Remove from split",
+            "Save as group",
+            "Save as group needs at least two sessions in the split.",
+            "Save as group needs every pane in one Worktree.",
             "This split already has the most panes it can hold ({limit}).",
         ];
 

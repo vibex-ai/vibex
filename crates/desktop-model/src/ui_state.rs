@@ -50,6 +50,9 @@ pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
 /// session is selected. Bounded so a long session history cannot grow the
 /// UI-state file without limit.
 pub const SCOPED_LAYOUT_LIMIT: usize = 64;
+/// How many runtime authorities may keep an ad-hoc split in
+/// [`DesktopUiStateV1::session_split`].
+pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum UiStateError {
@@ -209,7 +212,8 @@ pub enum WorkspaceStateScope {
     Session,
     /// Every session of one session group shares the state. The group is a
     /// single Worktree, so preview tabs and file-tree paths stay meaningful
-    /// across its panes; a session that belongs to no group keeps its
+    /// across its panes; a session that belongs to no group — or that an
+    /// ad-hoc split is showing, which may hold several Worktrees — keeps its
     /// workspace's state.
     Group,
 }
@@ -2725,6 +2729,13 @@ pub struct DesktopUiStateV1 {
     /// a session, depending on `workbench.workspace_state_scope`).
     #[serde(default)]
     pub workspace_layouts: BTreeMap<String, WorkspaceLayoutState>,
+    /// The ad-hoc split of the session view, one per runtime authority, keyed
+    /// the way `sidebar.arrangement_authority` is. It is local to this desktop:
+    /// it never enters `SidebarOrganizationState`, so it is never synced to a
+    /// remote client and never moves the sidebar revision. Omitted while no
+    /// authority has one, so a document without a split keeps its bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_split: BTreeMap<String, crate::PaneLayout>,
     pub terminal: TerminalUiState,
     #[serde(default)]
     pub terminal_preferences: TerminalPreferencesUiState,
@@ -2793,6 +2804,7 @@ impl Default for DesktopUiStateV1 {
             bot_live_configs: BTreeMap::new(),
             preview: PreviewUiState::default(),
             workspace_layouts: BTreeMap::new(),
+            session_split: BTreeMap::new(),
             terminal: TerminalUiState::default(),
             terminal_preferences: TerminalPreferencesUiState::default(),
             browser: crate::BrowserUiState::default(),
@@ -2902,6 +2914,7 @@ impl DesktopUiStateV1 {
             })
             .collect();
         normalize_workspace_layouts(&mut self.workspace_layouts);
+        normalize_session_splits(&mut self.session_split);
         let mut recovery = crate::EditorBufferRegistry::default();
         recovery.restore_recovery(std::mem::take(&mut self.preview.editor_recovery));
         self.preview.editor_recovery = recovery.recovery_snapshot();
@@ -3724,6 +3737,20 @@ fn normalize_workspace_layouts(layouts: &mut BTreeMap<String, WorkspaceLayoutSta
             (layout.preview_visible || layout.right_rail_visible).then_some((owner, layout))
         })
         .take(SCOPED_LAYOUT_LIMIT)
+        .collect();
+}
+
+/// Bounds the ad-hoc splits parked per runtime authority. A split that has
+/// nothing left to split is the plain session view, so it is not kept.
+fn normalize_session_splits(splits: &mut BTreeMap<String, crate::PaneLayout>) {
+    *splits = std::mem::take(splits)
+        .into_iter()
+        .filter_map(|(authority, mut layout)| {
+            let authority = bounded_required(&authority, 128)?;
+            layout.normalize_persisted();
+            (!layout.has_nothing_to_split()).then_some((authority, layout))
+        })
+        .take(SESSION_SPLIT_AUTHORITY_LIMIT)
         .collect();
 }
 
@@ -6684,6 +6711,82 @@ mod tests {
         );
         store.save(&loaded).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
+    /// The ad-hoc split as `desktop-ui-state.json` stores it under one runtime
+    /// authority: two panes, the second focused.
+    const SESSION_SPLIT_FIXTURE: &str = r#"{"local":{"layout":{"kind":"split","id":"split-1","direction":"horizontal","children":[{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":["a","b"],"activeSessionId":"a"}},{"kind":"pane","pane":{"id":"pane-2","sessionIds":["c"],"activeSessionId":"c"}}],"sizes":[500,500]},"focusedPaneId":"pane-2"}}"#;
+
+    /// `session_split` is additive: a document that never had a split keeps
+    /// its exact bytes, and one that has a split saves and loads it back
+    /// unchanged under its authority.
+    #[test]
+    fn session_split_is_additive_and_round_trips_per_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut plain = DesktopUiStateV1::default();
+        plain.normalize().unwrap();
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("sessionSplit"), "{plain_json}");
+        store.save(&plain).unwrap();
+        let plain_bytes = std::fs::read(&path).unwrap();
+        let reloaded = store.load_read_only().unwrap().state;
+        assert!(reloaded.session_split.is_empty());
+        store.save(&reloaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), plain_bytes);
+
+        // A document written before the field existed still loads.
+        let mut legacy = serde_json::to_value(&plain).unwrap();
+        legacy.as_object_mut().unwrap().remove("sessionSplit");
+        let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.session_split.is_empty());
+
+        let mut state = plain.clone();
+        state.session_split =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap();
+        state.normalize().unwrap();
+        let compact = serde_json::to_string(&state).unwrap();
+        assert!(
+            compact.contains(&format!("\"sessionSplit\":{SESSION_SPLIT_FIXTURE}")),
+            "session split changed: {compact}"
+        );
+        store.save(&state).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = store.load_or_default(1).unwrap().state;
+        assert_eq!(loaded.session_split, state.session_split);
+        store.save(&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // The split is desktop-local presentation: it is not sidebar state.
+        assert_eq!(loaded.sidebar, state.sidebar);
+    }
+
+    #[test]
+    fn session_split_normalization_bounds_authorities_and_spent_splits() {
+        let split: crate::PaneLayout =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap()
+                .remove("local")
+                .unwrap();
+        let mut state = DesktopUiStateV1::default();
+        for index in 0..SESSION_SPLIT_AUTHORITY_LIMIT + 3 {
+            state
+                .session_split
+                .insert(format!("server:{index:02}"), split.clone());
+        }
+        // One pane showing one session is the plain session view.
+        state.session_split.insert(
+            "local".into(),
+            crate::PaneLayout::single_pane("pane-1", &["a".to_string()]),
+        );
+        state.session_split.insert("   ".into(), split.clone());
+        state.normalize().unwrap();
+        assert_eq!(state.session_split.len(), SESSION_SPLIT_AUTHORITY_LIMIT);
+        assert!(!state.session_split.contains_key("local"));
+        assert!(!state.session_split.contains_key("   "));
+        assert!(state.session_split.values().all(|layout| layout == &split));
     }
 
     #[test]
