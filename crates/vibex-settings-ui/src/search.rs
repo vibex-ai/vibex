@@ -665,6 +665,27 @@ pub fn settings_search_candidates_with_visibility(
         // Phone
         SettingsSearchCandidate {
             section: SettingsSection::Phone,
+            title: t("Paired phones", "已配对手机", "已配對手機"),
+            description: t(
+                "Paired mobile devices and per-device phone control switches",
+                "已配对手机设备列表与单台设备的手机控制开关",
+                "已配對手機裝置清單與單台裝置的手機控制開關",
+            ),
+            keywords: &[
+                "phone",
+                "phone control",
+                "paired",
+                "mobile",
+                "device",
+                "android",
+                "手机",
+                "手机控制",
+                "配对",
+                "设备",
+            ],
+        },
+        SettingsSearchCandidate {
+            section: SettingsSection::Phone,
             title: t("Phone live preview", "手机实时预览", "手機即時預覽"),
             description: t(
                 "Live preview toggle, Relay route policy, and resolution",

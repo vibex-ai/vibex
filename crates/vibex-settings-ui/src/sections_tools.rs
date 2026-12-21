@@ -12,12 +12,13 @@ use vibex_desktop_model::{
 
 use crate::{
     bridge::{
-        ComputerReadinessKind, SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot,
+        ComputerReadinessKind, PairedPhoneDeviceRow, PhoneDeviceTone, PhoneDevicesStatus,
+        SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot,
     },
     controls::{
-        DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, primary_btn,
-        secondary_btn, segmented_control, select_dropdown, setting_row, settings_card,
-        status_badge, text_field, toggle_switch,
+        DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, ghost_btn,
+        primary_btn, secondary_btn, segmented_control, select_dropdown, setting_row, settings_card,
+        status_badge, text_field, toggle_switch, toggle_switch_keyed,
     },
     icons,
     state::{ActiveSettingsModal, SettingsUiSignals},
@@ -1089,6 +1090,7 @@ pub fn render_phone_page(
     bridge: Arc<SettingsBridge>,
 ) -> AnyElement {
     let locale = snap.locale;
+    let devices_card = render_paired_phones_card(snap, stacked, signals, theme, bridge.clone());
     let ph = &snap.phone;
     let live = ph.live_preview_enabled;
     let b_live = bridge.clone();
@@ -1246,7 +1248,305 @@ pub fn render_phone_page(
         .flex_col()
         .w_full()
         .gap(px(20.0))
+        .child(devices_card)
         .child(live_card)
         .child(bw_card)
         .into_element()
+}
+
+fn phone_device_tone_color(tone: PhoneDeviceTone, theme: SettingsTheme) -> Hsla {
+    match tone {
+        PhoneDeviceTone::Muted => theme.fg_muted,
+        PhoneDeviceTone::Info => theme.info,
+        PhoneDeviceTone::Success => theme.success,
+        PhoneDeviceTone::Warning => theme.warning,
+        PhoneDeviceTone::Danger => theme.danger,
+    }
+}
+
+fn render_paired_phones_card(
+    snap: &SettingsSnapshot,
+    stacked: bool,
+    signals: SettingsUiSignals,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> View {
+    let locale = snap.locale;
+    let pd = &snap.phone_devices;
+    let card_title = locale.tr("Paired phones", "已配对手机", "已配對手機");
+    let card_desc = locale.tr(
+        "Allow Agents to control paired phones on an isolated virtual screen.",
+        "开启后，Agent 可在虚拟副屏中操作对应手机。",
+        "開啟後，Agent 可於虛擬副屏中操作對應手機。",
+    );
+    let card_highlighted = is_highlighted(signals, card_title);
+
+    let trailing = if pd.status == PhoneDevicesStatus::Unavailable {
+        None
+    } else {
+        let b_pair = bridge.clone();
+        let b_refresh = bridge.clone();
+        let is_loading = pd.status == PhoneDevicesStatus::Loading;
+        Some(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(secondary_btn(
+                    locale.tr("Connect a device", "连接设备", "連接裝置"),
+                    Some(icons::smartphone()),
+                    false,
+                    false,
+                    26.0,
+                    theme,
+                    move || b_pair.send(SettingsCommand::OpenPhonePairing),
+                ))
+                .child(ghost_btn(
+                    locale.tr("Refresh", "刷新", "重新整理"),
+                    Some(icons::refresh()),
+                    false,
+                    is_loading,
+                    26.0,
+                    theme,
+                    move || b_refresh.send(SettingsCommand::RefreshPhoneDevices),
+                ))
+                .into_element(),
+        )
+    };
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    match pd.status {
+        PhoneDevicesStatus::Loading => {
+            rows.push(setting_row(
+                card_title,
+                None,
+                status_badge(locale.tr("Loading", "加载中", "載入中"), theme.fg_muted)
+                    .into_element(),
+                stacked,
+                card_highlighted,
+                theme,
+            ));
+        }
+        PhoneDevicesStatus::Unavailable => {
+            rows.push(card_block(
+                callout_banner(
+                    icons::info(),
+                    locale.tr(
+                        "Paired phones are managed by the local runtime. Switch to the local runtime to view them and change phone control access.",
+                        "已配对手机由本机运行时管理。请切换到本机运行时查看并调节手机控制开关。",
+                        "已配對手機由本機執行階段管理。請切換到本機執行階段檢視並調整手機控制開關。",
+                    ),
+                    theme.info,
+                    None,
+                    theme,
+                ),
+                card_highlighted,
+                theme,
+            ));
+        }
+        PhoneDevicesStatus::Ready => {
+            if pd.devices.is_empty() {
+                rows.push(card_block(
+                    callout_banner(
+                        icons::smartphone(),
+                        locale.tr(
+                            "No paired phones yet. Connect a phone to enable phone control.",
+                            "暂无已配对手机。请先连接并配对手机后再开启手机控制。",
+                            "尚無已配對手機。請先連接並配對手機後再開啟手機控制。",
+                        ),
+                        theme.info,
+                        None,
+                        theme,
+                    ),
+                    card_highlighted,
+                    theme,
+                ));
+            } else {
+                for (ix, dev) in pd.devices.iter().enumerate() {
+                    let busy = pd.busy_ids.contains(&dev.device_id);
+                    let row_highlighted =
+                        (card_highlighted && ix == 0) || is_highlighted(signals, &dev.name);
+                    rows.push(render_paired_phone_row(
+                        dev,
+                        busy,
+                        stacked,
+                        row_highlighted,
+                        locale,
+                        theme,
+                        bridge.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(error) = pd.error.as_deref() {
+        rows.push(card_block(
+            callout_banner(icons::x_circle(), error, theme.danger, None, theme),
+            false,
+            theme,
+        ));
+    }
+
+    settings_card(Some(card_title), Some(card_desc), trailing, rows, theme)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_paired_phone_row(
+    dev: &PairedPhoneDeviceRow,
+    busy: bool,
+    stacked: bool,
+    highlighted: bool,
+    locale: SettingsLocale,
+    theme: SettingsTheme,
+    bridge: Arc<SettingsBridge>,
+) -> AnyElement {
+    let icon_color = if dev.online {
+        theme.primary
+    } else {
+        theme.fg_muted
+    };
+
+    let mut title_line = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w(px(0.0))
+        .child(
+            text(dev.name.clone())
+                .min_w(px(0.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+
+    if dev.online {
+        title_line = title_line.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.5))
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme.success),
+                )
+                .child(
+                    text(locale.tr("Online", "在线", "上線"))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.success),
+                ),
+        );
+    }
+
+    let meta_text = match (
+        dev.permission_label.trim().is_empty(),
+        dev.activity_label.trim().is_empty(),
+    ) {
+        (false, false) => format!("{} · {}", dev.permission_label, dev.activity_label),
+        (false, true) => dev.permission_label.clone(),
+        (true, false) => dev.activity_label.clone(),
+        (true, true) => String::new(),
+    };
+
+    let mut meta_line = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(6.0))
+        .min_w(px(0.0));
+
+    if !meta_text.is_empty() {
+        meta_line = meta_line.child(
+            text(meta_text)
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .tabular_nums()
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    if let Some((pill_label, pill_tone)) = dev.vscreen_pill.as_ref() {
+        meta_line = meta_line.child(status_badge(
+            pill_label.clone(),
+            phone_device_tone_color(*pill_tone, theme),
+        ));
+    }
+
+    let mut identity = view()
+        .flex_row()
+        .items_center()
+        .gap(px(11.0))
+        .min_w(px(0.0))
+        .child(
+            svg(icons::smartphone())
+                .size(px(16.0))
+                .flex_shrink_0()
+                .text_color(icon_color),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(2.5))
+                .child(title_line)
+                .child(meta_line),
+        );
+
+    if !stacked {
+        identity = identity.flex_1();
+    }
+
+    let did = dev.device_id.clone();
+    let allowed = dev.phone_control_allowed;
+    let control = view()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(8.0))
+        .child(
+            text(locale.tr("Phone control", "手机控制", "手機控制"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        )
+        .child(toggle_switch_keyed(
+            &dev.device_id,
+            allowed,
+            busy,
+            theme,
+            move || {
+                bridge.send(SettingsCommand::SetPhoneDeviceAllowed {
+                    device_id: did.clone(),
+                    allowed: !allowed,
+                });
+            },
+        ));
+
+    let inner = if stacked {
+        view()
+            .w_full()
+            .flex_col()
+            .items_stretch()
+            .gap(px(10.0))
+            .child(identity)
+            .child(control)
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(identity)
+            .child(control)
+    };
+
+    card_block(inner.into_element(), highlighted, theme)
 }

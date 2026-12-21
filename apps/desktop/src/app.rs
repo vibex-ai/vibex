@@ -18,6 +18,8 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 #[path = "app_compute_workers.rs"]
 mod app_compute_workers;
+#[path = "app_phone_devices.rs"]
+mod app_phone_devices;
 #[path = "bot_nsh_host.rs"]
 mod bot_nsh_host;
 #[path = "bot_wiring.rs"]
@@ -77289,6 +77291,7 @@ impl VibexWorkbench {
             // finishes so clearing undo/notes never flashes the fading surface.
             settings.closing_dialog = true;
             settings.shortcut_note = None;
+            settings.phone_devices.stop_polling();
         });
         cx.notify();
     }
@@ -129604,6 +129607,8 @@ struct FoundationSettings {
     local_clients_task: Option<Task<()>>,
     /// The Compute workers page: workers, jobs, receipts, and its tasks.
     compute_workers: app_compute_workers::ComputeWorkersHost,
+    /// The Phone control page: paired phones, live presence, and allowlist tasks.
+    phone_devices: app_phone_devices::PhoneDevicesHost,
     storage_cleanup_task: Option<Task<()>>,
     /// Where the host's browser profiles stand for the import dialog.
     browser_profile_sources: SettingsBrowserProfileSources,
@@ -129802,6 +129807,7 @@ impl FoundationSettings {
             local_clients_status: LocalClientsSettingsState::Unloaded,
             local_clients_task: None,
             compute_workers: Default::default(),
+            phone_devices: Default::default(),
             storage_cleanup_task: None,
             browser_profile_sources: SettingsBrowserProfileSources::Unloaded,
             browser_profile_scan_task: None,
@@ -129861,6 +129867,7 @@ impl FoundationSettings {
         self.scroll_to_target = None;
         self.operator_access.reset_loaded();
         self.im_channels.reset_loaded();
+        self.phone_devices.stop_polling();
         self.activate_settings_section(SettingsSection::General, cx);
         cx.notify();
     }
@@ -129902,6 +129909,14 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Connections {
             self.reload_connections_profiles();
+        }
+        if section == SettingsSection::Phone {
+            let settings = cx.entity();
+            cx.defer(move |cx| {
+                settings.update(cx, |settings, cx| settings.refresh_phone_devices(cx));
+            });
+        } else {
+            self.phone_devices.stop_polling();
         }
         if section == SettingsSection::ComputeWorkers {
             let settings = cx.entity();
@@ -132417,6 +132432,7 @@ impl FoundationSettings {
     fn close_settings_and_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.closing_dialog = true;
         self.archived_preview = None;
+        self.phone_devices.stop_polling();
         let _ = self.workbench.update(cx, |wb, cx| {
             wb.settings_open = false;
             wb.settings_snapshot = None;
@@ -133866,6 +133882,7 @@ impl FoundationSettings {
             theme_palette_cards: self.theme_palette_cards.clone(),
             proxy_testing: self.proxy_test_task.is_some(),
             local_clients,
+            phone_devices: Arc::new(self.phone_devices.snapshot()),
             compute_workers: Arc::new(self.compute_workers.snapshot()),
             connections,
             operator_access,
@@ -134698,6 +134715,21 @@ impl FoundationSettings {
             }
 
             // Phone
+            SettingsCommand::RefreshPhoneDevices => {
+                self.refresh_phone_devices(cx);
+            }
+            SettingsCommand::SetPhoneDeviceAllowed { device_id, allowed } => {
+                self.set_phone_device_allowed(device_id, allowed, cx);
+            }
+            SettingsCommand::OpenPhonePairing => {
+                self.close_settings_and_dialogs(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_pairing(window, cx);
+                    });
+                });
+            }
             SettingsCommand::SetPhoneLivePreviewEnabled(enabled) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     let mut next = wb.ui_state.phone.clone();

@@ -218,6 +218,54 @@ pub enum LocalClientsStatusSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// Tools & Control: Phone control paired devices
+// ---------------------------------------------------------------------------
+
+/// Availability state of the paired phones list on the Phone control page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneDevicesStatus {
+    #[default]
+    Loading,
+    Ready,
+    /// Desktop is attached to a remote runtime; paired phones belong to the
+    /// local runtime they are paired with.
+    Unavailable,
+}
+
+/// Semantic tone for a phone device's virtual-screen / control-state badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneDeviceTone {
+    #[default]
+    Muted,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// One active paired phone shown on the Phone control settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PairedPhoneDeviceRow {
+    pub device_id: String,
+    pub name: String,
+    pub permission_label: String,
+    pub activity_label: String,
+    pub online: bool,
+    pub phone_control_allowed: bool,
+    pub vscreen_pill: Option<(String, PhoneDeviceTone)>,
+}
+
+/// Snapshot of paired phone devices on the Phone control settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PhoneDevicesSnapshot {
+    pub status: PhoneDevicesStatus,
+    pub devices: Vec<PairedPhoneDeviceRow>,
+    /// Device ids with an allowlist update in flight.
+    pub busy_ids: Vec<String>,
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Tools & Control: Compute workers (issue #45)
 // ---------------------------------------------------------------------------
 
@@ -1039,6 +1087,7 @@ pub struct SettingsSnapshot {
     pub theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub proxy_testing: bool,
     pub local_clients: LocalClientsStatusSnapshot,
+    pub phone_devices: Arc<PhoneDevicesSnapshot>,
     pub compute_workers: Arc<ComputeWorkersSnapshot>,
 
     // Domain snapshots (Arc-shared to avoid deep cloning unchanged domains)
@@ -1112,6 +1161,7 @@ impl Default for SettingsSnapshot {
             theme_palette_cards: Arc::from([]),
             proxy_testing: false,
             local_clients: LocalClientsStatusSnapshot::Loading,
+            phone_devices: Arc::new(PhoneDevicesSnapshot::default()),
             compute_workers: Arc::new(ComputeWorkersSnapshot::default()),
             connections: Arc::new(ConnectionsSnapshot::default()),
             operator_access: Arc::new(OperatorAccessSnapshot::default()),
@@ -1312,6 +1362,12 @@ pub enum SettingsCommand {
     SetComputerWaylandOptIn(Option<bool>),
 
     // Phone
+    RefreshPhoneDevices,
+    SetPhoneDeviceAllowed {
+        device_id: String,
+        allowed: bool,
+    },
+    OpenPhonePairing,
     SetPhoneLivePreviewEnabled(bool),
     SetPhoneLivePreviewRoute(PhoneLivePreviewRoute),
     SetPhoneLivePreviewMaxWidth(u32),

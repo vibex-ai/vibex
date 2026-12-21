@@ -64,6 +64,11 @@ fn next_control_key(prefix: &str, suffix: &str) -> Arc<str> {
     }
 }
 
+fn stable_control_key(prefix: &str, id: &str) -> Arc<str> {
+    let scope = CONTROL_KEY_SCOPE.with(Cell::get);
+    Arc::from(format!("settings:s{scope}:{prefix}:id:{id}"))
+}
+
 fn record_switch_toggle(key: Arc<str>, prev_checked: bool) {
     LAST_TOGGLED_SWITCH.with(|slot| {
         *slot.borrow_mut() = Some((key, prev_checked, Instant::now()));
@@ -607,6 +612,30 @@ pub fn toggle_switch(
     on_toggle: impl Fn() + 'static,
 ) -> AnyElement {
     let sw_key = next_control_key("sw", "");
+    toggle_switch_with_key(sw_key, checked, disabled, theme, on_toggle)
+}
+
+/// Toggle switch keyed by a stable domain identifier (e.g. device id) rather
+/// than render position, so reordering or refreshing a dynamic list never
+/// attaches a slide animation to the wrong row.
+pub fn toggle_switch_keyed(
+    domain_key: &str,
+    checked: bool,
+    disabled: bool,
+    theme: SettingsTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
+    let sw_key = stable_control_key("sw", domain_key);
+    toggle_switch_with_key(sw_key, checked, disabled, theme, on_toggle)
+}
+
+fn toggle_switch_with_key(
+    sw_key: Arc<str>,
+    checked: bool,
+    disabled: bool,
+    theme: SettingsTheme,
+    on_toggle: impl Fn() + 'static,
+) -> AnyElement {
     let slide_delta_x = take_switch_slide_delta(&sw_key, checked);
     let track_bg = if checked {
         theme.primary
