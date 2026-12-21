@@ -207,6 +207,8 @@ pub struct AgentMatrixRowView {
 pub struct McpServerItemView {
     pub id: String,
     pub display_name: String,
+    pub icon_uri: Option<String>,
+    pub icon_svg: Option<String>,
     pub transport_label: String,
     pub scope_label: String,
     pub endpoint_summary: String,
@@ -221,6 +223,8 @@ pub struct McpServerItemView {
 pub struct SkillItemView {
     pub id: String,
     pub display_name: String,
+    pub icon_uri: Option<String>,
+    pub icon_svg: Option<String>,
     pub source_label: String,
     pub scope_label: String,
     pub description: Option<String>,
@@ -1391,7 +1395,12 @@ fn render_mcp_tab(
                                 confirm_delete_id.set(None);
                                 active_sheet.set(ActiveSheet::Mcp(id_detail.clone()));
                             })
-                            .child(tinted_icon_tile(icon!("plug-zap"), theme::accent_blue()))
+                            .child(resource_icon_tile(
+                                item.icon_uri.as_deref(),
+                                item.icon_svg.as_deref(),
+                                icon!("plug-zap"),
+                                theme::accent_blue(),
+                            ))
                             .child(
                                 view()
                                     .flex_1()
@@ -1534,7 +1543,12 @@ fn render_skills_tab(
                                 confirm_delete_id.set(None);
                                 active_sheet.set(ActiveSheet::Skill(id_detail.clone()));
                             })
-                            .child(tinted_icon_tile(icon!("sparkles"), theme::accent_purple()))
+                            .child(resource_icon_tile(
+                                item.icon_uri.as_deref(),
+                                item.icon_svg.as_deref(),
+                                icon!("sparkles"),
+                                theme::accent_purple(),
+                            ))
                             .child(
                                 view()
                                     .flex_1()
@@ -2300,11 +2314,43 @@ fn render_mcp_detail_sheet(
         .child(
             tonal_card()
                 .p(px(14.0))
-                .gap(px(6.0))
-                .child(kv_line(
-                    copy::text("Transport", "协议类型", "傳輸協定"),
-                    format!("{} · {}", item.transport_label, item.scope_label),
-                ))
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(resource_icon_tile(
+                            item.icon_uri.as_deref(),
+                            item.icon_svg.as_deref(),
+                            icon!("plug-zap"),
+                            theme::accent_blue(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(item.display_name.clone())
+                                        .truncate()
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(format!(
+                                        "{} · {}",
+                                        item.transport_label, item.scope_label
+                                    ))
+                                    .truncate()
+                                    .text_size(px(theme::font_hint()))
+                                    .text_color(theme::text_muted),
+                                ),
+                        ),
+                )
                 .children((!item.endpoint_summary.is_empty()).then(|| {
                     kv_line(
                         copy::text("Endpoint", "地址 / 命令", "端點 / 指令"),
@@ -2435,11 +2481,40 @@ fn render_skill_detail_sheet(
         .child(
             tonal_card()
                 .p(px(14.0))
-                .gap(px(6.0))
-                .child(kv_line(
-                    copy::text("Source", "来源", "來源"),
-                    format!("{} · {}", item.source_label, item.scope_label),
-                ))
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(resource_icon_tile(
+                            item.icon_uri.as_deref(),
+                            item.icon_svg.as_deref(),
+                            icon!("sparkles"),
+                            theme::accent_purple(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    text(item.display_name.clone())
+                                        .truncate()
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    text(format!("{} · {}", item.source_label, item.scope_label))
+                                        .truncate()
+                                        .text_size(px(theme::font_hint()))
+                                        .text_color(theme::text_muted),
+                                ),
+                        ),
+                )
                 .children(item.description.clone().map(|desc| {
                     text(desc)
                         .text_size(px(theme::font_caption()))
@@ -2734,6 +2809,46 @@ fn tinted_icon_tile(icon: ImageSrc, accent: Hsla) -> View {
         .items_center()
         .justify_center()
         .child(svg(icon).size(px(17.0)).text_color(accent))
+}
+
+fn resource_icon_tile(
+    icon_uri: Option<&str>,
+    icon_svg: Option<&str>,
+    fallback: ImageSrc,
+    accent: Hsla,
+) -> View {
+    if let Some(svg_markup) = icon_svg.filter(|s| !s.trim().is_empty()) {
+        return view()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .rounded(px(10.0))
+            .bg(theme::block_inset)
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+            .child(
+                image(ImageSrc::svg_markup(svg_markup))
+                    .size(px(30.0))
+                    .rounded(px(7.0)),
+            );
+    }
+    if let Some(uri) = icon_uri.filter(|s| !s.trim().is_empty()) {
+        return view()
+            .size(px(36.0))
+            .flex_shrink_0()
+            .rounded(px(10.0))
+            .bg(theme::block_inset)
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+            .child(
+                image(ImageSrc::from(uri.to_string()))
+                    .size(px(32.0))
+                    .rounded(px(8.0))
+                    .object_fit(nsh_core::ResizeMode::Contain),
+            );
+    }
+    tinted_icon_tile(fallback, accent)
 }
 
 fn mini_stat_well(label: &'static str, value: String, tone: ManagementTone) -> impl IntoElement {

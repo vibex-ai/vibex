@@ -403,6 +403,13 @@ enum ChartMetricMode {
     Turns,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HeatmapSpanMode {
+    #[default]
+    Recent,
+    FullYear,
+}
+
 type Action = Rc<dyn Fn()>;
 
 /// Reactive state and callbacks for the mobile Usage Statistics page.
@@ -477,12 +484,14 @@ pub fn usage_page(host: UsageHost) -> impl IntoElement {
     let chart_tab = signal(ChartViewTab::Trend);
     let trend_mode = signal(TrendMode::Stacked);
     let heatmap_metric = signal(ChartMetricMode::Tokens);
+    let heatmap_span = signal(HeatmapSpanMode::Recent);
     let model_share_metric = signal(ChartMetricMode::Tokens);
     let selected_bucket = signal(None::<usize>);
     let selected_heatmap_day = signal(None::<usize>);
     let selected_model_day = signal(None::<usize>);
     let highlight_model_series = signal(None::<usize>);
     let chart_width = signal(340.0_f32);
+    let heatmap_width = signal(340.0_f32);
     let model_chart_width = signal(340.0_f32);
     let ranked_tab = signal(UsageRankedTabView::Models);
     let ranked_search = signal(String::new());
@@ -829,12 +838,14 @@ pub fn usage_page(host: UsageHost) -> impl IntoElement {
                                     chart_tab,
                                     trend_mode,
                                     heatmap_metric,
+                                    heatmap_span,
                                     model_share_metric,
                                     selected_bucket,
                                     selected_heatmap_day,
                                     selected_model_day,
                                     highlight_model_series,
                                     chart_width,
+                                    heatmap_width,
                                     model_chart_width,
                                 ));
 
@@ -1172,12 +1183,14 @@ fn visualization_card(
     chart_tab: Signal<ChartViewTab>,
     trend_mode: Signal<TrendMode>,
     heatmap_metric: Signal<ChartMetricMode>,
+    heatmap_span: Signal<HeatmapSpanMode>,
     model_share_metric: Signal<ChartMetricMode>,
     selected_bucket: Signal<Option<usize>>,
     selected_heatmap_day: Signal<Option<usize>>,
     selected_model_day: Signal<Option<usize>>,
     highlight_model_series: Signal<Option<usize>>,
     chart_width: Signal<f32>,
+    heatmap_width: Signal<f32>,
     model_chart_width: Signal<f32>,
 ) -> impl IntoElement {
     let tab = chart_tab.get();
@@ -1236,10 +1249,14 @@ fn visualization_card(
             chart_width,
         )
         .into_element(),
-        ChartViewTab::Heatmap => {
-            render_heatmap_body(snap.heatmap.clone(), heatmap_metric, selected_heatmap_day)
-                .into_element()
-        }
+        ChartViewTab::Heatmap => render_heatmap_body(
+            snap.heatmap.clone(),
+            heatmap_metric,
+            heatmap_span,
+            selected_heatmap_day,
+            heatmap_width,
+        )
+        .into_element(),
         ChartViewTab::Models => render_model_share_body(
             snap.model_share.clone(),
             model_share_metric,
@@ -1590,34 +1607,55 @@ fn render_trend_body(
 }
 
 // ---------------------------------------------------------------------------
-// 2b. Annual Activity Heatmap (Horizontally scrollable GPU Canvas)
+// 2b. Annual Activity Heatmap (Fit-to-width Recent 5M + Scrollable 1Y Canvas)
 // ---------------------------------------------------------------------------
+
+const HEATMAP_RECENT_WEEKS: usize = 20;
 
 fn render_heatmap_body(
     heatmap: UsageHeatmapView,
     metric_sig: Signal<ChartMetricMode>,
+    span_sig: Signal<HeatmapSpanMode>,
     selected_day: Signal<Option<usize>>,
+    width_sig: Signal<f32>,
 ) -> impl IntoElement {
-    let days_arc: Arc<[UsageHeatmapDayView]> = heatmap.days.into();
-    let day_count = days_arc.len();
-    let start_row = heatmap.start_weekday.min(6);
-    let max_tokens = heatmap.max_tokens;
-    let max_turns = heatmap.max_turns;
-    let active_days = heatmap.active_days;
+    let all_days: Arc<[UsageHeatmapDayView]> = heatmap.days.into();
+    let total_days = all_days.len();
+    let all_start_row = heatmap.start_weekday.min(6);
+    let total_active_days = heatmap.active_days;
+
+    let row_count = 7usize;
+    let all_columns = (all_start_row + total_days).div_ceil(row_count).max(1);
+    let can_switch_span = all_columns > HEATMAP_RECENT_WEEKS;
+
+    // Trailing 20-week window aligned to Monday so recent usage fills the phone
+    // width immediately without requiring horizontal scrolling.
+    let recent_start_idx = if can_switch_span {
+        let first_col = all_columns - HEATMAP_RECENT_WEEKS;
+        (first_col * row_count).saturating_sub(all_start_row)
+    } else {
+        0
+    };
+    let recent_has_activity = all_days[recent_start_idx..]
+        .iter()
+        .any(|d| d.tokens > 0 || d.turns > 0);
 
     let sub_header = view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .child(
             text(copy::fill(
                 "{n} active days",
                 "{n} 天活跃",
                 "{n} 天活躍",
-                &[("n", active_days.to_string())],
+                &[("n", total_active_days.to_string())],
             ))
+            .truncate()
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .text_size(px(theme::font_hint()))
             .font_weight(FontWeight::MEDIUM)
             .tabular_nums()
@@ -1627,23 +1665,49 @@ fn render_heatmap_body(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(theme::fill)
-                .child(small_mode_chip(
-                    copy::text("Tokens", "Tokens", "Tokens"),
-                    move || metric_sig.get() == ChartMetricMode::Tokens,
-                    move || metric_sig.set(ChartMetricMode::Tokens),
-                ))
-                .child(small_mode_chip(
-                    copy::text("Turns", "轮次", "輪次"),
-                    move || metric_sig.get() == ChartMetricMode::Turns,
-                    move || metric_sig.set(ChartMetricMode::Turns),
-                )),
+                .flex_shrink_0()
+                .gap(px(6.0))
+                .children(can_switch_span.then(|| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(theme::fill)
+                        .child(small_mode_chip(
+                            copy::text("5M", "近5月", "近5月"),
+                            move || span_sig.get() == HeatmapSpanMode::Recent,
+                            move || span_sig.set(HeatmapSpanMode::Recent),
+                        ))
+                        .child(small_mode_chip(
+                            copy::text("1Y", "全年", "全年"),
+                            move || span_sig.get() == HeatmapSpanMode::FullYear,
+                            move || span_sig.set(HeatmapSpanMode::FullYear),
+                        ))
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(theme::fill)
+                        .child(small_mode_chip(
+                            copy::text("Tokens", "Tokens", "Tokens"),
+                            move || metric_sig.get() == ChartMetricMode::Tokens,
+                            move || metric_sig.set(ChartMetricMode::Tokens),
+                        ))
+                        .child(small_mode_chip(
+                            copy::text("Turns", "轮次", "輪次"),
+                            move || metric_sig.get() == ChartMetricMode::Turns,
+                            move || metric_sig.set(ChartMetricMode::Turns),
+                        )),
+                ),
         );
 
-    if day_count == 0 {
+    if total_days == 0 {
         return view()
             .w_full()
             .flex_col()
@@ -1657,111 +1721,189 @@ fn render_heatmap_body(
             .into_element();
     }
 
-    let row_count = 7usize;
-    let columns = (start_row + day_count).div_ceil(row_count).max(1);
-    let cell_size = 12.0_f32;
-    let gap = 3.0_f32;
-    let label_left = 22.0_f32;
+    let label_left = 20.0_f32;
     let header_top = 18.0_f32;
-    let canvas_w = label_left + columns as f32 * (cell_size + gap) + 4.0;
-    let canvas_h = header_top + row_count as f32 * cell_size + (row_count - 1) as f32 * gap + 4.0;
+    let gap = 3.0_f32;
+    let cell_h = 13.0_f32;
+    let canvas_h = header_top + row_count as f32 * cell_h + (row_count - 1) as f32 * gap + 4.0;
 
-    // Collect deduplicated month markers along top edge.
-    let mut month_markers: Vec<(usize, String)> = Vec::new();
-    let mut last_col: Option<usize> = None;
-    for col in 0..columns {
-        let entry_idx = col
-            .checked_mul(row_count)
-            .and_then(|s| s.checked_sub(start_row));
-        if let Some(label) = entry_idx
-            .and_then(|i| days_arc.get(i))
-            .and_then(|d| d.month_label.as_ref())
-            && last_col.is_none_or(|prev| col.saturating_sub(prev) >= 3)
-        {
-            last_col = Some(col);
-            month_markers.push((col, label.clone()));
-        }
-    }
-    let month_markers: Arc<[(usize, String)]> = month_markers.into();
+    let canvas_days = all_days.clone();
+    let matrix_view = dynamic(move || {
+        // When the user only has historical usage older than 5 months, show the
+        // full-year view even if `Recent` is selected so active cells are visible.
+        let use_full_year = can_switch_span
+            && (span_sig.get() == HeatmapSpanMode::FullYear
+                || (!recent_has_activity && total_active_days > 0));
 
-    let p_days = days_arc.clone();
-    let p_months = month_markers;
-    let hm_canvas = canvas(move || {
-        let metric = metric_sig.get();
-        let active_idx = selected_day.get();
-        let maximum = match metric {
-            ChartMetricMode::Tokens => max_tokens,
-            ChartMetricMode::Turns => max_turns,
+        let (window_offset, start_row) = if use_full_year || !can_switch_span {
+            (0usize, all_start_row)
+        } else {
+            (
+                recent_start_idx,
+                (all_start_row + recent_start_idx) % row_count,
+            )
         };
+        let slice_len = canvas_days.len().saturating_sub(window_offset);
+        let columns = (start_row + slice_len).div_ceil(row_count).max(1);
 
-        let mut p = Painter::new();
-        let muted = theme::text_muted();
-
-        // Month labels
-        p = p
-            .font("10px sans-serif")
-            .text_align(CanvasTextAlign::Left)
-            .text_baseline(CanvasTextBaseline::Top)
-            .fill_color(muted);
-        for (col, label) in p_months.iter() {
-            let x = label_left + *col as f32 * (cell_size + gap);
-            p = p.fill_text(label, x, 1.0);
+        let mut window_max_tokens = 0_u64;
+        let mut window_max_turns = 0_u64;
+        for day in &canvas_days[window_offset..] {
+            window_max_tokens = window_max_tokens.max(day.tokens);
+            window_max_turns = window_max_turns.max(day.turns);
         }
 
-        // Weekday labels (Mon / Wed / Fri)
-        p = p
-            .text_align(CanvasTextAlign::Left)
-            .text_baseline(CanvasTextBaseline::Middle)
-            .fill_color(muted);
-        let wd_labels = [
-            (0usize, copy::text("M", "一", "一")),
-            (2usize, copy::text("W", "三", "三")),
-            (4usize, copy::text("F", "五", "五")),
-        ];
-        for (row, lbl) in wd_labels {
-            let y = header_top + row as f32 * (cell_size + gap) + cell_size * 0.5;
-            p = p.fill_text(lbl, 0.0, y);
-        }
-
-        // Cells
+        // Collect deduplicated month markers along top edge.
+        let mut month_markers: Vec<(usize, String)> = Vec::new();
+        let mut last_col: Option<usize> = None;
         for col in 0..columns {
-            for row in 0..row_count {
-                let slot = col * row_count + row;
-                let Some(entry_idx) = slot.checked_sub(start_row) else {
-                    continue;
-                };
-                let Some(day) = p_days.get(entry_idx) else {
-                    continue;
-                };
-                let val = match metric {
-                    ChartMetricMode::Tokens => day.tokens,
-                    ChartMetricMode::Turns => day.turns,
-                };
-                let level = heatmap_level(val, maximum);
-                let x = label_left + col as f32 * (cell_size + gap);
-                let y = header_top + row as f32 * (cell_size + gap);
-                let rect = bounds(point(px(x), px(y)), size(px(cell_size), px(cell_size)));
-
-                p = p
-                    .fill_color(heatmap_level_color(level))
-                    .begin_path()
-                    .round_rect(rect, px(3.0))
-                    .fill();
-
-                if active_idx == Some(entry_idx) {
-                    p = p
-                        .stroke_color(theme::foreground())
-                        .line_width(px(1.5))
-                        .begin_path()
-                        .round_rect(rect, px(3.0))
-                        .stroke();
-                }
+            let local_idx = col
+                .checked_mul(row_count)
+                .and_then(|s| s.checked_sub(start_row));
+            let month_opt = local_idx.and_then(|i| {
+                let day = canvas_days.get(window_offset + i)?;
+                day.month_label.clone().or_else(|| {
+                    (col == 0)
+                        .then(|| month_label_from_iso_date(&day.date_label))
+                        .flatten()
+                })
+            });
+            if let Some(label) = month_opt
+                && last_col.is_none_or(|prev| col.saturating_sub(prev) >= 3)
+            {
+                last_col = Some(col);
+                month_markers.push((col, label));
             }
         }
-        p
+        let month_markers: Arc<[(usize, String)]> = month_markers.into();
+
+        if use_full_year {
+            let cell_w = 12.0_f32;
+            let full_w = label_left + columns as f32 * (cell_w + gap) + 4.0;
+            let p_days = canvas_days.clone();
+            let p_months = month_markers;
+            let hm_canvas = canvas(move || {
+                paint_heatmap_grid(
+                    &p_days[window_offset..],
+                    window_offset,
+                    start_row,
+                    columns,
+                    &p_months,
+                    metric_sig.get(),
+                    selected_day.get(),
+                    window_max_tokens,
+                    window_max_turns,
+                    label_left,
+                    header_top,
+                    cell_w,
+                    cell_h,
+                    gap,
+                )
+            });
+
+            let hm_scroll_ref = element_ref();
+            let scrolled_once = signal(false);
+
+            scroll()
+                .element_ref(&hm_scroll_ref)
+                .horizontal()
+                .w_full()
+                .h(px(canvas_h))
+                .child(
+                    view()
+                        .test_id("usage-heatmap-canvas")
+                        .flex_shrink_0()
+                        .w(px(full_w))
+                        .h(px(canvas_h))
+                        .relative()
+                        .on_layout(move |b: &Bounds<Points>| {
+                            if b.size.width.0 > 0.0 && !scrolled_once.get_untracked() {
+                                scrolled_once.set(true);
+                                hm_scroll_ref.scroll_to_end(false);
+                            }
+                        })
+                        .on_press(move |event: &PressEvent| {
+                            toggle_heatmap_hit(
+                                event,
+                                label_left,
+                                header_top,
+                                cell_w,
+                                cell_h,
+                                gap,
+                                columns,
+                                start_row,
+                                window_offset,
+                                slice_len,
+                                selected_day,
+                            );
+                        })
+                        .child(hm_canvas.w(px(full_w)).h(px(canvas_h))),
+                )
+                .into_element()
+        } else {
+            let p_days = canvas_days.clone();
+            let p_months = month_markers;
+            let hm_canvas = canvas(move || {
+                let w = width_sig.get().max(240.0);
+                let avail_w = (w - label_left - 2.0).max(120.0);
+                let cell_w = ((avail_w - gap * (columns.saturating_sub(1) as f32))
+                    / columns as f32)
+                    .clamp(8.0, 16.0);
+                paint_heatmap_grid(
+                    &p_days[window_offset..],
+                    window_offset,
+                    start_row,
+                    columns,
+                    &p_months,
+                    metric_sig.get(),
+                    selected_day.get(),
+                    window_max_tokens,
+                    window_max_turns,
+                    label_left,
+                    header_top,
+                    cell_w,
+                    cell_h,
+                    gap,
+                )
+            });
+
+            view()
+                .test_id("usage-heatmap-canvas")
+                .w_full()
+                .h(px(canvas_h))
+                .relative()
+                .on_layout(move |b: &Bounds<Points>| {
+                    let w = b.size.width.0;
+                    if w.is_finite() && w > 0.0 && (width_sig.get_untracked() - w).abs() > 1.0 {
+                        width_sig.set(w);
+                    }
+                })
+                .on_press(move |event: &PressEvent| {
+                    let w = width_sig.get_untracked().max(240.0);
+                    let avail_w = (w - label_left - 2.0).max(120.0);
+                    let cell_w = ((avail_w - gap * (columns.saturating_sub(1) as f32))
+                        / columns as f32)
+                        .clamp(8.0, 16.0);
+                    toggle_heatmap_hit(
+                        event,
+                        label_left,
+                        header_top,
+                        cell_w,
+                        cell_h,
+                        gap,
+                        columns,
+                        start_row,
+                        window_offset,
+                        slice_len,
+                        selected_day,
+                    );
+                })
+                .child(hm_canvas.size_full())
+                .into_element()
+        }
     });
 
-    let inspect_days = days_arc.clone();
+    let inspect_days = all_days;
     let inspection = dynamic(move || {
         if let Some(idx) = selected_day.get()
             && let Some(day) = inspect_days.get(idx)
@@ -1808,9 +1950,9 @@ fn render_heatmap_body(
             .gap(px(8.0))
             .child(
                 text(copy::text(
-                    "Swipe & tap any square",
-                    "横向滑动并点击方块查看单日用量",
-                    "橫向滑動並點擊方塊檢視單日用量",
+                    "Tap any square for day detail",
+                    "点击方块查看单日用量",
+                    "點擊方塊檢視單日用量",
                 ))
                 .flex_1()
                 .min_w(px(0.0))
@@ -1848,36 +1990,149 @@ fn render_heatmap_body(
         .flex_col()
         .gap(px(10.0))
         .child(sub_header)
-        .child(
-            scroll().horizontal().w_full().child(
-                view()
-                    .w(px(canvas_w))
-                    .h(px(canvas_h))
-                    .on_press(move |event: &PressEvent| {
-                        let rx = event.position.x.0 - label_left;
-                        let ry = event.position.y.0 - header_top;
-                        if rx >= 0.0 && ry >= 0.0 {
-                            let col = (rx / (cell_size + gap)).floor() as usize;
-                            let row = (ry / (cell_size + gap)).floor() as usize;
-                            if col < columns && row < row_count {
-                                let slot = col * row_count + row;
-                                if let Some(idx) = slot.checked_sub(start_row)
-                                    && idx < day_count
-                                {
-                                    if selected_day.get_untracked() == Some(idx) {
-                                        selected_day.set(None);
-                                    } else {
-                                        selected_day.set(Some(idx));
-                                    }
-                                }
-                            }
-                        }
-                    })
-                    .child(hm_canvas.size_full()),
-            ),
-        )
+        .child(matrix_view)
         .child(inspection)
         .into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_heatmap_grid(
+    days: &[UsageHeatmapDayView],
+    window_offset: usize,
+    start_row: usize,
+    columns: usize,
+    month_markers: &[(usize, String)],
+    metric: ChartMetricMode,
+    active_idx: Option<usize>,
+    max_tokens: u64,
+    max_turns: u64,
+    label_left: f32,
+    header_top: f32,
+    cell_w: f32,
+    cell_h: f32,
+    gap: f32,
+) -> Painter {
+    let row_count = 7usize;
+    let use_turns = metric == ChartMetricMode::Turns || (max_tokens == 0 && max_turns > 0);
+    let maximum = if use_turns { max_turns } else { max_tokens };
+
+    let mut p = Painter::new();
+    let muted = theme::text_muted();
+
+    // Month labels
+    p = p
+        .font("10px sans-serif")
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Top)
+        .fill_style(muted);
+    for (col, label) in month_markers {
+        let x = label_left + *col as f32 * (cell_w + gap);
+        p = p.fill_text(label, x, 1.0);
+    }
+
+    // Weekday labels (Mon / Wed / Fri)
+    p = p
+        .text_align(CanvasTextAlign::Left)
+        .text_baseline(CanvasTextBaseline::Middle)
+        .fill_style(muted);
+    let wd_labels = [
+        (0usize, copy::text("M", "一", "一")),
+        (2usize, copy::text("W", "三", "三")),
+        (4usize, copy::text("F", "五", "五")),
+    ];
+    for (row, lbl) in wd_labels {
+        let y = header_top + row as f32 * (cell_h + gap) + cell_h * 0.5;
+        p = p.fill_text(lbl, 0.0, y);
+    }
+
+    // Cells
+    for col in 0..columns {
+        for row in 0..row_count {
+            let slot = col * row_count + row;
+            let Some(local_idx) = slot.checked_sub(start_row) else {
+                continue;
+            };
+            let Some(day) = days.get(local_idx) else {
+                continue;
+            };
+            let val = if use_turns { day.turns } else { day.tokens };
+            let level = heatmap_level(val, maximum);
+            let x = label_left + col as f32 * (cell_w + gap);
+            let y = header_top + row as f32 * (cell_h + gap);
+            let rect = bounds(point(px(x), px(y)), size(px(cell_w), px(cell_h)));
+
+            p = p
+                .fill_color(heatmap_level_color(level))
+                .begin_path()
+                .round_rect(rect, px(3.0))
+                .fill();
+
+            if active_idx == Some(window_offset + local_idx) {
+                p = p
+                    .stroke_color(theme::foreground())
+                    .line_width(px(1.5))
+                    .begin_path()
+                    .round_rect(rect, px(3.0))
+                    .stroke();
+            }
+        }
+    }
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toggle_heatmap_hit(
+    event: &PressEvent,
+    label_left: f32,
+    header_top: f32,
+    cell_w: f32,
+    cell_h: f32,
+    gap: f32,
+    columns: usize,
+    start_row: usize,
+    window_offset: usize,
+    slice_len: usize,
+    selected_day: Signal<Option<usize>>,
+) {
+    let rx = event.position.x.0 - label_left;
+    let ry = event.position.y.0 - header_top;
+    if rx >= 0.0 && ry >= 0.0 {
+        let col = (rx / (cell_w + gap)).floor() as usize;
+        let row = (ry / (cell_h + gap)).floor() as usize;
+        if col < columns && row < 7 {
+            let slot = col * 7 + row;
+            if let Some(local_idx) = slot.checked_sub(start_row)
+                && local_idx < slice_len
+            {
+                let global_idx = window_offset + local_idx;
+                if selected_day.get_untracked() == Some(global_idx) {
+                    selected_day.set(None);
+                } else {
+                    selected_day.set(Some(global_idx));
+                }
+            }
+        }
+    }
+}
+
+fn month_label_from_iso_date(date_label: &str) -> Option<String> {
+    let month: u32 = date_label.get(5..7)?.parse().ok()?;
+    let label = match month {
+        1 => copy::text("Jan", "1月", "1月"),
+        2 => copy::text("Feb", "2月", "2月"),
+        3 => copy::text("Mar", "3月", "3月"),
+        4 => copy::text("Apr", "4月", "4月"),
+        5 => copy::text("May", "5月", "5月"),
+        6 => copy::text("Jun", "6月", "6月"),
+        7 => copy::text("Jul", "7月", "7月"),
+        8 => copy::text("Aug", "8月", "8月"),
+        9 => copy::text("Sep", "9月", "9月"),
+        10 => copy::text("Oct", "10月", "10月"),
+        11 => copy::text("Nov", "11月", "11月"),
+        12 => copy::text("Dec", "12月", "12月"),
+        _ => return None,
+    };
+    Some(label.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -3365,11 +3620,11 @@ fn heatmap_level(value: u64, maximum: u64) -> u8 {
 fn heatmap_level_color(level: u8) -> Hsla {
     let base = theme::accent_blue();
     match level {
-        0 => theme::block_inset(),
-        1 => base.alpha(0.24),
-        2 => base.alpha(0.46),
-        3 => base.alpha(0.70),
-        _ => base.alpha(0.95),
+        0 => theme::foreground().alpha(0.08),
+        1 => base.alpha(0.32),
+        2 => base.alpha(0.54),
+        3 => base.alpha(0.76),
+        _ => base.alpha(0.98),
     }
 }
 

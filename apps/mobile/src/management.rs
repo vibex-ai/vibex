@@ -3,11 +3,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     sync::Arc,
 };
 
+use base64::Engine as _;
 use nsh_core::prelude::*;
 use vibex_backend::{ManagementBackend, MutationRequest};
 use vibex_core::{
@@ -37,6 +38,18 @@ use vibex_mobile_ui::{
 
 use crate::session::detach;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedResourceIcon {
+    data_uri: Option<String>,
+    svg_markup: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceIconFetchKind {
+    McpMarketEntry,
+    MarketAssetUrl,
+}
+
 #[derive(Default)]
 struct ManagementCache {
     agents: Vec<AgentSnapshotEntry>,
@@ -51,6 +64,8 @@ struct ManagementCache {
     skills_loaded: bool,
     prompts: Vec<Prompt>,
     prompts_loaded: bool,
+    market_icons: HashMap<String, Option<CachedResourceIcon>>,
+    pending_icons: BTreeSet<String>,
     generation: u64,
 }
 
@@ -180,6 +195,9 @@ impl ManagementController {
                 && !cache.agents_loaded;
             if loaded && !force && !need_agents {
                 return;
+            }
+            if force && matches!(tab, ManagementTabView::Mcp | ManagementTabView::Skills) {
+                cache.market_icons.retain(|_, v| v.is_some());
             }
             cache.generation = cache.generation.wrapping_add(1);
             (loaded, need_agents, cache.generation)
@@ -312,6 +330,7 @@ impl ManagementController {
                             }
                             ctrl.project_agents();
                             ctrl.project_mcp();
+                            ctrl.ensure_mcp_icons();
                         }
                         Ok((Err(err), _)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
@@ -354,6 +373,7 @@ impl ManagementController {
                             }
                             ctrl.project_agents();
                             ctrl.project_skills();
+                            ctrl.ensure_skill_icons();
                         }
                         Ok((Err(err), _)) => ctrl.error.set(Some(err.message.into())),
                         Err(err) => ctrl.error.set(Some(err.to_string().into())),
@@ -1659,6 +1679,131 @@ impl ManagementController {
         self.routes.set(routes);
     }
 
+    fn ensure_mcp_icons(&self) {
+        let requests: Vec<(String, ResourceIconFetchKind)> = {
+            let mut cache = self.cache.borrow_mut();
+            let mut out = Vec::new();
+            let servers = cache.mcp_servers.clone();
+            for server in &servers {
+                if server.deleted_at_ms.is_some() {
+                    continue;
+                }
+                if let Some(entry_id) = mcp_market_entry_id(&server.tags)
+                    && !cache.market_icons.contains_key(entry_id)
+                    && cache.pending_icons.insert(entry_id.to_string())
+                {
+                    out.push((entry_id.to_string(), ResourceIconFetchKind::McpMarketEntry));
+                }
+                if let Some(url) = resource_market_icon_url(&server.tags)
+                    && !cache.market_icons.contains_key(url)
+                    && cache.pending_icons.insert(url.to_string())
+                {
+                    out.push((url.to_string(), ResourceIconFetchKind::MarketAssetUrl));
+                }
+            }
+            out
+        };
+        if !requests.is_empty() {
+            self.fetch_resource_icons(requests, true);
+        }
+    }
+
+    fn ensure_skill_icons(&self) {
+        let requests: Vec<(String, ResourceIconFetchKind)> = {
+            let mut cache = self.cache.borrow_mut();
+            let mut out = Vec::new();
+            let skills = cache.skills.clone();
+            for skill in &skills {
+                if skill.deleted_at_ms.is_some() {
+                    continue;
+                }
+                if let Some(url) = resource_market_icon_url(&skill.tags)
+                    && !cache.market_icons.contains_key(url)
+                    && cache.pending_icons.insert(url.to_string())
+                {
+                    out.push((url.to_string(), ResourceIconFetchKind::MarketAssetUrl));
+                }
+                if let Some(url) = skill
+                    .source_uri
+                    .as_deref()
+                    .and_then(skill_market_icon_url_for_source_uri)
+                    && !cache.market_icons.contains_key(&url)
+                    && cache.pending_icons.insert(url.clone())
+                {
+                    out.push((url, ResourceIconFetchKind::MarketAssetUrl));
+                }
+            }
+            out
+        };
+        if !requests.is_empty() {
+            self.fetch_resource_icons(requests, false);
+        }
+    }
+
+    fn fetch_resource_icons(&self, requests: Vec<(String, ResourceIconFetchKind)>, is_mcp: bool) {
+        let ctrl = self.clone();
+        let backend = self.backend.clone();
+        detach(async move {
+            for chunk in requests.chunks(4) {
+                let batch = chunk.to_vec();
+                let backend = backend.clone();
+                let fetched = crate::runtime::handle()
+                    .spawn(async move {
+                        let mut join_set = tokio::task::JoinSet::new();
+                        for (key, kind) in batch {
+                            let backend = backend.clone();
+                            join_set.spawn(async move {
+                                let res = match kind {
+                                    ResourceIconFetchKind::McpMarketEntry => {
+                                        backend.mcp_market_icon(key.clone()).await
+                                    }
+                                    ResourceIconFetchKind::MarketAssetUrl => {
+                                        backend.market_asset(key.clone()).await
+                                    }
+                                };
+                                let decoded = res.ok().and_then(|icon| {
+                                    decode_resource_icon(icon.mime.as_deref(), &icon.bytes)
+                                });
+                                (key, decoded)
+                            });
+                        }
+                        let mut results = Vec::new();
+                        while let Some(res) = join_set.join_next().await {
+                            if let Ok(pair) = res {
+                                results.push(pair);
+                            }
+                        }
+                        results
+                    })
+                    .await;
+                if !ctrl.alive.get() {
+                    return;
+                }
+                let Ok(results) = fetched else {
+                    continue;
+                };
+                let mut any_icon = false;
+                {
+                    let mut cache = ctrl.cache.borrow_mut();
+                    for (key, icon) in results {
+                        cache.pending_icons.remove(&key);
+                        if icon.is_some() {
+                            any_icon = true;
+                        }
+                        cache.market_icons.insert(key, icon);
+                    }
+                }
+                if any_icon {
+                    if is_mcp {
+                        ctrl.project_mcp();
+                    } else {
+                        ctrl.project_skills();
+                    }
+                }
+            }
+        });
+    }
+
     fn project_mcp(&self) {
         let cache = self.cache.borrow();
         let added_agents = added_agent_targets(&cache.agents);
@@ -1673,7 +1818,7 @@ impl ManagementController {
                     .iter()
                     .map(|e| (e.agent_id.as_str(), e.enabled))
                     .collect();
-                let agent_matrix: Vec<AgentMatrixRowView> = added_agents
+                let mut agent_matrix: Vec<AgentMatrixRowView> = added_agents
                     .iter()
                     .map(|(aid, label)| AgentMatrixRowView {
                         agent_id: aid.clone(),
@@ -1681,7 +1826,14 @@ impl ManagementController {
                         enabled: matrix_map.get(aid.as_str()).copied().unwrap_or(false),
                     })
                     .collect();
+                sort_agent_matrix_enabled_first(&mut agent_matrix);
                 let enabled_agent_count = agent_matrix.iter().filter(|r| r.enabled).count();
+                let icon = mcp_market_entry_id(&m.tags)
+                    .and_then(|entry_id| cache.market_icons.get(entry_id).and_then(Option::as_ref))
+                    .or_else(|| {
+                        resource_market_icon_url(&m.tags)
+                            .and_then(|url| cache.market_icons.get(url).and_then(Option::as_ref))
+                    });
                 let endpoint_summary = match m.transport_kind {
                     McpServerTransportKind::Stdio => {
                         let cmd = m.command.as_deref().unwrap_or_default();
@@ -1698,6 +1850,8 @@ impl ManagementController {
                 McpServerItemView {
                     id: m.id.as_str().to_string(),
                     display_name: m.display_name.clone(),
+                    icon_uri: icon.and_then(|i| i.data_uri.clone()),
+                    icon_svg: icon.and_then(|i| i.svg_markup.clone()),
                     transport_label: match m.transport_kind {
                         McpServerTransportKind::Stdio => "stdio",
                         McpServerTransportKind::Http => "HTTP",
@@ -1731,7 +1885,7 @@ impl ManagementController {
                     .iter()
                     .map(|e| (e.agent_id.as_str(), e.enabled))
                     .collect();
-                let agent_matrix: Vec<AgentMatrixRowView> = added_agents
+                let mut agent_matrix: Vec<AgentMatrixRowView> = added_agents
                     .iter()
                     .map(|(aid, label)| AgentMatrixRowView {
                         agent_id: aid.clone(),
@@ -1739,7 +1893,16 @@ impl ManagementController {
                         enabled: matrix_map.get(aid.as_str()).copied().unwrap_or(false),
                     })
                     .collect();
+                sort_agent_matrix_enabled_first(&mut agent_matrix);
                 let enabled_agent_count = agent_matrix.iter().filter(|r| r.enabled).count();
+                let icon = resource_market_icon_url(&s.tags)
+                    .and_then(|url| cache.market_icons.get(url).and_then(Option::as_ref))
+                    .or_else(|| {
+                        s.source_uri
+                            .as_deref()
+                            .and_then(skill_market_icon_url_for_source_uri)
+                            .and_then(|url| cache.market_icons.get(&url).and_then(Option::as_ref))
+                    });
                 let content_preview = s
                     .body
                     .as_deref()
@@ -1748,6 +1911,8 @@ impl ManagementController {
                 SkillItemView {
                     id: s.id.as_str().to_string(),
                     display_name: s.display_name.clone(),
+                    icon_uri: icon.and_then(|i| i.data_uri.clone()),
+                    icon_svg: icon.and_then(|i| i.svg_markup.clone()),
                     source_label: skill_source_label(s.source_kind).to_string(),
                     scope_label: skill_scope_label(s.scope_kind).to_string(),
                     description: s.description.clone(),
@@ -1932,6 +2097,81 @@ fn prompt_scope_label(scope: PromptScopeKind) -> &'static str {
     }
 }
 
+fn sort_agent_matrix_enabled_first(rows: &mut [AgentMatrixRowView]) {
+    rows.sort_by_key(|row| !row.enabled);
+}
+
+fn mcp_market_entry_id(tags: &[String]) -> Option<&str> {
+    tags.iter()
+        .find_map(|tag| tag.strip_prefix("market:"))
+        .map(str::trim)
+        .filter(|entry_id| !entry_id.is_empty())
+}
+
+fn resource_market_icon_url(tags: &[String]) -> Option<&str> {
+    tags.iter()
+        .find_map(|tag| tag.strip_prefix("market-icon:"))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
+fn skill_market_icon_url_for_source_uri(source_uri: &str) -> Option<String> {
+    let entry_id = source_uri.strip_prefix("market:")?;
+    let owner = entry_id.split('/').next()?.trim();
+    (!owner.is_empty()).then(|| format!("https://github.com/{owner}.png?size=96"))
+}
+
+fn decode_resource_icon(mime: Option<&str>, bytes: &[u8]) -> Option<CachedResourceIcon> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let normalized_mime = mime
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| m.split(';').next().unwrap_or(m).trim().to_ascii_lowercase());
+    let looks_svg = normalized_mime
+        .as_deref()
+        .is_some_and(|m| m == "image/svg+xml" || m.ends_with("+xml"))
+        || std::str::from_utf8(bytes).ok().is_some_and(|s| {
+            let t = s.trim_start();
+            t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg"))
+        });
+    if looks_svg {
+        let markup = std::str::from_utf8(bytes).ok()?.trim();
+        if markup.is_empty() {
+            return None;
+        }
+        return Some(CachedResourceIcon {
+            data_uri: None,
+            svg_markup: Some(markup.to_string()),
+        });
+    }
+    let mime_str = normalized_mime
+        .filter(|m| m.starts_with("image/"))
+        .unwrap_or_else(|| sniff_raster_mime(bytes).to_string());
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(CachedResourceIcon {
+        data_uri: Some(format!("data:{mime_str};base64,{encoded}")),
+        svg_markup: None,
+    })
+}
+
+fn sniff_raster_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        "image/x-icon"
+    } else {
+        "image/png"
+    }
+}
+
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(max_chars).collect();
@@ -1939,5 +2179,72 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_matrix_sorts_enabled_agents_first_preserving_relative_order() {
+        let mut rows = vec![
+            AgentMatrixRowView {
+                agent_id: "codex".into(),
+                agent_label: "Codex".into(),
+                enabled: false,
+            },
+            AgentMatrixRowView {
+                agent_id: "claude".into(),
+                agent_label: "Claude".into(),
+                enabled: true,
+            },
+            AgentMatrixRowView {
+                agent_id: "gemini".into(),
+                agent_label: "Gemini".into(),
+                enabled: false,
+            },
+            AgentMatrixRowView {
+                agent_id: "opencode".into(),
+                agent_label: "OpenCode".into(),
+                enabled: true,
+            },
+        ];
+
+        sort_agent_matrix_enabled_first(&mut rows);
+
+        let ids: Vec<&str> = rows.iter().map(|r| r.agent_id.as_str()).collect();
+        assert_eq!(ids, vec!["claude", "opencode", "codex", "gemini"]);
+    }
+
+    #[test]
+    fn resource_icon_resolvers_and_decoder_handle_svg_and_raster() {
+        let tags = vec![
+            "market:github/mcp-server".to_string(),
+            "market-icon:https://cdn.example/icon.png".to_string(),
+        ];
+        assert_eq!(mcp_market_entry_id(&tags), Some("github/mcp-server"));
+        assert_eq!(
+            resource_market_icon_url(&tags),
+            Some("https://cdn.example/icon.png")
+        );
+        assert_eq!(
+            skill_market_icon_url_for_source_uri("market:anthropics/skills/pdf").as_deref(),
+            Some("https://github.com/anthropics.png?size=96")
+        );
+
+        let svg = decode_resource_icon(Some("image/svg+xml"), b"<svg><circle r=\"4\"/></svg>")
+            .expect("svg icon");
+        assert!(svg.svg_markup.is_some());
+        assert!(svg.data_uri.is_none());
+
+        let png = decode_resource_icon(None, &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0])
+            .expect("png icon");
+        assert!(
+            png.data_uri
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
+        assert!(png.svg_markup.is_none());
     }
 }

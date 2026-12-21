@@ -658,11 +658,19 @@ fn project_snapshot(stats: &AgentUsageStatistics, range: UsageRangeView) -> Usag
         })
         .collect();
 
-    let heatmap = stats
-        .annual
-        .as_ref()
-        .map(project_heatmap)
-        .unwrap_or_default();
+    let heatmap = match stats.annual.as_ref().map(project_heatmap) {
+        Some(h) if !h.days.is_empty() && h.active_days > 0 => h,
+        annual_opt => {
+            let fallback = project_heatmap_from_trend_buckets(&stats.trend_buckets);
+            if fallback.active_days > 0 {
+                fallback
+            } else {
+                annual_opt
+                    .filter(|h| !h.days.is_empty())
+                    .unwrap_or(fallback)
+            }
+        }
+    };
 
     let model_share = stats
         .annual
@@ -785,6 +793,66 @@ fn project_heatmap(annual: &AgentUsageAnnualProjection) -> UsageHeatmapView {
                 });
             UsageHeatmapDayView {
                 date_label: day.label.clone(),
+                month_label,
+                tokens,
+                turns,
+                tokens_text: format_compact_number(tokens),
+            }
+        })
+        .collect();
+
+    UsageHeatmapView {
+        start_weekday,
+        days,
+        max_tokens,
+        max_turns,
+        active_days,
+    }
+}
+
+/// Fallback when the authority returns no `annual` projection: projects daily
+/// `trend_buckets` (whose labels are `YYYY-MM-DD`) into heatmap cells.
+fn project_heatmap_from_trend_buckets(buckets: &[AgentUsageTrendBucket]) -> UsageHeatmapView {
+    let mut parsed: Vec<(NaiveDate, &AgentUsageTrendBucket)> = buckets
+        .iter()
+        .filter_map(|b| {
+            NaiveDate::parse_from_str(b.label.trim(), "%Y-%m-%d")
+                .ok()
+                .map(|date| (date, b))
+        })
+        .collect();
+    if parsed.is_empty() {
+        return UsageHeatmapView::default();
+    }
+    parsed.sort_by_key(|(date, _)| *date);
+    let start_weekday = parsed
+        .first()
+        .map(|(d, _)| d.weekday().num_days_from_monday() as usize)
+        .unwrap_or(0);
+    let mut max_tokens = 0_u64;
+    let mut max_turns = 0_u64;
+    let mut active_days = 0_usize;
+    let mut prev_month: Option<u32> = None;
+
+    let days: Vec<UsageHeatmapDayView> = parsed
+        .into_iter()
+        .map(|(date, b)| {
+            let tokens = b.aggregate.total_tokens.value.unwrap_or(0);
+            let turns = b.aggregate.requests;
+            max_tokens = max_tokens.max(tokens);
+            max_turns = max_turns.max(turns);
+            if tokens > 0 || turns > 0 {
+                active_days += 1;
+            }
+            let m = date.month();
+            let month_label = if prev_month != Some(m) {
+                prev_month = Some(m);
+                Some(short_month_label(m))
+            } else {
+                None
+            };
+            UsageHeatmapDayView {
+                date_label: b.label.clone(),
                 month_label,
                 tokens,
                 turns,
