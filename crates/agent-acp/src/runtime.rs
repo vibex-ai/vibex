@@ -265,6 +265,13 @@ const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const ACP_IMAGE_ATTACHMENT_BYTE_LIMIT: u64 = 5 * 1024 * 1024;
 const ACP_SUMMARY_LIMIT: usize = 2000;
+/// The bound on one permission card's title or detail, in characters.
+///
+/// A person approves from this text, so it is kept whole up to a size no real
+/// command, plan or edit reaches; the old 300-character summary bound cut long
+/// Bash commands and plans mid-line. The bound only keeps a misbehaving adapter
+/// from parking megabytes in a card.
+const ACP_PERMISSION_TEXT_LIMIT: usize = 32 * 1024;
 const ACP_ACTIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 const ACP_ACTIVE_TOOL_CALL_LIMIT: usize = 32;
 const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
@@ -9729,6 +9736,9 @@ impl AcpProcess {
                         .map(Value::to_string)
                 }) {
                     push_detail(&mut details, "input", &input_text);
+                }
+                if let Some(diff) = permission_diff_text(tool_call) {
+                    push_detail(&mut details, "diff", &diff);
                 }
                 let locations = tool_call_location_paths(tool_call);
                 if !locations.is_empty() {
@@ -26993,7 +27003,7 @@ fn permission_title(tool_call: Option<&Value>, params: &Value) -> String {
     let Some(raw) = raw else {
         return "ACP permission request".to_string();
     };
-    let title = bounded_text(&raw);
+    let title = permission_text(&raw);
     if title.is_empty() {
         "ACP permission request".to_string()
     } else {
@@ -27186,17 +27196,100 @@ fn string_field(value: Option<&Value>, keys: &[&str]) -> Option<String> {
     })
 }
 
+/// Permission text kept whole up to [`ACP_PERMISSION_TEXT_LIMIT`] characters.
+fn permission_text(value: &str) -> String {
+    let value = value.trim();
+    if value.chars().count() <= ACP_PERMISSION_TEXT_LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(ACP_PERMISSION_TEXT_LIMIT).collect();
+    format!("{prefix}...(truncated)")
+}
+
+/// The change an Edit or Write permission would make, as a unified diff.
+///
+/// The adapter sends Write's preview as a `diff` content item (`path`,
+/// `oldText`, `newText`). Edit sends only its input (`file_path`,
+/// `old_string`, `new_string`, or `edits` for several), so the diff is built
+/// from that: the replaced fragment, which is what Claude Code shows too.
+/// Anything else has no diff.
+fn permission_diff_text(tool_call: Option<&Value>) -> Option<String> {
+    let tool_call = tool_call?;
+    let mut patches = Vec::new();
+    if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("diff") {
+                continue;
+            }
+            let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
+            let old_text = item.get("oldText").and_then(Value::as_str);
+            let new_text = item.get("newText").and_then(Value::as_str);
+            if let Some(patch) = permission_patch(path, old_text, new_text) {
+                patches.push(patch);
+            }
+        }
+    }
+    if patches.is_empty()
+        && let Some(input) = tool_call.get("rawInput").and_then(Value::as_object)
+    {
+        let path = ["file_path", "path", "filePath"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .unwrap_or_default();
+        let fragments: Vec<(Option<&str>, Option<&str>)> = match input.get("edits") {
+            Some(Value::Array(edits)) => edits
+                .iter()
+                .map(|edit| {
+                    (
+                        edit.get("old_string").and_then(Value::as_str),
+                        edit.get("new_string").and_then(Value::as_str),
+                    )
+                })
+                .collect(),
+            _ => vec![(
+                input.get("old_string").and_then(Value::as_str),
+                input.get("new_string").and_then(Value::as_str),
+            )],
+        };
+        for (old_text, new_text) in fragments {
+            if old_text.is_none() && new_text.is_none() {
+                continue;
+            }
+            if let Some(patch) = permission_patch(path, old_text, new_text) {
+                patches.push(patch);
+            }
+        }
+    }
+    (!patches.is_empty()).then(|| patches.join("\n"))
+}
+
+fn permission_patch(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> Option<String> {
+    let payload = vibex_core::FileOperationPayload {
+        operation: vibex_core::FileOperationKind::Edit,
+        path: path.to_string(),
+        summary: String::new(),
+        old_text: Some(old_text.unwrap_or_default().to_string()),
+        new_text: Some(new_text.unwrap_or_default().to_string()),
+        patch: None,
+        raw_extension: None,
+    };
+    let patch = payload.canonical_patch()?.text;
+    if path.is_empty() {
+        return Some(patch);
+    }
+    // Name the file in the header, so a card with several files reads right.
+    Some(
+        patch
+            .replacen("--- old\n", &format!("--- {path}\n"), 1)
+            .replacen("+++ new\n", &format!("+++ {path}\n"), 1),
+    )
+}
+
 fn push_detail(details: &mut Vec<PermissionActionDetail>, label: &str, value: &str) {
-    let value = bounded_text(value);
+    let value = permission_text(value);
     if value.is_empty() {
         return;
     }
-    let value = if value.len() > ACP_SUMMARY_LIMIT {
-        let prefix: String = value.chars().take(ACP_SUMMARY_LIMIT).collect();
-        format!("{prefix}...(truncated)")
-    } else {
-        value
-    };
     details.push(PermissionActionDetail {
         label: label.to_string(),
         value,
@@ -34074,6 +34167,57 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             ),
             None
         );
+    }
+
+    /// A permission card keeps a long command whole, and an Edit or Write
+    /// card carries the change as a unified diff.
+    #[test]
+    fn permission_cards_keep_long_text_and_show_edit_diffs() {
+        let command = format!("bash -c '{}'", "echo step && ".repeat(100));
+        assert!(command.len() > 1_000);
+        assert_eq!(permission_text(&command), command.trim());
+        let huge = "x".repeat(ACP_PERMISSION_TEXT_LIMIT + 10);
+        assert!(permission_text(&huge).ends_with("...(truncated)"));
+
+        let edit = json!({
+            "toolCallId": "toolu_1",
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "rawInput": {
+                "file_path": "src/lib.rs",
+                "old_string": "fn a() {}\n",
+                "new_string": "fn b() {}\n"
+            }
+        });
+        let diff = permission_diff_text(Some(&edit)).unwrap();
+        assert!(diff.contains("--- src/lib.rs"), "{diff}");
+        assert!(diff.contains("-fn a() {}"), "{diff}");
+        assert!(diff.contains("+fn b() {}"), "{diff}");
+
+        let write = json!({
+            "toolCallId": "toolu_2",
+            "kind": "edit",
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "hello\n" }],
+            "rawInput": { "file_path": "new.txt", "content": "hello\n" }
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("+++ new.txt"), "{diff}");
+        assert!(diff.contains("+hello"), "{diff}");
+
+        let multi = json!({
+            "rawInput": {
+                "file_path": "a.rs",
+                "edits": [
+                    { "old_string": "one", "new_string": "uno" },
+                    { "old_string": "two", "new_string": "dos" }
+                ]
+            }
+        });
+        let diff = permission_diff_text(Some(&multi)).unwrap();
+        assert!(diff.contains("+uno") && diff.contains("+dos"), "{diff}");
+
+        let bash = json!({ "kind": "execute", "rawInput": { "command": "ls" } });
+        assert_eq!(permission_diff_text(Some(&bash)), None);
     }
 
     /// A fork carries the same session `_meta` as `session/new`, merged with

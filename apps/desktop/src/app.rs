@@ -112405,6 +112405,13 @@ impl VibexWorkbench {
                             cx,
                         ))
                     })
+                    .when_some(projection.diff, |this, diff| {
+                        this.child(render_permission_diff(
+                            format!("permission-diff:{}", row.id),
+                            &diff,
+                            cx,
+                        ))
+                    })
                     .when(!projection.details.is_empty(), |this| {
                         this.child(
                             v_flex()
@@ -121863,6 +121870,8 @@ fn plan_step_status_text(status: vibex_core::PlanStepStatus) -> &'static str {
 struct PermissionCardProjection {
     action: Option<String>,
     details: Vec<(String, String)>,
+    /// The change an Edit or Write would make, as a unified diff.
+    diff: Option<String>,
 }
 
 fn permission_request_is_pending(
@@ -122149,6 +122158,7 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
     let mut projection = PermissionCardProjection {
         action: None,
         details: Vec::new(),
+        diff: None,
     };
     for detail in &request.details {
         let value = detail.value.trim();
@@ -122168,6 +122178,9 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
             }
             "args" | "arguments" => {
                 push_permission_detail(&mut projection.details, "args", value);
+            }
+            "diff" => {
+                projection.diff.get_or_insert_with(|| value.to_string());
             }
             label if label.contains("env") => {
                 push_permission_detail(&mut projection.details, "env", value);
@@ -122213,6 +122226,45 @@ fn project_permission_input(value: &str, projection: &mut PermissionCardProjecti
             push_permission_detail(&mut projection.details, "args", &args);
         }
     }
+}
+
+/// An Edit or Write card's unified diff, one coloured line per row, in a
+/// bounded scroll box so a large change does not push the answer buttons off
+/// screen.
+fn render_permission_diff(id: String, diff: &str, cx: &App) -> AnyElement {
+    let rows = diff.lines().map(|line| {
+        let color = if line.starts_with("+++") || line.starts_with("---") {
+            cx.theme().muted_foreground
+        } else if line.starts_with('+') {
+            cx.theme().success
+        } else if line.starts_with('-') {
+            cx.theme().danger
+        } else if line.starts_with("@@") {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground.opacity(0.82)
+        };
+        div().min_w_0().text_color(color).child(if line.is_empty() {
+            " ".to_string()
+        } else {
+            line.to_string()
+        })
+    });
+    v_flex()
+        .min_w_0()
+        .max_h(px(320.0))
+        .overflow_y_lazy_scrollbar(id)
+        .rounded_md()
+        .bg(cx.theme().muted.opacity(0.55))
+        .px(px(10.0))
+        .py_2()
+        .scroll_gutter()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(cx.theme().mono_font_size)
+        .font_weight(code_font_weight(cx))
+        .line_height(gpui::relative(1.5))
+        .children(rows)
+        .into_any_element()
 }
 
 fn push_permission_detail(details: &mut Vec<(String, String)>, label: &str, value: &str) {
@@ -158322,6 +158374,32 @@ mod tests {
         assert!(answerable.contains("self.permission_alert_is_dismissed(Some(session_id))"));
         assert!(answerable.contains("session_awaits_user_input("));
         assert!(answerable.contains("session.display_state()"));
+    }
+
+    #[test]
+    fn permission_projection_carries_an_edit_diff_apart_from_the_details() {
+        let request = vibex_core::PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::parse("session_permission_diff").unwrap(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+            title: "Edit `src/lib.rs`".into(),
+            details: vec![vibex_core::PermissionActionDetail {
+                label: "diff".into(),
+                value: "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n"
+                    .into(),
+            }],
+            allowed_responses: vec![PermissionResponseKind::Approve],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        };
+        let projection = permission_card_projection(&request);
+        assert!(projection.diff.as_deref().unwrap().contains("+fn b() {}"));
+        assert!(projection.details.is_empty());
     }
 
     #[test]
