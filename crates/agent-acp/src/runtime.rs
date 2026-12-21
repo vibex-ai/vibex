@@ -1847,7 +1847,8 @@ fn holds_background_command(state: &mut AcpAttachmentShared) -> bool {
     state
         .background_commands
         .retain(|(_, since)| since.elapsed() < ACP_BACKGROUND_COMMAND_MAX_HOLD);
-    !state.background_commands.is_empty()
+    let sdk_holds = state.claude_sdk_holds.holds(Instant::now());
+    !state.background_commands.is_empty() || sdk_holds
 }
 
 /// An Antigravity `agent_message_chunk` that matches a terminal error emitted
@@ -3917,6 +3918,10 @@ struct AcpAttachmentShared {
     /// Tool calls whose command the Agent sent to the background, oldest
     /// first, with when each was seen. See [`ACP_BACKGROUND_COMMAND_MAX_HOLD`].
     background_commands: VecDeque<(String, Instant)>,
+    /// Background work Claude Code reported over its SDK stream (task
+    /// lifecycle, scheduled wakeups). Bounded per entry; see
+    /// [`crate::claude_sdk::ClaudeBackgroundWorkHolds`].
+    claude_sdk_holds: crate::claude_sdk::ClaudeBackgroundWorkHolds,
 }
 
 struct AcpSessionAttachment {
@@ -6934,6 +6939,7 @@ impl AcpSessionAttachment {
                     binding_id: self.binding_id.as_str().to_string(),
                     activation_generation: self.activation_generation(),
                 })
+                .saturating_add(state.claude_sdk_holds.task_count(Instant::now()))
                 .min(u32::MAX as usize) as u32,
             lease_counts: RuntimeLeaseRoleCounts::default(),
             usage: state.usage.clone(),
@@ -7239,6 +7245,7 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
             state.active_terminal_ids.clear();
             agent_turn
         } else {
@@ -7268,6 +7275,7 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
+            state.claude_sdk_holds.clear();
         }
     }
 
@@ -7344,6 +7352,9 @@ impl AcpSessionAttachment {
         self.observe_agent_turn_update(kind, update);
         if matches!(kind, "tool_call" | "tool_call_update") {
             self.observe_background_command(update);
+            if let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) {
+                self.observe_claude_scheduled_wakeup(update, tool_call_id);
+            }
         }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
@@ -7675,39 +7686,13 @@ impl AcpSessionAttachment {
     }
 
     fn handle_claude_extension(&self, method: &str, params: &Value) {
-        if method == "_claude/sdkMessage"
-            && let Some(message) = params.get("message").and_then(Value::as_object)
-            && message.get("type").and_then(Value::as_str) == Some("system")
-            && message.get("subtype").and_then(Value::as_str) == Some("api_retry")
-        {
-            let attempt = message
-                .get("attempt")
-                .or_else(|| message.get("retryAttempt"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let max_attempts = message
-                .get("maxRetries")
-                .or_else(|| message.get("maxAttempts"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let delay_ms = message
-                .get("retryDelayMs")
-                .or_else(|| message.get("delayMs"))
-                .and_then(Value::as_u64);
-            let reason = message
-                .get("error")
-                .or_else(|| message.get("message"))
-                .and_then(Value::as_str)
-                .map(bounded_session_content)
-                .filter(|value| !value.is_empty());
-            self.emit_retry_signal(AcpRetrySignal {
-                kind: RetryKind::ModelRequest,
-                phase: RetryPhase::Started,
-                attempt,
-                max_attempts,
-                delay_ms,
-                reason,
-            });
+        if method == "_claude/sdkMessage" {
+            if let Some(message) = params
+                .get("message")
+                .and_then(crate::claude_sdk::decode_sdk_system_message)
+            {
+                self.handle_claude_sdk_message(message);
+            }
             return;
         }
         let Some(event) = decode_claude_extension(method, params) else {
@@ -7733,6 +7718,93 @@ impl AcpSessionAttachment {
         let input = event.into_event_input(&process.compatibility_identity);
         for event in normalize_agent_event(AgentEventEnricherKind::Claude, &input) {
             self.emit_turn_event(AcpEvent::Canonical(event));
+        }
+    }
+
+    /// One message of the filtered SDK stream Vibex asks Claude for (see
+    /// `claude_session::CLAUDE_RAW_SDK_SYSTEM_SUBTYPES`).
+    fn handle_claude_sdk_message(&self, message: crate::claude_sdk::ClaudeSdkSystemMessage) {
+        use crate::claude_sdk::ClaudeSdkSystemMessage as Message;
+        match message {
+            Message::ApiRetry(retry) => {
+                self.emit_retry_signal(AcpRetrySignal {
+                    kind: RetryKind::ModelRequest,
+                    phase: RetryPhase::Started,
+                    attempt: retry.attempt,
+                    max_attempts: retry.max_retries,
+                    delay_ms: retry.retry_delay_ms,
+                    reason: retry
+                        .reason
+                        .map(|reason| bounded_session_content(&reason))
+                        .filter(|reason| !reason.is_empty()),
+                });
+            }
+            Message::HookStarted(_) => {
+                // A hook that runs keeps the turn alive: a slow `Stop` hook
+                // must not read as a quiet turn that has ended.
+                self.touch_active_turn_activity();
+            }
+            Message::HookResponse(hook) => {
+                self.touch_active_turn_activity();
+                if hook.failed() {
+                    let label = hook.label();
+                    let message = match (hook.exit_code, hook.detail()) {
+                        (Some(code), Some(detail)) => {
+                            format!("The {label} failed (exit {code}): {detail}")
+                        }
+                        (Some(code), None) => format!("The {label} failed (exit {code})"),
+                        (None, Some(detail)) => format!("The {label} failed: {detail}"),
+                        (None, None) => format!("The {label} failed"),
+                    };
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Warning,
+                        message: bounded_session_content(&message),
+                    });
+                }
+            }
+            Message::Notification { text, priority } => {
+                let level = match priority.as_deref() {
+                    Some("high" | "immediate") => SystemNoticeLevel::Warning,
+                    _ => SystemNoticeLevel::Info,
+                };
+                let message = bounded_session_content(&text);
+                if !message.is_empty() {
+                    self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+                }
+            }
+            task_message => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.claude_sdk_holds.apply(&task_message, Instant::now());
+                }
+            }
+        }
+    }
+
+    /// Holds the process until a `ScheduleWakeup` Claude made has fired.
+    ///
+    /// A `/loop` wakeup is no task, so the task lifecycle never names it; the
+    /// tool call is the only sign. The call's `delaySeconds` says when it fires.
+    fn observe_claude_scheduled_wakeup(&self, update: &Value, tool_call_id: &str) {
+        let is_wakeup = update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .or_else(|| update.get("title").and_then(Value::as_str))
+            == Some("ScheduleWakeup");
+        if !is_wakeup {
+            return;
+        }
+        let Some(delay) = update
+            .pointer("/rawInput/delaySeconds")
+            .and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|v| v as u64)))
+        else {
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.claude_sdk_holds.hold_wakeup(
+                tool_call_id,
+                Duration::from_secs(delay),
+                Instant::now(),
+            );
         }
     }
 
@@ -29257,6 +29329,110 @@ mod tests {
         ] {
             assert_eq!(parse_pi_retry_announcement(invalid), None, "{invalid}");
         }
+    }
+
+    /// Claude Code's filtered SDK stream drives retries, hook and Claude Code
+    /// notices, and holds the process while background work is running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_sdk_stream_drives_retries_notices_and_background_holds() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "claude-sdk-stream",
+            Some(vibex_core::AgentId::parse(CLAUDE_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+        assert!(!payload.has_background_command_hold());
+        let sdk = |message: Value| {
+            payload.handle_claude_extension(
+                "_claude/sdkMessage",
+                &json!({ "sessionId": "mock-session-1", "message": message }),
+            );
+        };
+
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        sdk(json!({
+            "type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10,
+            "retry_delay_ms": 8_000, "error_status": 529, "error": "overloaded"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "monitor-1",
+            "description": "watch the dev server", "task_type": "monitor",
+            "is_backgrounded": true
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h1",
+            "hook_name": "lint", "hook_event": "PostToolUse", "output": "", "stdout": "",
+            "stderr": "eslint: 3 problems", "exit_code": 1, "outcome": "error"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "notification", "key": "update",
+            "text": "Claude Code has an update", "priority": "high"
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wake-1",
+                "title": "ScheduleWakeup",
+                "kind": "other",
+                "status": "pending",
+                "rawInput": { "delaySeconds": 1_200, "prompt": "check again" },
+                "_meta": { "claudeCode": { "toolName": "ScheduleWakeup" } }
+            }
+        }));
+        let events = payload.finish_turn(false).unwrap();
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Retry {
+                phase: RetryPhase::Started,
+                attempt: Some(2),
+                max_attempts: Some(10),
+                delay_ms: Some(8_000),
+                reason: Some(reason),
+                ..
+            } if reason == "overloaded (HTTP 529)"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message.contains("PostToolUse hook \"lint\" failed (exit 1)")
+                    && message.contains("eslint: 3 problems")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message == "Claude Code has an update"
+        )));
+
+        // The monitor and the wakeup both hold the idle sweep off, without
+        // posing as confirmed work that would block a runtime switch.
+        assert!(payload.has_background_command_hold());
+        assert!(!payload.active_work_snapshot().background_work);
+        sdk(json!({
+            "type": "system", "subtype": "task_notification", "task_id": "monitor-1",
+            "status": "completed", "output_file": "/tmp/monitor-1", "summary": "done"
+        }));
+        assert!(
+            payload.has_background_command_hold(),
+            "the scheduled wakeup still holds"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
