@@ -3058,7 +3058,7 @@ pub fn render_bot_page(
     let enable_card = settings_card(
         Some(locale.tr("Bot workspace", "Bot 工作区", "Bot 工作區")),
         Some(locale.tr(
-            "Turn Bot mode on or off without disabling the Developer preview switch.",
+            "Turn the Bot workspace entry on or off. You can re-enable it here anytime.",
             "控制是否启用 Bot 工作区入口；关闭后可随时在此重新开启。",
             "控制是否啟用 Bot 工作區入口；關閉後可隨時於此重新開啟。",
         )),
@@ -3070,7 +3070,7 @@ pub fn render_bot_page(
                     .tr(
                         "Enable the Bots sidebar mode switcher, Bot workbench, and session handoff to Bots.",
                         "启用左侧栏「项目 / Bots」模式切换、Bot 工作台及会话托管给 Bot 功能。",
-                        "啟用左側邊欄「專案 / Bots」模式切換、Bot 工作台及會話託管給 Bot 功能。",
+                        "啟用左側邊欄「專案 / Bots」模式切換、Bot 工作台及工作階段託管給 Bot 功能。",
                     )
                     .to_string(),
             ),
@@ -3279,22 +3279,22 @@ pub fn render_repo_hub_page(
         (
             RepoHubDefaultTab::ChangeRequests,
             "change_requests",
-            locale.tr("Pull Requests", "Pull Requests", "Pull Requests"),
+            locale.tr("Pull Requests", "拉取请求", "拉取請求"),
         ),
         (
             RepoHubDefaultTab::Issues,
             "issues",
-            locale.tr("Issues", "Issues", "Issues"),
+            locale.tr("Issues", "议题", "議題"),
         ),
         (
             RepoHubDefaultTab::CiRuns,
             "ci_runs",
-            locale.tr("CI / Actions", "CI / Actions", "CI / Actions"),
+            locale.tr("CI Runs", "CI 运行", "CI 執行"),
         ),
         (
             RepoHubDefaultTab::Releases,
             "releases",
-            locale.tr("Releases", "发行版", "發行版"),
+            locale.tr("Releases", "发布版本", "發佈版本"),
         ),
         (
             RepoHubDefaultTab::Projects,
@@ -3311,7 +3311,7 @@ pub fn render_repo_hub_page(
         .iter()
         .find(|(tab, _, _)| *tab == wb.repo_hub_default_tab)
         .map(|(_, key, label)| (*key, *label))
-        .unwrap_or(("change_requests", "Pull Requests"));
+        .unwrap_or(("change_requests", default_tab_opts[0].2));
     let tab_dropdown_opts: Vec<DropdownOption> = default_tab_opts
         .iter()
         .map(|(_, key, label)| DropdownOption::new(*key, *label))
@@ -3377,7 +3377,7 @@ pub fn render_repo_hub_page(
     let composer_refs = wb.repo_hub_composer_references;
     let b_refs = bridge.clone();
     let refs_title = locale.tr(
-        "Composer Forge references",
+        "Composer PR / Issue references",
         "输入框 PR / Issue 引用提示",
         "輸入框 PR / Issue 引用提示",
     );
