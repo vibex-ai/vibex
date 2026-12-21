@@ -259,6 +259,7 @@ GitHistoryAuthor { name, email }
 - Push target only supplies remote or branch -> `Validation/git_push_target_incomplete`.
 - Push without upstream while detached -> `Conflict/git_push_detached_head`.
 - Push without upstream and without `origin` -> `Conflict/git_push_no_origin`.
+- Push rejected because remote contains newer commits (`fetch first` / `non-fast-forward`) -> `Conflict/git_push_rejected_non_fast_forward` with branch/upstream/stderr diagnostics.
 - Git command failure after validation -> `Process/git_command_failed` with
   bounded redacted stderr diagnostics.
 

@@ -3446,6 +3446,32 @@ fn error_code_summary(locale: ResolvedLocale, code: &str) -> &'static str {
             "当前已有进行中的 Git 合并或变基操作，请先完成或中止",
             "目前已有進行中的 Git 合併或變基操作，請先完成或中止",
         )
+    } else if code == "git_push_rejected_non_fast_forward" {
+        (
+            "Remote has newer commits; pull and integrate before pushing",
+            "远端已有新提交，请先拉取整合后再推送",
+            "遠端已有新提交，請先拉取整合後再推送",
+        )
+    } else if code == "git_push_detached_head" {
+        (
+            "Cannot push automatically from a detached HEAD",
+            "当前处于分离头指针状态，无法自动推送",
+            "目前處於分離頭指標狀態，無法自動推送",
+        )
+    } else if code == "git_push_no_origin" {
+        (
+            "Remote 'origin' is not configured",
+            "未配置名为 origin 的远端仓库，无法自动推送",
+            "未設定名為 origin 的遠端儲存庫，無法自動推送",
+        )
+    } else if code == "git_push_target_incomplete" {
+        (
+            "Push target requires both remote and branch",
+            "推送目标需要同时指定远端和分支",
+            "推送目標需要同時指定遠端和分支",
+        )
+    } else if code == "git_command_failed" {
+        ("Git command failed", "Git 命令执行失败", "Git 命令執行失敗")
     } else if code.contains("conflict") || code.contains("revision_changed") {
         (
             "The current state conflicts with this operation",
@@ -4030,6 +4056,20 @@ mod tests {
                 "custom_agent_auth_error: upstream auth failed\n\nProject ID is required",
             ),
             "custom_agent_auth_error: 操作失败\n\nProject ID is required"
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "git_command_failed: git command failed\n\nPermission denied (publickey).",
+            ),
+            "git_command_failed: Git 命令执行失败\n\nPermission denied (publickey)."
+        );
+        assert_eq!(
+            localize_error_message_for(
+                ResolvedLocale::ZhCn,
+                "git_push_rejected_non_fast_forward: remote contains commits that are not present locally; pull and integrate before pushing",
+            ),
+            "git_push_rejected_non_fast_forward: 远端已有新提交，请先拉取整合后再推送"
         );
     }
 

@@ -34,16 +34,9 @@ const MAX_BLAME_LINES: u32 = 500;
 const VIBEX_GIT_MUTATION_LOCK_FILE: &str = "vibex-mutation.lock";
 
 fn git_command() -> Command {
-    #[cfg(windows)]
     let mut command = Command::new("git");
-    #[cfg(not(windows))]
-    let command = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-
-        command.creation_flags(0x0800_0000);
-    }
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
     command
 }
 
@@ -2840,19 +2833,17 @@ fn sync_with_upstream(root: &Path, strategy: GitPullStrategy) -> VibexResult<Opt
 fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<String> {
     let remote = normalized_optional(&request.remote);
     let branch = normalized_optional(&request.branch);
-    match (remote, branch) {
+    let args = match (remote, branch) {
         (Some(remote), Some(branch)) => {
             validate_remote_name(remote)?;
             validate_ref_arg(branch)?;
-            return run_git_owned(
-                root,
-                &[
-                    "push".to_string(),
-                    "-u".to_string(),
-                    remote.to_string(),
-                    branch.to_string(),
-                ],
-            );
+            vec![
+                "push".to_string(),
+                "--porcelain".to_string(),
+                "-u".to_string(),
+                remote.to_string(),
+                branch.to_string(),
+            ]
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(VibexError::validation(
@@ -2860,34 +2851,109 @@ fn push_output(root: &Path, request: &GitRemoteActionRequest) -> VibexResult<Str
                 "push target requires both remote and branch",
             ));
         }
-        (None, None) => {}
+        (None, None) => {
+            if current_upstream(root)?.is_some() {
+                vec!["push".to_string(), "--porcelain".to_string()]
+            } else {
+                let branch = current_branch(root)?.ok_or_else(|| {
+                    VibexError::conflict(
+                        "git_push_detached_head",
+                        "cannot push automatically from a detached HEAD",
+                    )
+                })?;
+                if !remote_exists(root, "origin")? {
+                    return Err(VibexError::conflict(
+                        "git_push_no_origin",
+                        "cannot push automatically because remote 'origin' is not configured",
+                    ));
+                }
+                vec![
+                    "push".to_string(),
+                    "--porcelain".to_string(),
+                    "-u".to_string(),
+                    "origin".to_string(),
+                    branch,
+                ]
+            }
+        }
+    };
+    run_git_push(root, &args)
+}
+
+fn run_git_push(root: &Path, args: &[String]) -> VibexResult<String> {
+    let output = git_command()
+        .arg("-C")
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .map_err(|err| {
+            VibexError::process("git_spawn_failed", "failed to spawn git")
+                .with_diagnostic("error", err.to_string())
+        })?;
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_push_rejected_non_fast_forward(&stdout, &stderr) {
+            return Err(push_rejected_non_fast_forward_error(root, &output, args));
+        }
+        return Err(
+            git_command_error("git_command_failed", "git command failed", &output)
+                .with_diagnostic("args", args.join(" ")),
+        );
     }
 
-    if current_upstream(root)?.is_some() {
-        return run_git_owned(root, &["push".to_string()]);
-    }
+    String::from_utf8(output.stdout).map_err(|err| {
+        VibexError::process("git_output_not_utf8", "git output was not valid UTF-8")
+            .with_diagnostic("error", err.to_string())
+    })
+}
 
-    let branch = current_branch(root)?.ok_or_else(|| {
-        VibexError::conflict(
-            "git_push_detached_head",
-            "cannot push automatically from a detached HEAD",
-        )
-    })?;
-    if !remote_exists(root, "origin")? {
-        return Err(VibexError::conflict(
-            "git_push_no_origin",
-            "cannot push automatically because remote 'origin' is not configured",
-        ));
-    }
-    run_git_owned(
-        root,
-        &[
-            "push".to_string(),
-            "-u".to_string(),
-            "origin".to_string(),
-            branch,
-        ],
+fn is_push_rejected_non_fast_forward(stdout: &str, stderr: &str) -> bool {
+    let matches_rejection_summary = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("[rejected]")
+            && !lower.contains("[remote rejected]")
+            && (lower.contains("(fetch first)") || lower.contains("(non-fast-forward)"))
+    };
+
+    stdout.lines().any(|line| {
+        let mut fields = line.split('\t');
+        matches!(fields.next(), Some("!"))
+            && fields.next().is_some()
+            && fields.next().is_some_and(matches_rejection_summary)
+    }) || stderr.lines().any(matches_rejection_summary)
+}
+
+fn push_rejected_non_fast_forward_error(
+    root: &Path,
+    output: &Output,
+    args: &[String],
+) -> VibexError {
+    let mut error = VibexError::conflict(
+        "git_push_rejected_non_fast_forward",
+        "remote contains commits that are not present locally; pull and integrate before pushing",
     )
+    .with_diagnostic("status", output.status.to_string())
+    .with_diagnostic("args", args.join(" "));
+    let detail = git_command_failure_detail(output);
+    if !detail.is_empty() {
+        error = error.with_diagnostic("stderr", detail);
+    }
+    if let Some(branch) = current_branch(root).ok().flatten() {
+        error = error.with_diagnostic("branch", branch);
+    }
+    if let Some(upstream) = current_upstream(root).ok().flatten() {
+        if let Ok((ahead, behind)) = ahead_behind(root, "HEAD", &upstream) {
+            error = error
+                .with_diagnostic("ahead", ahead.to_string())
+                .with_diagnostic("behind", behind.to_string());
+        }
+        error = error.with_diagnostic("upstream", upstream);
+    }
+    error
 }
 
 fn current_branch(root: &Path) -> VibexResult<Option<String>> {
@@ -3576,17 +3642,32 @@ fn run_git_no_index_for_untracked(root: &Path, path: &str) -> VibexResult<String
     }
 }
 
+fn git_command_failure_detail(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() {
+        // `git push --porcelain` writes per-ref rejection reasons (`!\t...`)
+        // to stdout while stderr holds transport/hook prose. Keep any
+        // porcelain rejection line so callers can surface why the ref failed.
+        let porcelain_rejections = stdout
+            .lines()
+            .filter(|line| line.starts_with("!\t"))
+            .collect::<Vec<_>>();
+        if porcelain_rejections.is_empty() {
+            stderr
+        } else {
+            format!("{}\n{stderr}", porcelain_rejections.join("\n"))
+        }
+    } else {
+        stdout
+    };
+    detail.chars().take(2000).collect()
+}
+
 fn git_command_error(code: &'static str, message: &'static str, output: &Output) -> VibexError {
     VibexError::process(code, message)
         .with_diagnostic("status", output.status.to_string())
-        .with_diagnostic(
-            "stderr",
-            String::from_utf8_lossy(&output.stderr)
-                .trim()
-                .chars()
-                .take(2000)
-                .collect::<String>(),
-        )
+        .with_diagnostic("stderr", git_command_failure_detail(output))
 }
 
 fn validate_paths(paths: &[String]) -> VibexResult<Vec<String>> {
@@ -4931,6 +5012,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(no_origin);
         let _ = std::fs::remove_dir_all(detached);
         let _ = std::fs::remove_dir_all(detached_bare);
+    }
+
+    #[test]
+    fn push_rejected_non_fast_forward_reports_conflict_and_allows_rebase_then_push() {
+        let bare = temp_repo("push-nff-bare");
+        let peer = temp_repo("push-nff-peer");
+        let local = temp_repo("push-nff-local");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_raw(&bare, &["init", "--bare"]).unwrap();
+
+        std::fs::create_dir_all(&local).unwrap();
+        init_repo_with_commit(&local, "README.md", "base\n", "initial");
+        run_raw(&local, &["remote", "add", "origin", bare.to_str().unwrap()]).unwrap();
+        let workspace_id = WorkspaceId::new();
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+
+        run_raw(
+            &bare,
+            &["clone", bare.to_str().unwrap(), peer.to_str().unwrap()],
+        )
+        .unwrap();
+        run_raw(&peer, &["config", "user.email", "peer@example.invalid"]).unwrap();
+        run_raw(&peer, &["config", "user.name", "Peer"]).unwrap();
+        std::fs::write(peer.join("remote.txt"), "from remote\n").unwrap();
+        run_raw(&peer, &["add", "remote.txt"]).unwrap();
+        run_raw(&peer, &["commit", "-m", "remote commit"]).unwrap();
+        run_raw(&peer, &["push"]).unwrap();
+
+        std::fs::write(local.join("local.txt"), "from local\n").unwrap();
+        run_raw(&local, &["add", "local.txt"]).unwrap();
+        run_raw(&local, &["commit", "-m", "local commit"]).unwrap();
+
+        // Case 1: remote has un-fetched commits (`fetch first`).
+        let err = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "git_push_rejected_non_fast_forward");
+        assert_eq!(err.category, vibex_core::ErrorCategory::Conflict);
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.key == "upstream" && d.value.starts_with("origin/"))
+        );
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|d| d.key == "stderr" && !d.value.trim().is_empty())
+        );
+
+        // Case 2: after fetch, rejection switches to `non-fast-forward` and carries counts.
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Fetch,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+        let err_after_fetch = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_after_fetch.code, "git_push_rejected_non_fast_forward");
+        assert!(
+            err_after_fetch
+                .diagnostics
+                .iter()
+                .any(|d| d.key == "ahead" && d.value == "1")
+        );
+        assert!(
+            err_after_fetch
+                .diagnostics
+                .iter()
+                .any(|d| d.key == "behind" && d.value == "1")
+        );
+
+        // Pulling with rebase and then pushing succeeds cleanly.
+        remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id: workspace_id.clone(),
+                kind: GitRemoteActionKind::Pull,
+                remote: None,
+                branch: None,
+                pull_strategy: Some(GitPullStrategy::Rebase),
+            },
+        )
+        .unwrap();
+        let pushed = remote_action(
+            workspace_id.clone(),
+            &local,
+            &GitRemoteActionRequest {
+                workspace_id,
+                kind: GitRemoteActionKind::Push,
+                remote: None,
+                branch: None,
+                pull_strategy: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(pushed.kind, GitRemoteActionKind::Push);
+
+        let _ = std::fs::remove_dir_all(local);
+        let _ = std::fs::remove_dir_all(peer);
+        let _ = std::fs::remove_dir_all(bare);
+    }
+
+    #[test]
+    fn push_non_fast_forward_classifier_ignores_remote_hook_rejections() {
+        assert!(is_push_rejected_non_fast_forward(
+            "To origin\n!\trefs/heads/main:refs/heads/main\t[rejected] (fetch first)\nDone\n",
+            "错误：无法推送一些引用"
+        ));
+        assert!(is_push_rejected_non_fast_forward(
+            "To origin\n!\trefs/heads/main:refs/heads/main\t[rejected] (non-fast-forward)\nDone\n",
+            ""
+        ));
+        assert!(!is_push_rejected_non_fast_forward(
+            "To origin\n!\trefs/heads/main:refs/heads/main\t[remote rejected] (pre-receive hook declined)\nDone\n",
+            "remote: protected branch"
+        ));
     }
 
     #[test]

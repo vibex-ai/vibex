@@ -355,6 +355,63 @@ fn push_git_mutation_warning_notice(message: String, window: &mut Window, cx: &m
     );
 }
 
+const GIT_MUTATION_ERROR_PREVIEW_MAX_LINES: usize = 4;
+const GIT_MUTATION_ERROR_PREVIEW_MAX_CHARS: usize = 320;
+
+fn git_mutation_error_stderr(error: &BackendError) -> Option<String> {
+    error
+        .diagnostics
+        .iter()
+        .find(|entry| entry.key == "stderr")
+        .map(|entry| entry.value.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn compact_git_stderr_preview(stderr: &str) -> String {
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    for line in stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if lines.len() >= GIT_MUTATION_ERROR_PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        lines.push(line);
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() > GIT_MUTATION_ERROR_PREVIEW_MAX_CHARS {
+        let prefix: String = joined
+            .chars()
+            .take(GIT_MUTATION_ERROR_PREVIEW_MAX_CHARS.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
+    } else if truncated {
+        format!("{joined}…")
+    } else {
+        joined
+    }
+}
+
+/// Formats a Git mutation failure for toast display and clipboard copy.
+///
+/// The diagnostic stderr (if present) is appended after `\n\n` so
+/// `locale::localize_error_message` translates the error summary in non-English
+/// locales while keeping the underlying Git stderr verbatim.
+fn format_git_mutation_error(error: &BackendError) -> (String, Option<String>) {
+    let base = format!("{}: {}", error.code, error.message);
+    let Some(stderr) = git_mutation_error_stderr(error) else {
+        return (base, None);
+    };
+    let preview = compact_git_stderr_preview(&stderr);
+    let display = format!("{base}\n\n{preview}");
+    let copy_details = (stderr != preview).then(|| format!("{base}\n\n{stderr}"));
+    (display, copy_details)
+}
+
 /// Pushes the action-specific failure hint for `kind`.
 ///
 /// Returns whether a hint was pushed. A kind with no label of its own — a
@@ -364,6 +421,7 @@ fn push_git_mutation_warning_notice(message: String, window: &mut Window, cx: &m
 fn push_git_mutation_failure_notice(
     kind: GitMutationKind,
     error: &str,
+    copy_details: Option<&str>,
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
@@ -373,16 +431,19 @@ fn push_git_mutation_failure_notice(
     if Theme::global(cx).notification.placement != Anchor::TopCenter {
         Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
     }
-    hint_layer::push(
-        window,
-        hint_notification(
-            NotificationType::Error,
-            format!("{label}: {}", locale::localize_error_message(error)),
-        )
-        .id::<GitMutationNotification>()
-        .autohide(true),
-        cx,
-    );
+    let mut hint = hint_notification(
+        NotificationType::Error,
+        format!("{label}: {}", locale::localize_error_message(error)),
+    )
+    .id::<GitMutationNotification>()
+    .autohide(true);
+    if let Some(copy_details) = copy_details {
+        hint = hint.copy_text(format!(
+            "{label}: {}",
+            locale::localize_error_message(copy_details)
+        ));
+    }
+    hint_layer::push(window, hint, cx);
     true
 }
 
@@ -397,14 +458,16 @@ fn push_git_mutation_failure_hint(
     notification_window: Option<AnyWindowHandle>,
     kind: GitMutationKind,
     error: &str,
+    copy_details: Option<&str>,
     cx: &mut Context<CodeWorkbench>,
 ) -> bool {
     let Some(window_handle) = notification_window else {
         return false;
     };
     let error = error.to_string();
+    let copy_details = copy_details.map(ToOwned::to_owned);
     cx.update_window(window_handle, |_, window, cx| {
-        push_git_mutation_failure_notice(kind, &error, window, cx)
+        push_git_mutation_failure_notice(kind, &error, copy_details.as_deref(), window, cx)
     })
     .unwrap_or(false)
 }
@@ -2085,6 +2148,11 @@ enum GitMutationOperation {
     },
     RemoteAction {
         request: GitRemoteActionRequest,
+        status_workspace: WorkspaceId,
+    },
+    PullAndPush {
+        pull_request: GitRemoteActionRequest,
+        push_request: GitRemoteActionRequest,
         status_workspace: WorkspaceId,
     },
     Merge {
@@ -15385,6 +15453,47 @@ impl CodeWorkbench {
         );
     }
 
+    pub(crate) fn pull_and_push_with_strategy(
+        &mut self,
+        strategy: GitPullStrategy,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.clone() else {
+            return;
+        };
+        let pull_request = GitRemoteActionRequest {
+            workspace_id: workspace.id.clone(),
+            kind: GitRemoteActionKind::Pull,
+            remote: None,
+            branch: None,
+            pull_strategy: Some(strategy),
+        };
+        let push_request = GitRemoteActionRequest {
+            workspace_id: workspace.id.clone(),
+            kind: GitRemoteActionKind::Push,
+            remote: None,
+            branch: None,
+            pull_strategy: None,
+        };
+        let status_workspace = workspace.id;
+        self.run_git_mutation(
+            mutation_scope(
+                RequestId::new().as_str(),
+                GitMutationKind::Push,
+                Vec::new(),
+                None,
+            ),
+            GitMutationOperation::PullAndPush {
+                pull_request,
+                push_request,
+                status_workspace,
+            },
+            Some(window),
+            cx,
+        );
+    }
+
     fn remote_action_with_pull_strategy(
         &mut self,
         kind: GitRemoteActionKind,
@@ -15658,6 +15767,26 @@ impl CodeWorkbench {
                         stashes: None,
                     })
                 }
+                GitMutationOperation::PullAndPush {
+                    pull_request,
+                    push_request,
+                    status_workspace,
+                } => {
+                    git.git_remote_action(MutationRequest::new(pull_request))
+                        .await?;
+                    let result = git
+                        .git_remote_action(MutationRequest::new(push_request))
+                        .await?;
+                    let status = match result.status_after {
+                        Some(status) => Some(status),
+                        None => Some(git.git_status(status_workspace).await?),
+                    };
+                    Ok(GitMutationOutcome {
+                        status,
+                        conflict_notice: None,
+                        stashes: None,
+                    })
+                }
                 GitMutationOperation::Merge {
                     request,
                     status_workspace,
@@ -15781,7 +15910,12 @@ impl CodeWorkbench {
                         }
                     }
                     Ok(Err(error)) => {
-                        if reset_commit_form {
+                        let commit_dialog_window = this.commit_reset_window;
+                        let committed_before_push_rejected =
+                            reset_commit_form && error.code == "git_push_rejected_non_fast_forward";
+                        if committed_before_push_rejected {
+                            this.reset_commit_form(cx);
+                        } else if reset_commit_form {
                             this.commit_reset_window = None;
                         }
                         this.git.fail_mutation(&operation_id, &error.code);
@@ -15801,14 +15935,16 @@ impl CodeWorkbench {
                         if matches!(
                             mutation_kind,
                             GitMutationKind::Pull
+                                | GitMutationKind::Push
                                 | GitMutationKind::MergeContinue
                                 | GitMutationKind::MergeAbort
                                 | GitMutationKind::RebaseContinue
                                 | GitMutationKind::RebaseAbort
-                        ) {
-                            // Pull, merge, and rebase mutations can leave or resolve
-                            // conflict state even when git exits non-zero, so refresh
-                            // status and ahead/behind counts on failure.
+                        ) || committed_before_push_rejected
+                        {
+                            // Pull, push, merge, and rebase mutations can leave or
+                            // reveal remote/conflict state even when git exits
+                            // non-zero, so refresh status and ahead/behind counts.
                             this.load_git_status(cx);
                             this.load_branches(cx);
                         }
@@ -15835,12 +15971,47 @@ impl CodeWorkbench {
                                 })
                                 .is_ok()
                             });
-                        if !opened_diverged_dialog {
-                            let message = format!("{}: {}", error.code, error.message);
+                        let opened_push_rejected_dialog = !opened_diverged_dialog
+                            && matches!(
+                                mutation_kind,
+                                GitMutationKind::Push
+                                    | GitMutationKind::Commit
+                                    | GitMutationKind::Amend
+                            )
+                            && error.code == "git_push_rejected_non_fast_forward"
+                            && this.workspace_generation == workspace_generation
+                            && {
+                                let details = diverged_pull_details(
+                                    &error,
+                                    this.git
+                                        .branches
+                                        .as_ref()
+                                        .map(|list| list.branches.as_slice()),
+                                );
+                                details.upstream.is_some()
+                                    && notification_window.or(commit_dialog_window).is_some_and(
+                                        |window_handle| {
+                                            let workbench = cx.weak_entity();
+                                            cx.update_window(window_handle, |_, window, cx| {
+                                                open_push_rejected_dialog(
+                                                    workbench.clone(),
+                                                    workspace_generation,
+                                                    details.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                            .is_ok()
+                                        },
+                                    )
+                            };
+                        if !opened_diverged_dialog && !opened_push_rejected_dialog {
+                            let (message, copy_details) = format_git_mutation_error(&error);
                             if !push_git_mutation_failure_hint(
                                 notification_window,
                                 mutation_kind,
                                 &message,
+                                copy_details.as_deref(),
                                 cx,
                             ) {
                                 this.pending_error = Some(message);
@@ -15858,6 +16029,7 @@ impl CodeWorkbench {
                             notification_window,
                             mutation_kind,
                             &message,
+                            None,
                             cx,
                         ) {
                             this.pending_error = Some(message);
@@ -31796,6 +31968,193 @@ fn open_diverged_pull_dialog(
     });
 }
 
+fn format_push_rejected_summary(
+    locale: locale::ResolvedLocale,
+    details: &DivergedPullDetails,
+) -> String {
+    let branch_pair = match (&details.branch, &details.upstream) {
+        (Some(branch), Some(upstream)) => Some((branch.as_str(), upstream.as_str())),
+        _ => None,
+    };
+    let counts = match (details.ahead, details.behind) {
+        (Some(ahead), Some(behind)) if behind > 0 => Some((ahead, behind)),
+        _ => None,
+    };
+    match locale {
+        locale::ResolvedLocale::ZhCn => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "远端 {upstream} 包含本地分支 {branch} 尚未拉取的新提交（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接推送。请选择整合方式后继续推送："
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "远端 {upstream} 已有本地尚未拉取的新提交，分支 {branch} 无法直接推送。请选择整合方式后继续推送："
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "远端上游分支包含尚未拉取的新提交（本地领先 {ahead} 个提交，落后 {behind} 个提交），无法直接推送。请选择整合方式后继续推送："
+            ),
+            (None, None) => {
+                "远端仓库包含本地尚未拉取的新提交，无法直接推送。请选择整合方式后继续推送："
+                    .to_string()
+            }
+        },
+        locale::ResolvedLocale::ZhTw => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "遠端 {upstream} 包含本地分支 {branch} 尚未拉取的新提交（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接推送。請選擇整合方式後繼續推送："
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "遠端 {upstream} 已有本地尚未拉取的新提交，分支 {branch} 無法直接推送。請選擇整合方式後繼續推送："
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "遠端上游分支包含尚未拉取的新提交（本地領先 {ahead} 個提交，落後 {behind} 個提交），無法直接推送。請選擇整合方式後繼續推送："
+            ),
+            (None, None) => {
+                "遠端儲存庫包含本地尚未拉取的新提交，無法直接推送。請選擇整合方式後繼續推送："
+                    .to_string()
+            }
+        },
+        _ => match (branch_pair, counts) {
+            (Some((branch, upstream)), Some((ahead, behind))) => format!(
+                "Remote {upstream} has newer commits for {branch} ({ahead} ahead, {behind} behind), so push was rejected. Choose how to pull and push:"
+            ),
+            (Some((branch, upstream)), None) => format!(
+                "Remote {upstream} has newer commits not yet fetched for {branch}, so push was rejected. Choose how to pull and push:"
+            ),
+            (None, Some((ahead, behind))) => format!(
+                "Your upstream branch has newer commits ({ahead} ahead, {behind} behind), so push was rejected. Choose how to pull and push:"
+            ),
+            (None, None) => {
+                "The remote repository has newer commits that are not present locally, so push was rejected. Choose how to pull and push:"
+                    .to_string()
+            }
+        },
+    }
+}
+
+fn open_push_rejected_dialog(
+    workbench: WeakEntity<CodeWorkbench>,
+    workspace_generation: u64,
+    details: DivergedPullDetails,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let summary = format_push_rejected_summary(locale::current_locale(), &details);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let workbench_merge = workbench.clone();
+        let workbench_rebase = workbench.clone();
+        let summary_text = summary.clone();
+        dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+            .title(locale::text(
+                "Remote has newer commits",
+                "远端已有新提交",
+                "遠端已有新提交",
+            ))
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(div().text_sm().child(summary_text))
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .p_2p5()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().secondary.opacity(0.45))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(locale::text(
+                                                "Rebase and push (Recommended)",
+                                                "变基拉取并推送 (Rebase，推荐)",
+                                                "變基拉取並推送 (Rebase，推薦)",
+                                            )),
+                                    )
+                                    .child(locale::text(
+                                        "Fetches upstream, replays local commits on top (autostashing uncommitted changes), then pushes if there are no conflicts.",
+                                        "先拉取远端更新并将本地提交重放到最新提交之上（未提交改动会自动暂存并在完成后恢复），无冲突后自动推送。",
+                                        "先拉取遠端更新並將本地提交重放到最新提交之上（未提交改動會自動暫存並在完成後恢復），無衝突後自動推送。",
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(cx.theme().foreground)
+                                            .child(locale::text(
+                                                "Merge and push",
+                                                "合并拉取并推送 (Merge)",
+                                                "合併拉取並推送 (Merge)",
+                                            )),
+                                    )
+                                    .child(locale::text(
+                                        "Fetches upstream, creates a merge commit to combine histories, then pushes if there are no conflicts.",
+                                        "先拉取远端更新并创建合并提交以整合双方历史，无冲突后自动推送。",
+                                        "先拉取遠端更新並建立合併提交以整合雙方歷史，無衝突後自動推送。",
+                                    )),
+                            ),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().child(
+                        Button::new("cancel-git-push-rejected")
+                            .secondary()
+                            .label(locale::text("Cancel", "取消", "取消")),
+                    ))
+                    .child(
+                        Button::new("confirm-git-push-merge")
+                            .outline()
+                            .label(locale::text(
+                                "Merge and push",
+                                "合并拉取并推送",
+                                "合併拉取並推送",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let _ = workbench_merge.update(cx, |workbench, cx| {
+                                    if workbench.workspace_generation == workspace_generation {
+                                        workbench.pull_and_push_with_strategy(
+                                            GitPullStrategy::Merge,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                });
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(DialogAction::new().child(
+                        Button::new("confirm-git-push-rebase")
+                            .primary()
+                            .label(locale::text(
+                                "Rebase and push",
+                                "变基拉取并推送",
+                                "變基拉取並推送",
+                            )),
+                    )),
+            )
+            .on_ok(move |_, window, cx| {
+                let _ = workbench_rebase.update(cx, |workbench, cx| {
+                    if workbench.workspace_generation == workspace_generation {
+                        workbench.pull_and_push_with_strategy(
+                            GitPullStrategy::Rebase,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+                true
+            })
+    });
+}
+
 fn git_sync_badge(count: u32, arrow: &'static str, color: Hsla, cx: &App) -> AnyElement {
     h_flex()
         .h(px(18.0))
@@ -36111,6 +36470,57 @@ mod tests {
         assert_eq!(fallback.branch.as_deref(), Some("feat/pull"));
         assert_eq!(fallback.upstream.as_deref(), Some("origin/feat/pull"));
         assert_eq!((fallback.ahead, fallback.behind), (Some(1), Some(4)));
+    }
+
+    #[test]
+    fn push_rejected_summary_and_git_mutation_error_surface_diagnostics() {
+        let unfetched = DivergedPullDetails {
+            branch: Some("main".to_string()),
+            upstream: Some("origin/main".to_string()),
+            ahead: Some(2),
+            behind: Some(0),
+        };
+        let zh_unfetched = format_push_rejected_summary(locale::ResolvedLocale::ZhCn, &unfetched);
+        assert!(zh_unfetched.contains("origin/main") && zh_unfetched.contains("main"));
+        assert!(!zh_unfetched.contains("落后 0"));
+
+        let fetched = DivergedPullDetails {
+            branch: Some("main".to_string()),
+            upstream: Some("origin/main".to_string()),
+            ahead: Some(2),
+            behind: Some(3),
+        };
+        let zh_fetched = format_push_rejected_summary(locale::ResolvedLocale::ZhCn, &fetched);
+        assert!(zh_fetched.contains("领先 2") && zh_fetched.contains("落后 3"));
+
+        let short_err = BackendError::from(
+            VibexError::process("git_command_failed", "git command failed")
+                .with_diagnostic("stderr", "Permission denied (publickey)."),
+        );
+        let (display, copy_details) = format_git_mutation_error(&short_err);
+        assert_eq!(
+            display,
+            "git_command_failed: git command failed\n\nPermission denied (publickey)."
+        );
+        assert_eq!(copy_details, None);
+        assert_eq!(
+            locale::localize_error_message_for(locale::ResolvedLocale::ZhCn, &display),
+            "git_command_failed: Git 命令执行失败\n\nPermission denied (publickey)."
+        );
+
+        let long_stderr = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+        let long_err = BackendError::from(
+            VibexError::process("git_command_failed", "git command failed")
+                .with_diagnostic("stderr", long_stderr),
+        );
+        let (long_display, long_copy) = format_git_mutation_error(&long_err);
+        assert!(long_display.ends_with("line 4…"));
+        assert_eq!(
+            long_copy.as_deref(),
+            Some(
+                "git_command_failed: git command failed\n\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6"
+            )
+        );
     }
 
     #[test]
