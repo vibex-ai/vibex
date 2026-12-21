@@ -5409,7 +5409,8 @@ impl MessageSubmissionRepository {
                  JOIN agent_message_submission_payloads p
                    ON p.payload_reference = s.message_payload_reference
                  WHERE s.session_id = ?1 AND s.status NOT IN (?2, ?3, ?4, ?5)
-                 ORDER BY p.submission_sequence ASC LIMIT 1",
+                 ORDER BY CASE WHEN s.status IN (?6, ?7) THEN 0 ELSE 1 END,
+                          p.submission_sequence ASC LIMIT 1",
                 Self::COLUMNS
             ),
             params![
@@ -5418,6 +5419,8 @@ impl MessageSubmissionRepository {
                 enum_to_db(&MessageSubmissionStatus::Failed)?,
                 enum_to_db(&MessageSubmissionStatus::Cancelled)?,
                 enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                enum_to_db(&MessageSubmissionStatus::AboutToPrompt)?,
+                enum_to_db(&MessageSubmissionStatus::Dispatched)?,
             ],
             Self::read_row,
         )
@@ -5437,7 +5440,9 @@ impl MessageSubmissionRepository {
                  JOIN agent_message_submission_payloads p
                    ON p.payload_reference = s.message_payload_reference
                  WHERE s.status NOT IN (?1, ?2, ?3, ?4)
-                 ORDER BY s.session_id ASC, p.submission_sequence ASC",
+                 ORDER BY s.session_id ASC,
+                          CASE WHEN s.status IN (?5, ?6) THEN 0 ELSE 1 END,
+                          p.submission_sequence ASC",
                 Self::COLUMNS
             ))
             .map_err(storage_err(
@@ -5451,6 +5456,8 @@ impl MessageSubmissionRepository {
                     enum_to_db(&MessageSubmissionStatus::Failed)?,
                     enum_to_db(&MessageSubmissionStatus::Cancelled)?,
                     enum_to_db(&MessageSubmissionStatus::AmbiguousPromptDispatch)?,
+                    enum_to_db(&MessageSubmissionStatus::AboutToPrompt)?,
+                    enum_to_db(&MessageSubmissionStatus::Dispatched)?,
                 ],
                 Self::read_row,
             )
@@ -9739,10 +9746,53 @@ mod tests {
             second.submission_id
         );
 
-        MessageSubmissionRepository::fail(
+        // Active (`about_to_prompt` / `dispatched`) submissions must always sort
+        // ahead of pre-dispatch prioritized submissions with lower/negative
+        // `submission_sequence` in both `get_head_non_terminal` and `list_non_terminal`.
+        MessageSubmissionRepository::advance_status(
             &conn,
             &second.submission_id,
             MessageSubmissionStatus::AwaitingRuntime,
+            MessageSubmissionStatus::ReadyToDispatch,
+        )
+        .unwrap();
+        MessageSubmissionRepository::mark_about_to_prompt(&conn, &second.submission_id).unwrap();
+        let active_urgent = MessageSubmissionRepository::enqueue_prioritized_with_policy(
+            &mut conn,
+            MessageSubmissionId::new(),
+            &message_request(&session_id, "msg-order-urgent-while-active", "urgent2"),
+            RuntimeSwitchPolicy::Automatic,
+        )
+        .unwrap();
+        assert!(active_urgent.submission_sequence < second.submission_sequence);
+        assert_eq!(
+            MessageSubmissionRepository::get_head_non_terminal(&conn, &session_id)
+                .unwrap()
+                .unwrap()
+                .submission_id,
+            second.submission_id,
+            "active AboutToPrompt submission must remain head ahead of negative-sequence queued submission"
+        );
+        let listed_ids: Vec<_> = MessageSubmissionRepository::list_non_terminal(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.session_id == session_id)
+            .map(|r| r.submission_id)
+            .collect();
+        assert_eq!(listed_ids[0], second.submission_id);
+        assert_eq!(listed_ids[1], active_urgent.submission_id);
+        MessageSubmissionRepository::fail(
+            &conn,
+            &active_urgent.submission_id,
+            MessageSubmissionStatus::AwaitingRuntime,
+            "message_submission_test_failed",
+            Some("clean up urgent2"),
+        )
+        .unwrap();
+        MessageSubmissionRepository::fail(
+            &conn,
+            &second.submission_id,
+            MessageSubmissionStatus::AboutToPrompt,
             "message_submission_test_failed",
             Some("bounded failure"),
         )

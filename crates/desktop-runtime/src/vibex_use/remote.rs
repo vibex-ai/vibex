@@ -30,8 +30,9 @@ use vibex_db::{
 };
 
 use super::{
-    VibexUseService, arguments_fingerprint, bounded_usize, optional_bool, optional_string,
-    required_string, runtime_option, runtime_option_unavailable, selection_fingerprint, use_codes,
+    VibexUseService, arguments_fingerprint, bounded_usize, is_steer_fallback_eligible,
+    map_steer_error, optional_bool, optional_string, required_string, runtime_option,
+    runtime_option_unavailable, selection_fingerprint, use_codes,
 };
 use crate::PeerRuntimeClient;
 
@@ -1094,11 +1095,40 @@ impl VibexUseService {
             }
         };
 
-        // Layer 1: Try native steering on remote peer (`steer` or `steer_or_interrupt`).
-        if matches!(
-            delivery,
-            VibexUseSendDelivery::Steer | VibexUseSendDelivery::SteerOrInterrupt
-        ) {
+        let (current_operation_saved_delivery, already_interrupted_checkpoint) = {
+            let conn = self.open()?;
+            let current_op = VibexUseOperationRepository::get(&conn, &operation.id)?
+                .unwrap_or_else(|| operation.clone());
+            let saved_delivery = current_op
+                .checkpoint
+                .get("send_delivery_mode")
+                .and_then(|raw| VibexUseSendDelivery::parse(raw));
+            let interrupt_done = current_op
+                .checkpoint
+                .contains_key("send_interrupt_completed");
+            (saved_delivery, interrupt_done)
+        };
+        let remote_steer_key = format!("rsteer:{}", operation.id.as_str());
+        let remote_send_key = format!("rmsg:{}", operation.id.as_str());
+
+        // Layer 1: Try native steering on remote peer (`steer` or `steer_or_interrupt`),
+        // skipping if a prior attempt already checkpointed Layer 2 delivery/interrupt.
+        let should_try_steer = !already_interrupted_checkpoint
+            && match (current_operation_saved_delivery, delivery) {
+                (Some(VibexUseSendDelivery::Steer), _) => true,
+                (Some(_), _) => false,
+                (None, VibexUseSendDelivery::Steer | VibexUseSendDelivery::SteerOrInterrupt) => {
+                    true
+                }
+                (None, VibexUseSendDelivery::Queue | VibexUseSendDelivery::InterruptAndSend) => {
+                    false
+                }
+            };
+        let mut tried_steer = false;
+        if should_try_steer {
+            tried_steer = true;
+            // Remote wire uses `HumanInput` provenance because the remote peer
+            // does not share the caller's local `vibex_use_operations` table.
             let steer_result = client
                 .steer_message(
                     SteerAgentMessageRequest {
@@ -1107,9 +1137,9 @@ impl VibexUseService {
                         attachments: Vec::new(),
                         correlation_id: None,
                         prompt_context: None,
-                        provenance: execution_provenance.clone(),
+                        provenance: MessageProvenance::human_input(),
                     },
-                    Some(format!("rsteer:{caller_key}")),
+                    Some(remote_steer_key),
                 )
                 .await;
             match steer_result {
@@ -1160,51 +1190,79 @@ impl VibexUseService {
                     )?;
                     return Err(error);
                 }
-                Err(error) if delivery == VibexUseSendDelivery::Steer => {
-                    let conn = self.open()?;
-                    let structured = if matches!(
-                        error.code.as_str(),
-                        "provider_steering_unsupported" | "agent_steering_unavailable"
-                    ) {
-                        VibexError::capability(
-                            use_codes::CAPABILITY_UNAVAILABLE,
-                            "remote session runtime does not support native mid-turn steering; \
-                             use delivery=steer_or_interrupt or delivery=interrupt_and_send",
-                        )
-                        .with_diagnostic("reason", error.code)
-                    } else {
-                        error
-                    };
-                    self.settle_operation(
-                        &conn,
-                        &operation,
-                        VibexUseOperationState::Failed,
-                        Some(&structured),
-                    )?;
-                    return Err(structured);
-                }
-                Ok(_) | Err(_) => {
+                Err(error) => {
+                    let mapped = map_steer_error(error);
+                    let can_fallback = delivery == VibexUseSendDelivery::SteerOrInterrupt
+                        && is_steer_fallback_eligible(&mapped);
+                    if !can_fallback {
+                        let conn = self.open()?;
+                        self.settle_operation(
+                            &conn,
+                            &operation,
+                            VibexUseOperationState::Failed,
+                            Some(&mapped),
+                        )?;
+                        return Err(mapped);
+                    }
                     // `steer_or_interrupt`: fall back to interrupt + send.
+                }
+                Ok(_) => {
+                    // `steer_or_interrupt` received `PromptRequired`: fall back to Layer 2.
                 }
             }
         }
 
         // Layer 2: Interrupt-before-send when requested (`steer_or_interrupt` fallback or
         // `interrupt_and_send`), guarded by an operation checkpoint so retries never
-        // double-interrupt.
-        let mut interrupted = false;
-        let effective_delivery = if matches!(
+        // double-interrupt, and guarded by a remote idle suppression guard so the
+        // peer event pump does not fire a spurious `remote_worker_wake`.
+        let prioritized = matches!(
             delivery,
             VibexUseSendDelivery::SteerOrInterrupt | VibexUseSendDelivery::InterruptAndSend
-        ) {
-            let already_interrupted = {
-                let conn = self.open()?;
-                VibexUseOperationRepository::get(&conn, &operation.id)?
-                    .is_some_and(|op| op.checkpoint.contains_key("send_interrupt_completed"))
-            };
+        );
+        let remote_idle_suppression = prioritized
+            .then(|| {
+                self.peer_pool.get().map(|pool| {
+                    pool.begin_remote_idle_suppression(instance_id.clone(), session_id.clone())
+                })
+            })
+            .flatten();
+
+        let mut interrupted = false;
+        let effective_delivery = if prioritized {
+            let conn = self.open()?;
+            VibexUseOperationRepository::set_checkpoint_once(
+                &conn,
+                &operation.id,
+                "send_delivery_mode",
+                VibexUseSendDelivery::InterruptAndSend.as_str(),
+            )?;
+            let already_interrupted = VibexUseOperationRepository::get(&conn, &operation.id)?
+                .is_some_and(|op| op.checkpoint.contains_key("send_interrupt_completed"));
+            drop(conn);
             if !already_interrupted {
+                // Re-query the remote session state if Layer 1 steer was attempted
+                // so we don't act on a stale pre-steer snapshot (e.g. if the turn
+                // finished while steer was in flight).
+                let current_state = if tried_steer {
+                    match client.open_session(session_id.clone()).await {
+                        Ok(refreshed) => refreshed.state,
+                        Err(error) => {
+                            let conn = self.open()?;
+                            self.settle_operation(
+                                &conn,
+                                &operation,
+                                VibexUseOperationState::Failed,
+                                Some(&error),
+                            )?;
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    session.state
+                };
                 let active = matches!(
-                    session.state,
+                    current_state,
                     vibex_core::AgentSessionState::Running
                         | vibex_core::AgentSessionState::NeedsInput
                 );
@@ -1242,6 +1300,13 @@ impl VibexUseService {
             }
             VibexUseSendDelivery::InterruptAndSend
         } else {
+            let conn = self.open()?;
+            VibexUseOperationRepository::set_checkpoint_once(
+                &conn,
+                &operation.id,
+                "send_delivery_mode",
+                VibexUseSendDelivery::Queue.as_str(),
+            )?;
             VibexUseSendDelivery::Queue
         };
 
@@ -1254,16 +1319,21 @@ impl VibexUseService {
                     vibex_core::AgentAuthContextId::new(),
                 )
             });
-        let user_delivery = if effective_delivery == VibexUseSendDelivery::InterruptAndSend {
+        let user_delivery = if interrupted {
             UserMessageDelivery::Resend
         } else {
             UserMessageDelivery::Prompt
         };
+        // Keep `provenance: MessageProvenance::human_input()` on the remote wire
+        // (matching `remote_create_session` and `remote_delegate`): the remote
+        // peer's `authorize_vibex_use_submission` validates `DelegatedInput`
+        // against the remote DB's `vibex_use_operations` table, where the
+        // caller's local `operation_id` does not exist.
         let items = match client
             .send_message(
                 SendAgentMessageRequest {
                     session_id: session_id.clone(),
-                    message_idempotency_key: format!("rmsg:{caller_key}"),
+                    message_idempotency_key: remote_send_key.clone(),
                     desired_runtime: runtime,
                     text,
                     attachments: Vec::new(),
@@ -1272,14 +1342,15 @@ impl VibexUseService {
                     correlation_id: None,
                     delivery: user_delivery,
                     prompt_context: None,
-                    provenance: execution_provenance.clone(),
+                    provenance: MessageProvenance::human_input(),
                 },
-                Some(format!("rmsg:{caller_key}")),
+                Some(remote_send_key),
             )
             .await
         {
             Ok(items) => items,
             Err(error) => {
+                drop(remote_idle_suppression);
                 let conn = self.open()?;
                 self.settle_operation(
                     &conn,
@@ -1290,6 +1361,7 @@ impl VibexUseService {
                 return Err(error);
             }
         };
+        drop(remote_idle_suppression);
 
         if let Some(d) = delegation
             && let Ok(conn) = self.open()

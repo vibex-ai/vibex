@@ -23,6 +23,37 @@ impl AgentManager {
             Some(coordinator) => Some(coordinator.pause_session_dispatch(&session_id).await?),
             None => None,
         };
+        self.interrupt_execution_with_dispatch_paused(execution_id, &session_id, &execution)
+            .await
+    }
+
+    /// Variant of [`Self::interrupt_execution`] for callers that already hold
+    /// the per-session dispatch pause guard (such as atomic interrupt-and-send).
+    pub async fn interrupt_execution_while_dispatch_paused(
+        self: &Arc<Self>,
+        execution_id: &VibexExecutionId,
+    ) -> VibexResult<()> {
+        let execution = VibexUseExecutionRepository::get(&self.open_migrated()?, execution_id)?
+            .ok_or_else(|| {
+                VibexError::validation("vibex_use_execution_missing", "execution was not found")
+            })?;
+        let session_id = execution.session_ref.session_id().ok_or_else(|| {
+            VibexError::storage(
+                "vibex_use_execution_session_invalid",
+                "execution session is invalid",
+            )
+        })?;
+        self.interrupt_execution_with_dispatch_paused(execution_id, &session_id, &execution)
+            .await
+    }
+
+    async fn interrupt_execution_with_dispatch_paused(
+        self: &Arc<Self>,
+        execution_id: &VibexExecutionId,
+        session_id: &VibexSessionId,
+        execution: &DelegationExecution,
+    ) -> VibexResult<()> {
+        let coordinator = self.message_submission_coordinator();
         let mut conn = self.open_migrated()?;
         if !VibexUseInterruptRepository::request(&conn, execution_id)? {
             // Recover a caller that stopped after the queue status committed
@@ -51,7 +82,7 @@ impl AgentManager {
         // can yield. The prompt boundary checks it again after preparation.
         let cancelled = MessageSubmissionRepository::cancel_before_dispatch_for_submission(
             &mut conn,
-            &session_id,
+            session_id,
             &execution.submission_id,
         )?;
         let stopped_before_dispatch = !cancelled.is_empty();
@@ -59,7 +90,7 @@ impl AgentManager {
             self.publish_timeline_item(item)?;
         }
         if stopped_before_dispatch {
-            self.cancel_orphaned_message_fresh_switches(&session_id)
+            self.cancel_orphaned_message_fresh_switches(session_id)
                 .await;
             if let Some(coordinator) = coordinator.as_ref() {
                 coordinator.notify_progress();
@@ -77,7 +108,7 @@ impl AgentManager {
         if coordinator.is_some() {
             self.start_execution_observer(execution_id)?;
         }
-        self.interrupt_captured_execution(&session_id, &execution)
+        self.interrupt_captured_execution(session_id, execution)
             .await
     }
 
@@ -94,6 +125,16 @@ impl AgentManager {
             Some(coordinator) => Some(coordinator.pause_session_dispatch(session_id).await?),
             None => None,
         };
+        self.interrupt_active_session_turn_while_dispatch_paused(session_id)
+            .await
+    }
+
+    /// Variant of [`Self::interrupt_active_session_turn`] for callers that
+    /// already hold the per-session dispatch pause guard.
+    pub async fn interrupt_active_session_turn_while_dispatch_paused(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<()> {
         let mut conn = self.open_migrated()?;
         let session = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")

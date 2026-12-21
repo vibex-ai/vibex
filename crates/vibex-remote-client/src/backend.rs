@@ -2335,7 +2335,7 @@ impl AgentBackend for WebRemoteBackend {
                     session_id,
                 },
             );
-            let value = this
+            let value = match this
                 .rpc(
                     RemoteOperationKind::AgentSession,
                     payload,
@@ -2343,7 +2343,12 @@ impl AgentBackend for WebRemoteBackend {
                     None,
                     vibex_core::RemoteTimeoutClass::Interactive,
                 )
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(error) if error.code == "remote_agent_payload_invalid" => return Ok(false),
+                Err(error) => return Err(error),
+            };
             Ok(decode::<RemoteAgentNativeSteeringSupportedResponse>(value)?.supported)
         })
     }
@@ -2362,7 +2367,7 @@ impl AgentBackend for WebRemoteBackend {
                 auth: this.auth(),
                 request: request_payload,
             });
-            let value = this
+            let value = match this
                 .rpc(
                     RemoteOperationKind::AgentSession,
                     payload,
@@ -2370,7 +2375,17 @@ impl AgentBackend for WebRemoteBackend {
                     Some((&key, request.expected_revision.as_deref(), None)),
                     vibex_core::RemoteTimeoutClass::Interactive,
                 )
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(error) if error.code == "remote_agent_payload_invalid" => {
+                    return Err(BackendError::unsupported(
+                        "agent_steering_unavailable",
+                        "Remote runtime does not support native Agent steering",
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             Ok(decode::<RemoteAgentSteerMessageResponse>(value)?.result)
         })
     }
@@ -12411,6 +12426,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn older_remote_peer_steering_payload_invalid_degrades_gracefully() {
+        let legacy_invalid_payload = || vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::validation(
+                    "remote_agent_payload_invalid",
+                    "remote Agent operation payload is invalid",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let transport = Arc::new(MockTransport::with_responses([
+            legacy_invalid_payload(),
+            legacy_invalid_payload(),
+        ]));
+        transport.set_server_info(full_control_server_info(&["agent"]));
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test".into(),
+            },
+        );
+        let sid = VibexSessionId::new();
+        let supported = backend
+            .native_steering_supported(sid.clone())
+            .await
+            .expect("older peer payload_invalid should degrade to false");
+        assert!(!supported);
+
+        let steer_err = backend
+            .steer_message(MutationRequest::new(vibex_core::SteerAgentMessageRequest {
+                session_id: sid,
+                text: "steer older peer".to_string(),
+                attachments: Vec::new(),
+                correlation_id: None,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            }))
+            .await
+            .expect_err("older peer should report agent_steering_unavailable");
+        assert_eq!(steer_err.kind, vibex_backend::BackendErrorKind::Unsupported);
+        assert_eq!(steer_err.code, "agent_steering_unavailable");
     }
 
     #[test]

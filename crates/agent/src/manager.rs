@@ -7289,7 +7289,6 @@ impl AgentManager {
                 items: Vec::new(),
             });
         }
-        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let (selection, binding, _, route_key) = self.durable_session_execution(&conn, &session)?;
         drop(conn);
         let provider = self.runtime(&route_key)?;
@@ -7299,6 +7298,7 @@ impl AgentManager {
                 "this provider profile does not support native steering",
             ));
         }
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
         let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());

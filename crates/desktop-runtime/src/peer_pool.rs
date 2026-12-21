@@ -167,6 +167,31 @@ pub struct PeerPoolHandle {
     callbacks: Arc<RwLock<Option<PeerPumpCallbacks>>>,
     pumps: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     progress_notify: Arc<Notify>,
+    /// Remote sessions currently undergoing a deliberate parent-initiated
+    /// interrupt-and-send transition. Transient `Idle` updates observed while
+    /// non-zero must not mark the delegation `Completed` or fire
+    /// `remote_worker_wake`.
+    suppressed_idle_sessions: Arc<Mutex<HashMap<(String, VibexSessionId), usize>>>,
+}
+
+/// RAII guard suppressing transient remote `Idle` completion/wake events while
+/// `remote_send_message` performs a deliberate interrupt-and-send transition.
+pub struct RemoteIdleSuppressionGuard {
+    suppressed: Arc<Mutex<HashMap<(String, VibexSessionId), usize>>>,
+    key: (String, VibexSessionId),
+}
+
+impl Drop for RemoteIdleSuppressionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.suppressed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 impl PeerPoolHandle {
@@ -177,6 +202,25 @@ impl PeerPoolHandle {
             callbacks: Arc::new(RwLock::new(None)),
             pumps: Arc::new(Mutex::new(HashMap::new())),
             progress_notify: Arc::new(Notify::new()),
+            suppressed_idle_sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn begin_remote_idle_suppression(
+        &self,
+        instance_id: String,
+        session_id: VibexSessionId,
+    ) -> RemoteIdleSuppressionGuard {
+        let key = (instance_id, session_id);
+        let mut guard = self
+            .suppressed_idle_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(key.clone()).or_insert(0) += 1;
+        drop(guard);
+        RemoteIdleSuppressionGuard {
+            suppressed: Arc::clone(&self.suppressed_idle_sessions),
+            key,
         }
     }
 
@@ -508,6 +552,7 @@ impl PeerPoolHandle {
             client.as_ref(),
             self.current_callbacks().as_ref(),
             &self.progress_notify,
+            &self.suppressed_idle_sessions,
         )
         .await
     }
@@ -549,6 +594,7 @@ impl PeerPoolHandle {
                 client.as_ref(),
                 self.current_callbacks().as_ref(),
                 &self.progress_notify,
+                &self.suppressed_idle_sessions,
             )
             .await;
 
@@ -594,6 +640,7 @@ impl PeerPoolHandle {
                                     event,
                                     self.current_callbacks().as_ref(),
                                     &self.progress_notify,
+                                    &self.suppressed_idle_sessions,
                                 )
                                 .await;
                                 if reconnect {
@@ -603,6 +650,7 @@ impl PeerPoolHandle {
                                         client.as_ref(),
                                         self.current_callbacks().as_ref(),
                                         &self.progress_notify,
+                                        &self.suppressed_idle_sessions,
                                     )
                                     .await;
                                 }
@@ -655,6 +703,7 @@ impl PeerPoolHandle {
                                 client.as_ref(),
                                 self.current_callbacks().as_ref(),
                                 &self.progress_notify,
+                                &self.suppressed_idle_sessions,
                             )
                             .await;
                         }
@@ -734,6 +783,7 @@ async fn handle_peer_live_event(
     event: PeerLiveEvent,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
 ) {
     match event {
         PeerLiveEvent::Disconnected { .. } => {
@@ -837,6 +887,7 @@ async fn handle_peer_live_event(
                 client,
                 callbacks,
                 progress_notify,
+                suppressed_idle_sessions,
             )
             .await;
         }
@@ -956,6 +1007,7 @@ fn record_remote_permission_resolved(
     progress_notify.notify_waiters();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_remote_session_state(
     db_path: &Path,
     instance_id: &str,
@@ -964,7 +1016,18 @@ async fn apply_remote_session_state(
     client: &dyn PeerRuntimeClient,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
 ) {
+    if state == AgentSessionState::Idle
+        && suppressed_idle_sessions.lock().ok().is_some_and(|map| {
+            map.get(&(instance_id.to_string(), session_id.clone()))
+                .copied()
+                .unwrap_or(0)
+                > 0
+        })
+    {
+        return;
+    }
     let delegation = match open_database(db_path).and_then(|conn| {
         BotRemoteDelegationRepository::get_by_remote_session(&conn, instance_id, session_id)
     }) {
@@ -1080,6 +1143,7 @@ async fn reconcile_peer_delegations(
     client: &dyn PeerRuntimeClient,
     callbacks: Option<&PeerPumpCallbacks>,
     progress_notify: &Notify,
+    suppressed_idle_sessions: &Mutex<HashMap<(String, VibexSessionId), usize>>,
 ) -> VibexResult<usize> {
     let delegations = {
         let conn = open_database(db_path)?;
@@ -1191,6 +1255,7 @@ async fn reconcile_peer_delegations(
             client,
             callbacks,
             progress_notify,
+            suppressed_idle_sessions,
         )
         .await;
         reconciled += 1;
@@ -1385,8 +1450,22 @@ mod tests {
         fn send_message(
             &self,
             request: SendAgentMessageRequest,
-            _idempotency_key: Option<String>,
+            idempotency_key: Option<String>,
         ) -> PeerFuture<'_, Vec<TimelineItem>> {
+            assert_eq!(
+                request.provenance,
+                vibex_core::MessageProvenance::HumanInput,
+                "remote wire SendAgentMessageRequest must use HumanInput provenance"
+            );
+            if let Some(key) = idempotency_key.as_deref() {
+                assert!(
+                    key.starts_with("rmsg:")
+                        || key.starts_with("rdeleg:")
+                        || key.starts_with("rdel:")
+                        || key.starts_with("rcrt:"),
+                    "unexpected remote send idempotency key: {key}"
+                );
+            }
             self.state.send_calls.fetch_add(1, Ordering::AcqRel);
             let mut timelines = self.state.timelines.lock().unwrap();
             let items = timelines.entry(request.session_id.clone()).or_default();
@@ -1866,6 +1945,35 @@ mod tests {
             mock_state.send_calls.load(Ordering::Acquire),
             send_before + 1
         );
+
+        // Verify remote idle suppression prevents a deliberate interrupt's
+        // transient Idle event from prematurely marking the delegation Completed.
+        {
+            let remote_sid_check = VibexSessionId::parse("session_rem_1").unwrap();
+            let guard = runtime
+                .peer_pool()
+                .begin_remote_idle_suppression("gpu-box".to_string(), remote_sid_check.clone());
+            apply_remote_session_state(
+                &runtime.peer_pool().db_path,
+                "gpu-box",
+                &remote_sid_check,
+                AgentSessionState::Idle,
+                gpu_client.as_ref(),
+                None,
+                &runtime.peer_pool().progress_notify,
+                &runtime.peer_pool().suppressed_idle_sessions,
+            )
+            .await;
+            drop(guard);
+            let rows = bots
+                .list_remote_delegations(Some(&bot.id), true)
+                .expect("list delegations after suppressed idle");
+            assert_eq!(
+                rows[0].status,
+                BotRemoteDelegationStatus::Running,
+                "suppressed transient Idle during remote interrupt-and-send must not complete delegation"
+            );
+        }
 
         // 6. Remote PermissionRequested live event bubbles into Bot `Needs you` queue.
         let remote_sid = VibexSessionId::parse("session_rem_1").unwrap();

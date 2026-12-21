@@ -3,7 +3,9 @@
 //! caller identity is passed in as `sender_label`.
 
 use async_trait::async_trait;
-use vibex_core::{RemoteBotAction, VibexResult};
+use vibex_core::{
+    RemoteBotAction, SteerAgentMessageRequest, SteerAgentMessageResult, VibexResult, VibexSessionId,
+};
 
 #[async_trait]
 pub trait RemoteBotService: Send + Sync {
@@ -12,4 +14,22 @@ pub trait RemoteBotService: Send + Sync {
         action: RemoteBotAction,
         sender_label: String,
     ) -> VibexResult<serde_json::Value>;
+
+    /// Returns `true` when `session_id` belongs to a Bot session so remote
+    /// `SteerMessage` requests route through Bot authority checks instead of
+    /// bypassing `BotService::steer_bot_message`.
+    fn is_bot_session(&self, _session_id: &VibexSessionId) -> VibexResult<bool> {
+        Ok(false)
+    }
+
+    async fn steer_bot_message(
+        &self,
+        _request: SteerAgentMessageRequest,
+        _sender_label: String,
+    ) -> VibexResult<SteerAgentMessageResult> {
+        Err(vibex_core::VibexError::capability(
+            "bot_service_unavailable",
+            "Bot steering is unavailable on this remote host",
+        ))
+    }
 }

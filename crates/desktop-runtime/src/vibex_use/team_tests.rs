@@ -2302,6 +2302,7 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
         interrupted: Arc<tokio::sync::Notify>,
         interrupt_calls: Arc<AtomicUsize>,
         send_turn_calls: Arc<AtomicUsize>,
+        dispatched_prompts: Arc<StdMutex<Vec<String>>>,
     }
 
     #[async_trait]
@@ -2359,9 +2360,13 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
         async fn send_turn(
             &self,
             _handle: ProviderSessionHandle,
-            _request: ProviderTurnRequest,
+            request: ProviderTurnRequest,
         ) -> VibexResult<ProviderTurnResult> {
             let n = self.send_turn_calls.fetch_add(1, Ordering::SeqCst);
+            self.dispatched_prompts
+                .lock()
+                .unwrap()
+                .push(request.text.clone());
             if n == 0 {
                 self.turn_started.notify_one();
                 self.interrupted.notified().await;
@@ -2506,6 +2511,7 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
     let interrupted = Arc::new(tokio::sync::Notify::new());
     let interrupt_calls = Arc::new(AtomicUsize::new(0));
     let send_turn_calls = Arc::new(AtomicUsize::new(0));
+    let dispatched_prompts = Arc::new(StdMutex::new(Vec::new()));
 
     manager
         .register_runtime(
@@ -2527,6 +2533,7 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
                 interrupted: interrupted.clone(),
                 interrupt_calls: interrupt_calls.clone(),
                 send_turn_calls: send_turn_calls.clone(),
+                dispatched_prompts: dispatched_prompts.clone(),
             }),
         )
         .unwrap();
@@ -2849,4 +2856,79 @@ async fn vibex_send_message_delivery_modes_native_steering_fallback_and_idempote
     );
 
     let _ = active_turn_task.await;
+
+    // Wait for both queued submissions to actually execute on the provider and
+    // verify the prioritized `steer_or_interrupt` message executed BEFORE the
+    // earlier normal `queue` message (even though `queue-normal-1` had already
+    // parked in the coordinator waiting for the blocking turn to end).
+    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if dispatched_prompts.lock().unwrap().len() >= 3 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < drain_deadline,
+            "timed out waiting for prioritized + queued submissions to dispatch: {:?}",
+            dispatched_prompts.lock().unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let prompts = dispatched_prompts.lock().unwrap().clone();
+    assert!(
+        prompts[1].contains("urgent pivot message"),
+        "expected urgent prioritized prompt to execute first after interrupt, got: {prompts:?}"
+    );
+    assert!(
+        prompts[2].contains("normal queued follow-up"),
+        "expected earlier queued prompt to execute after urgent prompt, got: {prompts:?}"
+    );
+
+    // 6. Calling interrupt_and_send on an already-Idle session must NOT report
+    //    interrupted=true or mark UserMessageDelivery::Resend.
+    let idle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let state = SessionRepository::get(&service.open().unwrap(), &child.id)
+            .unwrap()
+            .unwrap()
+            .state;
+        if state == AgentSessionState::Idle && !manager.session_turn_in_flight(&child.id) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < idle_deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let idle_interrupt_send = service
+        .call(
+            VibexUseActor::new("steer-test", parent.id.clone(), 1),
+            VibexUseTool::SendMessage,
+            serde_json::json!({
+                "idempotencyKey": "interrupt-and-send-on-idle",
+                "sessionRef": child_ref,
+                "text": "fresh send while idle",
+                "delivery": "interrupt_and_send",
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        idle_interrupt_send.get("interrupted").is_none()
+            || idle_interrupt_send["interrupted"] == false,
+        "idle interrupt_and_send must not report interrupted=true: {idle_interrupt_send}"
+    );
+    assert_eq!(interrupt_calls.load(Ordering::SeqCst), 1);
+    let idle_sub_id = vibex_core::MessageSubmissionId::parse(
+        idle_interrupt_send["submissionId"].as_str().unwrap(),
+    )
+    .unwrap();
+    {
+        let conn = service.open().unwrap();
+        let payload = MessageSubmissionRepository::get_payload(&conn, &idle_sub_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            payload.request.delivery,
+            UserMessageDelivery::Prompt,
+            "idle interrupt_and_send must use Prompt delivery rather than Resend"
+        );
+    }
 }

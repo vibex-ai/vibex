@@ -1527,6 +1527,19 @@ impl MessageSubmissionCoordinator {
                 drop(admission);
                 continue;
             }
+            // Re-check queue head under the dispatch pause guard: a prioritized
+            // submission (e.g. from `interrupt_and_send` / `steer_or_interrupt`)
+            // may have jumped ahead of this submission while it was waiting for
+            // the active turn to finish. Yield back to the drain loop so the
+            // true head dispatches first.
+            {
+                let conn = self.open_connection()?;
+                if MessageSubmissionRepository::get_head_non_terminal(&conn, &record.session_id)?
+                    .is_none_or(|head| head.submission_id != record.submission_id)
+                {
+                    return Ok(());
+                }
+            }
             break admission;
         };
         let runtime_state = self
