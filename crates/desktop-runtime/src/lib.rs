@@ -3579,7 +3579,8 @@ impl DesktopRuntime {
         let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
         let usage = AgentUsageService::new(db_path.clone())?;
         let agent_quota =
-            AgentSubscriptionQuotaService::with_managed_installs(install_service.clone());
+            AgentSubscriptionQuotaService::with_managed_installs(install_service.clone())
+                .with_acp_runtime(acp_runtime.clone());
         let (usage_sender, usage_receiver) = mpsc::unbounded_channel();
         manager.install_usage_telemetry_sender(usage_sender)?;
         let runtime_switch_bridge = Arc::new(AcpRuntimeSwitchBridge::new(
@@ -4068,6 +4069,9 @@ impl DesktopRuntime {
             .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
             let mut bot_tasks = runtime.bots.start_background_tasks();
+            if let Some(acp_quota_task) = runtime.agent_quota.spawn_acp_quota_listener() {
+                bot_tasks.push(acp_quota_task);
+            }
             let mut bot_events_rx = runtime.bots.subscribe_events();
             let remote_gateway = runtime.remote.gateway.clone();
             bot_tasks.push(tokio::spawn(async move {

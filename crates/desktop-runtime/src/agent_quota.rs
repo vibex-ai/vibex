@@ -178,6 +178,7 @@ pub struct AgentSubscriptionQuotaService {
     #[allow(dead_code)]
     keychain_backoff: Arc<KeychainBackoffTracker>,
     managed_installs: Option<Arc<crate::AgentInstallService>>,
+    acp_runtime: Option<Arc<vibex_agent_acp::AcpRuntimeClient>>,
 }
 
 impl AgentSubscriptionQuotaService {
@@ -190,6 +191,70 @@ impl AgentSubscriptionQuotaService {
             managed_installs: Some(managed_installs),
             ..Self::default()
         }
+    }
+
+    /// Attaches the live ACP runtime client so active ACP processes that
+    /// support `quota/status` and `quota/status_update` feed directly into the
+    /// authoritative quota cache and limit-notice pipeline without spawning new
+    /// subprocesses.
+    pub fn with_acp_runtime(mut self, acp_runtime: Arc<vibex_agent_acp::AcpRuntimeClient>) -> Self {
+        self.acp_runtime = Some(acp_runtime);
+        self
+    }
+
+    /// Spawns a background task forwarding live ACP `quota/status_update`
+    /// broadcasts into [`Self::ingest_live_acp_quota`].
+    pub(crate) fn spawn_acp_quota_listener(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let acp_runtime = self.acp_runtime.clone()?;
+        let service = self.clone();
+        let mut rx = acp_runtime.subscribe_quota_updates();
+        Some(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(snapshot) => {
+                        service.ingest_live_acp_quota(snapshot);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }))
+    }
+
+    /// Merges a live ACP quota snapshot (`quota/status_update` or
+    /// `quota/status`) into the cache and broadcasts updated quota/limit-notice
+    /// events to all connected clients.
+    pub fn ingest_live_acp_quota(
+        &self,
+        incoming: AgentSubscriptionQuota,
+    ) -> AgentSubscriptionQuota {
+        let now_ms = unix_timestamp_ms();
+        let agent_key = incoming.agent_id.as_str().to_string();
+        let merged = {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let merged = match cache.get(&agent_key) {
+                Some(existing) => merge_acp_quota_snapshot(&existing.snapshot, incoming),
+                None => incoming,
+            };
+            cache.insert(
+                agent_key.clone(),
+                CachedQuota {
+                    snapshot: merged.clone(),
+                    cached_at_ms: now_ms,
+                },
+            );
+            merged
+        };
+        if merged.status == AgentQuotaStatus::Available
+            && let Ok(mut backoff) = self.backoff.lock()
+        {
+            backoff.remove(&agent_key);
+        }
+        self.publish_snapshot(&merged);
+        merged
     }
 
     /// Attaches the runtime event bus and remote gateway so refreshed quotas
@@ -314,6 +379,13 @@ impl AgentSubscriptionQuotaService {
             return entry.snapshot.clone();
         }
 
+        if let Some(acp_runtime) = self.acp_runtime.as_ref()
+            && let Some(live) = acp_runtime.query_agent_quota(agent_id).await
+            && live.status == AgentQuotaStatus::Available
+        {
+            return self.ingest_live_acp_quota(live);
+        }
+
         let snapshot = collect_for_agent(agent_id, self.managed_installs.as_deref()).await;
         let finished_ms = unix_timestamp_ms();
         if let Ok(mut backoff) = self.backoff.lock() {
@@ -400,6 +472,30 @@ pub(crate) fn is_eligible_for_background_quota_probe(
             auth_status == vibex_core::AgentAuthContextStatus::Authenticated
         }
     }
+}
+
+fn merge_acp_quota_snapshot(
+    existing: &AgentSubscriptionQuota,
+    mut incoming: AgentSubscriptionQuota,
+) -> AgentSubscriptionQuota {
+    if incoming.account_label.is_none() {
+        incoming.account_label = existing.account_label.clone();
+    }
+    if incoming.plan_label.is_none() {
+        incoming.plan_label = existing.plan_label.clone();
+    }
+    if incoming.auth_mode.is_none() {
+        incoming.auth_mode = existing.auth_mode.clone();
+    }
+    if incoming.status != AgentQuotaStatus::Available
+        && existing.status == AgentQuotaStatus::LocalOnly
+    {
+        incoming.status = existing.status;
+        if incoming.details.is_empty() {
+            incoming.details = existing.details.clone();
+        }
+    }
+    incoming
 }
 
 fn agent_display_label(agent_id: &AgentId) -> String {
@@ -5029,5 +5125,77 @@ exit 1
         let droid = collect_factory_droid(&AgentId::parse("factory-droid").unwrap(), home).await;
         assert_eq!(droid.status, AgentQuotaStatus::LocalOnly);
         assert_eq!(droid.plan_label.as_deref(), Some("Team"));
+    }
+
+    #[test]
+    fn ingest_live_acp_quota_merges_account_metadata_and_clears_backoff() {
+        let service = AgentSubscriptionQuotaService::new();
+        let claude = AgentId::parse("claude").unwrap();
+
+        // Seed existing local-only account metadata and a transient failure backoff.
+        {
+            let mut cache = service.cache.lock().unwrap();
+            cache.insert(
+                "claude".to_string(),
+                CachedQuota {
+                    snapshot: AgentSubscriptionQuota {
+                        agent_id: claude.clone(),
+                        agent_label: "Claude Code".to_string(),
+                        status: AgentQuotaStatus::LocalOnly,
+                        source: "local_account".to_string(),
+                        account_label: Some("dev@example.com".to_string()),
+                        plan_label: Some("Claude Max".to_string()),
+                        auth_mode: Some("oauth".to_string()),
+                        windows: Vec::new(),
+                        balances: Vec::new(),
+                        details: Vec::new(),
+                        note: None,
+                        fetched_at_ms: 1_000,
+                    },
+                    cached_at_ms: 1_000,
+                },
+            );
+        }
+        {
+            let mut backoff = service.backoff.lock().unwrap();
+            backoff
+                .entry("claude".to_string())
+                .or_default()
+                .record_failure(unix_timestamp_ms());
+        }
+
+        let live = AgentSubscriptionQuota {
+            agent_id: claude.clone(),
+            agent_label: "Claude Code".to_string(),
+            status: AgentQuotaStatus::Available,
+            source: "acp_quota_status_update".to_string(),
+            account_label: None,
+            plan_label: None,
+            auth_mode: None,
+            windows: vec![AgentQuotaWindow::from_used_percent(
+                "plan:five_hour",
+                "5-hour limit",
+                AgentQuotaWindowKind::RollingWindow,
+                92.0,
+            )],
+            balances: Vec::new(),
+            details: Vec::new(),
+            note: None,
+            fetched_at_ms: 2_000,
+        };
+
+        let merged = service.ingest_live_acp_quota(live);
+        assert_eq!(merged.status, AgentQuotaStatus::Available);
+        assert_eq!(merged.source, "acp_quota_status_update");
+        assert_eq!(merged.account_label.as_deref(), Some("dev@example.com"));
+        assert_eq!(merged.plan_label.as_deref(), Some("Claude Max"));
+        assert_eq!(merged.auth_mode.as_deref(), Some("oauth"));
+        assert_eq!(merged.windows.len(), 1);
+        assert_eq!(merged.windows[0].used_percent, Some(92.0));
+        assert!(service.backoff.lock().unwrap().get("claude").is_none());
+        let (cached, _) = service
+            .cached_quota(&claude)
+            .expect("merged quota should be cached");
+        assert_eq!(cached.windows[0].used_percent, Some(92.0));
     }
 }
