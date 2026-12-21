@@ -2130,7 +2130,30 @@ fn pending_agent_turn_settled_by_snapshot(
 struct AutoContinueTurnStatus {
     session_updated_at_ms: i64,
     ended_normally: Option<bool>,
+    /// Whether an authoritative timeline read confirmed that the session has no
+    /// conversational turn at all (for example, a brand-new empty session).
+    ///
+    /// A partial timeline load (`authoritative_loaded_turn_status -> None`) or
+    /// a failed probe leaves this `false` so the pre-send queue continues to
+    /// treat the revision as unjudged rather than auto-dispatching.
+    confirmed_no_turn: bool,
     explicitly_cancelled: bool,
+}
+
+impl AutoContinueTurnStatus {
+    /// Turn-boundary verdict that the pre-send queue may act on.
+    ///
+    /// - `Some(Some(true))`: latest turn completed normally.
+    /// - `Some(Some(false))`: latest turn stopped abnormally or is incomplete.
+    /// - `Some(None)`: authoritative read confirmed no conversational turn exists.
+    /// - `None`: revision is still unjudged (partial load or failed probe).
+    fn composer_queue_verdict(self) -> Option<Option<bool>> {
+        match self.ended_normally {
+            Some(ended_normally) => Some(Some(ended_normally)),
+            None if self.confirmed_no_turn => Some(None),
+            None => None,
+        }
+    }
 }
 
 struct AutoContinueProbeTask {
@@ -12625,26 +12648,39 @@ fn composer_queue_waits_for_continuation(
     session_state: Option<AgentSessionState>,
     cached_turn_status: Option<Option<bool>>,
 ) -> bool {
-    if !matches!(
-        behavior,
-        ComposerQueueDispatchBehavior::Automatic | ComposerQueueDispatchBehavior::AfterCompletion
-    ) {
-        return false;
-    }
     let Some(state) = session_state else {
         return false;
     };
     if !matches!(state, AgentSessionState::Idle | AgentSessionState::Error) {
         return false;
     }
-    match cached_turn_status {
-        // This session revision has not been probed yet. Wait for the probe
-        // instead of risking an auto-send after an abnormal stop.
-        None => true,
-        // The probe found no conversational turn, so there is nothing to wait for.
-        Some(None) => false,
-        // Only a confirmed normal completion may auto-send.
-        Some(Some(ended_normally)) => !ended_normally,
+    match behavior {
+        ComposerQueueDispatchBehavior::Automatic
+        | ComposerQueueDispatchBehavior::AfterCompletion => match cached_turn_status {
+            // This session revision has not been probed yet. Wait for the probe
+            // instead of risking an auto-send after an abnormal stop.
+            None => true,
+            // An Error session requires continuation even when no
+            // conversational turn could be read; only an Idle session confirmed
+            // to have no conversational turn has nothing to wait for.
+            Some(None) => state == AgentSessionState::Error,
+            // Only a confirmed normal completion may auto-send.
+            Some(Some(ended_normally)) => !ended_normally,
+        },
+        // A due schedule is still an automatic send: when the previous turn
+        // ended in Error (for example, interrupted on restart) or was confirmed
+        // abnormal, wait for the previous turn to recover and finish normally
+        // instead of overtaking it.
+        ComposerQueueDispatchBehavior::Scheduled => match cached_turn_status {
+            Some(Some(true)) => false,
+            Some(Some(false)) => true,
+            None | Some(None) => state == AgentSessionState::Error,
+        },
+        // Explicit user actions bypass the wait because the user manually asked
+        // for this message to go out.
+        ComposerQueueDispatchBehavior::ForceNext
+        | ComposerQueueDispatchBehavior::AfterInterrupt
+        | ComposerQueueDispatchBehavior::ExplicitSend => false,
     }
 }
 
@@ -24920,6 +24956,19 @@ impl VibexWorkbench {
         // stop that was durably recorded holds them back here too.
         self.auto_continue_paused_turn_session_ids
             .extend(auto_continue_stopped_session_ids);
+        if self.sessions_loaded {
+            self.rehydrate_auto_continue_session_ids();
+            let auto_continue_sessions = self
+                .sessions
+                .iter()
+                .chain(self.delegated_sessions.values())
+                .filter(|session| self.auto_continue_session_ids.contains(session.id.as_str()))
+                .map(|session| session.id.clone())
+                .collect::<Vec<_>>();
+            for session_id in auto_continue_sessions {
+                self.sync_auto_continue_for_session(&session_id, cx);
+            }
+        }
         self.sidebar_state.row_order = self.ui_state.sidebar.session_order.clone();
         self.sidebar_state.pinned_ids = self.ui_state.sidebar.pinned_session_ids.clone();
         self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
@@ -38893,36 +38942,7 @@ impl VibexWorkbench {
                             // `restored_auto_continue_session_ids` only knows
                             // about persisted per-session `true` values, so a
                             // project-enabled session must be added here too.
-                            let unresolved_auto_continue = this
-                                .auto_continue_session_ids
-                                .iter()
-                                .filter(|id| this.registered_session(id).is_none())
-                                .cloned()
-                                .collect::<BTreeSet<_>>();
-                            this.auto_continue_session_ids = this
-                                .sessions
-                                .iter()
-                                .chain(this.delegated_sessions.values())
-                                .filter(|session| {
-                                    let delegated =
-                                        this.is_delegated_child_session(session.id.as_str());
-                                    let project_default =
-                                        this.project_auto_continue_enabled(&session.project_id);
-                                    this.ui_state
-                                        .session
-                                        .auto_continue_session_overrides
-                                        .get(session.id.as_str())
-                                        .copied()
-                                        .unwrap_or(!delegated && project_default)
-                                })
-                                .map(|session| session.id.as_str().to_string())
-                                .chain(unresolved_auto_continue)
-                                .collect();
-                            // A persisted pause only applies while the
-                            // auto-continue preference itself is still on.
-                            this.auto_continue_paused_session_ids.retain(|session_id| {
-                                this.auto_continue_session_ids.contains(session_id)
-                            });
+                            this.rehydrate_auto_continue_session_ids();
                             let workspaces = if reconciles_optimistic_project_deletions
                                 || this.optimistically_removed_project_ids.is_empty()
                             {
@@ -40574,6 +40594,36 @@ impl VibexWorkbench {
             .copied()
     }
 
+    fn rehydrate_auto_continue_session_ids(&mut self) {
+        let unresolved_auto_continue = self
+            .auto_continue_session_ids
+            .iter()
+            .filter(|id| self.registered_session(id).is_none())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        self.auto_continue_session_ids = self
+            .sessions
+            .iter()
+            .chain(self.delegated_sessions.values())
+            .filter(|session| {
+                let delegated = self.is_delegated_child_session(session.id.as_str());
+                let project_default = self.project_auto_continue_enabled(&session.project_id);
+                self.ui_state
+                    .session
+                    .auto_continue_session_overrides
+                    .get(session.id.as_str())
+                    .copied()
+                    .unwrap_or(!delegated && project_default)
+            })
+            .map(|session| session.id.as_str().to_string())
+            .chain(unresolved_auto_continue)
+            .collect();
+        // A persisted pause only applies while the auto-continue preference
+        // itself is still on.
+        self.auto_continue_paused_session_ids
+            .retain(|session_id| self.auto_continue_session_ids.contains(session_id));
+    }
+
     fn cache_auto_continue_turn_status(
         &mut self,
         session_id: &VibexSessionId,
@@ -40581,20 +40631,41 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.cache_auto_continue_turn_status_with_cancellation(
+        self.cache_auto_continue_turn_status_detailed(
             session_id,
             session_updated_at_ms,
             ended_normally,
+            false,
             false,
             cx,
         )
     }
 
+    #[cfg(test)]
     fn cache_auto_continue_turn_status_with_cancellation(
         &mut self,
         session_id: &VibexSessionId,
         session_updated_at_ms: i64,
         ended_normally: Option<bool>,
+        explicitly_cancelled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cache_auto_continue_turn_status_detailed(
+            session_id,
+            session_updated_at_ms,
+            ended_normally,
+            false,
+            explicitly_cancelled,
+            cx,
+        )
+    }
+
+    fn cache_auto_continue_turn_status_detailed(
+        &mut self,
+        session_id: &VibexSessionId,
+        session_updated_at_ms: i64,
+        ended_normally: Option<bool>,
+        confirmed_no_turn: bool,
         explicitly_cancelled: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -40619,13 +40690,15 @@ impl VibexWorkbench {
         // that never arrived. Reselecting the session looked like a fix only
         // because its next load ran before the next probe did.
         let judged_revision = ended_normally.is_some();
+        let confirmed_no_turn = !judged_revision && confirmed_no_turn;
         let keeps_cached_verdict = !judged_revision
+            && !confirmed_no_turn
             && self
                 .auto_continue_turn_statuses
                 .get(session_id.as_str())
                 .is_some_and(|status| {
                     status.session_updated_at_ms == session_updated_at_ms
-                        && status.ended_normally.is_some()
+                        && (status.ended_normally.is_some() || status.confirmed_no_turn)
                 });
         let changed = if keeps_cached_verdict {
             // The verdict already cached for this revision stands, and the sync
@@ -40638,12 +40711,14 @@ impl VibexWorkbench {
                     AutoContinueTurnStatus {
                         session_updated_at_ms,
                         ended_normally,
+                        confirmed_no_turn,
                         explicitly_cancelled,
                     },
                 )
                 .is_none_or(|previous| {
                     previous.session_updated_at_ms != session_updated_at_ms
                         || previous.ended_normally != ended_normally
+                        || previous.confirmed_no_turn != confirmed_no_turn
                         || previous.explicitly_cancelled != explicitly_cancelled
                 })
         };
@@ -40729,6 +40804,7 @@ impl VibexWorkbench {
             let unjudged = matches!(state, AgentSessionState::Idle | AgentSessionState::Error)
                 && self
                     .cached_auto_continue_turn_status(&session_id, revision)
+                    .and_then(AutoContinueTurnStatus::composer_queue_verdict)
                     .is_none();
             if superseded || unjudged {
                 self.mark_composer_queue_for_recheck(&session_id);
@@ -40840,32 +40916,46 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let (ended_normally, explicitly_cancelled) = match outcome {
-                            Ok(Ok(page)) if page.session_id == probe_session_id => (
-                                latest_timeline_turn_ended_normally(&page.items),
-                                latest_timeline_turn_was_explicitly_cancelled(&page.items),
-                            ),
-                            _ => this
-                                .timeline
-                                .session_id
-                                .as_ref()
-                                .filter(|timeline_session_id| {
-                                    *timeline_session_id == &probe_session_id
-                                })
-                                .map(|_| {
+                        let (ended_normally, confirmed_no_turn, explicitly_cancelled) =
+                            match outcome {
+                                Ok(Ok(page)) if page.session_id == probe_session_id => {
+                                    let ended = latest_timeline_turn_ended_normally(&page.items);
+                                    let confirmed_empty = ended.is_none() && !page.has_older;
                                     (
-                                        latest_timeline_turn_ended_normally(&this.timeline.items),
-                                        latest_timeline_turn_was_explicitly_cancelled(
-                                            &this.timeline.items,
-                                        ),
+                                        ended,
+                                        confirmed_empty,
+                                        latest_timeline_turn_was_explicitly_cancelled(&page.items),
                                     )
-                                })
-                                .unwrap_or((None, false)),
-                        };
-                        let changed = this.cache_auto_continue_turn_status_with_cancellation(
+                                }
+                                _ => this
+                                    .timeline
+                                    .session_id
+                                    .as_ref()
+                                    .filter(|timeline_session_id| {
+                                        *timeline_session_id == &probe_session_id
+                                            && !this.timeline.needs_authoritative_refetch
+                                    })
+                                    .map(|_| {
+                                        let ended = latest_timeline_turn_ended_normally(
+                                            &this.timeline.items,
+                                        );
+                                        let confirmed_empty =
+                                            ended.is_none() && !this.timeline_has_older;
+                                        (
+                                            ended,
+                                            confirmed_empty,
+                                            latest_timeline_turn_was_explicitly_cancelled(
+                                                &this.timeline.items,
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or((None, false, false)),
+                            };
+                        let changed = this.cache_auto_continue_turn_status_detailed(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
+                            confirmed_no_turn,
                             explicitly_cancelled,
                             cx,
                         );
@@ -40878,7 +40968,9 @@ impl VibexWorkbench {
                         // probe, and its read can race the turn's own write.
                         // The attempt budget bounds the asking.
                         ended_normally.is_none()
-                            && this.auto_continue_probe_retry_allowed(&probe_session_id)
+                            && (this.auto_continue_probe_retry_allowed(&probe_session_id)
+                                || (!confirmed_no_turn
+                                    && this.composer_queue_probe_retry_allowed(&probe_session_id)))
                     })
                     .unwrap_or(false);
                 if !retry {
@@ -40941,10 +41033,34 @@ impl VibexWorkbench {
         {
             return;
         }
-        if !self.auto_continue_probe_retry_allowed(session_id) {
+        let retry_for_queue = !self
+            .cached_auto_continue_turn_status(session_id, session_updated_at_ms)
+            .is_some_and(|status| status.confirmed_no_turn)
+            && self.composer_queue_probe_retry_allowed(session_id);
+        if !self.auto_continue_probe_retry_allowed(session_id) && !retry_for_queue {
             return;
         }
         self.start_auto_continue_probe(session_id.clone(), session_updated_at_ms, cx);
+    }
+
+    /// Whether a queued message waiting on an unjudged settled turn may retry
+    /// its completion probe within the per-revision attempt budget.
+    fn composer_queue_probe_retry_allowed(&self, session_id: &VibexSessionId) -> bool {
+        self.composer_queue
+            .iter()
+            .any(|message| message.session_id == *session_id)
+            && self
+                .registered_session(session_id.as_str())
+                .is_some_and(|session| {
+                    matches!(
+                        session.state,
+                        AgentSessionState::Idle | AgentSessionState::Error
+                    )
+                })
+            && self
+                .auto_continue_probe_attempts
+                .get(session_id.as_str())
+                .is_none_or(|attempt| attempt.attempts < AUTO_CONTINUE_PROBE_MAX_ATTEMPTS)
     }
 
     /// Whether an attempt that could not judge its revision is worth repeating.
@@ -57369,14 +57485,13 @@ impl VibexWorkbench {
         let session_id = message.session_id.clone();
         let session = self.registered_session(session_id.as_str());
         let session_state = session.map(|session| session.state);
-        let cached_turn_status = session.and_then(|session| {
-            self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
-        });
-        let waits_for_continuation = composer_queue_waits_for_continuation(
-            behavior,
-            session_state,
-            cached_turn_status.map(|status| status.ended_normally),
-        );
+        let cached_turn_verdict = session
+            .and_then(|session| {
+                self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
+            })
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict);
+        let waits_for_continuation =
+            composer_queue_waits_for_continuation(behavior, session_state, cached_turn_verdict);
         if message
             .scheduled_at_ms
             .is_some_and(|at_ms| at_ms > unix_timestamp_ms())
@@ -57396,7 +57511,7 @@ impl VibexWorkbench {
             self.composer_queue.insert(insert_at, message);
             self.enqueue_remote_composer_queue_message(&queued_snapshot, cx);
             self.start_message_schedule_timer(window, cx);
-            if waits_for_continuation && cached_turn_status.is_none() {
+            if waits_for_continuation && cached_turn_verdict.is_none() {
                 // An unobserved revision is not proof of a normal completion:
                 // probe it so a later frame can release the queue once the
                 // latest turn is known. Waiting never pauses the queue — only
@@ -57721,6 +57836,7 @@ impl VibexWorkbench {
         };
         if self
             .cached_auto_continue_turn_status(session_id, session_updated_at_ms)
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict)
             .is_some()
         {
             return true;
@@ -57794,14 +57910,13 @@ impl VibexWorkbench {
         }
         let session = self.registered_session(session_id.as_str());
         let session_state = session.map(|session| session.state);
-        let cached_turn_status = session.and_then(|session| {
-            self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
-        });
-        let waits_for_continuation = composer_queue_waits_for_continuation(
-            behavior,
-            session_state,
-            cached_turn_status.map(|status| status.ended_normally),
-        );
+        let cached_turn_verdict = session
+            .and_then(|session| {
+                self.cached_auto_continue_turn_status(&session_id, session.updated_at_ms)
+            })
+            .and_then(AutoContinueTurnStatus::composer_queue_verdict);
+        let waits_for_continuation =
+            composer_queue_waits_for_continuation(behavior, session_state, cached_turn_verdict);
         // A deadline is its own instruction: it stays automatic even in Manual
         // queue mode, so the ordinary send-mode gate never applies to it.
         let dispatch_enabled = scheduled_at_ms.is_some()
@@ -57827,12 +57942,17 @@ impl VibexWorkbench {
             && self.composer_queue_fence_blocks(&session_id);
         // An unobserved revision is not proof of a normal completion, so the
         // queue asks for a verdict. When nothing can judge the boundary right
-        // now, the session's own settled state is the best evidence the queue
-        // has: waiting on a verdict that is not coming would strand every
-        // message behind this one.
+        // now, an `Idle` session falls back to its settled state so a missing
+        // probe cannot strand the queue — whereas an `Error` session is already
+        // known to have stopped abnormally and must keep waiting for recovery
+        // or an explicit user send.
+        let probe_pending = waits_for_continuation
+            && cached_turn_verdict.is_none()
+            && self.probe_composer_queue_turn_status(&session_id, cx);
         let waits_for_continuation = waits_for_continuation
-            && !(cached_turn_status.is_none()
-                && !self.probe_composer_queue_turn_status(&session_id, cx));
+            && (cached_turn_verdict.is_some()
+                || probe_pending
+                || session_state == Some(AgentSessionState::Error));
         if !dispatch_enabled
             || self.agent_action_pending
             || self
@@ -159954,17 +160074,60 @@ mod tests {
             Some(AgentSessionState::Error),
             Some(Some(true)),
         ));
-        // A probe that found no conversational turn has nothing to wait for.
+        // A probe that found no conversational turn has nothing to wait for on
+        // an Idle session, while an Error session still requires continuation.
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::Automatic,
             Some(AgentSessionState::Idle),
             Some(None),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Automatic,
+            Some(AgentSessionState::Error),
+            Some(None),
+        ));
+        // A due schedule still waits behind an interrupted/errored or confirmed
+        // abnormal turn, while a settled Idle session dispatches as before.
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            None,
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            Some(None),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Error),
+            Some(Some(false)),
+        ));
+        assert!(composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            Some(Some(false)),
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            None,
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::Scheduled,
+            Some(AgentSessionState::Idle),
+            Some(Some(true)),
         ));
         // Explicit actions bypass the wait.
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::ForceNext,
             Some(AgentSessionState::Error),
             None,
+        ));
+        assert!(!composer_queue_waits_for_continuation(
+            ComposerQueueDispatchBehavior::ForceNext,
+            Some(AgentSessionState::Error),
+            Some(Some(false)),
         ));
         assert!(!composer_queue_waits_for_continuation(
             ComposerQueueDispatchBehavior::AfterInterrupt,

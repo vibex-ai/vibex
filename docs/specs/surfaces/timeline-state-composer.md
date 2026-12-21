@@ -671,11 +671,13 @@ session's own state whether the turn still holds the queue.
   submission that never landed, and a command that runs no conversational turn
   of its own, release the fence outright.
 - An automatic send of an ordinary head still waits for that session's latest
-  turn to be confirmed normal (or absent) instead of risking a send after an
-  abnormal stop — but only while a verdict can actually be obtained. When
-  nothing can judge the boundary, the settled session is the best evidence the
-  queue has, and the queue advances rather than stalling behind a verdict that
-  is not coming.
+  turn to be confirmed normal (or confirmed empty on an `Idle` session) instead
+  of risking a send after an abnormal stop. A partial timeline load or failed
+  probe leaves the revision unjudged (never equivalent to an empty session).
+  When no verdict can be obtained for an `Idle` session, the settled `Idle`
+  state lets the queue advance rather than stalling forever; an `Error` session
+  is already known to have stopped abnormally and always keeps waiting for
+  recovery to complete normally or for an explicit user send.
 - Admission is decided once per message. The pre-send queue removes the head it
   admitted and hands it to the submission path, so the submission path must not
   judge that message again: a hand-over the queue reported as dispatched can
@@ -728,11 +730,15 @@ session's own state whether the turn still holds the queue.
   pending turn, and the latest turn confirmed normal (or no turn at all, as in a
   brand-new session) — instead of waiting for the deadline that used to be in
   front of it.
-- `Scheduled` dispatch requires an authoritative `Idle`/`Error` snapshot and
-  no local pending turn, action lock, explicit queue pause, or active message
-  edit. A due schedule stays automatic in Manual queue mode, but Manual mode
-  still holds an ordinary head, and the queue behind it waits. The ordinary
-  submission path alone owns delivery and timeline creation.
+- `Scheduled` dispatch requires an authoritative `Idle` snapshot (or
+  `Initializing` for a deferred new session), no confirmed abnormal stop on the
+  latest turn, and no local pending turn, action lock, explicit queue pause, or
+  active message edit. An `Error` session (including one interrupted by a
+  restart) holds due schedules until the previous turn recovers and completes
+  normally or the user explicitly sends the message. A due schedule stays
+  automatic in Manual queue mode, but Manual mode still holds an ordinary head,
+  and the queue behind it waits. The ordinary submission path alone owns
+  delivery and timeline creation.
 - Ending a queue edit or closing its scheduling dialog re-arms queue evaluation.
   Sidebar clocks are a presentation of queued schedules, never a new
   `AgentSessionState`. A session that is only waiting for its scheduled send
