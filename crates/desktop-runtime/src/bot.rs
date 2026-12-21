@@ -11942,8 +11942,14 @@ impl BotService {
             None => None,
         };
 
-        let conn = self.open()?;
-        let (existing, mode) = Self::validate_owned_bot_routine(&conn, bot_id, task_id)?;
+        let mut conn = self.open()?;
+        let tx = conn.transaction().map_err(|err| {
+            VibexError::storage(
+                "bot_routine_update_tx_failed",
+                format!("Failed to begin routine update transaction: {err}"),
+            )
+        })?;
+        let (existing, mode) = Self::validate_owned_bot_routine(&tx, bot_id, task_id)?;
         Self::ensure_mutable_bot_routine(mode, "modified")?;
 
         let now_ms = unix_timestamp_ms();
@@ -11974,7 +11980,7 @@ impl BotService {
             || next_run_at_ms.is_some()
         {
             ScheduledTaskRepository::update(
-                &conn,
+                &tx,
                 ScheduledTaskUpdateRequest {
                     id: task_id.clone(),
                     title,
@@ -12000,13 +12006,21 @@ impl BotService {
 
         if let Some(paused) = paused {
             task = if paused {
-                ScheduledTaskRepository::pause(&conn, task_id)?
+                ScheduledTaskRepository::pause(&tx, task_id)?
             } else {
-                ScheduledTaskRepository::resume(&conn, task_id)?
+                ScheduledTaskRepository::resume(&tx, task_id)?
             };
         }
 
-        if let Ok(Some(bot)) = BotRepository::get(&conn, bot_id) {
+        let updated_bot = BotRepository::get(&tx, bot_id).ok().flatten();
+        tx.commit().map_err(|err| {
+            VibexError::storage(
+                "bot_routine_update_commit_failed",
+                format!("Failed to commit routine update transaction: {err}"),
+            )
+        })?;
+
+        if let Some(bot) = updated_bot {
             self.emit(BotEvent::BotUpdated { bot });
         }
         Ok(task)
@@ -12153,17 +12167,24 @@ fn compute_initial_routine_next_run(schedule: &ScheduledTaskSchedule, now_ms: i6
             let base = interval.start_at_ms.max(now_ms);
             Some(base.saturating_add(step_ms))
         }
-        ScheduledTaskSchedule::Daily(daily) => {
+        ScheduledTaskSchedule::Daily(daily) => vibex_agent::scheduler::next_run_after(
+            &ScheduledTaskSchedule::Daily(daily.clone()),
+            now_ms,
+            now_ms,
+        )
+        .ok()
+        .flatten()
+        .or_else(|| {
             let day_ms: i64 = 86_400_000;
             let target_ms = i64::from(daily.local_time_minutes % 1440) * 60_000;
-            let today_start = (now_ms / day_ms) * day_ms;
+            let today_start = now_ms.div_euclid(day_ms) * day_ms;
             let candidate = today_start + target_ms;
             if candidate > now_ms {
                 Some(candidate)
             } else {
                 Some(candidate + day_ms)
             }
-        }
+        }),
     }
 }
 

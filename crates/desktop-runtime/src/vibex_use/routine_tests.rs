@@ -2,13 +2,14 @@ use super::*;
 use crate::{BotHandle, DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
 use serde_json::json;
 use vibex_core::{
-    AgentSessionSafety, BotEvent, BotLookAroundConfig, BotRecord, CreateBotRequest, ProviderKind,
-    ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest, ScheduledTaskId,
-    ScheduledTaskIntervalSchedule, ScheduledTaskRunCreateRequest, ScheduledTaskRunStatus,
-    ScheduledTaskRunTrigger, ScheduledTaskSchedule, ScheduledTaskStatus, ScheduledTaskTarget,
-    UpdateBotRequest, UserMessagePayload, VibexOperationId, VibexUseRef, WorkspaceMode,
+    AgentAuthContextStatus, AgentId, AgentSessionSafety, BotEvent, BotLookAroundConfig, BotRecord,
+    CreateBotRequest, ProviderKind, ScheduledTaskBotRoutineMode, ScheduledTaskCreateRequest,
+    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskRunCreateRequest,
+    ScheduledTaskRunStatus, ScheduledTaskRunTrigger, ScheduledTaskSchedule, ScheduledTaskStatus,
+    ScheduledTaskTarget, SessionRuntimeSelection, UpdateBotRequest, UserMessagePayload,
+    VibexOperationId, VibexUseRef, WorkspaceMode,
 };
-use vibex_db::ScheduledTaskRepository;
+use vibex_db::{AgentAuthContextRepository, ScheduledTaskRepository};
 
 struct RoutineFixture {
     _home: tempfile::TempDir,
@@ -50,6 +51,27 @@ impl RoutineFixture {
     }
 
     async fn create_bot(&self, name: &str) -> (BotRecord, VibexSessionId, VibexUseActor) {
+        let agent_id = AgentId::parse("claude").expect("parse claude agent id");
+        let auth_ctx = {
+            let conn = self.open_db();
+            let ctx = AgentAuthContextRepository::ensure_default(&conn, &agent_id)
+                .expect("ensure default auth context");
+            if ctx.allows_session_launch() {
+                ctx
+            } else {
+                AgentAuthContextRepository::compare_and_set(
+                    &conn,
+                    &ctx.id,
+                    ctx.revision,
+                    AgentAuthContextStatus::Authenticated,
+                    Some("test@example.com"),
+                    Some("test"),
+                    Some(unix_timestamp_ms()),
+                    true,
+                )
+                .expect("verify test auth context")
+            }
+        };
         let bot = self
             .bots
             .create_bot(CreateBotRequest {
@@ -59,7 +81,10 @@ impl RoutineFixture {
                 soul: Some(format!("# {name}\n")),
                 avatar: None,
                 reply_style: None,
-                default_runtime: None,
+                default_runtime: Some(SessionRuntimeSelection::agent_default(
+                    agent_id,
+                    auth_ctx.id,
+                )),
                 autonomy_preset: None,
                 execution_policy: None,
                 allowed_project_ids: Vec::new(),

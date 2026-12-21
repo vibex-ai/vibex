@@ -7315,6 +7315,14 @@ impl VibexUseService {
                 } else {
                     default_tz
                 };
+                if !vibex_agent::scheduler::is_supported_daily_timezone(&timezone) {
+                    return Err(VibexError::validation(
+                        use_codes::REQUEST_INVALID,
+                        format!(
+                            "unsupported timezone '{timezone}'; supported daily timezones are 'UTC', 'Etc/UTC', 'Z', and 'Asia/Shanghai'"
+                        ),
+                    ));
+                }
                 vibex_core::ScheduledTaskSchedule::Daily(vibex_core::ScheduledTaskDailySchedule {
                     local_time_minutes: hour * 60 + minute,
                     timezone,
