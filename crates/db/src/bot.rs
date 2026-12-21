@@ -455,6 +455,102 @@ pub(crate) fn apply_bots(conn: &mut Connection, applied: &mut Vec<String>) -> Vi
     Ok(())
 }
 
+/// Returns the default placeholder title assigned to an unnamed Bot direct topic
+/// (`"{bot_name} Topic"`), normalized with the same rule applied at session creation.
+pub fn bot_direct_topic_placeholder_title(bot_name: &str) -> String {
+    let raw = format!("{bot_name} Topic");
+    vibex_core::normalize_agent_session_title(&raw).unwrap_or(raw)
+}
+
+/// Unlocks existing untouched Bot direct topics whose title is still the
+/// default `"{bot.name} Topic"` placeholder.
+///
+/// Older builds passed the placeholder title through `create_session`, which
+/// set `title_locked = 1` and prevented first-turn and per-turn auto-titling.
+/// Main home topics (`is_home = 1`), custom-titled direct topics, non-direct
+/// Bot sessions, and ordinary user sessions are left untouched.
+pub(crate) fn apply_unlock_bot_direct_topic_placeholder_titles(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 108;
+    const NAME: &str = "unlock_bot_direct_topic_placeholder_titles";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start Bot direct topic title unlock migration transaction",
+    ))?;
+    let candidates = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.session_id, s.title, b.name
+                 FROM agent_sessions s
+                 JOIN bot_sessions bs ON bs.session_id = s.session_id
+                 JOIN bots b ON b.id = bs.bot_id
+                 WHERE bs.kind = 'home'
+                   AND bs.is_home = 0
+                   AND s.title_locked = 1
+                   AND s.deleted_at_ms IS NULL",
+            )
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to query locked Bot direct topic sessions",
+            ))?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to read locked Bot direct topic sessions",
+        ))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to collect locked Bot direct topic sessions",
+        ))?
+    };
+
+    for (session_id, title, bot_name) in candidates {
+        let raw_placeholder = format!("{bot_name} Topic");
+        let normalized_placeholder = bot_direct_topic_placeholder_title(&bot_name);
+        if title == raw_placeholder || title == normalized_placeholder {
+            // Preserve `updated_at_ms` so unlocking untouched placeholder rows
+            // never reorders existing direct topics.
+            tx.execute(
+                "UPDATE agent_sessions
+                 SET title_locked = 0
+                 WHERE session_id = ?1 AND title_locked = 1 AND title = ?2",
+                params![session_id, title],
+            )
+            .map_err(storage_err(
+                "migration_apply_failed",
+                "failed to unlock Bot direct topic placeholder title",
+            ))?;
+        }
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record Bot direct topic title unlock migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit Bot direct topic title unlock migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
 fn map_bot_row(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
     let config: BotPersistedConfig = json_from_db_sql(row.get("config_json")?)?;
     let template_id: Option<BotTemplateId> = match row.get::<_, Option<String>>("template_id")? {
@@ -1373,6 +1469,34 @@ impl BotSessionRepository {
         Ok(workspace_root
             .as_deref()
             .is_some_and(|root| vibex_core::is_bot_home_root_path(root, None)))
+    }
+
+    /// Returns the default placeholder title (`"{bot.name} Topic"`) when
+    /// `session_id` is a Bot direct topic (`kind = 'home'`, `is_home = 0`).
+    ///
+    /// Returns `Ok(None)` for main home topics (`is_home = 1`), non-direct Bot
+    /// sessions, and ordinary non-Bot sessions.
+    pub fn direct_topic_placeholder_title(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<Option<String>> {
+        let bot_name: Option<String> = conn
+            .query_row(
+                "SELECT b.name
+                 FROM bot_sessions bs
+                 JOIN bots b ON b.id = bs.bot_id
+                 WHERE bs.session_id = ?1
+                   AND bs.kind = 'home'
+                   AND bs.is_home = 0",
+                params![session_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_direct_topic_placeholder_lookup_failed",
+                "failed to resolve Bot direct topic placeholder title",
+            ))?;
+        Ok(bot_name.map(|name| bot_direct_topic_placeholder_title(&name)))
     }
 }
 
@@ -4115,6 +4239,201 @@ mod tests {
                 Some((None, 12))
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_108_unlocks_only_untouched_placeholder_bot_direct_topics_idempotently() {
+        use crate::{SessionRepository, WorkspaceRepository};
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, ProjectId,
+            SessionToolSettings, SessionTransport, WorkspaceMode, WorkspaceRecord,
+        };
+
+        let now = unix_timestamp_ms();
+        let root = std::env::temp_dir().join(format!(
+            "vibex-db-bot-unlock-placeholder-test-{}",
+            VibexSessionId::new().as_str()
+        ));
+        let home_dir = root.join("bot-home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let db_path = root.join("vibex.db");
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::apply_migrations(&mut conn).unwrap();
+
+        // Rewind migration 108 so we can populate pre-108 locked rows and re-run it.
+        conn.execute("DELETE FROM schema_migrations WHERE version = 108", [])
+            .unwrap();
+
+        let (project, ws) =
+            WorkspaceRepository::ensure(&conn, &home_dir, WorkspaceMode::CurrentCheckout).unwrap();
+        let make_session =
+            |project_id: &ProjectId, ws: &WorkspaceRecord, title: &str| AgentSession {
+                id: VibexSessionId::new(),
+                project_id: project_id.clone(),
+                workspace_id: ws.id.clone(),
+                workspace_root: ws.root_path.clone(),
+                workspace_mode: ws.mode,
+                agent_id: AgentId::parse("claude").unwrap(),
+                title: title.to_string(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                created_at_ms: now,
+                updated_at_ms: now - 5_000,
+                last_message_at_ms: now - 5_000,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                transport: SessionTransport::Acp,
+                terminal: None,
+            };
+
+        let mut bot = sample_bot("topic-bot");
+        bot.name = "Nova".to_string();
+        let home_session = make_session(&project.id, &ws, "Nova Home");
+        let placeholder_topic = make_session(&project.id, &ws, "Nova Topic");
+        let custom_topic = make_session(&project.id, &ws, "CI Flake Investigation");
+        let room_thread_with_same_title = make_session(&project.id, &ws, "Nova Topic");
+        let non_bot_session = make_session(&project.id, &ws, "Nova Topic");
+
+        bot.home_workspace_id = ws.id.clone();
+        bot.home_session_id = Some(home_session.id.clone());
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        for s in [
+            &home_session,
+            &placeholder_topic,
+            &custom_topic,
+            &room_thread_with_same_title,
+            &non_bot_session,
+        ] {
+            SessionRepository::insert(&conn, s).unwrap();
+            SessionRepository::lock_title(&conn, &s.id).unwrap();
+        }
+        // Reset placeholder updated_at_ms to a sentinel so we verify migration preserves ordering.
+        conn.execute(
+            "UPDATE agent_sessions SET updated_at_ms = ?2 WHERE session_id = ?1",
+            params![placeholder_topic.id.as_str(), now - 5_000],
+        )
+        .unwrap();
+
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home_session.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: placeholder_topic.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: custom_topic.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: room_thread_with_same_title.id.clone(),
+                kind: BotSessionKind::Thread,
+                external_ref: Some("bot_room:r1".to_string()),
+                is_home: false,
+                created_at_ms: now,
+            },
+        )
+        .unwrap();
+
+        // Placeholder helper matches only direct topics (kind=home, is_home=false).
+        assert_eq!(
+            BotSessionRepository::direct_topic_placeholder_title(&conn, &placeholder_topic.id)
+                .unwrap(),
+            Some("Nova Topic".to_string())
+        );
+        assert_eq!(
+            BotSessionRepository::direct_topic_placeholder_title(&conn, &custom_topic.id).unwrap(),
+            Some("Nova Topic".to_string())
+        );
+        assert_eq!(
+            BotSessionRepository::direct_topic_placeholder_title(&conn, &home_session.id).unwrap(),
+            None
+        );
+        assert_eq!(
+            BotSessionRepository::direct_topic_placeholder_title(
+                &conn,
+                &room_thread_with_same_title.id
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            BotSessionRepository::direct_topic_placeholder_title(&conn, &non_bot_session.id)
+                .unwrap(),
+            None
+        );
+
+        let applied = crate::apply_migrations(&mut conn).unwrap();
+        assert_eq!(
+            applied,
+            vec!["108:unlock_bot_direct_topic_placeholder_titles"]
+        );
+
+        // Only the untouched placeholder direct topic is unlocked.
+        assert!(!SessionRepository::is_title_locked(&conn, &placeholder_topic.id).unwrap());
+        assert_eq!(
+            SessionRepository::get(&conn, &placeholder_topic.id)
+                .unwrap()
+                .unwrap()
+                .updated_at_ms,
+            now - 5_000,
+            "migration must preserve updated_at_ms to avoid reordering topics"
+        );
+        assert!(SessionRepository::is_title_locked(&conn, &home_session.id).unwrap());
+        assert!(SessionRepository::is_title_locked(&conn, &custom_topic.id).unwrap());
+        assert!(
+            SessionRepository::is_title_locked(&conn, &room_thread_with_same_title.id).unwrap()
+        );
+        assert!(SessionRepository::is_title_locked(&conn, &non_bot_session.id).unwrap());
+
+        // Re-running migrations is a no-op (idempotent).
+        assert!(crate::apply_migrations(&mut conn).unwrap().is_empty());
+
+        // Even if the migration record were absent, re-running is safe and idempotent.
+        conn.execute("DELETE FROM schema_migrations WHERE version = 108", [])
+            .unwrap();
+        let reapplied = crate::apply_migrations(&mut conn).unwrap();
+        assert_eq!(
+            reapplied,
+            vec!["108:unlock_bot_direct_topic_placeholder_titles"]
+        );
+        assert!(!SessionRepository::is_title_locked(&conn, &placeholder_topic.id).unwrap());
+        assert!(SessionRepository::is_title_locked(&conn, &home_session.id).unwrap());
+        assert!(SessionRepository::is_title_locked(&conn, &custom_topic.id).unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
     }

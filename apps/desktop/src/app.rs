@@ -52008,6 +52008,8 @@ impl VibexWorkbench {
                                         .is_some_and(|selected| selected == &session.id)
                                         && previous_session
                                             .is_none_or(|existing| existing.state != session.state);
+                                    let bot_topic_changed =
+                                        this.bot_shell.sync_home_session_snapshot(&session);
                                     let changed = this
                                         .registered_session(session.id.as_str())
                                         .is_none_or(|existing| existing != &session);
@@ -52032,7 +52034,7 @@ impl VibexWorkbench {
                                         this.refresh_last_timeline_size();
                                     }
                                     RuntimeUiRepaint::from_bool(
-                                        (this.bot_shell.bot_mode && changed)
+                                        (this.bot_shell.bot_mode && (changed || bot_topic_changed))
                                             || session_update_should_repaint(
                                                 &this.ui_state.workbench.active_tab,
                                                 this.new_session_open,
@@ -52870,6 +52872,8 @@ impl VibexWorkbench {
                         existing.state != session.state
                             || existing.updated_at_ms != session.updated_at_ms
                     });
+                let bot_topic_changed =
+                    !hidden && self.bot_shell.sync_home_session_snapshot(&session);
                 // A terminal turn that ended while the reader was elsewhere
                 // raises the unread mark here: this snapshot is the only place
                 // the CLI's own completion reaches the workbench. The row is
@@ -52939,7 +52943,7 @@ impl VibexWorkbench {
                 {
                     self.refresh_last_timeline_size();
                 }
-                (self.bot_shell.bot_mode && (changed || control_cleared))
+                (self.bot_shell.bot_mode && (changed || control_cleared || bot_topic_changed))
                     || session_update_should_repaint(
                         &self.ui_state.workbench.active_tab,
                         self.new_session_open,

@@ -378,6 +378,10 @@ impl BotHandle {
         self.service.rename_direct_topic(bot_id, session_id, title)
     }
 
+    pub(crate) fn notify_direct_topic_updated(&self, session_id: &VibexSessionId) {
+        self.service.notify_direct_topic_updated(session_id);
+    }
+
     pub fn archive_direct_topic(
         &self,
         bot_id: &BotId,
@@ -3593,24 +3597,29 @@ impl BotService {
         }
         let paths = self.home_fs.paths_for_slug(&bot.slug);
         let runtime = self.resolve_direct_topic_runtime(&bot).await?;
-        let resolved_title = title
+        let explicit_title = title
             .as_deref()
-            .and_then(vibex_core::normalize_agent_session_title)
-            .unwrap_or_else(|| format!("{} Topic", bot.name));
-        let session = self
-            .manager
-            .create_session(CreateAgentSessionRequest {
-                runtime,
-                workspace_root: paths.home_dir.to_string_lossy().to_string(),
-                workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(resolved_title),
-                safety: Some(bot.safety.clone()),
-                session_id: None,
-                defer_runtime_materialization: true,
-                tools: bot.tools.clone(),
-                side_chat_parent_session_id: None,
-            })
-            .await?;
+            .and_then(vibex_core::normalize_agent_session_title);
+        let has_explicit_title = explicit_title.is_some();
+        let resolved_title = explicit_title.unwrap_or_else(|| format!("{} Topic", bot.name));
+        let create_request = CreateAgentSessionRequest {
+            runtime,
+            workspace_root: paths.home_dir.to_string_lossy().to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            title: Some(resolved_title),
+            safety: Some(bot.safety.clone()),
+            session_id: None,
+            defer_runtime_materialization: true,
+            tools: bot.tools.clone(),
+            side_chat_parent_session_id: None,
+        };
+        let session = if has_explicit_title {
+            self.manager.create_session(create_request).await?
+        } else {
+            self.manager
+                .create_session_with_unlocked_title(create_request)
+                .await?
+        };
         let conn = self.open()?;
         let link = BotSessionLink {
             bot_id: bot.id.clone(),
@@ -3834,10 +3843,26 @@ impl BotService {
         let conn = self.open()?;
         let _link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
         let updated_session = SessionRepository::update_title(&conn, session_id, &title)?;
+        self.manager.announce_created_session(&updated_session);
         if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
             self.emit(BotEvent::BotUpdated { bot: current });
         }
         Ok(updated_session)
+    }
+
+    fn notify_direct_topic_updated(&self, session_id: &VibexSessionId) {
+        let Ok(conn) = self.open() else {
+            return;
+        };
+        let Ok(Some(link)) = BotSessionRepository::get_by_session(&conn, session_id) else {
+            return;
+        };
+        if link.kind != BotSessionKind::Home || link.is_home {
+            return;
+        }
+        if let Ok(Some(current)) = BotRepository::get(&conn, &link.bot_id) {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
     }
 
     fn archive_direct_topic(
@@ -22293,5 +22318,154 @@ mod tests {
             saw_needs_you,
             "lag reconciliation must emit NeedsYouUpdated when pending permission set changes with same count"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_direct_topic_title_lock_and_vibex_set_session_title_emits_bot_updated() {
+        use vibex_core::{VibexUseActor, VibexUseTool, VibexUseToolHost};
+
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            bot,
+            home_sid,
+            delivered: _,
+            _message_submission,
+        } = setup_mock_delivery_bot_fixture().await;
+        let vibex_use = attach_vibex_use_for_bot(&bots);
+
+        // 1. Main home topic (is_home=true) remains title_locked=true.
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionRepository::is_title_locked(&conn, &home_sid).expect("read home lock"),
+                "home topic must remain title_locked=true"
+            );
+        }
+
+        // 2. Default direct topic (title=None and whitespace-only) keeps "{bot.name} Topic" unlocked.
+        let default_topic = bots
+            .create_direct_topic(&bot.id, None)
+            .await
+            .expect("create default direct topic");
+        assert_eq!(default_topic.title, format!("{} Topic", bot.name));
+
+        let blank_topic = bots
+            .create_direct_topic(&bot.id, Some("   \t ".to_string()))
+            .await
+            .expect("create blank-title direct topic");
+        assert_eq!(blank_topic.title, format!("{} Topic", bot.name));
+
+        // 3. Explicit custom title direct topic stays title_locked=true.
+        let custom_topic = bots
+            .create_direct_topic(&bot.id, Some("CI Flake Investigation".to_string()))
+            .await
+            .expect("create custom direct topic");
+        assert_eq!(custom_topic.title, "CI Flake Investigation");
+
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                !SessionRepository::is_title_locked(&conn, &default_topic.id)
+                    .expect("read default topic lock"),
+                "default direct topic must be unlocked for auto-titling"
+            );
+            assert!(
+                !SessionRepository::is_title_locked(&conn, &blank_topic.id)
+                    .expect("read blank topic lock"),
+                "whitespace-only direct topic must be unlocked for auto-titling"
+            );
+            assert!(
+                SessionRepository::is_title_locked(&conn, &custom_topic.id)
+                    .expect("read custom topic lock"),
+                "explicit custom direct topic must stay title_locked=true"
+            );
+        }
+
+        let mut events_rx = bots.subscribe_events();
+        let topic_actor = VibexUseActor::new("bot-topic-mcp-test", default_topic.id.clone(), 1);
+
+        // 4. Placeholder echo via vibex_set_session_title is rejected without emitting BotUpdated.
+        let echo_err = vibex_use
+            .call(
+                topic_actor.clone(),
+                VibexUseTool::SetSessionTitle,
+                serde_json::json!({ "title": format!("{} Topic", bot.name) }),
+            )
+            .await
+            .expect_err("placeholder echo must be rejected");
+        assert_eq!(echo_err.code, "vibex_use_request_invalid");
+        assert!(
+            events_rx.try_recv().is_err(),
+            "rejected placeholder echo must not emit BotEvent::BotUpdated"
+        );
+
+        // 5. Real title via vibex_set_session_title updates the topic, stays unlocked, and emits BotUpdated.
+        let updated = vibex_use
+            .call(
+                topic_actor.clone(),
+                VibexUseTool::SetSessionTitle,
+                serde_json::json!({ "title": "Investigate WAL stall" }),
+            )
+            .await
+            .expect("set direct topic title");
+        assert_eq!(updated["status"], "updated");
+        assert_eq!(updated["title"], "Investigate WAL stall");
+        assert!(matches!(
+            events_rx.try_recv(),
+            Ok(BotEvent::BotUpdated { bot: ref updated_bot }) if updated_bot.id == bot.id
+        ));
+
+        // 6. Locked home topic and explicit custom topic refuse vibex_set_session_title and emit no BotUpdated.
+        let home_actor = VibexUseActor::new("bot-topic-mcp-test", home_sid.clone(), 1);
+        let locked_home = vibex_use
+            .call(
+                home_actor,
+                VibexUseTool::SetSessionTitle,
+                serde_json::json!({ "title": "Overwrite Home" }),
+            )
+            .await
+            .expect("locked home returns locked status");
+        assert_eq!(locked_home["status"], "locked");
+        assert!(events_rx.try_recv().is_err());
+
+        let custom_actor = VibexUseActor::new("bot-topic-mcp-test", custom_topic.id.clone(), 1);
+        let locked_custom = vibex_use
+            .call(
+                custom_actor,
+                VibexUseTool::SetSessionTitle,
+                serde_json::json!({ "title": "Overwrite Custom" }),
+            )
+            .await
+            .expect("locked custom returns locked status");
+        assert_eq!(locked_custom["status"], "locked");
+        assert_eq!(locked_custom["title"], "CI Flake Investigation");
+        assert!(events_rx.try_recv().is_err());
+
+        // 7. Manual rename locks the previously unlocked default topic.
+        let renamed = bots
+            .rename_direct_topic(&bot.id, &default_topic.id, "Pinned Topic Name".to_string())
+            .expect("manual rename direct topic");
+        assert_eq!(renamed.title, "Pinned Topic Name");
+        let _ = events_rx.try_recv();
+        {
+            let conn = bots.service.open().expect("open db");
+            assert!(
+                SessionRepository::is_title_locked(&conn, &default_topic.id)
+                    .expect("read renamed topic lock"),
+                "manual rename must lock the direct topic title"
+            );
+        }
+        let locked_after_rename = vibex_use
+            .call(
+                topic_actor,
+                VibexUseTool::SetSessionTitle,
+                serde_json::json!({ "title": "Auto Override" }),
+            )
+            .await
+            .expect("locked after manual rename");
+        assert_eq!(locked_after_rename["status"], "locked");
+        assert_eq!(locked_after_rename["title"], "Pinned Topic Name");
+        assert!(events_rx.try_recv().is_err());
     }
 }

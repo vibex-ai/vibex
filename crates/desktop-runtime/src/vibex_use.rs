@@ -3321,7 +3321,12 @@ impl VibexUseService {
             .manager
             .apply_agent_session_title(&target_session_id, title)?;
         let (status, session) = match outcome {
-            AgentSessionTitleOutcome::Updated(session) => ("updated", session),
+            AgentSessionTitleOutcome::Updated(session) => {
+                if let Some(bots) = self.bots.get() {
+                    bots.notify_direct_topic_updated(&target_session_id);
+                }
+                ("updated", session)
+            }
             AgentSessionTitleOutcome::Unchanged(session) => ("unchanged", session),
             AgentSessionTitleOutcome::Locked(session) => ("locked", session),
         };

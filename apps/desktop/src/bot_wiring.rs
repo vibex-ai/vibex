@@ -908,6 +908,55 @@ impl BotShellState {
         }
     }
 
+    /// Synchronizes an updated session snapshot's title, state, and timestamp
+    /// into cached Bot direct-topic summaries (`home_sessions_by_bot` and
+    /// `selected_home_sessions`). Returns `true` if any cached entry changed.
+    pub fn sync_home_session_snapshot(&mut self, session: &AgentSession) -> bool {
+        let mut changed = false;
+        let updated_at_ms = session.last_message_at_ms.max(session.updated_at_ms);
+        for topics in self.home_sessions_by_bot.values_mut() {
+            for topic in topics.iter_mut().filter(|t| t.session_id == session.id) {
+                if updated_at_ms >= topic.updated_at_ms
+                    && !session.title.is_empty()
+                    && topic.title != session.title
+                {
+                    topic.title = session.title.clone();
+                    changed = true;
+                }
+                if topic.state != session.state {
+                    topic.state = session.state;
+                    changed = true;
+                }
+                if updated_at_ms > topic.updated_at_ms {
+                    topic.updated_at_ms = updated_at_ms;
+                    changed = true;
+                }
+            }
+        }
+        for topic in self
+            .selected_home_sessions
+            .iter_mut()
+            .filter(|t| t.session_id == session.id)
+        {
+            if updated_at_ms >= topic.updated_at_ms
+                && !session.title.is_empty()
+                && topic.title != session.title
+            {
+                topic.title = session.title.clone();
+                changed = true;
+            }
+            if topic.state != session.state {
+                topic.state = session.state;
+                changed = true;
+            }
+            if updated_at_ms > topic.updated_at_ms {
+                topic.updated_at_ms = updated_at_ms;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn set_direct_context_reset_pending(
         &mut self,
         bot_id: &BotId,
@@ -3099,12 +3148,7 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(session)) => {
-                        if let Some(existing) =
-                            this.sessions.iter_mut().find(|s| s.id == session.id)
-                        {
-                            existing.title = session.title.clone();
-                            existing.updated_at_ms = session.updated_at_ms;
-                        }
+                        this.upsert_session_snapshot(session.clone());
                         if let Some(topics) =
                             this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
                             && let Some(t) = topics.iter_mut().find(|t| t.session_id == session.id)
@@ -7526,6 +7570,97 @@ mod tests {
         invalid_map.insert(ag_agent, invalid_saved);
         assert!(
             merge_saved_agent_defaults_for_topic(&desired, &invalid_map, Some(&catalog)).is_none()
+        );
+    }
+
+    #[test]
+    fn sync_home_session_snapshot_updates_cached_topic_title_and_state() {
+        let mut shell = BotShellState::default();
+        let bot_id = BotId::new();
+        let topic_sid = VibexSessionId::new();
+        let other_sid = VibexSessionId::new();
+        let summary = vibex_core::BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: topic_sid.clone(),
+            title: "Nova Topic".to_string(),
+            is_home: false,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 0,
+            preview: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        };
+        shell
+            .home_sessions_by_bot
+            .insert(bot_id.clone(), vec![summary.clone()]);
+        shell.selected_home_sessions = vec![summary];
+
+        let mut updated = AgentSession {
+            id: topic_sid.clone(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/bot-home".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("claude").unwrap(),
+            title: "Investigate WAL stall".to_string(),
+            state: AgentSessionState::Running,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            created_at_ms: 100,
+            updated_at_ms: 250,
+            last_message_at_ms: 300,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        assert!(shell.sync_home_session_snapshot(&updated));
+        assert_eq!(
+            shell.home_sessions_by_bot[&bot_id][0].title,
+            "Investigate WAL stall"
+        );
+        assert_eq!(
+            shell.home_sessions_by_bot[&bot_id][0].state,
+            AgentSessionState::Running
+        );
+        assert_eq!(shell.home_sessions_by_bot[&bot_id][0].updated_at_ms, 300);
+        assert_eq!(
+            shell.selected_home_sessions[0].title,
+            "Investigate WAL stall"
+        );
+        assert_eq!(shell.selected_home_sessions[0].updated_at_ms, 300);
+
+        // Repeat with identical snapshot is a no-op.
+        assert!(!shell.sync_home_session_snapshot(&updated));
+
+        // Stale session snapshot must not overwrite a fresher cached topic title
+        // (e.g. after a Mobile or Bot MCP rename updated home_sessions_by_bot).
+        let mut stale = updated.clone();
+        stale.title = "Stale Old Title".to_string();
+        stale.updated_at_ms = 200;
+        stale.last_message_at_ms = 200;
+        assert!(!shell.sync_home_session_snapshot(&stale));
+        assert_eq!(
+            shell.home_sessions_by_bot[&bot_id][0].title,
+            "Investigate WAL stall"
+        );
+        assert_eq!(
+            shell.selected_home_sessions[0].title,
+            "Investigate WAL stall"
+        );
+
+        // Unrelated session returns false and does not touch cached topics.
+        updated.id = other_sid;
+        updated.title = "Unrelated".to_string();
+        assert!(!shell.sync_home_session_snapshot(&updated));
+        assert_eq!(
+            shell.selected_home_sessions[0].title,
+            "Investigate WAL stall"
         );
     }
 }
