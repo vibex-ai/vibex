@@ -5245,6 +5245,8 @@ impl DesktopRuntime {
         })?;
         let mut timeline = self.agent.manager.subscribe();
         let mut session_updates = self.agent.manager.subscribe_session_updates();
+        let mut title_updates = self.agent.manager.subscribe_title_updates();
+        let title_update_bots = self.bots.clone();
         let timeline_events = self.events.clone();
         let session_event_tx = self.events.clone();
         let session_gateway = self.remote.gateway.clone();
@@ -5539,6 +5541,17 @@ impl DesktopRuntime {
                             }
                             _ => {}
                         }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match title_updates.recv().await {
+                    Ok(session) => {
+                        title_update_bots.notify_direct_topic_updated(&session.id);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,

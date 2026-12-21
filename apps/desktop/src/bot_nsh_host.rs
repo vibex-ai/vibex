@@ -2997,28 +2997,8 @@ impl VibexWorkbench {
         }
     }
 
-    fn sync_bot_topic_session_state(&mut self, bot_id: &BotId, session: &AgentSession) {
-        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(bot_id)
-            && let Some(topic) = topics.iter_mut().find(|t| t.session_id == session.id)
-        {
-            if !session.title.is_empty() {
-                topic.title = session.title.clone();
-            }
-            topic.state = session.state;
-            topic.updated_at_ms = topic.updated_at_ms.max(session.updated_at_ms);
-        }
-        if let Some(topic) = self
-            .bot_shell
-            .selected_home_sessions
-            .iter_mut()
-            .find(|t| t.session_id == session.id)
-        {
-            if !session.title.is_empty() {
-                topic.title = session.title.clone();
-            }
-            topic.state = session.state;
-            topic.updated_at_ms = topic.updated_at_ms.max(session.updated_at_ms);
-        }
+    fn sync_bot_topic_session_state(&mut self, _bot_id: &BotId, session: &AgentSession) {
+        self.bot_shell.sync_home_session_snapshot(session);
         if self.view_session_id.as_ref() == Some(&session.id)
             && !matches!(
                 session.state,
@@ -6368,13 +6348,12 @@ fn sync_bot_topic_projection_from_session(
     topic: &mut vibex_core::BotHomeSessionSummary,
     session: &AgentSession,
 ) {
-    if !session.title.is_empty() {
+    let session_ts = session.last_message_at_ms.max(session.updated_at_ms);
+    if session_ts >= topic.updated_at_ms && !session.title.is_empty() {
         topic.title = session.title.clone();
     }
     topic.state = session.state;
-    topic.updated_at_ms = topic
-        .updated_at_ms
-        .max(session.last_message_at_ms.max(session.updated_at_ms));
+    topic.updated_at_ms = topic.updated_at_ms.max(session_ts);
 }
 
 #[cfg(test)]
@@ -7611,6 +7590,15 @@ mod tests {
         sync_bot_topic_projection_from_session(&mut topic, &session);
         assert_eq!(topic.title, "Fix retry backoff");
         assert_eq!(topic.state, AgentSessionState::Running);
+        assert_eq!(topic.updated_at_ms, 240);
+
+        // A stale registered_session snapshot must not clobber a fresher topic title.
+        let mut stale_session = session;
+        stale_session.title = "Old Stale Title".to_string();
+        stale_session.updated_at_ms = 180;
+        stale_session.last_message_at_ms = 180;
+        sync_bot_topic_projection_from_session(&mut topic, &stale_session);
+        assert_eq!(topic.title, "Fix retry backoff");
         assert_eq!(topic.updated_at_ms, 240);
     }
 }

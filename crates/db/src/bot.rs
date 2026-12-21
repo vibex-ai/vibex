@@ -479,8 +479,12 @@ pub(crate) fn apply_unlock_bot_direct_topic_placeholder_titles(
         return Ok(());
     }
 
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start Bot direct topic title unlock migration transaction",
+    ))?;
     let candidates = {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT s.session_id, s.title, b.name
                  FROM agent_sessions s
@@ -513,10 +517,6 @@ pub(crate) fn apply_unlock_bot_direct_topic_placeholder_titles(
         ))?
     };
 
-    let tx = conn.transaction().map_err(storage_err(
-        "migration_transaction_failed",
-        "failed to start Bot direct topic title unlock migration transaction",
-    ))?;
     for (session_id, title, bot_name) in candidates {
         let raw_placeholder = format!("{bot_name} Topic");
         let normalized_placeholder = bot_direct_topic_placeholder_title(&bot_name);
@@ -526,8 +526,8 @@ pub(crate) fn apply_unlock_bot_direct_topic_placeholder_titles(
             tx.execute(
                 "UPDATE agent_sessions
                  SET title_locked = 0
-                 WHERE session_id = ?1 AND title_locked = 1",
-                params![session_id],
+                 WHERE session_id = ?1 AND title_locked = 1 AND title = ?2",
+                params![session_id, title],
             )
             .map_err(storage_err(
                 "migration_apply_failed",

@@ -3602,24 +3602,25 @@ impl BotService {
             .and_then(vibex_core::normalize_agent_session_title);
         let has_explicit_title = explicit_title.is_some();
         let resolved_title = explicit_title.unwrap_or_else(|| format!("{} Topic", bot.name));
-        let session = self
-            .manager
-            .create_session(CreateAgentSessionRequest {
-                runtime,
-                workspace_root: paths.home_dir.to_string_lossy().to_string(),
-                workspace_mode: WorkspaceMode::CurrentCheckout,
-                title: Some(resolved_title),
-                safety: Some(bot.safety.clone()),
-                session_id: None,
-                defer_runtime_materialization: true,
-                tools: bot.tools.clone(),
-                side_chat_parent_session_id: None,
-            })
-            .await?;
+        let create_request = CreateAgentSessionRequest {
+            runtime,
+            workspace_root: paths.home_dir.to_string_lossy().to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            title: Some(resolved_title),
+            safety: Some(bot.safety.clone()),
+            session_id: None,
+            defer_runtime_materialization: true,
+            tools: bot.tools.clone(),
+            side_chat_parent_session_id: None,
+        };
+        let session = if has_explicit_title {
+            self.manager.create_session(create_request).await?
+        } else {
+            self.manager
+                .create_session_with_unlocked_title(create_request)
+                .await?
+        };
         let conn = self.open()?;
-        if !has_explicit_title {
-            SessionRepository::unlock_title(&conn, &session.id)?;
-        }
         let link = BotSessionLink {
             bot_id: bot.id.clone(),
             session_id: session.id.clone(),
@@ -3842,6 +3843,7 @@ impl BotService {
         let conn = self.open()?;
         let _link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
         let updated_session = SessionRepository::update_title(&conn, session_id, &title)?;
+        self.manager.announce_created_session(&updated_session);
         if let Ok(Some(current)) = BotRepository::get(&conn, &bot.id) {
             self.emit(BotEvent::BotUpdated { bot: current });
         }

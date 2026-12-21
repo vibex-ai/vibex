@@ -192,6 +192,7 @@ pub struct AgentManager {
     generic_acp_runtime: Option<Arc<dyn AgentProvider>>,
     live_events: broadcast::Sender<TimelineLiveEvent>,
     session_events: broadcast::Sender<AgentSession>,
+    title_events: broadcast::Sender<AgentSession>,
     /// Sessions a committed deletion removed. A deletion is a hard row delete,
     /// so there is no surviving snapshot to broadcast; clients that draw a
     /// session list need the ids to drop the rows a read in flight still
@@ -626,6 +627,15 @@ enum InitialRuntimeMaterialization {
     Deferred,
 }
 
+/// Whether a caller-supplied initial title should lock `title_locked = 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialTitleLock {
+    /// Lock the title when a non-empty `request.title` is supplied.
+    LockIfProvided,
+    /// Leave `title_locked = 0` atomically at creation time (placeholder title).
+    Unlocked,
+}
+
 /// Who announces a created session to the other clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCreationAnnouncement {
@@ -761,6 +771,7 @@ impl AgentManager {
         let context_bridge = ContextBridgeService::new(db_path.clone())?;
         let (live_events, _) = broadcast::channel(512);
         let (session_events, _) = broadcast::channel(256);
+        let (title_events, _) = broadcast::channel(256);
         let (session_removals, _) = broadcast::channel(256);
         let (session_interrupts, _) = broadcast::channel(256);
         let (notification_events, _) = broadcast::channel(256);
@@ -771,6 +782,7 @@ impl AgentManager {
             generic_acp_runtime: None,
             live_events,
             session_events,
+            title_events,
             session_removals,
             session_interrupts,
             notification_events,
@@ -872,6 +884,12 @@ impl AgentManager {
 
     pub fn subscribe_session_updates(&self) -> broadcast::Receiver<AgentSession> {
         self.session_events.subscribe()
+    }
+
+    /// Sessions whose durable title changed (first-turn seed, provider auto-title,
+    /// `vibex_set_session_title`, or explicit rename).
+    pub fn subscribe_title_updates(&self) -> broadcast::Receiver<AgentSession> {
+        self.title_events.subscribe()
     }
 
     /// Sessions a committed deletion removed, as the ids a client should drop.
@@ -2078,7 +2096,27 @@ impl AgentManager {
 
     pub async fn create_session(
         &self,
+        request: CreateAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_title_lock(request, InitialTitleLock::LockIfProvided)
+            .await
+    }
+
+    /// Creates a session whose initial title stays unlocked (`title_locked = 0`)
+    /// even when `request.title` supplies a placeholder name (such as a Bot direct
+    /// topic's `"{bot.name} Topic"`), avoiding a post-creation lock/unlock race.
+    pub async fn create_session_with_unlocked_title(
+        &self,
+        request: CreateAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_title_lock(request, InitialTitleLock::Unlocked)
+            .await
+    }
+
+    async fn create_session_with_title_lock(
+        &self,
         mut request: CreateAgentSessionRequest,
+        title_lock: InitialTitleLock,
     ) -> VibexResult<AgentSession> {
         // A caller-reserved identifier and a deferred materialization are
         // request options rather than separate entry points, so every caller
@@ -2086,15 +2124,22 @@ impl AgentManager {
         let session_id = request.session_id.take();
         let deferred = request.defer_runtime_materialization;
         request.defer_runtime_materialization = false;
-        match (session_id, deferred) {
-            (Some(session_id), true) => {
-                self.create_session_deferred_with_id(request, session_id)
-                    .await
-            }
-            (Some(session_id), false) => self.create_session_with_id(request, session_id).await,
-            (None, true) => self.create_session_deferred(request).await,
-            (None, false) => self.create_session_with_timeline(request, Vec::new()).await,
-        }
+        let materialization = if deferred {
+            InitialRuntimeMaterialization::Deferred
+        } else {
+            InitialRuntimeMaterialization::WaitForReady
+        };
+        self.create_session_with_timeline_and_materialization(
+            request,
+            Vec::new(),
+            |_| {},
+            materialization,
+            session_id,
+            SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Committed,
+            title_lock,
+        )
+        .await
     }
 
     /// Creates a session with an identifier reserved by the caller.
@@ -2116,6 +2161,7 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2136,6 +2182,7 @@ impl AgentManager {
             None,
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2153,6 +2200,7 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2177,20 +2225,27 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
 
-    async fn create_session_with_timeline(
+    /// Like [`Self::create_owned_session_with_id`], but keeps `title_locked = 0`
+    /// atomically at creation time (e.g. for pre-warmed standby Bot direct topics).
+    pub async fn create_owned_session_with_id_unlocked_title(
         &self,
         request: CreateAgentSessionRequest,
-        initial_timeline: Vec<TimelineAppend>,
+        session_id: VibexSessionId,
     ) -> VibexResult<AgentSession> {
-        self.create_session_with_timeline_callback(
+        self.create_session_with_timeline_and_materialization(
             request,
-            initial_timeline,
+            Vec::new(),
             |_| {},
+            InitialRuntimeMaterialization::Deferred,
+            Some(session_id),
             SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Owned,
+            InitialTitleLock::Unlocked,
         )
         .await
     }
@@ -2213,6 +2268,7 @@ impl AgentManager {
             None,
             fork,
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2227,6 +2283,7 @@ impl AgentManager {
         requested_session_id: Option<VibexSessionId>,
         fork: SessionForkOrigin,
         announcement: SessionCreationAnnouncement,
+        title_lock: InitialTitleLock,
     ) -> VibexResult<AgentSession>
     where
         F: FnOnce(AgentSession) + Send,
@@ -2391,7 +2448,7 @@ impl AgentManager {
         if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
             SessionSideChatRepository::link(&conn, &session.id, parent_session_id)?;
         }
-        if requested_title.is_some() {
+        if title_lock == InitialTitleLock::LockIfProvided && requested_title.is_some() {
             SessionRepository::lock_title(&conn, &session.id)?;
         }
         for item in copied_items {
@@ -5587,7 +5644,6 @@ impl AgentManager {
                     return Err(err);
                 }
             };
-            let default_title = seed_default_title_for_session(&conn, &session);
             // The title is the message the reader composed, pictures included:
             // a session whose first message is only a pasted screenshot has no
             // text to name it, and the label the client drew in the composer is
@@ -5597,14 +5653,17 @@ impl AgentManager {
                 request.provenance,
                 vibex_core::MessageProvenance::SystemContinuation { .. }
             ) && !vibex_core::is_internal_provenance_envelope_text(&request.text)
-                && let Ok(Some(updated)) = SessionRepository::seed_auto_title(
+            {
+                let default_title = seed_default_title_for_session(&conn, &session);
+                if let Ok(Some(updated)) = SessionRepository::seed_auto_title(
                     &conn,
                     &session.id,
                     &vibex_core::user_message_display_text(&request.text, &request.attachments),
                     &default_title,
-                )
-            {
-                self.publish_root_session_update(&conn, updated);
+                ) {
+                    self.publish_root_session_update(&conn, updated.clone());
+                    self.publish_title_update(updated);
+                }
             }
             Some(appended_user)
         } else {
@@ -7395,6 +7454,7 @@ impl AgentManager {
         let conn = self.open_migrated()?;
         let session = SessionRepository::update_title(&conn, &request.session_id, title)?;
         self.publish_root_session_update(&conn, session.clone());
+        self.publish_title_update(session.clone());
         drop(conn);
 
         // Best-effort provider rename forwarding. ACP defines no
@@ -8654,6 +8714,10 @@ impl AgentManager {
         self.announce_created_session(&session);
     }
 
+    fn publish_title_update(&self, session: AgentSession) {
+        let _ = self.title_events.send(session);
+    }
+
     fn apply_auto_session_title(
         &self,
         session_id: &VibexSessionId,
@@ -8674,7 +8738,8 @@ impl AgentManager {
         let Some(session) = SessionRepository::refresh_auto_title(&conn, session_id, title)? else {
             return Ok(false);
         };
-        self.publish_root_session_update(&conn, session);
+        self.publish_root_session_update(&conn, session.clone());
+        self.publish_title_update(session);
         Ok(true)
     }
 
@@ -8749,6 +8814,7 @@ impl AgentManager {
         {
             self.bump_agent_title_epoch(session_id);
             self.publish_root_session_update(&conn, updated.clone());
+            self.publish_title_update(updated.clone());
             return Ok(AgentSessionTitleOutcome::Updated(updated));
         }
         let latest = SessionRepository::get(&conn, session_id)?.unwrap_or(current);
@@ -9866,9 +9932,13 @@ fn bot_direct_topic_placeholder_title(
 }
 
 fn seed_default_title_for_session(conn: &DbConnection, session: &AgentSession) -> String {
+    let generic = format!("{} session", session.agent_id);
+    if session.title == generic {
+        return generic;
+    }
     bot_direct_topic_placeholder_title(conn, &session.id)
         .filter(|placeholder| session.title == *placeholder)
-        .unwrap_or_else(|| format!("{} session", session.agent_id))
+        .unwrap_or(generic)
 }
 
 fn is_known_session_title_placeholder(

@@ -916,7 +916,10 @@ impl BotShellState {
         let updated_at_ms = session.last_message_at_ms.max(session.updated_at_ms);
         for topics in self.home_sessions_by_bot.values_mut() {
             for topic in topics.iter_mut().filter(|t| t.session_id == session.id) {
-                if !session.title.is_empty() && topic.title != session.title {
+                if updated_at_ms >= topic.updated_at_ms
+                    && !session.title.is_empty()
+                    && topic.title != session.title
+                {
                     topic.title = session.title.clone();
                     changed = true;
                 }
@@ -935,7 +938,10 @@ impl BotShellState {
             .iter_mut()
             .filter(|t| t.session_id == session.id)
         {
-            if !session.title.is_empty() && topic.title != session.title {
+            if updated_at_ms >= topic.updated_at_ms
+                && !session.title.is_empty()
+                && topic.title != session.title
+            {
                 topic.title = session.title.clone();
                 changed = true;
             }
@@ -3142,12 +3148,7 @@ impl VibexWorkbench {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Ok(session)) => {
-                        if let Some(existing) =
-                            this.sessions.iter_mut().find(|s| s.id == session.id)
-                        {
-                            existing.title = session.title.clone();
-                            existing.updated_at_ms = session.updated_at_ms;
-                        }
+                        this.upsert_session_snapshot(session.clone());
                         if let Some(topics) =
                             this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
                             && let Some(t) = topics.iter_mut().find(|t| t.session_id == session.id)
@@ -7636,6 +7637,22 @@ mod tests {
 
         // Repeat with identical snapshot is a no-op.
         assert!(!shell.sync_home_session_snapshot(&updated));
+
+        // Stale session snapshot must not overwrite a fresher cached topic title
+        // (e.g. after a Mobile or Bot MCP rename updated home_sessions_by_bot).
+        let mut stale = updated.clone();
+        stale.title = "Stale Old Title".to_string();
+        stale.updated_at_ms = 200;
+        stale.last_message_at_ms = 200;
+        assert!(!shell.sync_home_session_snapshot(&stale));
+        assert_eq!(
+            shell.home_sessions_by_bot[&bot_id][0].title,
+            "Investigate WAL stall"
+        );
+        assert_eq!(
+            shell.selected_home_sessions[0].title,
+            "Investigate WAL stall"
+        );
 
         // Unrelated session returns false and does not touch cached topics.
         updated.id = other_sid;
