@@ -3546,6 +3546,202 @@ fn apply_loaded_ui_state_evicts_side_chat_sessions_from_sidebar_and_publishes_id
     });
 }
 
+#[gpui::test]
+fn side_chat_companion_is_isolated_from_main_session_companion(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let main = session(0);
+            let mut side_chat = session(11);
+            side_chat.state = AgentSessionState::Running;
+            let main_id = main.id.clone();
+            let side_id = side_chat.id.clone();
+
+            workbench.sessions = vec![main];
+            workbench.selected_session_id = Some(main_id.clone());
+            workbench.ui_state.session.side_chat_sessions.insert(
+                main_id.as_str().to_string(),
+                side_id.as_str().to_string(),
+            );
+            workbench
+                .side_chat_sessions_by_id
+                .insert(side_id.as_str().to_string(), side_chat);
+            let _ = workbench.ui_state.arena.unlock("claude");
+
+            // Give both main (Idle) and side chat (Running) the same unlocked Agent.
+            workbench.borrow_session_view(&main_id);
+            workbench.timeline.session_id = Some(main_id.clone());
+            workbench.runtime_selection = Some(selection_state("claude-sonnet"));
+            workbench.with_session_view(&side_id, |this| {
+                this.timeline.session_id = Some(side_id.clone());
+                this.runtime_selection = Some(selection_state("claude-sonnet"));
+            });
+
+            // Simulate repeated alternating frames between main chat (Idle) and
+            // side chat (Running). Previously both shared `self.session_companion`,
+            // causing main chat to show a leaving companion and resetting side
+            // chat back to its entrance animation every frame.
+            let mut side_companion_id = None;
+            for _ in 0..3 {
+                let main_snapshot =
+                    workbench.with_session_view_for_render(Some(&main_id), |this| {
+                        this.sync_composer_shell_snapshot(true, window, cx)
+                    });
+                assert!(
+                    main_snapshot.floating_companion.is_none(),
+                    "idle main chat must not display the Boss patrol while only side chat is running"
+                );
+
+                let side_snapshot =
+                    workbench.with_session_view_for_render(Some(&side_id), |this| {
+                        this.sync_composer_shell_snapshot(true, window, cx)
+                    });
+                let floating = side_snapshot
+                    .floating_companion
+                    .expect("running side chat must mount its own Boss patrol lane");
+                assert_ne!(
+                    floating.companion.entity_id(),
+                    workbench.session_companion.entity_id(),
+                    "side chat must use a dedicated Companion entity isolated from main chat"
+                );
+                if let Some(prev_id) = side_companion_id {
+                    assert_eq!(floating.companion.entity_id(), prev_id);
+                } else {
+                    side_companion_id = Some(floating.companion.entity_id());
+                }
+            }
+
+            // Re-checking main chat after side chat is roaming must still keep
+            // main chat idle without disturbing side chat's companion mirror.
+            let main_after = workbench.with_session_view_for_render(Some(&main_id), |this| {
+                this.sync_composer_shell_snapshot(true, window, cx)
+            });
+            assert!(main_after.floating_companion.is_none());
+            let side_slot = workbench
+                .secondary_session_companions
+                .get(side_id.as_str())
+                .expect("side chat companion slot should exist");
+            assert!(
+                side_slot.lane_mirror.visible_lane_height(false).is_some(),
+                "side chat companion must stay roaming after main chat renders"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn sidebar_side_chat_status_reflects_running_needs_input_error_unread_and_idle(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    workbench.update(cx, |workbench, cx| {
+        let main = session(0);
+        let other = session(12);
+        let mut side_chat = session(13);
+        let main_id = main.id.clone();
+        let side_id = side_chat.id.clone();
+
+        assert!(
+            workbench
+                .side_chat_sidebar_status(other.id.as_str())
+                .is_none(),
+            "sessions without a side chat should not render a side-chat status"
+        );
+        assert!(
+            workbench
+                .render_sidebar_side_chat_badge(&other.id, cx)
+                .is_none()
+        );
+
+        workbench
+            .ui_state
+            .session
+            .side_chat_sessions
+            .insert(main_id.as_str().to_string(), side_id.as_str().to_string());
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, false))
+        );
+        assert!(
+            workbench
+                .render_sidebar_side_chat_badge(&main_id, cx)
+                .is_some()
+        );
+
+        // Running side chat surfaces as Running even when main chat is Idle.
+        side_chat.state = AgentSessionState::Running;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::Running,
+                false
+            ))
+        );
+
+        // NeedsInput outranks Running when a permission/question is pending.
+        workbench
+            .pending_user_request_ids
+            .entry(side_id.as_str().to_string())
+            .or_default()
+            .insert("req-1".to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::NeedsInput,
+                false
+            ))
+        );
+        workbench.pending_user_request_ids.remove(side_id.as_str());
+
+        // Error state is preserved on the parent row badge.
+        side_chat.state = AgentSessionState::Error;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::Error,
+                false
+            ))
+        );
+
+        // Settled unread reply shows unread while hidden, and clears when visible.
+        side_chat.state = AgentSessionState::Idle;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat);
+        workbench
+            .unread_agent_completion_session_ids
+            .insert(side_id.as_str().to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, true))
+        );
+
+        workbench.ui_state.workbench.preview_visible = true;
+        workbench.last_visibility.preview_docked = true;
+        workbench
+            .code_active_side_chat_session_ids
+            .borrow_mut()
+            .insert(side_id.as_str().to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, false))
+        );
+    });
+}
+
 /// A fanout gap re-reads the list it may have dropped a row from.
 ///
 /// The creation announcement rides the fanout stream, and no later event names

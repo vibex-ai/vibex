@@ -172,6 +172,334 @@ impl VibexWorkbench {
             .collect()
     }
 
+    /// Whether `side_chat_session_id` is currently visible to the user in an
+    /// active Side Chat tab inside the open preview panel.
+    pub(super) fn is_side_chat_currently_visible(&self, side_chat_session_id: &str) -> bool {
+        self.preview_panel_open()
+            && self
+                .code_active_side_chat_session_ids
+                .borrow()
+                .contains(side_chat_session_id)
+    }
+
+    /// Returns the isolated [`crate::arena::Companion`] and mirror for the
+    /// currently borrowed composer view.
+    ///
+    /// The selected main session keeps [`Self::session_companion`] so its duel
+    /// surface continues to cover the primary session column; Side Chat tabs
+    /// and non-selected split panes each own an independent slot so two
+    /// composers never fight over one shared roaming stage, clock, or lane
+    /// width.
+    pub(super) fn companion_slot_for_current_view(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<crate::arena::Companion>,
+        crate::arena::CompanionLaneMirror,
+    ) {
+        let secondary_key = self
+            .view_session_id
+            .as_ref()
+            .filter(|sid| {
+                self.is_side_chat_session_id(sid.as_str())
+                    || self.selected_session_id.as_ref() != Some(*sid)
+            })
+            .map(|sid| sid.as_str().to_string());
+        let Some(key) = secondary_key else {
+            return (
+                self.session_companion.clone(),
+                self.session_companion_lane_mirror.clone(),
+            );
+        };
+        if let Some(slot) = self.secondary_session_companions.get(&key) {
+            return (slot.companion.clone(), slot.lane_mirror.clone());
+        }
+        let companion = cx.new(|_| crate::arena::Companion::new());
+        let battle_active = companion.read(cx).battle_active_flag();
+        let lane_mirror = companion.read(cx).lane_mirror();
+        let subscriptions = vec![
+            cx.subscribe(&companion, |_, _, _: &crate::arena::SurfaceChanged, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(&companion, |this, _, event: &crate::arena::Awakened, cx| {
+                this.unlock_companion(event.key, event.clear_ms, cx)
+            }),
+        ];
+        self.secondary_session_companions.insert(
+            key,
+            SessionCompanionSlot {
+                companion: companion.clone(),
+                battle_active,
+                lane_mirror: lane_mirror.clone(),
+                _subscriptions: subscriptions,
+            },
+        );
+        (companion, lane_mirror)
+    }
+
+    /// Resolves the sidebar status of the side chat attached to
+    /// `parent_session_id`, returning `(side_chat_id, state, unread)`.
+    pub(super) fn side_chat_sidebar_status(
+        &self,
+        parent_session_id: &str,
+    ) -> Option<(String, AgentSessionState, bool)> {
+        let side_chat_id = self.side_chat_session_id_for(parent_session_id)?;
+        let state = if let Some(side_session) = self.side_chat_sessions_by_id.get(&side_chat_id) {
+            self.sidebar_session_row_state(side_session)
+        } else if VibexSessionId::parse(&side_chat_id)
+            .is_ok_and(|parsed| self.session_turn_pending(&parsed))
+        {
+            AgentSessionState::Running
+        } else if self
+            .pending_user_request_ids
+            .get(&side_chat_id)
+            .is_some_and(|requests| !requests.is_empty())
+        {
+            AgentSessionState::NeedsInput
+        } else {
+            AgentSessionState::Idle
+        };
+        let unread = state == AgentSessionState::Idle
+            && self
+                .unread_agent_completion_session_ids
+                .contains(&side_chat_id)
+            && !self.is_side_chat_currently_visible(&side_chat_id);
+        Some((side_chat_id, state, unread))
+    }
+
+    /// Renders a compact side-chat presence and live status mark on the parent
+    /// session's left-sidebar row.
+    pub(super) fn render_sidebar_side_chat_badge(
+        &self,
+        parent_session_id: &VibexSessionId,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (side_chat_id, state, unread) =
+            self.side_chat_sidebar_status(parent_session_id.as_str())?;
+        let element_id = format!("sidebar-session-side-chat-{}", parent_session_id.as_str());
+        match state {
+            AgentSessionState::Running | AgentSessionState::Initializing => {
+                let tooltip_text = locale::text("Side Chat running", "侧聊运行中", "側聊執行中");
+                let accent = cx.theme().primary;
+                Some(
+                    h_flex()
+                        .id(element_id)
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(4.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(accent.opacity(0.12))
+                        .border_1()
+                        .border_color(accent.opacity(0.26))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-square.svg")
+                                .size(px(11.0))
+                                .text_color(accent),
+                        )
+                        .child(
+                            ActivityIndicator::sidebar(format!(
+                                "sidebar-side-chat-activity-{side_chat_id}"
+                            ))
+                            .size(px(12.0))
+                            .color(accent),
+                        )
+                        .into_any_element(),
+                )
+            }
+            AgentSessionState::NeedsInput => {
+                let tooltip_text = locale::text(
+                    "Side Chat waiting for you",
+                    "侧聊等待你的回复",
+                    "側聊等待你的回覆",
+                );
+                let accent = cx.theme().warning;
+                Some(
+                    h_flex()
+                        .id(element_id)
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(4.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(accent.opacity(0.14))
+                        .border_1()
+                        .border_color(accent.opacity(0.32))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-square.svg")
+                                .size(px(11.0))
+                                .text_color(accent),
+                        )
+                        .child(div().size(px(5.0)).rounded_full().bg(accent))
+                        .into_any_element(),
+                )
+            }
+            AgentSessionState::Error => {
+                let tooltip_text = locale::text("Side Chat error", "侧聊出错", "側聊發生錯誤");
+                let accent = cx.theme().danger;
+                Some(
+                    h_flex()
+                        .id(element_id)
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(4.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(accent.opacity(0.12))
+                        .border_1()
+                        .border_color(accent.opacity(0.30))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-square.svg")
+                                .size(px(11.0))
+                                .text_color(accent),
+                        )
+                        .child(div().size(px(5.0)).rounded_full().bg(accent))
+                        .into_any_element(),
+                )
+            }
+            _ if unread => {
+                let tooltip_text =
+                    locale::text("Side Chat has unread reply", "侧聊有新回复", "側聊有新回覆");
+                let accent = cx.theme().primary;
+                Some(
+                    h_flex()
+                        .id(element_id)
+                        .flex_none()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(4.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(accent.opacity(0.10))
+                        .border_1()
+                        .border_color(accent.opacity(0.24))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-square.svg")
+                                .size(px(11.0))
+                                .text_color(accent),
+                        )
+                        .child(div().size(px(5.0)).rounded_full().bg(accent))
+                        .into_any_element(),
+                )
+            }
+            _ => {
+                let tooltip_text = locale::text("Has Side Chat", "已开启侧聊", "已開啟側聊");
+                Some(
+                    div()
+                        .id(element_id)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .tooltip(move |window, cx| Tooltip::new(tooltip_text).build(window, cx))
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/message-square.svg")
+                                .size(px(12.0))
+                                .text_color(cx.theme().muted_foreground.opacity(0.72)),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    /// Refreshes authoritative snapshots for side chats that are active,
+    /// pinned, or not yet hydrated for a visible parent session. Because root
+    /// session lists intentionally omit side chats, this keeps remote and
+    /// post-restart sidebar status badges accurate without polling idle chats.
+    pub(super) fn refresh_active_side_chat_snapshots(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let visible_parents: BTreeSet<&str> = self
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
+        let pinned: BTreeSet<String> = self.pinned_side_chat_session_ids().into_iter().collect();
+        let mut to_refresh = Vec::new();
+        let mut unhydrated_budget = 8usize;
+        for (parent_id, side_id) in &self.ui_state.session.side_chat_sessions {
+            if !visible_parents.contains(parent_id.as_str()) {
+                continue;
+            }
+            let cached = self.side_chat_sessions_by_id.get(side_id);
+            let active = self.pending_agent_turn_session_ids.contains(side_id)
+                || cached.is_some_and(|session| {
+                    matches!(
+                        session.display_state(),
+                        AgentSessionState::Running
+                            | AgentSessionState::Initializing
+                            | AgentSessionState::NeedsInput
+                    )
+                });
+            let needs_hydrate = cached.is_none() && unhydrated_budget > 0;
+            let should_refresh = active || pinned.contains(side_id) || needs_hydrate;
+            if should_refresh && let Ok(parsed) = VibexSessionId::parse(side_id.clone()) {
+                if needs_hydrate {
+                    unhydrated_budget = unhydrated_budget.saturating_sub(1);
+                }
+                to_refresh.push(parsed);
+            }
+        }
+        if to_refresh.is_empty() {
+            return;
+        }
+        let authority_generation = self.authority_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let mut refreshed = Vec::with_capacity(to_refresh.len());
+            for sid in to_refresh {
+                if let Ok(session) = backend.agent().open_session(sid).await {
+                    refreshed.push(session);
+                }
+            }
+            refreshed
+        });
+        cx.spawn(async move |entity, cx| {
+            let Ok(refreshed) = runner.await else {
+                return;
+            };
+            let _ = entity.update(cx, |this, cx| {
+                if this.authority_generation != authority_generation || refreshed.is_empty() {
+                    return;
+                }
+                let mut any_changed = false;
+                for session in refreshed {
+                    if !this.is_side_chat_session_id(session.id.as_str())
+                        || session.deleted_at_ms.is_some()
+                    {
+                        continue;
+                    }
+                    let previous = this
+                        .side_chat_sessions_by_id
+                        .get(session.id.as_str())
+                        .cloned();
+                    if previous.as_ref() != Some(&session) {
+                        any_changed = true;
+                    }
+                    this.upsert_session_snapshot(session.clone());
+                    this.reconcile_pending_agent_turn(&session);
+                }
+                if any_changed {
+                    this.invalidate_sidebar_projection_cache();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Moves any side-chat sessions that landed in `self.sessions` (or in
     /// cached sidebar mirrors before UI state hydrated) out of the sidebar and
     /// into `side_chat_sessions_by_id`.
@@ -535,6 +863,9 @@ impl VibexWorkbench {
         pane_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if let Ok(parsed) = VibexSessionId::parse(side_chat_id_str.clone()) {
+            let _ = self.mark_project_session_read_and_sync(&parsed, cx);
+        }
         self.ui_state.workbench.preview_visible = true;
         if !self.last_visibility.preview_docked {
             self.preview_overlay_open = true;
@@ -645,6 +976,8 @@ impl VibexWorkbench {
         }
         self.side_chat_sessions_by_id.remove(sid);
         self.side_chat_pane_views.remove(sid);
+        self.secondary_session_companions.remove(sid);
+        self.unread_agent_completion_session_ids.remove(sid);
         self.forget_session_view(sid);
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.close_side_chat_tab(sid, cx);
@@ -735,6 +1068,8 @@ impl VibexWorkbench {
             .retain(|_, side_id| side_id != &sid_owned);
         self.side_chat_sessions_by_id.remove(&sid_owned);
         self.side_chat_pane_views.remove(&sid_owned);
+        self.secondary_session_companions.remove(&sid_owned);
+        self.unread_agent_completion_session_ids.remove(&sid_owned);
         if self
             .composer_runtime_menu_session_id
             .as_ref()
@@ -964,6 +1299,15 @@ impl VibexWorkbench {
             .ensure_composer_view(Some(session_id), true, true, cx)
             .into_any_element();
         let body = self.session_group_pane_with_composer(conversation, None, composer, window, cx);
+        let body = if let Some(slot) = self
+            .secondary_session_companions
+            .get(&sid_str)
+            .filter(|slot| slot.battle_active.get())
+        {
+            crate::arena::session_surface(&slot.companion, body, cx)
+        } else {
+            body
+        };
         self.release_session_view_unweighed();
         if !had_view && needs_runtime_fetch {
             self.fetch_side_chat_runtime_selection(session_id, cx);

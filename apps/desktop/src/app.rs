@@ -14051,6 +14051,17 @@ struct ComposerFloatingCompanion {
     content_max_width: Option<f32>,
 }
 
+/// Isolated [`crate::arena::Companion`] state for a secondary session surface
+/// (such as a Side Chat tab or a non-selected split pane) so its roaming
+/// entrance, patrol clock, lane width, and duel overlay never collide with the
+/// main session's companion.
+struct SessionCompanionSlot {
+    companion: Entity<crate::arena::Companion>,
+    battle_active: Rc<Cell<bool>>,
+    lane_mirror: crate::arena::CompanionLaneMirror,
+    _subscriptions: Vec<Subscription>,
+}
+
 struct ComposerShellSnapshot {
     passthrough_safe: bool,
     floating_companion: Option<ComposerFloatingCompanion>,
@@ -16102,6 +16113,9 @@ pub struct VibexWorkbench {
     /// `ComposerView::render` skips reading `Entity<Companion>` on steady-state
     /// 30fps roaming frames.
     session_companion_lane_mirror: crate::arena::CompanionLaneMirror,
+    /// Per-session companion slots for side chats and non-selected split panes
+    /// so their roaming animations stay independent from `session_companion`.
+    secondary_session_companions: BTreeMap<String, SessionCompanionSlot>,
     /// Shared orphan-texture queue drained in `VibexWorkbench::render` without
     /// reading `self.code_workbench` (which would otherwise bind every
     /// `CodeWorkbench` notify to `VibexWorkbench::own_dependencies`).
@@ -18715,6 +18729,7 @@ impl VibexWorkbench {
             session_companion,
             session_companion_battle_active,
             session_companion_lane_mirror,
+            secondary_session_companions: BTreeMap::new(),
             browser_texture_orphans,
             code_git_status_snapshot,
             code_active_side_chat_session_ids,
@@ -31688,6 +31703,7 @@ impl VibexWorkbench {
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
         self.side_chat_pane_views.clear();
+        self.secondary_session_companions.clear();
         self.composer_runtime_menu_open = false;
         self.composer_runtime_menu_session_id = None;
         self.selection_menu.close(true);
@@ -39114,6 +39130,7 @@ impl VibexWorkbench {
                             // dispatch whose turn it shows settled is answered
                             // here rather than by the submission that armed it.
                             this.reconcile_pending_agent_turns();
+                            this.refresh_active_side_chat_snapshots(cx);
                             // The list replaces every row at once, so it never
                             // passes through the per-snapshot wake below. A
                             // settle that reached this shell only through this
@@ -40424,6 +40441,9 @@ impl VibexWorkbench {
             self.sessions.retain(|root| root.id != session.id);
             self.side_chat_sessions_by_id
                 .insert(session.id.as_str().to_string(), session);
+            if sidebar_changed {
+                self.invalidate_sidebar_projection_cache();
+            }
             return;
         }
         if delegated {
@@ -48197,6 +48217,7 @@ impl VibexWorkbench {
         self.composer_views.remove(session_id);
         self.timeline_surface_views.remove(session_id);
         self.turn_preview_rail_views.remove(session_id);
+        self.secondary_session_companions.remove(session_id);
     }
 
     /// Parks a Composer measurement for the session it was taken for.
@@ -52196,7 +52217,10 @@ impl VibexWorkbench {
         // polluting Projects unread completion dots.
         let project_events: Vec<TimelineLiveEvent> = events
             .iter()
-            .filter(|event| !self.is_bot_session(&event.session_id))
+            .filter(|event| {
+                !self.is_bot_session(&event.session_id)
+                    && !self.is_side_chat_currently_visible(event.session_id.as_str())
+            })
             .cloned()
             .collect();
         let active_project_session_id = self.actively_viewed_project_session_id().cloned();
@@ -53026,6 +53050,8 @@ impl VibexWorkbench {
                 self.side_chat_sessions_by_id
                     .retain(|session_id, _| !removed.contains(session_id));
                 self.side_chat_pane_views
+                    .retain(|session_id, _| !removed.contains(session_id));
+                self.secondary_session_companions
                     .retain(|session_id, _| !removed.contains(session_id));
                 self.ui_state
                     .session
@@ -91542,6 +91568,10 @@ impl VibexWorkbench {
                                                     )
                                                 },
                                                 |this, badge| this.child(badge),
+                                            )
+                                            .when_some(
+                                                self.render_sidebar_side_chat_badge(&session.id, cx),
+                                                |this, badge| this.child(badge),
                                             ),
                                     )
                                     // The branch reports itself on the title
@@ -113499,7 +113529,8 @@ impl VibexWorkbench {
             |remaining| auto_continue_countdown_label(self.resolved_locale(), remaining),
         );
         let auto_continue_toggle_session_id = self.view_session_id.clone();
-        let session_running = agent_turn_is_active(self.agent_turn_pending, session_state);
+        let live_turn_pending = self.live_turn_pending();
+        let session_running = agent_turn_is_active(live_turn_pending, session_state);
         let generation_status = self.render_agent_generation_status(session_running, cx);
         let failover_prompt = self.render_failover_prompt(cx);
         let failover_notices = self.render_failover_notices(cx);
@@ -113594,9 +113625,10 @@ impl VibexWorkbench {
         let reduced_motion = motion::reduced_motion(cx);
         let composer_companion =
             if enabled && (!self.composer_skip_floating_companion || self.composer_expanded) {
+                let (companion, companion_lane_mirror) = self.companion_slot_for_current_view(cx);
                 crate::arena::companion_lane(
-                    &self.session_companion,
-                    &self.session_companion_lane_mirror,
+                    &companion,
+                    &companion_lane_mirror,
                     companion_reward,
                     companion_best,
                     session_running,
@@ -113948,7 +113980,7 @@ impl VibexWorkbench {
             } else {
                 cx.theme().foreground.opacity(0.5)
             };
-            let send_loading = self.agent_action_pending || self.agent_turn_pending;
+            let send_loading = self.agent_action_pending || live_turn_pending;
             Button::new("send-agent-message")
                 // The variant owns the hover and active washes as well as the
                 // rest fill: a direct `.hover(...)` on a Button collides with
@@ -114241,7 +114273,7 @@ impl VibexWorkbench {
                                             .disabled(
                                                 auto_continue_remaining.is_none()
                                                     && (self.agent_action_pending
-                                                        || self.agent_turn_pending),
+                                                        || live_turn_pending),
                                             )
                                             .on_click(cx.listener({
                                                 let continue_session_id = action_session_id.clone();
@@ -116455,7 +116487,7 @@ impl VibexWorkbench {
         let composer_input = self.ensure_composer_input(window, cx);
         let selected_runtime = self.view_runtime_selection();
         let session_state = self.live_agent_session_state();
-        let session_running = agent_turn_is_active(self.agent_turn_pending, session_state);
+        let session_running = agent_turn_is_active(self.live_turn_pending(), session_state);
         let content_max_width = session_content_max_width(self.ui_state.session.content_width);
         let content_insets = self.session_content_insets();
         let companion_focus = composer_input.read(cx).focus_handle(cx);
@@ -116466,16 +116498,17 @@ impl VibexWorkbench {
         let companion_best = companion_reward.and_then(|key| self.ui_state.arena.best_time(key));
         let reduced_motion = motion::reduced_motion(cx);
         let floating_companion = if enabled {
+            let (companion, companion_lane_mirror) = self.companion_slot_for_current_view(cx);
             let active = session_running && !reduced_motion;
-            if !self.session_companion_lane_mirror.matches_render_inputs(
+            if !companion_lane_mirror.matches_render_inputs(
                 companion_reward,
                 active,
                 companion_best,
                 Some(&companion_focus),
             ) {
                 let _ = crate::arena::companion_lane(
-                    &self.session_companion,
-                    &self.session_companion_lane_mirror,
+                    &companion,
+                    &companion_lane_mirror,
                     companion_reward,
                     companion_best,
                     session_running,
@@ -116484,10 +116517,10 @@ impl VibexWorkbench {
                     cx,
                 );
             }
-            self.session_companion_lane_mirror
+            companion_lane_mirror
                 .visible_lane_height(reduced_motion)
                 .map(|lane_height| ComposerFloatingCompanion {
-                    companion: self.session_companion.clone(),
+                    companion,
                     lane_height,
                     inset: content_insets.horizontal,
                     content_max_width,
