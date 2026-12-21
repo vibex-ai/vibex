@@ -33,6 +33,7 @@ members = [
   "crates/realtime",
   "crates/relay",
   "crates/remote",
+  "crates/speech",
   "crates/terminal",
   "crates/vibex-backend",
   "crates/vibex-brands",

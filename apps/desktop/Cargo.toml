@@ -88,6 +88,7 @@ rfd = { version = "0.17.2", default-features = false, features = ["wayland", "xd
 reqwest.workspace = true
 vibex-agent = { path = "../../crates/agent" }
 vibex-bot = { path = "../../crates/bot" }
+vibex-speech = { path = "../../crates/speech" }
 vibex-browser = { path = "../../crates/browser" }
 vibex-computer = { path = "../../crates/computer" }
 vibex-phone = { path = "../../crates/phone" }

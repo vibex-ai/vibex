@@ -26,6 +26,7 @@ vibex-im-channel = { path = "../../crates/im-channel" }
 vibex-operator = { path = "../../crates/operator" }
 vibex-remote = { path = "../../crates/remote" }
 vibex-remote-client = { path = "../../crates/vibex-remote-client" }
+vibex-speech = { path = "../../crates/speech" }
 vibex-backend = { path = "../../crates/vibex-backend" }
 vibex-client = { path = "../tui", default-features = false }
 vibex-tui = { path = "../../crates/vibex-tui" }

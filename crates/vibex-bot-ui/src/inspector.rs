@@ -5085,6 +5085,11 @@ fn global_speech_status_label(
         BotLiveSttConfig::Off => locale
             .tr("Off (text only)", "已关闭（仅文字）", "已關閉（僅文字）")
             .to_string(),
+        BotLiveSttConfig::Builtin { model_id, .. } => format!(
+            "{} · {}",
+            locale.tr("Built-in offline", "内置离线", "內建離線"),
+            model_id
+        ),
         BotLiveSttConfig::LocalLoopback { .. } => locale
             .tr("Local Whisper", "本机 Whisper", "本機 Whisper")
             .to_string(),

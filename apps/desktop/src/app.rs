@@ -26,6 +26,8 @@ mod bot_nsh_host;
 mod bot_wiring;
 #[path = "composer_rephrase.rs"]
 mod composer_rephrase;
+#[path = "speech_host.rs"]
+mod speech_host;
 use composer_rephrase::ComposerRephrase;
 #[path = "inline_tokens.rs"]
 mod inline_tokens;
@@ -15773,6 +15775,8 @@ pub struct VibexWorkbench {
     pub(super) bot_live_overlay_window: Option<AnyWindowHandle>,
     /// In-flight async window creation for the Live Co-Pilot overlay.
     pub(super) bot_live_overlay_open_task: Option<Task<()>>,
+    /// Reactive mirror of the local runtime's global Speech-to-Text service.
+    speech_state: speech_host::DesktopSpeechState,
     phone_panel_device_id: Option<String>,
     /// The shell the open panel is actually in.
     ///
@@ -18643,6 +18647,7 @@ impl VibexWorkbench {
             bot_live_pill_open_task: None,
             bot_live_overlay_window: None,
             bot_live_overlay_open_task: None,
+            speech_state: speech_host::DesktopSpeechState::default(),
             phone_panel_device_id: None,
             computer_panel_open_mode: None,
             phone_panel_open_mode: None,
@@ -30778,6 +30783,7 @@ impl VibexWorkbench {
         self.computer_tokio = Some(gpui_tokio::Tokio::handle(cx));
         self.session_active_controls.clear();
         self.start_computer_attention_bridge(runtime.clone(), cx);
+        self.start_speech_event_pump(runtime.clone(), cx);
         self.start_browser_control_bridge(runtime.clone(), cx);
         self.start_phone_control_bridge(runtime.clone(), cx);
         // The persisted per-Agent tool answers belong to this authority: a
@@ -57092,6 +57098,10 @@ impl VibexWorkbench {
     }
 
     fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_project_composer_recording() {
+            self.stop_speech_dictation(true, cx);
+            return;
+        }
         let session_running = self
             .view_session_id
             .as_ref()
@@ -113754,7 +113764,9 @@ impl VibexWorkbench {
         let can_send = self.view_session_id.is_some()
             && selected_runtime.is_some()
             && !self.agent_action_pending
-            && (!composer_draft.trim().is_empty() || !composer_attachments_empty);
+            && (!composer_draft.trim().is_empty()
+                || !composer_attachments_empty
+                || self.is_project_composer_recording());
         let session_state = self.live_agent_session_state();
         // Auto-continue is *not* synced here. Syncing can start a completion
         // probe, and a probe is an asynchronous backend round trip whose answer
@@ -114309,6 +114321,15 @@ impl VibexWorkbench {
                 Anchor::BottomLeft
             },
             composer_draft.as_str(),
+            enabled,
+            cx,
+        ));
+        let mut speech_control = Some(self.render_composer_speech_control(
+            if composer_is_slim {
+                COMPOSER_SLIM_ROW_CONTROL_SIZE
+            } else {
+                primary_action_size
+            },
             enabled,
             cx,
         ));
@@ -115323,6 +115344,7 @@ impl VibexWorkbench {
                                                     })),
                                             ))
                                             .children(rephrase_control.take())
+                                            .children(speech_control.take())
                                             .child(composer_instrument_hover_target(
                                                 COMPOSER_EXPAND_HOVER_KEY,
                                                 cx.entity_id(),
@@ -115500,6 +115522,7 @@ impl VibexWorkbench {
                                                     })),
                                             ))
                                             .children(rephrase_control.take())
+                                            .children(speech_control.take())
                                             .children(runtime_controls_other)
                                     )
                                     .child(
@@ -134899,6 +134922,7 @@ impl FoundationSettings {
                 let computer_local = wb.computer_runtime.is_some();
                 let phone = wb.ui_state.phone.clone();
                 let speech = wb.ui_state.speech.clone();
+                let speech_meta = Arc::new(wb.build_speech_runtime_meta_snapshot());
                 let speech_provider_profiles: Arc<[(String, String)]> = Arc::from(
                     wb.runtime_provider_profiles
                         .iter()
@@ -134989,7 +135013,7 @@ impl FoundationSettings {
                     computer,
                     computer_status,
                     computer_local,
-                    (phone, speech, speech_provider_profiles),
+                    (phone, speech, speech_meta, speech_provider_profiles),
                     relay_server_allows_live_preview,
                     has_data_dir,
                     rc_import_available,
@@ -135046,7 +135070,7 @@ impl FoundationSettings {
             computer,
             computer_status,
             computer_local,
-            (phone, speech, speech_provider_profiles),
+            (phone, speech, speech_meta, speech_provider_profiles),
             relay_server_allows_live_preview,
             has_data_dir,
             rc_import_available,
@@ -135421,6 +135445,7 @@ impl FoundationSettings {
             helper_ai_test,
             browser_meta,
             computer_meta,
+            speech_meta,
             relay_server_allows_live_preview,
             shortcuts,
             storage_usage,
@@ -136311,7 +136336,7 @@ impl FoundationSettings {
                             == vibex_desktop_model::SpeechSttSource::Off
                     {
                         wb.ui_state.speech.stt_source =
-                            vibex_desktop_model::SpeechSttSource::LocalLoopback;
+                            vibex_desktop_model::SpeechSttSource::Builtin;
                     }
                     wb.ui_state.speech.normalize();
                     wb.queue_ui_state();
@@ -136322,6 +136347,30 @@ impl FoundationSettings {
             SettingsCommand::SetSpeechSttSource(source) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.ui_state.speech.stt_source = source;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechBuiltinModel(model_id) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.builtin_model_id = model_id;
+                    wb.ui_state.speech.normalize();
+                    wb.queue_ui_state();
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechAcceleration(acceleration) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_speech_acceleration(acceleration, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSpeechIdleUnloadSecs(secs) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.ui_state.speech.idle_unload_secs = secs;
                     wb.ui_state.speech.normalize();
                     wb.queue_ui_state();
                     cx.notify();
@@ -136353,6 +136402,42 @@ impl FoundationSettings {
                     wb.ui_state.speech.normalize();
                     wb.queue_ui_state();
                     cx.notify();
+                });
+                cx.notify();
+            }
+            SettingsCommand::DownloadSpeechModel(model_id) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.download_speech_model(model_id, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::CancelSpeechDownload => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.cancel_speech_download(cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::LinkSpeechLocalModel(model_id) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.link_speech_local_model(model_id, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::DeleteSpeechModel(model_id) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.delete_speech_model(model_id, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::UnloadSpeechWorker => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.unload_speech_worker(cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::RefreshSpeechStatus => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.refresh_speech_status(cx);
                 });
                 cx.notify();
             }

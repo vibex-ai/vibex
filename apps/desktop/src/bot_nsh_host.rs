@@ -1140,6 +1140,29 @@ impl VibexWorkbench {
             .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
             .collect();
 
+        let (speech_dictation_scope, speech_dictation_transcribing, speech_dictation_elapsed_ms) =
+            match &self.speech_state.snapshot.dictation {
+                vibex_speech::SpeechDictationPhase::Recording {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    ..
+                } => (Some(scope_key.clone()), false, self.speech_state.elapsed_ms),
+                vibex_speech::SpeechDictationPhase::Transcribing {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                }
+                | vibex_speech::SpeechDictationPhase::PreparingModel {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    ..
+                } => (Some(scope_key.clone()), true, 0),
+                _ => (None, false, 0),
+            };
+        let speech_download_percent = self.speech_state.snapshot.download.as_ref().map(|d| {
+            d.downloaded_bytes
+                .saturating_mul(100)
+                .checked_div(d.total_bytes)
+                .unwrap_or(0)
+                .min(100) as u8
+        });
+
         let (multi_instance_mode, selected_runtime_id, runtime_sections) =
             self.build_bot_sidebar_multi_instance_state();
 
@@ -1234,6 +1257,11 @@ impl VibexWorkbench {
             live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
             live_provider_profiles,
             global_speech_stt: self.ui_state.speech.to_bot_live_stt_config(),
+            speech_dictation_scope,
+            speech_dictation_transcribing,
+            speech_dictation_elapsed_ms,
+            speech_download_percent,
+            speech_dictation_insert: self.bot_shell.pending_dictation_insert.clone(),
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
@@ -1879,6 +1907,21 @@ impl VibexWorkbench {
                         });
                     });
                 }
+            }
+            BotSpaceCommand::ToggleBotDictation { scope_key } => {
+                self.toggle_speech_dictation(
+                    vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    cx,
+                );
+            }
+            BotSpaceCommand::StopBotDictation { auto_send } => {
+                self.stop_speech_dictation(auto_send, cx);
+            }
+            BotSpaceCommand::CancelBotDictation => {
+                self.cancel_speech_dictation(cx);
+            }
+            BotSpaceCommand::PrepareSpeechModel => {
+                self.hover_prepare_speech_model(cx);
             }
             BotSpaceCommand::CreateBot {
                 name,

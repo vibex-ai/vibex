@@ -360,6 +360,10 @@ pub(super) struct BotShellState {
     pub live_capabilities_probing: bool,
     /// In-flight capability probe task.
     pub live_capabilities_task: Option<Task<()>>,
+    /// Monotonic sequence counter for Bot composer speech dictation insertions.
+    pub speech_dictation_insert_seq: u64,
+    /// Pending `(seq, scope_key, transcript, auto_send)` forwarded to the NSH Bot composer.
+    pub pending_dictation_insert: Option<(u64, String, String, bool)>,
     /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
     /// the direct topic's `VibexSessionId`.
     pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,

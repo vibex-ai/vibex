@@ -9066,7 +9066,7 @@ pub fn render_direct_chat_stage(
     let dispatch_sub = dispatch_direct_send.clone();
     let confirm_sub = confirm_active_popover.clone();
     let dispatch_btn_top = dispatch_direct_send.clone();
-    let dispatch_btn_bottom = dispatch_direct_send;
+    let dispatch_btn_bottom = dispatch_direct_send.clone();
     let stop_btn_top = stop_direct_bot.clone();
     let stop_btn_bottom = stop_direct_bot.clone();
     let stop_key_escape = stop_direct_bot;
@@ -9175,6 +9175,52 @@ pub fn render_direct_chat_stage(
         bridge.clone(),
     );
 
+    // Consume completed speech dictation transcripts for the current Bot direct scope.
+    let last_speech_insert_seq = signal(0u64);
+    {
+        let dispatch_speech = dispatch_direct_send.clone();
+        effect(move || {
+            let payload = snapshot.with(|snap| snap.speech_dictation_insert.clone());
+            let Some((seq, scope_key, transcript, auto_send)) = payload else {
+                return;
+            };
+            if seq == 0 || seq == last_speech_insert_seq.get_untracked() {
+                return;
+            }
+            if scope_key != direct_scope_key_memo.get_untracked() {
+                return;
+            }
+            last_speech_insert_seq.set(seq);
+            let trimmed = transcript.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let current = composer_text.get_untracked();
+            let next = if current.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                let needs_space = !current.ends_with(char::is_whitespace)
+                    && current
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && trimmed
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if needs_space {
+                    format!("{current} {trimmed}")
+                } else {
+                    format!("{current}{trimmed}")
+                }
+            };
+            composer_text.set(next.clone());
+            if auto_send {
+                dispatch_speech(&next, true);
+            }
+        });
+    }
+
     // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = {
@@ -9188,6 +9234,92 @@ pub fn render_direct_chat_stage(
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
             let b_attach = bridge.clone();
             let sk_attach = direct_scope_key_memo.get();
+            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
+                snapshot.with(|snap| {
+                    (
+                        snap.speech_dictation_scope.clone(),
+                        snap.speech_dictation_transcribing,
+                        snap.speech_dictation_elapsed_ms,
+                        snap.speech_download_percent,
+                        snap.locale,
+                    )
+                });
+            let is_rec_here =
+                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let is_transcribing_here =
+                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let b_mic = bridge.clone();
+            let sk_mic = sk_attach.clone();
+            let mic_control: AnyElement = if is_rec_here {
+                let secs = speech_elapsed_ms / 1000;
+                let timer = format!("{}:{:02}", secs / 60, secs % 60);
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::StopBotDictation { auto_send: false });
+                    })
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(with_alpha(
+                        theme.danger,
+                        if theme.dark { 0.22 } else { 0.14 },
+                    ))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .child(
+                        svg(icons::stop_square())
+                            .size(px(11.0))
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(timer)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            } else if is_transcribing_here {
+                badge_pill(
+                    locale.tr("Transcribing", "转写中", "轉寫中"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )
+                .into_element()
+            } else if let Some(pct) = speech_dl_pct {
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::OpenSpeechSettings);
+                    })
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .child(
+                        text(format!("{pct}%"))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .into_element()
+            } else {
+                icon_btn(
+                    icons::mic(),
+                    28.0,
+                    14.5,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_mic.send(BotSpaceCommand::ToggleBotDictation {
+                            scope_key: sk_mic.clone(),
+                        });
+                    },
+                )
+                .into_element()
+            };
 
             view()
                 .flex_shrink_0()
@@ -9236,82 +9368,97 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ))
+                .child(mic_control)
                 .into_element()
         })
     };
 
     let build_runtime_chip_top = build_runtime_chip;
-    let top_trailing_slot = dynamic(move || {
-        if !is_slim_memo.get() {
-            return view().into_element();
-        }
-        let style = composer_style_memo.get();
-        let theme = style.theme;
-        let (rt_chip, runtime_status) =
-            build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
-        let dispatch = dispatch_btn_top.clone();
-        let stop_fn = stop_btn_top.clone();
-        let is_generating = is_generating_memo.get();
-        let has_draft = has_draft_memo.get();
-        let predicted = predicted_input_memo.get();
-        let empty_draft =
-            composer_text.with(|t| t.is_empty()) && composer_composing_text.with(|c| c.is_empty());
+    let top_trailing_slot = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            if !is_slim_memo.get() {
+                return view().into_element();
+            }
+            let style = composer_style_memo.get();
+            let theme = style.theme;
+            let (rt_chip, runtime_status) =
+                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
+            let dispatch = dispatch_btn_top.clone();
+            let stop_fn = stop_btn_top.clone();
+            let is_generating = is_generating_memo.get();
+            let has_draft = has_draft_memo.get();
+            let predicted = predicted_input_memo.get();
+            let empty_draft = composer_text.with(|t| t.is_empty())
+                && composer_composing_text.with(|c| c.is_empty());
 
-        let mut row = view()
-            .flex_shrink_0()
-            .h(px(32.0))
-            .flex_row()
-            .items_center()
-            .gap(px(4.0));
+            let mut row = view()
+                .flex_shrink_0()
+                .h(px(32.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0));
 
-        if empty_draft && let Some(pred) = predicted {
-            let pred_text = pred.text.clone();
-            row = row.child(
-                button()
-                    .on_press(move || {
-                        composer_text.set(pred_text.clone());
-                    })
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.5))
-                    .rounded(px(6.0))
-                    .bg(theme.surface_subtle)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        text("Tab")
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    ),
-            );
-        }
+            if empty_draft && let Some(pred) = predicted {
+                let pred_text = pred.text.clone();
+                row = row.child(
+                    button()
+                        .on_press(move || {
+                            composer_text.set(pred_text.clone());
+                        })
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text("Tab")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+            }
 
-        if let Some((status_txt, status_bg, status_fg)) = runtime_status {
-            row = row.child(
-                view()
-                    .flex_shrink_0()
-                    .child(badge_pill(status_txt, status_bg, status_fg)),
-            );
-        }
+            if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .child(badge_pill(status_txt, status_bg, status_fg)),
+                );
+            }
 
-        row.child(rt_chip)
-            .child(render_composer_action_buttons(
-                theme,
-                is_generating,
-                has_draft,
-                move || {
-                    let raw = composer_text.get_untracked();
-                    dispatch(&raw, true);
-                },
-                move || {
-                    stop_fn();
-                },
-            ))
-            .into_element()
-    });
+            let b_send_top = bridge.clone();
+            let sk_send_top = direct_scope_key_memo.get();
+            let recording_here_top = snapshot.with(|snap| {
+                !snap.speech_dictation_transcribing
+                    && snap.speech_dictation_scope.as_deref() == Some(sk_send_top.as_str())
+            });
+
+            row.child(rt_chip)
+                .child(render_composer_action_buttons(
+                    theme,
+                    is_generating,
+                    has_draft || recording_here_top,
+                    move || {
+                        if recording_here_top {
+                            b_send_top.send(BotSpaceCommand::StopBotDictation { auto_send: true });
+                        } else {
+                            let raw = composer_text.get_untracked();
+                            dispatch(&raw, true);
+                        }
+                    },
+                    move || {
+                        stop_fn();
+                    },
+                ))
+                .into_element()
+        })
+    };
 
     let bottom_toolbar_slot = {
         let bridge = bridge.clone();
@@ -9371,20 +9518,113 @@ pub fn render_direct_chat_stage(
                         .child(badge_pill(status_txt, status_bg, status_fg)),
                 );
             }
+            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
+                snapshot.with(|snap| {
+                    (
+                        snap.speech_dictation_scope.clone(),
+                        snap.speech_dictation_transcribing,
+                        snap.speech_dictation_elapsed_ms,
+                        snap.speech_download_percent,
+                        snap.locale,
+                    )
+                });
+            let is_rec_here =
+                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let is_transcribing_here =
+                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let b_send_bottom = bridge.clone();
             right_cluster = right_cluster
                 .child(rt_chip)
                 .child(render_composer_action_buttons(
                     theme,
                     is_generating,
-                    has_draft,
+                    has_draft || is_rec_here,
                     move || {
-                        let raw = composer_text.get_untracked();
-                        dispatch(&raw, true);
+                        if is_rec_here {
+                            b_send_bottom
+                                .send(BotSpaceCommand::StopBotDictation { auto_send: true });
+                        } else {
+                            let raw = composer_text.get_untracked();
+                            dispatch(&raw, true);
+                        }
                     },
                     move || {
                         stop_fn();
                     },
                 ));
+
+            let b_mic = bridge.clone();
+            let sk_mic = sk_attach.clone();
+            let mic_control: AnyElement = if is_rec_here {
+                let secs = speech_elapsed_ms / 1000;
+                let timer = format!("{}:{:02}", secs / 60, secs % 60);
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::StopBotDictation { auto_send: false });
+                    })
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(with_alpha(
+                        theme.danger,
+                        if theme.dark { 0.22 } else { 0.14 },
+                    ))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .child(
+                        svg(icons::stop_square())
+                            .size(px(11.0))
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(timer)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            } else if is_transcribing_here {
+                badge_pill(
+                    locale.tr("Transcribing", "转写中", "轉寫中"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )
+                .into_element()
+            } else if let Some(pct) = speech_dl_pct {
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::OpenSpeechSettings);
+                    })
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .child(
+                        text(format!("{pct}%"))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .into_element()
+            } else {
+                icon_btn(
+                    icons::mic(),
+                    30.0,
+                    15.0,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_mic.send(BotSpaceCommand::ToggleBotDictation {
+                            scope_key: sk_mic.clone(),
+                        });
+                    },
+                )
+                .into_element()
+            };
 
             view()
                 .w_full()
@@ -9439,7 +9679,8 @@ pub fn render_direct_chat_stage(
                                     scope_key: sk_attach.clone(),
                                 });
                             },
-                        )),
+                        ))
+                        .child(mic_control),
                 )
                 .child(right_cluster)
                 .into_element()

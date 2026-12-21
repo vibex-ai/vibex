@@ -240,6 +240,13 @@ pub enum BotLiveSttConfig {
     /// Speech-to-text disabled (text input and visual screen co-pilot only).
     #[default]
     Off,
+    /// Built-in offline GGUF speech recognition via Vibex's isolated `transcribe.cpp`
+    /// worker + Silero VAD (zero external service required).
+    Builtin {
+        model_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+    },
     /// Local loopback Whisper/ONNX server (`127.0.0.1` / `::1` only; refuses proxies & redirects).
     LocalLoopback {
         base_url: String,

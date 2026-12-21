@@ -48,10 +48,10 @@ pub use bridge::{
     OperatorPrincipalRow, PairedPhoneDeviceRow, PendingSshSetupItem, PhoneDeviceTone,
     PhoneDevicesSnapshot, PhoneDevicesStatus, ProvisioningPhase, SettingsBridge, SettingsCommand,
     SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance, ShortcutCategory,
-    ShortcutRowSnapshot, ShortcutsSnapshot, SshDiscoveredHost, SshLogSnapshot,
-    SshProvisioningDialogSnapshot, StorageUsageBreakdown, StorageUsageSnapshot,
-    ThemePaletteCardSnapshot, ThemeSwatchColors, ThemeVariantSnapshot,
-    WslProvisioningDialogSnapshot,
+    ShortcutRowSnapshot, ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot,
+    SpeechRuntimeMetaSnapshot, SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot,
+    StorageUsageBreakdown, StorageUsageSnapshot, ThemePaletteCardSnapshot, ThemeSwatchColors,
+    ThemeVariantSnapshot, WslProvisioningDialogSnapshot,
 };
 pub use search::{
     SETTINGS_SEARCH_MAX_RESULTS, SettingsSearchCandidate, SettingsSearchVisibility,

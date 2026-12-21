@@ -3331,6 +3331,7 @@ pub struct DesktopRuntime {
     agent: AgentHandle,
     bots: BotHandle,
     bot_live: Arc<BotLiveCoPilotRuntime>,
+    speech: Arc<vibex_speech::SpeechService>,
     forge: ForgeHandle,
     peer_pool: PeerPoolHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
@@ -4001,12 +4002,14 @@ impl DesktopRuntime {
                 sidebar_organization.clone(),
             ),
         )?;
+        let speech = vibex_speech::SpeechService::new(&config.home_dir);
         let bot_live = BotLiveCoPilotRuntime::new(
             db_path.clone(),
             bots.clone(),
             computer.clone(),
             model_gateway.clone(),
             providers.clone(),
+            speech.clone(),
         );
         let _ = bot_live_remote_cell.set(Arc::clone(&bot_live));
         let runtime = Arc::new(Self {
@@ -4016,6 +4019,7 @@ impl DesktopRuntime {
             agent,
             bots,
             bot_live,
+            speech,
             forge,
             peer_pool,
             providers,
@@ -6005,6 +6009,73 @@ impl DesktopRuntime {
         self.bot_live.clone()
     }
 
+    /// Global offline & remote Speech-to-Text service (native `cpal` capture,
+    /// `transcribe.cpp` isolated worker + Silero VAD, and single mic lease).
+    pub fn speech(&self) -> Arc<vibex_speech::SpeechService> {
+        self.speech.clone()
+    }
+
+    /// Resolves a persisted [`vibex_desktop_model::SpeechUiState`] into a
+    /// concrete [`vibex_speech::SpeechTranscriptionSource`] (resolving any
+    /// Provider Profile base URL and secret through `ProviderConfigService`).
+    pub fn resolve_speech_transcription_source(
+        &self,
+        state: &vibex_desktop_model::SpeechUiState,
+    ) -> VibexResult<Option<vibex_speech::SpeechTranscriptionSource>> {
+        if !state.enabled {
+            return Ok(None);
+        }
+        match state.stt_source {
+            vibex_desktop_model::SpeechSttSource::Off => Ok(None),
+            vibex_desktop_model::SpeechSttSource::Builtin => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::Builtin {
+                    model_id: state.builtin_model_id.clone(),
+                    acceleration: state.acceleration,
+                    idle_unload_secs: state.idle_unload_secs,
+                    language: state.language.clone(),
+                }))
+            }
+            vibex_desktop_model::SpeechSttSource::LocalLoopback => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                    vibex_realtime::ComposedSttEndpoint {
+                        base_url: state.local_base_url.clone(),
+                        model: "whisper-1".to_string(),
+                        language: state.language.clone(),
+                        bearer_token: None,
+                        local_loopback_only: true,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                )))
+            }
+            vibex_desktop_model::SpeechSttSource::Provider => {
+                let Some(profile_id) = state
+                    .provider_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(VibexError::validation(
+                        "speech_provider_not_configured",
+                        "select a Provider Profile in Settings > Speech before using provider STT",
+                    ));
+                };
+                let provider_service = self.providers.service();
+                let (base_url, bearer_token) =
+                    crate::bot_live::resolve_provider_http_endpoint(&provider_service, profile_id)?;
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                    vibex_realtime::ComposedSttEndpoint {
+                        base_url,
+                        model: state.provider_model.clone(),
+                        language: state.language.clone(),
+                        bearer_token,
+                        local_loopback_only: false,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                )))
+            }
+        }
+    }
+
     /// Forge & Repository Hub runtime service (PR/Issue/CI/Release CLI integration,
     /// idempotent write ledger, two-tier session links, and Bot handoff).
     pub fn forge(&self) -> ForgeHandle {
@@ -6917,6 +6988,7 @@ impl DesktopRuntime {
         // Stop any active Bot Live Co-Pilot session before closing the model
         // gateway and computer-use helper so summaries archive cleanly.
         self.bot_live.shutdown().await;
+        self.speech.shutdown().await;
         // The gateway stops before the Agent runtime: a process that is still
         // running should see its endpoint disappear rather than be handed a
         // half-shut service.

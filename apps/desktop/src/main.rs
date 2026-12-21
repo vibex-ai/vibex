@@ -190,6 +190,13 @@ fn run() {
         }
         return;
     }
+    if arguments.len() == 1 && arguments[0] == vibex_speech::SPEECH_WORKER_ARG {
+        if let Err(error) = vibex_speech::run_speech_worker_stdio() {
+            eprintln!("Speech worker failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // The CLI path exists for Agents that receive no built-in MCP server at
     // all. It speaks to the same runtime endpoint, so policy, approval and the
     // audit ledger are the same code either way.

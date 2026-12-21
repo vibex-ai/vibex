@@ -20,20 +20,35 @@ use vibex_core::{
     SendAgentMessageRequest, SessionRuntimeSelection, TimelinePayload, UserMessageDelivery,
     VibexSessionId, WorkspaceMode, unix_timestamp_ms,
 };
+use vibex_desktop_model::SpeechAcceleration;
 use vibex_realtime::{
     CAPTURE_SAMPLE_RATE_HZ, ComposedSttEndpoint, EchoGate, EncodedVisualFrame, LiveCortexBackend,
     LiveCortexEvent, LiveCortexEventStream, LiveCortexInit, LiveCortexTier, LiveToolCall,
     LiveToolResult, LocalVadConfig, RealtimeError, RealtimeResult, pcm16_rms, transcribe_utterance,
     validate_loopback_base_url,
 };
+use vibex_speech::{SpeechService, SpeechTranscriptionSource};
 
 use crate::BotHandle;
 
 const LIVE_TOOLS_OPEN_TAG: &str = "<vibex_live_tools>";
 const LIVE_TOOLS_CLOSE_TAG: &str = "</vibex_live_tools>";
 const MAX_RETAINED_TEMP_FRAMES: usize = 4;
+const SILERO_VAD_SPEECH_PROB_THRESHOLD: f32 = 0.45;
 
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Speech-to-text mode used by [`BotAgentLiveBackend`].
+#[derive(Clone)]
+pub(crate) enum BotAgentSttMode {
+    Off,
+    Builtin {
+        speech: Arc<SpeechService>,
+        model_id: String,
+        language: Option<String>,
+    },
+    Http(ComposedSttEndpoint),
+}
 
 #[derive(Debug, Default)]
 struct BotAgentLiveState {
@@ -51,7 +66,7 @@ struct BotAgentLiveState {
 pub(crate) struct BotAgentLiveBackend {
     bots: BotHandle,
     bot_id: BotId,
-    stt: Option<ComposedSttEndpoint>,
+    stt: BotAgentSttMode,
     vad: LocalVadConfig,
     echo_gate: EchoGate,
     speech_buffer: Vec<i16>,
@@ -68,10 +83,10 @@ impl BotAgentLiveBackend {
     pub(crate) fn new(
         bots: BotHandle,
         bot_id: BotId,
-        stt: Option<ComposedSttEndpoint>,
+        stt: BotAgentSttMode,
         vad: LocalVadConfig,
     ) -> RealtimeResult<Self> {
-        if let Some(stt_cfg) = stt.as_ref()
+        if let BotAgentSttMode::Http(stt_cfg) = &stt
             && stt_cfg.local_loopback_only
         {
             validate_loopback_base_url(&stt_cfg.base_url)?;
@@ -130,9 +145,9 @@ impl BotAgentLiveBackend {
     }
 
     fn spawn_stt_then_agent(&mut self, utterance_pcm: Vec<i16>) -> RealtimeResult<()> {
-        let Some(stt_cfg) = self.stt.clone() else {
+        if matches!(self.stt, BotAgentSttMode::Off) {
             return Ok(());
-        };
+        }
         let Some(event_tx) = self.event_tx.clone() else {
             return Err(RealtimeError::Closed(
                 "bot default live backend is not started".to_string(),
@@ -140,10 +155,34 @@ impl BotAgentLiveBackend {
         };
         self.cancel_in_flight();
 
+        let stt_mode = self.stt.clone();
         let bots = self.bots.clone();
         let state = Arc::clone(&self.state);
         let handle = tokio::spawn(async move {
-            match transcribe_utterance(&stt_cfg, &utterance_pcm).await {
+            let transcript_res = match stt_mode {
+                BotAgentSttMode::Off => Ok(String::new()),
+                BotAgentSttMode::Http(stt_cfg) => transcribe_utterance(&stt_cfg, &utterance_pcm)
+                    .await
+                    .map_err(|e| (e.code().to_string(), e.to_string())),
+                BotAgentSttMode::Builtin {
+                    speech,
+                    model_id,
+                    language,
+                } => speech
+                    .transcribe_pcm_16k(
+                        &utterance_pcm,
+                        &SpeechTranscriptionSource::Builtin {
+                            model_id,
+                            acceleration: SpeechAcceleration::Auto,
+                            idle_unload_secs: SpeechService::default_idle_unload_secs(),
+                            language,
+                        },
+                    )
+                    .await
+                    .map_err(|e| ("stt_unavailable".to_string(), e.to_string())),
+            };
+
+            match transcript_res {
                 Ok(transcript) => {
                     let trimmed = transcript.trim().to_string();
                     if trimmed.is_empty() {
@@ -168,11 +207,11 @@ impl BotAgentLiveBackend {
                         let _ = event_tx.send(LiveCortexEvent::TurnComplete).await;
                     }
                 }
-                Err(err) => {
+                Err((code, message)) => {
                     let _ = event_tx
                         .send(LiveCortexEvent::Error {
-                            code: err.code().to_string(),
-                            message: err.to_string(),
+                            code,
+                            message,
                             fatal: false,
                         })
                         .await;
@@ -261,7 +300,7 @@ impl LiveCortexBackend for BotAgentLiveBackend {
                 "bot default live backend is not started".to_string(),
             ));
         }
-        if pcm.is_empty() || self.stt.is_none() {
+        if pcm.is_empty() || matches!(self.stt, BotAgentSttMode::Off) {
             return Ok(());
         }
 
@@ -282,8 +321,21 @@ impl LiveCortexBackend for BotAgentLiveBackend {
             return Ok(());
         }
 
-        let rms = pcm16_rms(&pcm);
-        if rms >= self.vad.speech_rms_threshold {
+        // Prefer Silero VAD speech probability when the built-in worker has VAD loaded,
+        // falling back gracefully to local RMS energy thresholding otherwise.
+        let is_speech_chunk = match &self.stt {
+            BotAgentSttMode::Builtin { speech, .. } => {
+                match speech.score_live_vad_chunk(&pcm).await {
+                    Some(probs) if !probs.is_empty() => probs
+                        .into_iter()
+                        .any(|p| p >= SILERO_VAD_SPEECH_PROB_THRESHOLD),
+                    _ => pcm16_rms(&pcm) >= self.vad.speech_rms_threshold,
+                }
+            }
+            _ => pcm16_rms(&pcm) >= self.vad.speech_rms_threshold,
+        };
+
+        if is_speech_chunk {
             if !self.in_speech {
                 self.in_speech = true;
                 self.speech_chunks = 0;
@@ -364,6 +416,9 @@ impl LiveCortexBackend for BotAgentLiveBackend {
         self.in_speech = false;
         self.speech_chunks = 0;
         self.silence_chunks = 0;
+        if let BotAgentSttMode::Builtin { speech, .. } = &self.stt {
+            speech.reset_live_vad().await;
+        }
         let sid = self.state.lock().await.session_id.clone();
         if let Some(session_id) = sid {
             let manager = self.bots.agent_manager();
@@ -380,6 +435,9 @@ impl LiveCortexBackend for BotAgentLiveBackend {
     async fn close(&mut self) -> RealtimeResult<()> {
         self.cancel_in_flight();
         self.event_tx = None;
+        if let BotAgentSttMode::Builtin { speech, .. } = &self.stt {
+            speech.reset_live_vad().await;
+        }
         let (sid, paths) = {
             let mut st = self.state.lock().await;
             (

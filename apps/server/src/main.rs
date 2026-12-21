@@ -260,6 +260,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
+    if arguments.len() == 1 && arguments[0] == vibex_speech::SPEECH_WORKER_ARG {
+        if let Err(error) = vibex_speech::run_speech_worker_stdio() {
+            eprintln!("Speech worker failed: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if arguments.len() == 1 && arguments[0] == "--computer-mcp" {
         if let Err(error) = vibex_computer::stdio::run_computer_mcp_stdio() {
             eprintln!("Computer MCP sidecar failed: {error}");

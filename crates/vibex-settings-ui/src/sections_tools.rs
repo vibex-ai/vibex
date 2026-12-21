@@ -7,13 +7,13 @@ use nsh_core::prelude::*;
 use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy};
 use vibex_desktop_model::{
     BrowserSearchEngine, BrowserStartPage, ComputerPanelMode, PhoneLivePreviewRoute,
-    SpeechSttSource, TerminalOpenMode, TerminalWorkingDirectory,
+    SpeechAcceleration, SpeechSttSource, TerminalOpenMode, TerminalWorkingDirectory,
 };
 
 use crate::{
     bridge::{
         ComputerReadinessKind, PairedPhoneDeviceRow, PhoneDeviceTone, PhoneDevicesStatus,
-        SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot,
+        SettingsBridge, SettingsCommand, SettingsLocale, SettingsSnapshot, SpeechModelRowSnapshot,
     },
     controls::{
         DropdownOption, SegmentItem, callout_banner, card_block, danger_btn, ghost_btn,
@@ -1706,6 +1706,197 @@ fn render_paired_phone_row(
 // 12. Speech
 // ---------------------------------------------------------------------------
 
+fn format_speech_size_mb(bytes: u64) -> String {
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb >= 100.0 {
+        format!("{:.0} MB", mb)
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
+
+fn render_speech_model_row(
+    row: &SpeechModelRowSnapshot,
+    is_selected: bool,
+    any_downloading: bool,
+    stacked: bool,
+    locale: SettingsLocale,
+    theme: SettingsTheme,
+    bridge: &Arc<SettingsBridge>,
+) -> AnyElement {
+    let desc = match locale {
+        SettingsLocale::ZhCn | SettingsLocale::ZhTw => row.description_zh.clone(),
+        _ => row.description_en.clone(),
+    };
+    let size_text = format_speech_size_mb(row.size_bytes);
+
+    let mut badges = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(row.name.clone())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        );
+
+    if row.recommended {
+        badges = badges.child(status_badge(
+            locale.tr("Recommended", "推荐", "推薦"),
+            theme.primary,
+        ));
+    }
+    if is_selected {
+        badges = badges.child(status_badge(
+            locale.tr("Default", "默认", "預設"),
+            theme.success,
+        ));
+    }
+    if row.loaded {
+        badges = badges.child(status_badge(
+            locale.tr("Loaded", "已加载", "已載入"),
+            theme.success,
+        ));
+    } else if row.linked_source.is_some() {
+        badges = badges.child(status_badge(
+            locale.tr("Linked", "本地链接", "本機連結"),
+            theme.fg_secondary,
+        ));
+    } else if row.installed {
+        badges = badges.child(status_badge(
+            locale.tr("Installed", "已下载", "已下載"),
+            theme.fg_secondary,
+        ));
+    }
+
+    let mut meta_col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_col()
+        .gap(px(3.0))
+        .child(badges)
+        .child(
+            text(format!("{desc} · {size_text} · {}", row.license))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+
+    if let Some(src) = row.linked_source.as_ref() {
+        meta_col = meta_col.child(
+            text(format!(
+                "{}: {src}",
+                locale.tr("Source", "源文件", "來源檔案")
+            ))
+            .text_size(px(10.5))
+            .text_color(theme.fg_muted)
+            .truncate(),
+        );
+    }
+
+    let mut actions = view()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
+
+    if row.downloading {
+        let b_cancel = bridge.clone();
+        actions = actions.child(secondary_btn(
+            locale.tr("Cancel", "取消下载", "取消下載"),
+            Some(icons::x_mark()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || {
+                b_cancel.send(SettingsCommand::CancelSpeechDownload);
+            },
+        ));
+    } else if row.installed {
+        if !is_selected {
+            let b_sel = bridge.clone();
+            let mid = row.id.clone();
+            actions = actions.child(secondary_btn(
+                locale.tr("Use model", "设为默认", "設為預設"),
+                Some(icons::check()),
+                false,
+                true,
+                28.0,
+                theme,
+                move || {
+                    b_sel.send(SettingsCommand::SetSpeechBuiltinModel(mid.clone()));
+                },
+            ));
+        }
+        let b_del = bridge.clone();
+        let mid_del = row.id.clone();
+        let del_label = if row.linked_source.is_some() {
+            locale.tr("Unlink", "取消链接", "取消連結")
+        } else {
+            locale.tr("Delete", "删除", "刪除")
+        };
+        actions = actions.child(quiet_danger_btn(
+            del_label,
+            Some(icons::trash()),
+            false,
+            28.0,
+            theme,
+            move || {
+                b_del.send(SettingsCommand::DeleteSpeechModel(mid_del.clone()));
+            },
+        ));
+    } else {
+        let b_dl = bridge.clone();
+        let mid_dl = row.id.clone();
+        actions = actions.child(primary_btn(
+            locale.tr("Download", "下载", "下載"),
+            Some(icons::download()),
+            any_downloading,
+            28.0,
+            theme,
+            move || {
+                b_dl.send(SettingsCommand::DownloadSpeechModel(mid_dl.clone()));
+            },
+        ));
+        let b_link = bridge.clone();
+        let mid_link = row.id.clone();
+        actions = actions.child(secondary_btn(
+            locale.tr("Link file", "链接本地", "連結本機"),
+            Some(icons::link()),
+            any_downloading,
+            true,
+            28.0,
+            theme,
+            move || {
+                b_link.send(SettingsCommand::LinkSpeechLocalModel(mid_link.clone()));
+            },
+        ));
+    }
+
+    let inner = if stacked {
+        view()
+            .w_full()
+            .flex_col()
+            .items_stretch()
+            .gap(px(10.0))
+            .child(meta_col)
+            .child(actions)
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(meta_col)
+            .child(actions)
+    };
+
+    card_block(inner.into_element(), false, theme)
+}
+
 pub fn render_speech_page(
     snap: &SettingsSnapshot,
     stacked: bool,
@@ -1715,12 +1906,36 @@ pub fn render_speech_page(
 ) -> AnyElement {
     let locale = snap.locale;
     let speech = &snap.speech;
+    let meta = &snap.speech_meta;
     let speech_title = locale.tr("Speech input", "语音输入", "語音輸入");
 
-    let status_chip = if !speech.enabled || speech.stt_source == SpeechSttSource::Off {
+    let selected_model_row = meta
+        .models
+        .iter()
+        .find(|m| m.id == speech.builtin_model_id)
+        .or_else(|| meta.models.first());
+    let builtin_ready = meta.runtime_installed && selected_model_row.is_some_and(|m| m.installed);
+
+    let status_chip = if let Some(dl) = meta.download.as_ref() {
+        let pct = dl
+            .downloaded_bytes
+            .saturating_mul(100)
+            .checked_div(dl.total_bytes)
+            .unwrap_or(0)
+            .min(100);
+        status_badge(
+            format!("{} {pct}%", locale.tr("Downloading", "下载中", "下載中")),
+            theme.primary,
+        )
+    } else if !speech.enabled || speech.stt_source == SpeechSttSource::Off {
         status_badge(locale.tr("Text only", "仅文字", "僅文字"), theme.fg_muted)
+    } else if speech.stt_source == SpeechSttSource::Builtin && !builtin_ready {
+        status_badge(
+            locale.tr("Model needed", "待下载模型", "待下載模型"),
+            theme.warning,
+        )
     } else {
-        status_badge(locale.tr("Enabled", "已启用", "已啟用"), theme.success)
+        status_badge(locale.tr("Ready", "已就绪", "已就緒"), theme.success)
     };
 
     let speech_enabled = speech.enabled;
@@ -1730,9 +1945,9 @@ pub fn render_speech_page(
         Some(
             locale
                 .tr(
-                    "Share one speech-to-text configuration across Bot Live Co-Pilot and voice input surfaces.",
-                    "为 Bot 实时协同与后续语音输入入口统一配置语音转文字能力。",
-                    "為 Bot 即時協同與後續語音輸入入口統一設定語音轉文字能力。",
+                    "Share one speech-to-text configuration across Project Chat, Bot Chat, and Bot Live Co-Pilot.",
+                    "为项目会话听写、Bot 会话听写与 Bot 实时协同统一提供语音转文字能力。",
+                    "為專案對話聽寫、Bot 對話聽寫與 Bot 即時協同統一提供語音轉文字能力。",
                 )
                 .to_string(),
         ),
@@ -1751,9 +1966,10 @@ pub fn render_speech_page(
     );
 
     let source_idx = match speech.stt_source {
-        SpeechSttSource::Off => 0,
+        SpeechSttSource::Builtin => 0,
         SpeechSttSource::LocalLoopback => 1,
         SpeechSttSource::Provider => 2,
+        SpeechSttSource::Off => 3,
     };
     let b_src = bridge.clone();
     let source_row = setting_row(
@@ -1761,17 +1977,18 @@ pub fn render_speech_page(
         Some(
             locale
                 .tr(
-                    "Keep Off for text-only co-pilot, connect a local Whisper server, or reuse a saved Provider Profile.",
-                    "保持关闭可仅用文字协同，也可连接本机 Whisper 服务或复用已保存的服务商配置。",
-                    "保持關閉可僅用文字協同，亦可連接本機 Whisper 服務或重複使用已儲存的服務商設定。",
+                    "Use Vibex's built-in offline GGUF engine (zero external service), connect a local Whisper server, or reuse a saved Provider Profile.",
+                    "推荐使用内置离线模型（无需外部服务），也可连接本机 Whisper 服务或复用已保存的服务商配置。",
+                    "推薦使用內建離線模型（無需外部服務），亦可連接本機 Whisper 服務或重複使用已儲存的服務商設定。",
                 )
                 .to_string(),
         ),
         segmented_control(
             vec![
-                SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
+                SegmentItem::text(locale.tr("Built-in offline", "内置离线", "內建離線")),
                 SegmentItem::text(locale.tr("Local Whisper", "本机 Whisper", "本機 Whisper")),
                 SegmentItem::text(locale.tr("Provider STT", "服务商 STT", "服務商 STT")),
+                SegmentItem::text(locale.tr("Off", "关闭", "關閉")),
             ],
             source_idx,
             true,
@@ -1780,6 +1997,7 @@ pub fn render_speech_page(
             theme,
             move |idx| {
                 let next = match idx {
+                    0 => SpeechSttSource::Builtin,
                     1 => SpeechSttSource::LocalLoopback,
                     2 => SpeechSttSource::Provider,
                     _ => SpeechSttSource::Off,
@@ -1794,11 +2012,99 @@ pub fn render_speech_page(
 
     let mut rows: Vec<AnyElement> = vec![enabled_row, source_row];
 
-    if speech.enabled && speech.stt_source == SpeechSttSource::LocalLoopback {
+    if speech.enabled && speech.stt_source == SpeechSttSource::Builtin {
+        let model_opts: Vec<DropdownOption> = meta
+            .models
+            .iter()
+            .map(|m| DropdownOption {
+                value: m.id.clone(),
+                label: m.name.clone(),
+                detail: Some(format_speech_size_mb(m.size_bytes)),
+            })
+            .collect();
+        let current_model_label = selected_model_row
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| speech.builtin_model_id.clone());
+        let b_model_sel = bridge.clone();
+        let selected_id = speech.builtin_model_id.clone();
+        let active_dl_for_selected = meta
+            .download
+            .as_ref()
+            .is_some_and(|d| d.model_id == selected_id);
+
+        let mut model_controls =
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(select_dropdown(
+                    "speech-builtin-model",
+                    current_model_label,
+                    selected_id.as_str(),
+                    model_opts,
+                    false,
+                    meta.models.is_empty(),
+                    210.0,
+                    signals.open_dropdown,
+                    signals.dropdown_search,
+                    locale,
+                    theme,
+                    move |v| {
+                        if !v.is_empty() {
+                            b_model_sel.send(SettingsCommand::SetSpeechBuiltinModel(v));
+                        }
+                    },
+                ));
+
+        if active_dl_for_selected {
+            let b_cancel = bridge.clone();
+            model_controls = model_controls.child(secondary_btn(
+                locale.tr("Cancel download", "取消下载", "取消下載"),
+                Some(icons::x_mark()),
+                false,
+                true,
+                32.0,
+                theme,
+                move || {
+                    b_cancel.send(SettingsCommand::CancelSpeechDownload);
+                },
+            ));
+        } else if !builtin_ready {
+            let b_dl = bridge.clone();
+            let dl_id = selected_id.clone();
+            model_controls = model_controls.child(primary_btn(
+                locale.tr("Download model", "下载模型", "下載模型"),
+                Some(icons::download()),
+                meta.download.is_some() || !meta.runtime_supported,
+                32.0,
+                theme,
+                move || {
+                    b_dl.send(SettingsCommand::DownloadSpeechModel(dl_id.clone()));
+                },
+            ));
+        }
+
+        rows.push(setting_row(
+            locale.tr("Offline model", "离线语音模型", "離線語音模型"),
+            Some(
+                locale
+                    .tr(
+                        "Single-file GGUF model downloaded on demand into Vibex data directory with SHA-256 verification.",
+                        "单文件 GGUF 权重按需下载并经 SHA-256 校验，音频完全留在本地。",
+                        "單檔 GGUF 權重按需下載並經 SHA-256 校驗，音訊完全留在本機。",
+                    )
+                    .to_string(),
+            ),
+            model_controls.into_element(),
+            stacked,
+            false,
+            theme,
+        ));
+    } else if speech.enabled && speech.stt_source == SpeechSttSource::LocalLoopback {
         let url_draft = signals.speech_local_url_draft.get();
         let dirty = url_draft.trim() != speech.local_base_url.trim();
         let b_url = bridge.clone();
-        let local_url_row = setting_row(
+        rows.push(setting_row(
             locale.tr("Local Whisper URL", "本机 Whisper 地址", "本機 Whisper 位址"),
             Some(
                 locale
@@ -1838,8 +2144,7 @@ pub fn render_speech_page(
             stacked,
             false,
             theme,
-        );
-        rows.push(local_url_row);
+        ));
     } else if speech.enabled && speech.stt_source == SpeechSttSource::Provider {
         let current_pid = speech.provider_profile_id.as_deref().unwrap_or("");
         let none_label = locale.tr("Select provider", "选择服务商", "選擇服務商");
@@ -1858,7 +2163,7 @@ pub fn render_speech_page(
         };
         let b_prov = bridge.clone();
         let cur_model_for_select = speech.provider_model.clone();
-        let provider_row = setting_row(
+        rows.push(setting_row(
             locale.tr("STT provider", "转写服务商", "轉寫服務商"),
             Some(
                 locale
@@ -1891,14 +2196,13 @@ pub fn render_speech_page(
             stacked,
             false,
             theme,
-        );
-        rows.push(provider_row);
+        ));
 
         let model_draft = signals.speech_provider_model_draft.get();
         let dirty = model_draft.trim() != speech.provider_model.trim();
         let b_model = bridge.clone();
         let cur_pid_for_save = speech.provider_profile_id.clone();
-        let model_row = setting_row(
+        rows.push(setting_row(
             locale.tr("STT model", "转写模型", "轉寫模型"),
             Some(
                 locale
@@ -1942,8 +2246,7 @@ pub fn render_speech_page(
             stacked,
             false,
             theme,
-        );
-        rows.push(model_row);
+        ));
     }
 
     let current_lang = speech.language.as_deref().unwrap_or("");
@@ -1963,7 +2266,7 @@ pub fn render_speech_page(
         other => other.to_string(),
     };
     let b_lang = bridge.clone();
-    let language_row = setting_row(
+    rows.push(setting_row(
         locale.tr("Language hint", "识别语言", "辨識語言"),
         Some(
             locale
@@ -1995,30 +2298,303 @@ pub fn render_speech_page(
         stacked,
         false,
         theme,
-    );
-    rows.push(language_row);
+    ));
+
+    // Active download progress banner inside the main card
+    if let Some(dl) = meta.download.as_ref() {
+        let ratio = if dl.total_bytes > 0 {
+            ((dl.downloaded_bytes as f32) / (dl.total_bytes as f32)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let stage_label = match dl.stage.as_str() {
+            "runtime" => locale.tr(
+                "Downloading transcribe.cpp runtime",
+                "正在下载 transcribe.cpp 推理引擎",
+                "正在下載 transcribe.cpp 推理引擎",
+            ),
+            "vad" => locale.tr(
+                "Downloading Silero VAD",
+                "正在下载 Silero VAD 静音检测模型",
+                "正在下載 Silero VAD 靜音偵測模型",
+            ),
+            _ => locale.tr(
+                "Downloading GGUF speech model",
+                "正在下载 GGUF 语音模型",
+                "正在下載 GGUF 語音模型",
+            ),
+        };
+        let progress_panel = view()
+            .w_full()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .bg(theme.surface_elevated)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(format!("{stage_label} ({})", dl.model_id))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        text(format!(
+                            "{} / {}",
+                            format_speech_size_mb(dl.downloaded_bytes),
+                            format_speech_size_mb(dl.total_bytes),
+                        ))
+                        .text_size(px(11.5))
+                        .tabular_nums()
+                        .text_color(theme.fg_muted),
+                    ),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .overflow_hidden()
+                    .child(
+                        view()
+                            .h_full()
+                            .w(relative(ratio.max(0.02)))
+                            .rounded_full()
+                            .bg(theme.primary),
+                    ),
+            )
+            .into_element();
+        rows.push(progress_panel);
+    }
+
+    if let Some(err) = meta.last_error.as_ref().filter(|s| !s.trim().is_empty()) {
+        rows.push(callout_banner(
+            icons::alert_triangle(),
+            err.clone(),
+            theme.warning,
+            None,
+            theme,
+        ));
+    }
 
     let main_card = settings_card(Some(speech_title), None, None, rows, theme);
 
+    // Card 2: Offline engine runtime, acceleration, idle auto-unload, and curated model list
+    let mic_summary = match meta.default_input_device_name.as_deref() {
+        Some(name) if meta.cpal_input_available => format!("cpal · {name}"),
+        _ if meta.cpal_input_available => "cpal".to_string(),
+        _ => locale
+            .tr(
+                "No default microphone detected",
+                "未检测到默认麦克风设备",
+                "未偵測到預設麥克風裝置",
+            )
+            .to_string(),
+    };
+
+    let rt_summary = if meta.runtime_installed {
+        let vad_note = if meta.vad_installed {
+            "Silero VAD v6.2"
+        } else {
+            locale.tr("VAD pending", "VAD 待下载", "VAD 待下載")
+        };
+        format!(
+            "transcribe.cpp v{} · {vad_note} · {mic_summary}",
+            meta.runtime_version
+        )
+    } else {
+        format!(
+            "{} · {mic_summary}",
+            locale.tr(
+                "transcribe.cpp runtime downloads automatically on first use",
+                "首次使用或下载模型时将自动拉取 transcribe.cpp 推理引擎与 Silero VAD",
+                "首次使用或下載模型時將自動拉取 transcribe.cpp 推理引擎與 Silero VAD",
+            )
+        )
+    };
+
+    let mut worker_controls = view().flex_row().items_center().gap(px(8.0));
+    if let Some(loaded_id) = meta.loaded_model_id.as_ref() {
+        let backend_tag = meta.loaded_backend.as_deref().unwrap_or("cpu");
+        worker_controls = worker_controls.child(status_badge(
+            format!("{loaded_id} · {backend_tag}"),
+            theme.success,
+        ));
+        let b_unload = bridge.clone();
+        worker_controls = worker_controls.child(secondary_btn(
+            locale.tr("Unload now", "立即卸载", "立即卸載"),
+            None,
+            false,
+            true,
+            28.0,
+            theme,
+            move || {
+                b_unload.send(SettingsCommand::UnloadSpeechWorker);
+            },
+        ));
+    } else {
+        worker_controls = worker_controls.child(status_badge(
+            locale.tr("Worker idle", "未驻留内存", "未駐留記憶體"),
+            theme.fg_muted,
+        ));
+    }
+    let b_refresh = bridge.clone();
+    worker_controls = worker_controls.child(ghost_btn(
+        locale.tr("Refresh", "刷新", "重新整理"),
+        Some(icons::refresh()),
+        false,
+        false,
+        28.0,
+        theme,
+        move || {
+            b_refresh.send(SettingsCommand::RefreshSpeechStatus);
+        },
+    ));
+
+    let runtime_row = setting_row(
+        locale.tr("Offline runtime", "离线推理引擎", "離線推理引擎"),
+        Some(rt_summary),
+        worker_controls.into_element(),
+        stacked,
+        false,
+        theme,
+    );
+
+    let accel_idx = match speech.acceleration {
+        SpeechAcceleration::Auto => 0,
+        SpeechAcceleration::Cpu => 1,
+    };
+    let b_accel = bridge.clone();
+    let accel_row = setting_row(
+        locale.tr("Hardware acceleration", "硬件加速", "硬體加速"),
+        Some(
+            locale
+                .tr(
+                    "Auto prefers Metal or Vulkan and falls back to CPU automatically if GPU init fails.",
+                    "自动模式优先使用 Metal / Vulkan，初始化失败时自动回退至 CPU。",
+                    "自動模式優先使用 Metal / Vulkan，初始化失敗時自動回退至 CPU。",
+                )
+                .to_string(),
+        ),
+        segmented_control(
+            vec![
+                SegmentItem::text(locale.tr("Auto (GPU/CPU)", "自动 (GPU/CPU)", "自動 (GPU/CPU)")),
+                SegmentItem::text(locale.tr("CPU only", "仅 CPU", "僅 CPU")),
+            ],
+            accel_idx,
+            true,
+            30.0,
+            false,
+            theme,
+            move |idx| {
+                let next = if idx == 1 {
+                    SpeechAcceleration::Cpu
+                } else {
+                    SpeechAcceleration::Auto
+                };
+                b_accel.send(SettingsCommand::SetSpeechAcceleration(next));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let unload_val = match speech.idle_unload_secs {
+        Some(0) => "0",
+        Some(120) => "120",
+        Some(300) => "300",
+        Some(900) => "900",
+        Some(3600) => "3600",
+        None => "never",
+        Some(_) => "900",
+    };
+    let unload_opts = vec![
+        DropdownOption::new("0", locale.tr("Immediately", "用完即卸载", "用完即卸載")),
+        DropdownOption::new("120", locale.tr("2 minutes", "2 分钟", "2 分鐘")),
+        DropdownOption::new("300", locale.tr("5 minutes", "5 分钟", "5 分鐘")),
+        DropdownOption::new("900", locale.tr("15 minutes", "15 分钟", "15 分鐘")),
+        DropdownOption::new("3600", locale.tr("1 hour", "1 小时", "1 小時")),
+        DropdownOption::new("never", locale.tr("Never", "从不卸载", "永不卸載")),
+    ];
+    let unload_label = unload_opts
+        .iter()
+        .find(|o| o.value == unload_val)
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| locale.tr("15 minutes", "15 分钟", "15 分鐘").to_string());
+    let b_unload_cfg = bridge.clone();
+    let unload_row = setting_row(
+        locale.tr("Idle auto-unload", "空闲自动卸载", "閒置自動卸載"),
+        Some(
+            locale
+                .tr(
+                    "Automatically terminates the isolated speech worker process after inactivity to reclaim memory.",
+                    "无语音活动超过设定时间后自动结束隔离推理进程以释放内存。",
+                    "無語音活動超過設定時間後自動結束隔離推理程序以釋放記憶體。",
+                )
+                .to_string(),
+        ),
+        select_dropdown(
+            "speech-idle-unload",
+            unload_label,
+            unload_val,
+            unload_opts,
+            false,
+            false,
+            170.0,
+            signals.open_dropdown,
+            signals.dropdown_search,
+            locale,
+            theme,
+            move |v| {
+                let secs = match v.as_str() {
+                    "0" => Some(0),
+                    "120" => Some(120),
+                    "300" => Some(300),
+                    "900" => Some(900),
+                    "3600" => Some(3600),
+                    "never" => None,
+                    _ => Some(900),
+                };
+                b_unload_cfg.send(SettingsCommand::SetSpeechIdleUnloadSecs(secs));
+            },
+        ),
+        stacked,
+        false,
+        theme,
+    );
+
+    let mut engine_rows: Vec<AnyElement> = vec![runtime_row, accel_row, unload_row];
+    let any_downloading = meta.download.is_some();
+    for model_row in &meta.models {
+        engine_rows.push(render_speech_model_row(
+            model_row,
+            model_row.id == speech.builtin_model_id,
+            any_downloading,
+            stacked,
+            locale,
+            theme,
+            &bridge,
+        ));
+    }
+
     let offline_card = settings_card(
         Some(locale.tr(
-            "Built-in offline speech",
-            "内置离线语音模型",
-            "內建離線語音模型",
+            "Offline engine & models",
+            "内置离线引擎与模型",
+            "內建離線引擎與模型",
         )),
         None,
         None,
-        vec![callout_banner(
-            icons::mic(),
-            locale.tr(
-                "One-click offline speech recognition (SenseVoice Small GGUF with Silero VAD) will be managed here so Project Chat, Bot Chat, and Bot Live Co-Pilot can transcribe locally with zero external services.",
-                "后续将在此提供一键下载与管理内置离线语音模型（SenseVoice Small GGUF + Silero VAD），支持项目对话、Bot 对话与实时协同全本地零配置语音输入。",
-                "後續將在此提供一鍵下載與管理內建離線語音模型（SenseVoice Small GGUF + Silero VAD），支援專案對話、Bot 對話與即時協同全本機零設定語音輸入。",
-            ),
-            theme.primary,
-            None,
-            theme,
-        )],
+        engine_rows,
         theme,
     );
 

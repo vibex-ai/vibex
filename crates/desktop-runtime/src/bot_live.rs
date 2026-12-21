@@ -58,9 +58,9 @@ use vibex_realtime::{
     LiveToolResult, LocalVadConfig, MockLiveCortexBackend, NativeRealtimeBackend,
     NativeRealtimeConfig, NullAudioBackend, NullInputMonitor, NullScreenFrameSource,
     PLAYBACK_SAMPLE_RATE_HZ, PlaybackKey, PointerOverlayState, RawRgbFrame, SceneFence,
-    ScreenFrameSource, SyntheticActionTracker, SystemAudioBackend, SystemInputMonitor,
-    decode_computer_screenshot, is_spoken_hard_stop_phrase, live_copilot_tool_defs,
-    parse_instant_local_command, probe_system_audio, wire_for_protocol,
+    ScreenFrameSource, SyntheticActionTracker, SystemInputMonitor, decode_computer_screenshot,
+    is_spoken_hard_stop_phrase, live_copilot_tool_defs, parse_instant_local_command,
+    probe_system_audio, wire_for_protocol,
 };
 
 use crate::{BotHandle, ComputerRuntime, ProviderHandle};
@@ -242,6 +242,7 @@ pub struct BotLiveCoPilotRuntime {
     computer: Arc<ComputerRuntime>,
     model_gateway: Arc<ModelGatewayService>,
     providers: ProviderHandle,
+    speech: Arc<vibex_speech::SpeechService>,
     active: Arc<Mutex<Option<ActiveLiveLease>>>,
     seq: Arc<AtomicU64>,
     events: broadcast::Sender<BotLiveCoPilotEvent>,
@@ -254,6 +255,7 @@ impl BotLiveCoPilotRuntime {
         computer: Arc<ComputerRuntime>,
         model_gateway: Arc<ModelGatewayService>,
         providers: ProviderHandle,
+        speech: Arc<vibex_speech::SpeechService>,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(256);
         Arc::new(Self {
@@ -262,6 +264,7 @@ impl BotLiveCoPilotRuntime {
             computer,
             model_gateway,
             providers,
+            speech,
             active: Arc::new(Mutex::new(None)),
             seq: Arc::new(AtomicU64::new(1)),
             events,
@@ -340,11 +343,12 @@ impl BotLiveCoPilotRuntime {
         }
 
         let audio_probe = probe_system_audio();
-        let audio_capture = if audio_probe.has_capture() {
+        let cpal_probe = vibex_speech::probe_cpal_input();
+        let audio_capture = if cpal_probe.available || audio_probe.has_capture() {
             BotLiveCapabilitySupport::Full
         } else {
             notes.push(
-                "No host streaming microphone backend found; voice input degraded to text mode."
+                "No host microphone capture device found; voice input degraded to text mode."
                     .to_string(),
             );
             BotLiveCapabilitySupport::Degraded
@@ -412,7 +416,10 @@ impl BotLiveCoPilotRuntime {
                     }
                 };
                 let audio: Box<dyn AudioBackend> = if needs_audio {
-                    Box::new(SystemAudioBackend::discover())
+                    self.speech.acquire_live_mic_lease().await.map_err(|e| {
+                        VibexError::conflict("speech_microphone_busy", e.to_string())
+                    })?;
+                    Box::new(vibex_speech::CpalAudioBackend::new())
                 } else {
                     Box::new(NullAudioBackend::default())
                 };
@@ -2112,6 +2119,10 @@ impl BotLiveCoPilotRuntime {
         lease.input_monitor.lock().await.stop();
         lease.echo_gate.lock().await.flush_playback();
         let _ = lease.audio.lock().await.flush_playback().await;
+        // Drop the audio backend handle before releasing the speech microphone
+        // lease so `CpalAudioBackend` / `SystemAudioBackend` stops capture first.
+        drop(lease.audio);
+        self.speech.release_live_mic_lease().await;
         let _ = lease.backend.lock().await.close().await;
         let _ = self
             .computer
@@ -3555,7 +3566,7 @@ impl BotLiveCoPilotRuntime {
         stt: &BotLiveSttConfig,
     ) -> VibexResult<Option<ComposedSttEndpoint>> {
         match stt {
-            BotLiveSttConfig::Off => Ok(None),
+            BotLiveSttConfig::Off | BotLiveSttConfig::Builtin { .. } => Ok(None),
             BotLiveSttConfig::LocalLoopback { base_url, language } => {
                 Ok(Some(ComposedSttEndpoint {
                     base_url: base_url.clone(),
@@ -3593,11 +3604,26 @@ impl BotLiveCoPilotRuntime {
         let provider_service = self.providers.service();
         match selection {
             BotLiveBackendSelection::BotDefault { stt } => {
-                let stt_endpoint = self.resolve_stt_endpoint(&provider_service, stt)?;
+                let stt_mode = match stt {
+                    BotLiveSttConfig::Off => crate::bot_live_agent::BotAgentSttMode::Off,
+                    BotLiveSttConfig::Builtin { model_id, language } => {
+                        crate::bot_live_agent::BotAgentSttMode::Builtin {
+                            speech: Arc::clone(&self.speech),
+                            model_id: model_id.clone(),
+                            language: language.clone(),
+                        }
+                    }
+                    BotLiveSttConfig::LocalLoopback { .. } | BotLiveSttConfig::Provider { .. } => {
+                        match self.resolve_stt_endpoint(&provider_service, stt)? {
+                            Some(ep) => crate::bot_live_agent::BotAgentSttMode::Http(ep),
+                            None => crate::bot_live_agent::BotAgentSttMode::Off,
+                        }
+                    }
+                };
                 let backend = crate::bot_live_agent::BotAgentLiveBackend::new(
                     self.bots.clone(),
                     bot_id.clone(),
-                    stt_endpoint,
+                    stt_mode,
                     LocalVadConfig::default(),
                 )
                 .map_err(VibexError::from)?;
@@ -4199,7 +4225,7 @@ fn resolve_profile_secret(profile: &ModelProviderProfile) -> VibexResult<Option<
     })
 }
 
-fn resolve_provider_http_endpoint(
+pub(crate) fn resolve_provider_http_endpoint(
     providers: &ProviderConfigService,
     profile_id_str: &str,
 ) -> VibexResult<(String, Option<String>)> {

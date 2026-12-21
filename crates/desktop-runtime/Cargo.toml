@@ -60,6 +60,7 @@ vibex-phone = { path = "../phone" }
 vibex-realtime = { path = "../realtime" }
 vibex-relay = { path = "../relay" }
 vibex-remote = { path = "../remote" }
+vibex-speech = { path = "../speech" }
 vibex-terminal = { path = "../terminal" }
 vibex-terminal-ui = { path = "../vibex-terminal-ui" }
 vibex-workspace-snapshot = { path = "../workspace-snapshot" }

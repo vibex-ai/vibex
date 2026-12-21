@@ -678,6 +678,17 @@ pub struct BotSpaceSnapshot {
     pub live_provider_profiles: Vec<(String, String)>,
     /// Effective global Speech / STT setting inherited by Bot Default Live Co-Pilot.
     pub global_speech_stt: vibex_core::BotLiveSttConfig,
+    /// Scope key currently recording composer dictation inside Bot Space (if any).
+    pub speech_dictation_scope: Option<String>,
+    /// True while an active Bot composer dictation clip is being transcribed.
+    pub speech_dictation_transcribing: bool,
+    /// Elapsed recording duration in milliseconds for the active Bot dictation.
+    pub speech_dictation_elapsed_ms: u64,
+    /// Percentage (`0..=100`) while an offline speech model is downloading.
+    pub speech_download_percent: Option<u8>,
+    /// Monotonic dictation completion payload `(seq, scope_key, text, auto_send)`
+    /// consumed once by the active Bot composer to append/send transcribed text.
+    pub speech_dictation_insert: Option<(u64, String, String, bool)>,
     /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
     pub multi_instance_mode: BotSidebarMultiInstanceMode,
     /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
@@ -1203,6 +1214,18 @@ pub enum BotSpaceCommand {
     OpenComputerPanel,
     /// Opens the desktop Settings dialog directly to the Speech input page.
     OpenSpeechSettings,
+    /// Starts or stops composer voice dictation for the given Bot/Room scope key.
+    ToggleBotDictation {
+        scope_key: String,
+    },
+    /// Finishes active Bot composer voice dictation, optionally auto-sending once transcribed.
+    StopBotDictation {
+        auto_send: bool,
+    },
+    /// Cancels active Bot composer voice dictation without transcribing.
+    CancelBotDictation,
+    /// Pre-warms the installed offline speech worker on mic hover.
+    PrepareSpeechModel,
 
     CreateBot {
         name: String,

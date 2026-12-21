@@ -449,15 +449,15 @@
     },
     {
       "type": "library",
-      "bom-ref": "cargo:agent-client-protocol-schema@1.6.0:c19b7c6f923b580a",
+      "bom-ref": "cargo:agent-client-protocol-schema@1.26.0:c19b7c6f923b580a",
       "name": "agent-client-protocol-schema",
-      "version": "1.6.0",
+      "version": "1.26.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
         }
       ],
-      "purl": "pkg:cargo/agent-client-protocol-schema@1.6.0",
+      "purl": "pkg:cargo/agent-client-protocol-schema@1.26.0",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -768,6 +768,78 @@
         {
           "type": "vcs",
           "url": "https://github.com/zakarumych/allocator-api2"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:alsa@0.11.0:c19b7c6f923b580a",
+      "name": "alsa",
+      "version": "0.11.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/alsa@0.11.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/diwic/alsa-rs"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:alsa-sys@0.4.0:c19b7c6f923b580a",
+      "name": "alsa-sys",
+      "version": "0.4.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "purl": "pkg:cargo/alsa-sys@0.4.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/diwic/alsa-sys"
         }
       ]
     },
@@ -5921,6 +5993,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:coreaudio-rs@0.14.2:c19b7c6f923b580a",
+      "name": "coreaudio-rs",
+      "version": "0.14.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/coreaudio-rs@0.14.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustAudio/coreaudio-rs.git"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:cosmic-text@0.19.0:c19b7c6f923b580a",
       "name": "cosmic-text",
       "version": "0.19.0",
@@ -5952,6 +6060,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/pop-os/cosmic-text"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:cpal@0.18.2:c19b7c6f923b580a",
+      "name": "cpal",
+      "version": "0.18.2",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/cpal@0.18.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Apache-2.0"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustAudio/cpal"
         }
       ]
     },
@@ -6960,6 +7104,42 @@
         {
           "type": "vcs",
           "url": "https://github.com/TedDriggs/darling"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:dasp_sample@0.11.0:c19b7c6f923b580a",
+      "name": "dasp_sample",
+      "version": "0.11.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/dasp_sample@0.11.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rustaudio/sample.git"
         }
       ]
     },
@@ -16901,6 +17081,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:mach2@0.6.0:c19b7c6f923b580a",
+      "name": "mach2",
+      "version": "0.6.0",
+      "licenses": [
+        {
+          "expression": "BSD-2-Clause OR MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/mach2@0.6.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "BSD-2-Clause"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/JohnTitor/mach2"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:mach2@0.8.1:c19b7c6f923b580a",
       "name": "mach2",
       "version": "0.8.1",
@@ -17832,6 +18048,78 @@
         {
           "type": "vcs",
           "url": "https://github.com/gfx-rs/wgpu"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:ndk@0.9.0:c19b7c6f923b580a",
+      "name": "ndk",
+      "version": "0.9.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/ndk@0.9.0",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-mobile/ndk"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:ndk-context@0.1.1:c19b7c6f923b580a",
+      "name": "ndk-context",
+      "version": "0.1.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/ndk-context@0.1.1",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "MIT"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/rust-windowing/android-ndk-rs"
         }
       ]
     },
@@ -18989,6 +19277,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:num_enum@0.7.6:c19b7c6f923b580a",
+      "name": "num_enum",
+      "version": "0.7.6",
+      "licenses": [
+        {
+          "expression": "BSD-3-Clause OR MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/num_enum@0.7.6",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "BSD-3-Clause"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/illicitonion/num_enum"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:num_enum_derive@0.7.6:c19b7c6f923b580a",
+      "name": "num_enum_derive",
+      "version": "0.7.6",
+      "licenses": [
+        {
+          "expression": "BSD-3-Clause OR MIT OR Apache-2.0"
+        }
+      ],
+      "purl": "pkg:cargo/num_enum_derive@0.7.6",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "BSD-3-Clause"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/illicitonion/num_enum"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:num_threads@0.1.7:c19b7c6f923b580a",
       "name": "num_threads",
       "version": "0.1.7",
@@ -19205,6 +19565,78 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:objc2-audio-toolbox@0.3.2:c19b7c6f923b580a",
+      "name": "objc2-audio-toolbox",
+      "version": "0.3.2",
+      "licenses": [
+        {
+          "expression": "Zlib OR Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/objc2-audio-toolbox@0.3.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Zlib"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/madsmtm/objc2"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:objc2-avf-audio@0.3.2:c19b7c6f923b580a",
+      "name": "objc2-avf-audio",
+      "version": "0.3.2",
+      "licenses": [
+        {
+          "expression": "Zlib OR Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/objc2-avf-audio@0.3.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Zlib"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/madsmtm/objc2"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:objc2-cloud-kit@0.3.2:c19b7c6f923b580a",
       "name": "objc2-cloud-kit",
       "version": "0.3.2",
@@ -19214,6 +19646,78 @@
         }
       ],
       "purl": "pkg:cargo/objc2-cloud-kit@0.3.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Zlib"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/madsmtm/objc2"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:objc2-core-audio@0.3.2:c19b7c6f923b580a",
+      "name": "objc2-core-audio",
+      "version": "0.3.2",
+      "licenses": [
+        {
+          "expression": "Zlib OR Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/objc2-core-audio@0.3.2",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "Zlib"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/madsmtm/objc2"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+      "name": "objc2-core-audio-types",
+      "version": "0.3.2",
+      "licenses": [
+        {
+          "expression": "Zlib OR Apache-2.0 OR MIT"
+        }
+      ],
+      "purl": "pkg:cargo/objc2-core-audio-types@0.3.2",
       "properties": [
         {
           "name": "vibex:cargo-source",
@@ -34613,6 +35117,42 @@
     },
     {
       "type": "library",
+      "bom-ref": "cargo:vibex-speech@0.1.17:2317be6136936f0d",
+      "name": "vibex-speech",
+      "version": "0.1.17",
+      "licenses": [
+        {
+          "expression": "AGPL-3.0-or-later"
+        }
+      ],
+      "purl": "pkg:cargo/vibex-speech@0.1.17",
+      "properties": [
+        {
+          "name": "vibex:cargo-source",
+          "value": "path:crates/speech"
+        },
+        {
+          "name": "vibex:selected-license",
+          "value": "AGPL-3.0-or-later"
+        },
+        {
+          "name": "vibex:license-policy-status",
+          "value": "approved"
+        },
+        {
+          "name": "vibex:license-evidence",
+          "value": "cargo-manifest"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/vibex-ai/vibex"
+        }
+      ]
+    },
+    {
+      "type": "library",
       "bom-ref": "cargo:vibex-terminal@0.1.17:73363de7836b4dd0",
       "name": "vibex-terminal",
       "version": "0.1.17",
@@ -42071,10 +42611,11 @@
       ]
     },
     {
-      "ref": "cargo:agent-client-protocol-schema@1.6.0:c19b7c6f923b580a",
+      "ref": "cargo:agent-client-protocol-schema@1.26.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:anyhow@1.0.102:c19b7c6f923b580a",
         "cargo:derive_more@2.1.1:c19b7c6f923b580a",
+        "cargo:indexmap@2.14.0:c19b7c6f923b580a",
         "cargo:schemars@1.2.1:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
@@ -42145,6 +42686,22 @@
     {
       "ref": "cargo:allocator-api2@0.2.21:c19b7c6f923b580a",
       "dependsOn": []
+    },
+    {
+      "ref": "cargo:alsa-sys@0.4.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:pkg-config@0.3.34:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:alsa@0.11.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:alsa-sys@0.4.0:c19b7c6f923b580a",
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:cfg-if@1.0.4:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a"
+      ]
     },
     {
       "ref": "cargo:ambient-authority@0.0.2:c19b7c6f923b580a",
@@ -43205,6 +43762,17 @@
       ]
     },
     {
+      "ref": "cargo:coreaudio-rs@0.14.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:objc2-audio-toolbox@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-audio@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:cosmic-text@0.19.0:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bitflags@2.13.2:c19b7c6f923b580a",
@@ -43223,6 +43791,33 @@
         "cargo:unicode-linebreak@0.1.5:c19b7c6f923b580a",
         "cargo:unicode-script@0.5.8:c19b7c6f923b580a",
         "cargo:unicode-segmentation@1.13.3:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:cpal@0.18.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:alsa@0.11.0:c19b7c6f923b580a",
+        "cargo:block2@0.6.2:c19b7c6f923b580a",
+        "cargo:coreaudio-rs@0.14.2:c19b7c6f923b580a",
+        "cargo:dasp_sample@0.11.0:c19b7c6f923b580a",
+        "cargo:jni@0.22.4:c19b7c6f923b580a",
+        "cargo:js-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:mach2@0.6.0:c19b7c6f923b580a",
+        "cargo:ndk-context@0.1.1:c19b7c6f923b580a",
+        "cargo:ndk@0.9.0:c19b7c6f923b580a",
+        "cargo:num-derive@0.4.2:c19b7c6f923b580a",
+        "cargo:num-traits@0.2.19:c19b7c6f923b580a",
+        "cargo:objc2-audio-toolbox@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-avf-audio@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-audio@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a",
+        "cargo:web-sys@0.3.106:c19b7c6f923b580a",
+        "cargo:windows-core@0.62.2:c19b7c6f923b580a",
+        "cargo:windows@0.62.2:c19b7c6f923b580a"
       ]
     },
     {
@@ -43437,6 +44032,10 @@
         "cargo:quote@1.0.46:c19b7c6f923b580a",
         "cargo:syn@3.0.6:c19b7c6f923b580a"
       ]
+    },
+    {
+      "ref": "cargo:dasp_sample@0.11.0:c19b7c6f923b580a",
+      "dependsOn": []
     },
     {
       "ref": "cargo:data-encoding@2.11.0:c19b7c6f923b580a",
@@ -45859,6 +46458,10 @@
       "dependsOn": []
     },
     {
+      "ref": "cargo:mach2@0.6.0:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:mach2@0.8.1:c19b7c6f923b580a",
       "dependsOn": []
     },
@@ -46073,9 +46676,24 @@
       ]
     },
     {
+      "ref": "cargo:ndk-context@0.1.1:c19b7c6f923b580a",
+      "dependsOn": []
+    },
+    {
       "ref": "cargo:ndk-sys@0.6.0+11769913:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:jni-sys@0.3.1:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:ndk@0.9.0:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:jni-sys@0.3.1:c19b7c6f923b580a",
+        "cargo:log@0.4.33:c19b7c6f923b580a",
+        "cargo:ndk-sys@0.6.0+11769913:c19b7c6f923b580a",
+        "cargo:num_enum@0.7.6:c19b7c6f923b580a",
+        "cargo:thiserror@1.0.69:c19b7c6f923b580a"
       ]
     },
     {
@@ -46413,6 +47031,22 @@
       ]
     },
     {
+      "ref": "cargo:num_enum@0.7.6:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:num_enum_derive@0.7.6:c19b7c6f923b580a",
+        "cargo:rustversion@1.0.22:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:num_enum_derive@0.7.6:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:proc-macro-crate@3.5.0:c19b7c6f923b580a",
+        "cargo:proc-macro2@1.0.106:c19b7c6f923b580a",
+        "cargo:quote@1.0.46:c19b7c6f923b580a",
+        "cargo:syn@2.0.118:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:num_threads@0.1.7:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:libc@0.2.191:c19b7c6f923b580a"
@@ -46455,9 +47089,46 @@
       ]
     },
     {
+      "ref": "cargo:objc2-audio-toolbox@0.3.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-audio@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:objc2-avf-audio@0.3.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a"
+      ]
+    },
+    {
       "ref": "cargo:objc2-cloud-kit@0.3.2:c19b7c6f923b580a",
       "dependsOn": [
         "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:bitflags@2.13.2:c19b7c6f923b580a",
+        "cargo:objc2@0.6.5:c19b7c6f923b580a"
+      ]
+    },
+    {
+      "ref": "cargo:objc2-core-audio@0.3.2:c19b7c6f923b580a",
+      "dependsOn": [
+        "cargo:dispatch2@0.3.1:c19b7c6f923b580a",
+        "cargo:objc2-core-audio-types@0.3.2:c19b7c6f923b580a",
+        "cargo:objc2-core-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2-foundation@0.3.2:c19b7c6f923b580a",
         "cargo:objc2@0.6.5:c19b7c6f923b580a"
       ]
@@ -49542,7 +50213,7 @@
     {
       "ref": "cargo:vibex-agent-acp@0.1.17:a2bd4049efbf7469",
       "dependsOn": [
-        "cargo:agent-client-protocol-schema@1.6.0:c19b7c6f923b580a",
+        "cargo:agent-client-protocol-schema@1.26.0:c19b7c6f923b580a",
         "cargo:async-trait@0.1.92:c19b7c6f923b580a",
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:chrono@0.4.45:c19b7c6f923b580a",
@@ -49855,6 +50526,7 @@
         "cargo:vibex-realtime@0.1.17:e680f73b41889ebc",
         "cargo:vibex-relay@0.1.17:0c0a0267098c7864",
         "cargo:vibex-remote@0.1.17:b2402acf3d0333d8",
+        "cargo:vibex-speech@0.1.17:2317be6136936f0d",
         "cargo:vibex-terminal-ui@0.1.17:81e25774d4aead5f",
         "cargo:vibex-terminal@0.1.17:73363de7836b4dd0",
         "cargo:vibex-workspace-snapshot@0.1.17:eabb7a4afba03402",
@@ -49932,8 +50604,10 @@
         "cargo:vibex-management-ui@0.1.17:8724af42ff3ea205",
         "cargo:vibex-nsh-ui@0.1.17:64ec2b2dcd3d53ef",
         "cargo:vibex-phone@0.1.17:450e50912b64b981",
+        "cargo:vibex-realtime@0.1.17:e680f73b41889ebc",
         "cargo:vibex-remote-client@0.1.17:fbf177affd133cad",
         "cargo:vibex-settings-ui@0.1.17:d2e39f08f9c13975",
+        "cargo:vibex-speech@0.1.17:2317be6136936f0d",
         "cargo:vibex-terminal@0.1.17:73363de7836b4dd0",
         "cargo:vibex-topbar-ui@0.1.17:f0a0a6159d244649",
         "cargo:vibex-tui@0.1.17:97b7354da06442ef",
@@ -50146,6 +50820,7 @@
         "cargo:base64@0.22.1:c19b7c6f923b580a",
         "cargo:futures-util@0.3.34:c19b7c6f923b580a",
         "cargo:image@0.25.10:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
         "cargo:reqwest@0.13.4:c19b7c6f923b580a",
         "cargo:serde@1.0.228:c19b7c6f923b580a",
         "cargo:serde_json@1.0.150:c19b7c6f923b580a",
@@ -50247,6 +50922,30 @@
         "cargo:vibex-desktop-model@0.1.17:3eccb8226f5ee757",
         "cargo:vibex-nsh-ui@0.1.17:64ec2b2dcd3d53ef",
         "cargo:vibex-ui@0.1.17:5b03b27578a01810"
+      ]
+    },
+    {
+      "ref": "cargo:vibex-speech@0.1.17:2317be6136936f0d",
+      "dependsOn": [
+        "cargo:async-trait@0.1.92:c19b7c6f923b580a",
+        "cargo:base64@0.22.1:c19b7c6f923b580a",
+        "cargo:cpal@0.18.2:c19b7c6f923b580a",
+        "cargo:flate2@1.1.9:c19b7c6f923b580a",
+        "cargo:futures-util@0.3.34:c19b7c6f923b580a",
+        "cargo:libc@0.2.191:c19b7c6f923b580a",
+        "cargo:libloading@0.8.9:c19b7c6f923b580a",
+        "cargo:reqwest@0.13.4:c19b7c6f923b580a",
+        "cargo:serde@1.0.228:c19b7c6f923b580a",
+        "cargo:serde_json@1.0.150:c19b7c6f923b580a",
+        "cargo:sha2@0.10.9:c19b7c6f923b580a",
+        "cargo:tar@0.4.46:c19b7c6f923b580a",
+        "cargo:thiserror@2.0.18:c19b7c6f923b580a",
+        "cargo:tokio@1.54.2:c19b7c6f923b580a",
+        "cargo:tracing@0.1.44:c19b7c6f923b580a",
+        "cargo:url@2.5.8:c19b7c6f923b580a",
+        "cargo:vibex-core@0.1.17:a1f32ad3e304847a",
+        "cargo:vibex-desktop-model@0.1.17:3eccb8226f5ee757",
+        "cargo:vibex-realtime@0.1.17:e680f73b41889ebc"
       ]
     },
     {

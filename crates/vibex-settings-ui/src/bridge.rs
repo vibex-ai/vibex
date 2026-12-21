@@ -19,9 +19,9 @@ use vibex_desktop_model::{
     LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
     ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
-    SidebarHierarchyMode, SpeechSttSource, SpeechUiState, StartupDestination, TerminalOpenMode,
-    TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode, UpdateChannelPreference,
-    WorkbenchUiState, WorkspaceStateScope,
+    SidebarHierarchyMode, SpeechAcceleration, SpeechSttSource, SpeechUiState, StartupDestination,
+    TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode,
+    UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -924,6 +924,49 @@ pub struct ComputerSettingsSnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// Speech Runtime & Offline Model Manager Snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechDownloadSnapshot {
+    pub model_id: String,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechModelRowSnapshot {
+    pub id: String,
+    pub name: String,
+    pub description_en: String,
+    pub description_zh: String,
+    pub size_bytes: u64,
+    pub license: String,
+    pub recommended: bool,
+    pub installed: bool,
+    pub linked_source: Option<String>,
+    pub loaded: bool,
+    pub downloading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeechRuntimeMetaSnapshot {
+    pub runtime_installed: bool,
+    pub runtime_version: String,
+    pub runtime_supported: bool,
+    pub vad_installed: bool,
+    pub loaded_model_id: Option<String>,
+    pub loaded_backend: Option<String>,
+    pub loaded_vad: bool,
+    pub cpal_input_available: bool,
+    pub default_input_device_name: Option<String>,
+    pub download: Option<SpeechDownloadSnapshot>,
+    pub models: Vec<SpeechModelRowSnapshot>,
+    pub last_error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Shortcuts
 // ---------------------------------------------------------------------------
 
@@ -1109,6 +1152,7 @@ pub struct SettingsSnapshot {
     pub helper_ai_test: HelperAiTestSnapshot,
     pub browser_meta: Arc<BrowserSettingsSnapshot>,
     pub computer_meta: Arc<ComputerSettingsSnapshot>,
+    pub speech_meta: Arc<SpeechRuntimeMetaSnapshot>,
     pub relay_server_allows_live_preview: bool,
     pub shortcuts: Arc<ShortcutsSnapshot>,
     pub storage_usage: StorageUsageSnapshot,
@@ -1183,6 +1227,7 @@ impl Default for SettingsSnapshot {
             helper_ai_test: HelperAiTestSnapshot::Idle,
             browser_meta: Arc::new(BrowserSettingsSnapshot::default()),
             computer_meta: Arc::new(ComputerSettingsSnapshot::default()),
+            speech_meta: Arc::new(SpeechRuntimeMetaSnapshot::default()),
             relay_server_allows_live_preview: true,
             shortcuts: Arc::new(ShortcutsSnapshot::default()),
             storage_usage: StorageUsageSnapshot::Unloaded,
@@ -1395,12 +1440,21 @@ pub enum SettingsCommand {
     // Speech
     SetSpeechEnabled(bool),
     SetSpeechSttSource(SpeechSttSource),
+    SetSpeechBuiltinModel(String),
+    SetSpeechAcceleration(SpeechAcceleration),
+    SetSpeechIdleUnloadSecs(Option<u32>),
     SetSpeechLocalBaseUrl(String),
     SetSpeechProvider {
         profile_id: Option<String>,
         model: String,
     },
     SetSpeechLanguage(Option<String>),
+    DownloadSpeechModel(String),
+    CancelSpeechDownload,
+    LinkSpeechLocalModel(String),
+    DeleteSpeechModel(String),
+    UnloadSpeechWorker,
+    RefreshSpeechStatus,
 
     // Shortcuts
     SaveShortcut {
