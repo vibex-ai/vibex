@@ -24,7 +24,7 @@ use crate::{
         pill_button,
     },
     icons,
-    theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha},
+    theme::{SpaceTheme, bot_palette, contrast_fg, mix_hsla, scale_alpha, with_alpha},
 };
 
 const DRAG_ACTIVATION_PX: f32 = 6.0;
@@ -3657,18 +3657,30 @@ fn render_runtime_section_header(
         BotRuntimeHealthTone::Ready => theme.success,
         BotRuntimeHealthTone::Warning => theme.warning,
         BotRuntimeHealthTone::Danger => theme.danger,
-        BotRuntimeHealthTone::Muted => with_alpha(theme.fg_muted, 0.45),
+        BotRuntimeHealthTone::Muted => scale_alpha(theme.fg_muted, 0.45),
     };
     let header_bg = if section.is_focal {
-        with_alpha(theme.fg, if theme.dark { 0.06 } else { 0.05 })
+        if theme.dark {
+            mix_hsla(theme.sidebar_bg, theme.fg, 0.06)
+        } else {
+            scale_alpha(theme.fg, 0.05)
+        }
+    } else if theme.dark {
+        mix_hsla(theme.sidebar_bg, theme.fg, 0.032)
     } else {
-        with_alpha(theme.fg, if theme.dark { 0.032 } else { 0.028 })
+        scale_alpha(theme.fg, 0.028)
     };
-    let header_hover = with_alpha(theme.fg, if theme.dark { 0.085 } else { 0.068 });
-    let header_border = with_alpha(
+    let header_hover = if theme.dark {
+        mix_hsla(theme.sidebar_bg, theme.fg, 0.085)
+    } else {
+        scale_alpha(theme.fg, 0.068)
+    };
+    // Multiply `theme.border`'s existing translucency (matching GPUI's
+    // `sidebar_border.opacity(...)`) rather than overwriting its alpha.
+    let header_border = scale_alpha(
         theme.border,
         if section.is_focal {
-            if theme.dark { 0.72 } else { 0.65 }
+            if theme.dark { 0.70 } else { 0.65 }
         } else if theme.dark {
             0.38
         } else {
@@ -3676,16 +3688,19 @@ fn render_runtime_section_header(
         },
     );
     let icon_color = if section.is_online {
-        with_alpha(theme.fg, 0.78)
+        scale_alpha(theme.fg, 0.82)
     } else {
-        with_alpha(theme.fg_muted, 0.55)
+        scale_alpha(theme.fg_muted, 0.65)
     };
     let name_color = if section.is_online {
         theme.fg
     } else {
-        with_alpha(theme.fg, 0.58)
+        scale_alpha(theme.fg, 0.58)
     };
 
+    let hovered = signal(false);
+    let show_hover_action =
+        section.is_online && !section.needs_attention_home_conflict && !section.is_connecting;
     let rt_toggle = section.runtime_id.clone();
     let b_toggle = bridge.clone();
     let mut main_btn = button()
@@ -3717,12 +3732,12 @@ fn render_runtime_section_header(
                     })
                     .size(px(12.0))
                     .flex_shrink_0()
-                    .text_color(theme.fg_muted),
+                    .text_color(scale_alpha(theme.fg_muted, 0.75)),
                 )
                 .child(
                     view()
                         .flex_shrink_0()
-                        .size(px(6.0))
+                        .size(px(6.5))
                         .rounded_full()
                         .bg(dot_color),
                 )
@@ -3740,7 +3755,7 @@ fn render_runtime_section_header(
                     text(section.display_name.clone())
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(name_color)
                         .truncate(),
@@ -3769,72 +3784,103 @@ fn render_runtime_section_header(
         text(label)
             .flex_shrink_0()
             .text_size(px(11.0))
-            .text_color(with_alpha(theme.fg_muted, 0.72))
+            .text_color(scale_alpha(theme.fg_muted, 0.68))
             .into_element()
     } else {
-        let mut meta = view()
+        let route_label = section.route_label.clone();
+        view()
             .flex_shrink_0()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
-            .child(
-                text(section.route_label.clone())
-                    .text_size(px(11.0))
-                    .text_color(with_alpha(theme.fg_muted, 0.78)),
-            );
-        if total_items > 0 {
-            meta = meta.child(
-                view()
-                    .min_w(px(18.0))
-                    .h(px(18.0))
-                    .px(px(5.0))
-                    .rounded_full()
-                    .bg(with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.06 }))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text(total_items.to_string())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    ),
-            );
-        }
-        meta.into_element()
+            .child(when(
+                move || !hovered.get(),
+                move || {
+                    let mut meta = view()
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(route_label.clone())
+                                .text_size(px(11.0))
+                                .text_color(scale_alpha(theme.fg_muted, 0.75)),
+                        );
+                    if total_items > 0 {
+                        meta = meta.child(
+                            view()
+                                .min_w(px(18.0))
+                                .h(px(18.0))
+                                .px(px(4.0))
+                                .rounded_full()
+                                .bg(scale_alpha(theme.fg, if theme.dark { 0.07 } else { 0.06 }))
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text(total_items.to_string())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.fg_muted),
+                                ),
+                        );
+                    }
+                    meta
+                },
+            ))
+            .into_element()
     };
 
     main_btn = main_btn.child(trailing);
 
     let mut row = view()
+        .relative()
         .w_full()
-        .h(px(32.0))
+        .h(px(30.0))
         .px(px(8.0))
-        .rounded(px(9.0))
+        .rounded(px(8.0))
         .bg(header_bg)
         .border_1()
         .border_color(header_border)
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(6.0))
         .transition_all()
         .duration(120.0)
         .ease_out()
         .hover(move |s| s.bg(header_hover))
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
         .child(main_btn);
 
-    if section.is_online {
+    if show_hover_action {
         let rt_create = section.runtime_id.clone();
-        row = row.child(icon_btn(
-            icons::plus(),
-            20.0,
-            11.5,
-            theme.fg_muted,
-            theme.surface_hover,
-            None,
+        row = row.child(when(
+            move || hovered.get(),
             move || {
-                bridge.send(BotSpaceCommand::OpenCreateBotForRuntime {
-                    runtime_id: rt_create.clone(),
-                });
+                let rt_click = rt_create.clone();
+                let b_click = bridge.clone();
+                view()
+                    .absolute()
+                    .right(px(4.0))
+                    .top(px(4.0))
+                    .h(px(22.0))
+                    .px(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(header_hover)
+                    .flex_row()
+                    .items_center()
+                    .child(icon_btn(
+                        icons::plus(),
+                        20.0,
+                        12.0,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || {
+                            b_click.send(BotSpaceCommand::OpenCreateBotForRuntime {
+                                runtime_id: rt_click.clone(),
+                            });
+                        },
+                    ))
             },
         ));
     }
@@ -4914,17 +4960,23 @@ fn render_grouped_multi_instance_sidebar(
         };
         let is_expanded = !section.collapsed || !query.is_empty();
 
-        let mut section_box = view()
-            .w_full()
-            .gap(px(4.0))
-            .child(render_runtime_section_header(
-                section,
-                total_items,
-                is_expanded,
-                locale,
-                theme,
-                bridge.clone(),
-            ));
+        let mut section_box =
+            view()
+                .w_full()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(4.0))
+                        .child(render_runtime_section_header(
+                            section,
+                            total_items,
+                            is_expanded,
+                            locale,
+                            theme,
+                            bridge.clone(),
+                        )),
+                );
 
         if is_expanded {
             let mut body = view().w_full().gap(px(2.0));
