@@ -37328,13 +37328,18 @@ impl VibexWorkbench {
                 .flatten()
                 .filter(|target| target.runtime_id == rt_id)
                 .map(|target| target.after);
-            let dot_color = if is_conflict || section.is_connecting || section.attention_count > 0 {
-                cx.theme().warning
-            } else if is_online {
-                cx.theme().success
+            let runtime_state = if is_local {
+                self.runtime_state(RuntimeTarget::Local)
             } else {
-                cx.theme().muted_foreground.opacity(0.45)
+                self.runtime_state(RuntimeTarget::Remote(&rt_id))
             };
+            let status_dot_color = aggregated_instance_tab_abnormal_state(
+                runtime_state,
+                is_online,
+                section.is_connecting,
+                is_conflict,
+            )
+            .map(|abnormal| runtime_state_color(abnormal, cx));
 
             let drag_payload = SidebarRuntimeSectionDrag {
                 runtime_id: rt_id.clone(),
@@ -37461,7 +37466,9 @@ impl VibexWorkbench {
                         cx,
                     )
                 })
-                .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+                .when_some(status_dot_color, |this, dot_color| {
+                    this.child(div().flex_none().size(px(6.0)).rounded_full().bg(dot_color))
+                })
                 .child(Self::render_aggregated_runtime_os_icon(
                     section.os_kind,
                     is_local,
@@ -37497,24 +37504,7 @@ impl VibexWorkbench {
                             .text_color(cx.theme().warning)
                             .child(section.attention_count.to_string()),
                     )
-                })
-                .when(
-                    section.attention_count == 0 && section.total_session_count > 0,
-                    |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(10.5))
-                                .font_features(tabular_numerals())
-                                .text_color(cx.theme().muted_foreground.opacity(if is_selected {
-                                    0.85
-                                } else {
-                                    0.65
-                                }))
-                                .child(section.total_session_count.to_string()),
-                        )
-                    },
-                );
+                });
 
             strip = strip.child(chip);
         }
@@ -137943,6 +137933,28 @@ fn runtime_state_text_color(state: RuntimeStatePresentation, cx: &App) -> Hsla {
     }
 }
 
+/// Returns the abnormal runtime state that warrants a leading status dot on a
+/// sidebar instance tab. Healthy online runtimes return `None` so tabs stay
+/// quiet without a green dot.
+fn aggregated_instance_tab_abnormal_state(
+    state: RuntimeStatePresentation,
+    is_online: bool,
+    is_connecting: bool,
+    is_conflict: bool,
+) -> Option<RuntimeStatePresentation> {
+    if state != RuntimeStatePresentation::Ready {
+        Some(state)
+    } else if is_conflict {
+        Some(RuntimeStatePresentation::NeedsAttention)
+    } else if is_connecting {
+        Some(RuntimeStatePresentation::Connecting)
+    } else if !is_online {
+        Some(RuntimeStatePresentation::Offline)
+    } else {
+        None
+    }
+}
+
 /// Formats an SSH profile's human-readable host endpoint (`user@host[:port]`,
 /// prefixed with its `~/.ssh/config` alias when distinct from the row title and
 /// hostname) so the switcher and dialogs never leak opaque loopback tunnel URLs
@@ -171880,6 +171892,50 @@ Intro paragraph.
         assert!(tabs_fn.contains("resolve_runtime_drop_target("));
         assert!(tabs_fn.contains("finish_sidebar_runtime_drag("));
         assert!(tabs_fn.contains("agg-tab-trailing-drop"));
+        assert!(
+            tabs_fn.contains("aggregated_instance_tab_abnormal_state("),
+            "instance tabs must only render a leading status dot when the runtime state is abnormal"
+        );
+        assert!(
+            !tabs_fn.contains("section.total_session_count"),
+            "instance tabs must omit the trailing total session count"
+        );
+        assert_eq!(
+            aggregated_instance_tab_abnormal_state(
+                RuntimeStatePresentation::Ready,
+                true,
+                false,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            aggregated_instance_tab_abnormal_state(
+                RuntimeStatePresentation::Offline,
+                false,
+                false,
+                false,
+            ),
+            Some(RuntimeStatePresentation::Offline)
+        );
+        assert_eq!(
+            aggregated_instance_tab_abnormal_state(
+                RuntimeStatePresentation::Reconnecting,
+                false,
+                true,
+                false,
+            ),
+            Some(RuntimeStatePresentation::Reconnecting)
+        );
+        assert_eq!(
+            aggregated_instance_tab_abnormal_state(
+                RuntimeStatePresentation::Ready,
+                true,
+                false,
+                true,
+            ),
+            Some(RuntimeStatePresentation::NeedsAttention)
+        );
 
         let grouped_fn = source
             .split_once("    fn render_aggregated_sidebar_content(")
@@ -171890,6 +171946,10 @@ Intro paragraph.
         assert!(grouped_fn.contains("resolve_runtime_drop_target("));
         assert!(grouped_fn.contains("finish_sidebar_runtime_drag("));
         assert!(grouped_fn.contains("cx.has_active_drag()"));
+        assert!(
+            grouped_fn.contains("section.total_session_count"),
+            "grouped layout must retain its existing session count pill"
+        );
     }
 
     #[test]
