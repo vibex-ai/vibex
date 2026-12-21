@@ -581,6 +581,79 @@ impl VibexWorkbench {
         }
     }
 
+    /// Opens an existing side chat in the right-side editor panel when a user
+    /// clicks a mention/link referencing a side-chat session (never mounting it
+    /// as a standalone main conversation).
+    ///
+    /// If the side chat belongs to a parent main session that is not currently
+    /// selected, navigates the main pane to that parent first and then reveals
+    /// the attached side chat tab in the right panel.
+    pub(super) fn open_existing_side_chat_from_reference(
+        &mut self,
+        side_chat_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let side_chat_id_str = side_chat_id.as_str().to_string();
+        let parent_session_id = self
+            .side_chat_parent_session_id(&side_chat_id)
+            .filter(|parent| {
+                parent != &side_chat_id && !self.is_side_chat_session_id(parent.as_str())
+            });
+
+        if let Some(parent_id) = parent_session_id.as_ref() {
+            let needs_parent_focus = self.selected_session_id.as_ref() != Some(parent_id)
+                || self.ui_state.workbench.active_tab != "agent"
+                || self.bot_shell.bot_mode;
+            if needs_parent_focus {
+                self.select_session(parent_id.clone(), cx);
+            }
+        } else {
+            if self.bot_shell.bot_mode {
+                self.bot_shell.bot_mode = false;
+                self.bot_shell.nsh_subview = None;
+                self.bot_shell.nsh_file_preview = None;
+                self.bot_shell.nsh_idle_review_open = false;
+                self.pause_bot_nsh_host();
+            }
+            if self.ui_state.workbench.active_tab != "agent" {
+                self.ui_state.workbench.active_tab = "agent".to_string();
+                self.queue_ui_state();
+            }
+        }
+
+        // Ensure the workbench tracks this session as a side chat even when
+        // opened from a cross-device reference before local UI state recorded it.
+        if !self.is_side_chat_session_id(&side_chat_id_str)
+            && let Some(active_parent) = self.selected_session_id.clone().filter(|parent| {
+                parent != &side_chat_id && !self.is_side_chat_session_id(parent.as_str())
+            })
+        {
+            self.ui_state
+                .session
+                .side_chat_sessions
+                .entry(active_parent.as_str().to_string())
+                .or_insert_with(|| side_chat_id_str.clone());
+        }
+
+        self.ensure_session_view(&side_chat_id);
+        self.ensure_session_group_view_loaded(&side_chat_id, cx);
+        let needs_runtime_state = self
+            .session_views
+            .get(&side_chat_id_str)
+            .is_none_or(|view| view.runtime_selection.is_none());
+        if needs_runtime_state {
+            self.fetch_side_chat_runtime_selection(&side_chat_id, cx);
+        }
+        if self.registered_session(&side_chat_id_str).is_none()
+            && let Some(parent_id) = parent_session_id.or_else(|| self.selected_session_id.clone())
+        {
+            self.fetch_side_chat_session_metadata(parent_id, side_chat_id.clone(), cx);
+        }
+        self.reveal_side_chat_tab(side_chat_id_str.clone(), None, cx);
+        self.session_group_composer_focus_request = Some(side_chat_id_str);
+        cx.notify();
+    }
+
     /// Opens the selected main session's side chat inside the editor panel,
     /// creating one if none exists yet. Each main session holds at most one
     /// side chat at a time. Optionally inserts `quote_text` into its composer.
@@ -594,6 +667,16 @@ impl VibexWorkbench {
         let Some(parent_session_id) = self.selected_session_id.clone() else {
             return;
         };
+        // Never allow creating a nested side chat inside a side chat.
+        if self.is_side_chat_session_id(parent_session_id.as_str()) {
+            self.open_existing_side_chat_from_reference(parent_session_id.clone(), cx);
+            if let Some(text) = quote_text {
+                self.with_session_view(&parent_session_id, |this| {
+                    this.quote_in_composer(&text, window, cx);
+                });
+            }
+            return;
+        }
         let Some(parent_session) = self.registered_session(parent_session_id.as_str()).cloned()
         else {
             return;

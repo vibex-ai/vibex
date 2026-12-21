@@ -25069,6 +25069,14 @@ impl VibexWorkbench {
         self.sidebar_state.collapsed_ids = self.ui_state.sidebar.collapsed_project_ids.clone();
         self.sidebar_state.selected_ids.clear();
         self.invalidate_sidebar_projection_cache();
+        let selected_session_id = selected_session_id.and_then(|sid| {
+            if self.is_side_chat_session_id(sid.as_str()) {
+                self.side_chat_parent_session_id(&sid)
+                    .filter(|parent| !self.is_side_chat_session_id(parent.as_str()))
+            } else {
+                Some(sid)
+            }
+        });
         self.selected_session_id = selected_session_id;
         self.navigation_history =
             NavigationHistory::new(self.current_workbench_route(), WORKBENCH_NAVIGATION_LIMIT);
@@ -50592,6 +50600,12 @@ impl VibexWorkbench {
     }
 
     fn select_session(&mut self, session_id: VibexSessionId, cx: &mut Context<Self>) {
+        // Side-chat sessions belong to their parent main chat and always open
+        // in the right-side editor panel rather than replacing the main pane.
+        if self.is_side_chat_session_id(session_id.as_str()) {
+            self.open_existing_side_chat_from_reference(session_id, cx);
+            return;
+        }
         if self.ui_state.bot_sidebar.enabled
             && !self.bot_shell.bot_mode
             && let Some(bot_id) = self.bot_for_session(&session_id).map(|b| b.id.clone())
@@ -50717,6 +50731,10 @@ impl VibexWorkbench {
         record_history: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.is_side_chat_session_id(session_id.as_str()) {
+            self.open_existing_side_chat_from_reference(session_id, cx);
+            return;
+        }
         // The draft of the session being left is saved before anything swaps its
         // view out. Switching to the session that is already shown keeps it
         // too, which is harmless: the store then holds exactly what the
@@ -60391,6 +60409,35 @@ impl VibexWorkbench {
                 agent_identity: None,
             });
         }
+        let active_side_chat_id = self.selected_session_side_chat_id();
+        if let Some(side_id) = active_side_chat_id.as_deref()
+            && let Some(session) = self.side_chat_sessions_by_id.get(side_id)
+        {
+            let title = session.title.trim();
+            if !title.is_empty() {
+                entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                    kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                    name: title.to_string(),
+                    target: format!("vibex://session/{}", session.id.as_str()),
+                    agent_identity: None,
+                });
+            }
+        }
+        for (id, session) in &self.side_chat_sessions_by_id {
+            if active_side_chat_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let title = session.title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            entities.push(vibex_ui::inline_token::KnownInlineEntity {
+                kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                name: title.to_string(),
+                target: format!("vibex://session/{}", session.id.as_str()),
+                agent_identity: None,
+            });
+        }
         entities
     }
 
@@ -60526,11 +60573,36 @@ impl VibexWorkbench {
                                 !self.is_bot_session_record(session) && session.title.trim() == name
                             })
                             .map(|session| session.id.clone())
+                            .or_else(|| {
+                                let side_id = self.selected_session_side_chat_id()?;
+                                let side_title = self
+                                    .side_chat_sessions_by_id
+                                    .get(&side_id)
+                                    .map(|session| session.title.trim())
+                                    .unwrap_or("侧聊");
+                                let matches_side_chat = side_title == name
+                                    || matches!(name, "Side Chat" | "侧聊" | "側聊");
+                                matches_side_chat
+                                    .then(|| VibexSessionId::parse(side_id).ok())
+                                    .flatten()
+                            })
                     });
                 if let Some(session_id) = session_id
                     && !self.is_bot_session(&session_id)
                 {
-                    self.select_session(session_id, cx);
+                    let label_is_side_chat = matches!(
+                        token.label.trim_start_matches('@').trim(),
+                        "Side Chat" | "侧聊" | "側聊"
+                    );
+                    let unknown_outside_sidebar = self.sessions.iter().all(|s| s.id != session_id)
+                        && !self.delegated_sessions.contains_key(session_id.as_str());
+                    if self.is_side_chat_session_id(session_id.as_str())
+                        || (label_is_side_chat && unknown_outside_sidebar)
+                    {
+                        self.open_existing_side_chat_from_reference(session_id, cx);
+                    } else {
+                        self.select_session(session_id, cx);
+                    }
                 }
             }
             InlineTokenKind::Bot => {
@@ -83955,6 +84027,7 @@ impl VibexWorkbench {
     fn session_can_join_ad_hoc_split(&self, session_id: &str) -> bool {
         self.registered_session(session_id).is_some()
             && !self.session_hidden_from_sidebar(session_id)
+            && !self.is_side_chat_session_id(session_id)
     }
 
     /// Whether the ad-hoc split is what the reader is looking at: it holds the

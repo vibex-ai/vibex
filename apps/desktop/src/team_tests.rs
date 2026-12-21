@@ -3742,6 +3742,98 @@ fn sidebar_side_chat_status_reflects_running_needs_input_error_unread_and_idle(
     });
 }
 
+#[gpui::test]
+fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let main_a = session(0);
+            let main_b = session(14);
+            let mut side_chat = session(15);
+            side_chat.title = "侧聊".to_string();
+            let main_a_id = main_a.id.clone();
+            let main_b_id = main_b.id.clone();
+            let side_id = side_chat.id.clone();
+
+            workbench.sessions = vec![main_a, main_b];
+            workbench.selected_session_id = Some(main_a_id.clone());
+            workbench
+                .ui_state
+                .session
+                .side_chat_sessions
+                .insert(main_a_id.as_str().to_string(), side_id.as_str().to_string());
+            workbench
+                .side_chat_sessions_by_id
+                .insert(side_id.as_str().to_string(), side_chat);
+            workbench.ui_state.workbench.preview_visible = false;
+
+            // Clicking a `@侧聊` session mention chip inside main_a opens the
+            // right-panel Side Chat tab instead of replacing the main session.
+            let token = vibex_ui::inline_token::InlineToken {
+                kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                label: "侧聊".to_string(),
+                target: format!("vibex://session/{}", side_id.as_str()),
+                raw: "@侧聊".to_string(),
+                agent_identity: None,
+            };
+            workbench.activate_inline_token(token.clone(), window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "clicking a side-chat mention must keep the parent main session selected"
+            );
+            assert!(
+                workbench.ui_state.workbench.preview_visible,
+                "clicking a side-chat mention should reveal the right editor panel"
+            );
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str()),
+                "clicking a side-chat mention should open the side chat tab in the right panel"
+            );
+
+            // Clicking the same side-chat mention from a different main session
+            // navigates the main column to its parent main_a (never to side_chat)
+            // and opens the side chat tab in the right panel.
+            workbench.selected_session_id = Some(main_b_id);
+            workbench.ui_state.workbench.preview_visible = false;
+            workbench.activate_inline_token(token, window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "navigating to a side-chat reference from another session must select its parent"
+            );
+            assert!(workbench.ui_state.workbench.preview_visible);
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str())
+            );
+
+            // Side chats must never join an ad-hoc main split pane.
+            assert!(!workbench.session_can_join_ad_hoc_split(side_id.as_str()));
+
+            // Restoring a persisted state that accidentally saved the side-chat
+            // id as `selected_session_id` heals back to its parent main session.
+            let mut persisted = DesktopUiStateV1::default();
+            persisted.workbench.selected_session_id = Some(side_id.as_str().to_string());
+            persisted
+                .session
+                .side_chat_sessions
+                .insert(main_a_id.as_str().to_string(), side_id.as_str().to_string());
+            workbench.apply_loaded_ui_state(persisted, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "persisted side-chat selection should heal to its parent main session"
+            );
+        });
+    });
+}
+
 /// A fanout gap re-reads the list it may have dropped a row from.
 ///
 /// The creation announcement rides the fanout stream, and no later event names
