@@ -190,6 +190,39 @@ pub fn compute_mascot_drag_rect(
     )
 }
 
+/// Returns `true` when `(x, y)` inside a companion container of width
+/// `container_w` lies on a draggable area (either the 68 px 3D Bot mascot, the
+/// tucked Bot nameplate pill directly underneath it, or the edge-docked peeking
+/// tab), while leaving the Stage 2 quick-action bar (`y >= 105`) and Stage 3
+/// drawer (`y >= 151`) completely unobstructed.
+pub fn is_in_pill_drag_zone(
+    x: f32,
+    y: f32,
+    container_w: f32,
+    docked_edge: BotLiveDockEdge,
+    hovered: bool,
+    expanded: bool,
+    dragging: bool,
+) -> bool {
+    let (hx, hy, hw, hh) =
+        compute_mascot_drag_rect(container_w, docked_edge, hovered, expanded, dragging);
+    if x >= hx && x <= hx + hw && y >= hy && y <= hy + hh {
+        return true;
+    }
+
+    // When not tucked into a side/top peeking tab, also let the owner grab the
+    // tucked nameplate pill directly below the mascot (`y = 68..100`) to drag.
+    let is_tucked = docked_edge != BotLiveDockEdge::None && !hovered && !expanded && !dragging;
+    if is_tucked {
+        return false;
+    }
+    let center_x = hx + hw * 0.5;
+    let nameplate_half_w = 108.0_f32;
+    let np_left = (center_x - nameplate_half_w).max(0.0);
+    let np_right = (center_x + nameplate_half_w).min(container_w);
+    x >= np_left && x <= np_right && (68.0..=100.0).contains(&y)
+}
+
 /// Evaluates whether the released mascot rectangle `(left, top, width, height)` is
 /// within [`PILL_EDGE_SNAP_THRESHOLD_PX`] of the monitor work area's Left, Right,
 /// or Top edges.
@@ -2220,5 +2253,34 @@ mod tests {
             }
             assert!(compute_pill_active_region(edge, true, true, false).is_none());
         }
+
+        // Mascot & tucked nameplate are both draggable; hover quick bar (y=120) is not.
+        assert!(is_in_pill_drag_zone(
+            176.0,
+            40.0,
+            PILL_EXPANDED_WIDTH_PX,
+            BotLiveDockEdge::None,
+            true,
+            false,
+            false
+        ));
+        assert!(is_in_pill_drag_zone(
+            176.0,
+            84.0,
+            PILL_EXPANDED_WIDTH_PX,
+            BotLiveDockEdge::None,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_in_pill_drag_zone(
+            176.0,
+            122.0,
+            PILL_EXPANDED_WIDTH_PX,
+            BotLiveDockEdge::None,
+            true,
+            false,
+            false
+        ));
     }
 }

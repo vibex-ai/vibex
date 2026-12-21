@@ -23,7 +23,7 @@ use vibex_bot_ui::{
     PILL_COLLAPSED_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
     PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
     PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX, compute_mascot_drag_rect,
-    compute_pill_active_region, resolve_dock_edge_snap,
+    compute_pill_active_region, is_in_pill_drag_zone, resolve_dock_edge_snap,
 };
 use vibex_core::{
     BotAvatar, BotId, BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase,
@@ -339,38 +339,80 @@ impl BotLivePillSurface {
         window.resize(size(px(target_w), px(target_h)));
     }
 
-    fn handle_drag_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.custom_drag_enabled() {
-            return;
+    fn companion_layout_metrics(&mut self, window: &Window) -> (f32, f32, f32) {
+        if self.canvas_overlay_mode {
+            let (ox, oy) = self.effective_canvas_origin(window);
+            (ox, oy, PILL_EXPANDED_WIDTH_PX)
+        } else {
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
+                PILL_EXPANDED_WIDTH_PX
+            } else {
+                PILL_COLLAPSED_WIDTH_PX
+            };
+            let w = if viewport_w > 1.0 {
+                viewport_w
+            } else {
+                fallback_w
+            };
+            (0.0, 0.0, w)
         }
-        cx.stop_propagation();
+    }
+
+    fn try_begin_drag_mouse_down(&mut self, event: &MouseDownEvent, window: &Window) -> bool {
+        if !self.custom_drag_enabled() {
+            return false;
+        }
+        let (origin_x, origin_y, container_w) = self.companion_layout_metrics(window);
+        let local_x = f32::from(event.position.x) - origin_x;
+        let local_y = f32::from(event.position.y) - origin_y;
+        if !is_in_pill_drag_zone(
+            local_x,
+            local_y,
+            container_w,
+            self.snapshot.docked_edge,
+            self.snapshot.hovered,
+            self.snapshot.expanded,
+            self.snapshot.dragging,
+        ) {
+            return false;
+        }
 
         if self.canvas_overlay_mode {
-            let origin = self.effective_canvas_origin(window);
             let cursor = (f32::from(event.position.x), f32::from(event.position.y));
             self.drag_state = Some(PillDragState {
                 start_cursor: cursor,
-                start_origin: origin,
+                start_origin: (origin_x, origin_y),
                 moved: false,
                 started_from_edge: self.snapshot.docked_edge,
             });
+            true
         } else {
             #[cfg(target_os = "windows")]
-            if let Some((cx_px, cy_px)) = crate::bot_live_overlay::windows_cursor_screen_pos()
-                && let Some(area) =
-                    crate::bot_live_overlay::windows_window_pos_and_work_area(window)
             {
-                self.drag_state = Some(PillDragState {
-                    start_cursor: (cx_px as f32, cy_px as f32),
-                    start_origin: (area.win_left as f32, area.win_top as f32),
-                    moved: false,
-                    started_from_edge: self.snapshot.docked_edge,
-                });
+                if let Some((wx, wy)) = crate::bot_live_overlay::windows_window_pos(window) {
+                    let scale = window.scale_factor().max(1.0);
+                    let (cx_px, cy_px) = crate::bot_live_overlay::windows_cursor_screen_pos()
+                        .unwrap_or_else(|| {
+                            (
+                                wx + (f32::from(event.position.x) * scale).round() as i32,
+                                wy + (f32::from(event.position.y) * scale).round() as i32,
+                            )
+                        });
+                    self.drag_state = Some(PillDragState {
+                        start_cursor: (cx_px as f32, cy_px as f32),
+                        start_origin: (wx as f32, wy as f32),
+                        moved: false,
+                        started_from_edge: self.snapshot.docked_edge,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                false
             }
         }
     }
@@ -381,6 +423,15 @@ impl BotLivePillSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.drag_state.is_none() {
+            return;
+        }
+        // Recover cleanly if `MouseUp` was lost (e.g. remote desktop focus handoff
+        // or OS capture interruption) so the companion never sticks in drag mode.
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(window, cx);
+            return;
+        }
         let Some(mut drag) = self.drag_state else {
             return;
         };
@@ -430,39 +481,52 @@ impl BotLivePillSurface {
             self.push_snapshot(cx);
         } else {
             #[cfg(target_os = "windows")]
-            if let Some((cx_px, cy_px)) = crate::bot_live_overlay::windows_cursor_screen_pos() {
+            {
                 let scale = window.scale_factor().max(1.0);
-                let cur_x = cx_px as f32;
-                let cur_y = cy_px as f32;
-                let dx = cur_x - drag.start_cursor.0;
-                let dy = cur_y - drag.start_cursor.1;
-                let dist_logical = (dx * dx + dy * dy).sqrt() / scale;
-                if !drag.moved && dist_logical < PILL_DRAG_THRESHOLD_PX {
-                    return;
-                }
-
-                if !drag.moved {
-                    drag.moved = true;
-                    self.hover_leave_task = None;
-                    self.snapshot.dragging = true;
-                    self.snapshot.hovered = false;
-                    self.snapshot.expanded = false;
-                    if drag.started_from_edge != BotLiveDockEdge::None {
-                        self.snapshot.docked_edge = BotLiveDockEdge::None;
-                        drag.start_cursor = (cur_x, cur_y);
-                        drag.start_origin = (
-                            cur_x - PILL_EXPANDED_WIDTH_PX * 0.5 * scale,
-                            cur_y - (PILL_MASCOT_TOP_PAD_PX + 34.0) * scale,
-                        );
+                let cursor_opt =
+                    crate::bot_live_overlay::windows_cursor_screen_pos().or_else(|| {
+                        crate::bot_live_overlay::windows_window_pos(window).map(|(wx, wy)| {
+                            (
+                                wx + (f32::from(event.position.x) * scale).round() as i32,
+                                wy + (f32::from(event.position.y) * scale).round() as i32,
+                            )
+                        })
+                    });
+                if let Some((cx_px, cy_px)) = cursor_opt {
+                    let cur_x = cx_px as f32;
+                    let cur_y = cy_px as f32;
+                    let dx = cur_x - drag.start_cursor.0;
+                    let dy = cur_y - drag.start_cursor.1;
+                    let dist_logical = (dx * dx + dy * dy).sqrt() / scale;
+                    if !drag.moved && dist_logical < PILL_DRAG_THRESHOLD_PX {
+                        return;
                     }
-                    self.sync_window_size(window);
-                    self.push_snapshot(cx);
-                }
 
-                let next_x = (drag.start_origin.0 + (cur_x - drag.start_cursor.0)).round() as i32;
-                let next_y = (drag.start_origin.1 + (cur_y - drag.start_cursor.1)).round() as i32;
-                crate::bot_live_overlay::windows_move_window(window, next_x, next_y);
-                self.drag_state = Some(drag);
+                    if !drag.moved {
+                        drag.moved = true;
+                        self.hover_leave_task = None;
+                        self.snapshot.dragging = true;
+                        self.snapshot.hovered = false;
+                        self.snapshot.expanded = false;
+                        if drag.started_from_edge != BotLiveDockEdge::None {
+                            self.snapshot.docked_edge = BotLiveDockEdge::None;
+                            drag.start_cursor = (cur_x, cur_y);
+                            drag.start_origin = (
+                                cur_x - PILL_EXPANDED_WIDTH_PX * 0.5 * scale,
+                                cur_y - (PILL_MASCOT_TOP_PAD_PX + 34.0) * scale,
+                            );
+                        }
+                        self.sync_window_size(window);
+                        self.push_snapshot(cx);
+                    }
+
+                    let next_x =
+                        (drag.start_origin.0 + (cur_x - drag.start_cursor.0)).round() as i32;
+                    let next_y =
+                        (drag.start_origin.1 + (cur_y - drag.start_cursor.1)).round() as i32;
+                    crate::bot_live_overlay::windows_move_window(window, next_x, next_y);
+                    self.drag_state = Some(drag);
+                }
             }
         }
     }
@@ -473,6 +537,10 @@ impl BotLivePillSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.finish_drag(window, cx);
+    }
+
+    fn finish_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag_state.take() else {
             return;
         };
@@ -487,6 +555,8 @@ impl BotLivePillSurface {
         self.snapshot.dragging = false;
         self.mascot_hovered = false;
         self.content_hovered = false;
+        self.snapshot.hovered = false;
+        self.snapshot.expanded = false;
 
         if self.canvas_overlay_mode {
             let vp_w: f32 = window.viewport_size().width.into();
@@ -524,10 +594,6 @@ impl BotLivePillSurface {
                 ),
             };
             self.canvas_origin = Some(final_origin);
-            self.snapshot.hovered = false;
-            self.snapshot.expanded = false;
-            self.sync_window_size(window);
-            self.push_snapshot(cx);
         } else {
             #[cfg(target_os = "windows")]
             if let Some(area) = crate::bot_live_overlay::windows_window_pos_and_work_area(window) {
@@ -580,12 +646,10 @@ impl BotLivePillSurface {
                     }
                 };
                 crate::bot_live_overlay::windows_move_window(window, final_x, final_y);
-                self.snapshot.hovered = false;
-                self.snapshot.expanded = false;
-                self.sync_window_size(window);
-                self.push_snapshot(cx);
             }
         }
+        self.sync_window_size(window);
+        self.push_snapshot(cx);
     }
 
     fn set_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1017,23 +1081,7 @@ impl Render for BotLivePillSurface {
             self.push_snapshot(cx);
         }
 
-        let (origin_x, origin_y, container_w) = if self.canvas_overlay_mode {
-            let (ox, oy) = self.effective_canvas_origin(window);
-            (ox, oy, PILL_EXPANDED_WIDTH_PX)
-        } else {
-            let viewport_w: f32 = window.viewport_size().width.into();
-            let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
-                PILL_EXPANDED_WIDTH_PX
-            } else {
-                PILL_COLLAPSED_WIDTH_PX
-            };
-            let w = if viewport_w > 1.0 {
-                viewport_w
-            } else {
-                fallback_w
-            };
-            (0.0, 0.0, w)
-        };
+        let (origin_x, origin_y, container_w) = self.companion_layout_metrics(window);
 
         let (handle_x, handle_y, handle_w, handle_h) = compute_mascot_drag_rect(
             container_w,
@@ -1058,13 +1106,15 @@ impl Render for BotLivePillSurface {
 
         let handle_abs_x = origin_x + handle_x;
         let handle_abs_y = origin_y + handle_y;
+        let dragging = self.snapshot.dragging;
         let surface_weak = cx.weak_entity();
 
         // Register window-level Capture mouse listeners for custom dragging so
-        // presses on the Bot mascot / docked tab run BEFORE `nsh_view`'s own
-        // `window.on_mouse_event` bubble handler (which calls `stop_propagation`),
-        // and so `MouseMove` / `MouseUp` continue receiving Win32 `SetCapture`
-        // events even when the cursor moves outside the window bounds mid-drag.
+        // presses on the Bot mascot, tucked nameplate pill, or docked tab run
+        // BEFORE `nsh_view`'s own `window.on_mouse_event` bubble handler (which
+        // calls `stop_propagation`), evaluate live surface state (never stale
+        // retained closure values), and keep receiving Win32 `SetCapture` moves
+        // even outside the window bounds.
         let drag_capture_layer = canvas(
             |_, _, _| (),
             move |_, _, window, _cx| {
@@ -1076,19 +1126,14 @@ impl Render for BotLivePillSurface {
                     if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                         return;
                     }
-                    let px_x = f32::from(event.position.x);
-                    let px_y = f32::from(event.position.y);
-                    let in_handle = px_x >= handle_abs_x
-                        && px_x <= handle_abs_x + handle_w
-                        && px_y >= handle_abs_y
-                        && px_y <= handle_abs_y + handle_h;
-                    if !in_handle {
-                        return;
+                    let handled = entity_down
+                        .update(cx, |this, _cx| {
+                            this.try_begin_drag_mouse_down(event, window)
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
                     }
-                    let _ = entity_down.update(cx, |this, cx| {
-                        this.handle_drag_mouse_down(event, window, cx);
-                    });
-                    cx.stop_propagation();
                 });
 
                 let entity_move = surface_weak.clone();
@@ -1153,6 +1198,8 @@ impl Render for BotLivePillSurface {
                     .left(px(handle_abs_x))
                     .w(px(handle_w))
                     .h(px(handle_h))
+                    .when(dragging, |el| el.cursor_grabbing())
+                    .when(!dragging, |el| el.cursor_grab())
                     .on_hover(cx.listener(Self::handle_mascot_hover))
                     .when(!use_custom_drag, |el| {
                         el.window_control_area(WindowControlArea::Drag)

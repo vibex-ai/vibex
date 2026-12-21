@@ -474,8 +474,28 @@ pub struct WindowsWindowWorkArea {
     pub work_bottom: i32,
 }
 
+/// Returns the current top-left window position `(left, top)` in physical device
+/// pixels on Windows without requiring monitor enumeration to succeed.
+#[cfg(target_os = "windows")]
+pub fn windows_window_pos(window: &Window) -> Option<(i32, i32)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    let mut rect = RECT::default();
+    // SAFETY: valid HWND borrowed from the active GPUI window.
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some((rect.left, rect.top))
+}
+
 /// Returns the window origin and containing monitor work area in physical device
-/// pixels for `window` on Windows.
+/// pixels for `window` on Windows, falling back cleanly to primary screen
+/// metrics if monitor info is unavailable on virtual/remote displays.
 #[cfg(target_os = "windows")]
 pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindowWorkArea> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -483,7 +503,9 @@ pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindow
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+    };
 
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
@@ -499,17 +521,26 @@ pub fn windows_window_pos_and_work_area(window: &Window) -> Option<WindowsWindow
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return None;
+        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let w = mi.rcWork;
+            return Some(WindowsWindowWorkArea {
+                win_left: rect.left,
+                win_top: rect.top,
+                work_left: w.left,
+                work_top: w.top,
+                work_right: w.right,
+                work_bottom: w.bottom,
+            });
         }
-        let w = mi.rcWork;
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(480);
         Some(WindowsWindowWorkArea {
             win_left: rect.left,
             win_top: rect.top,
-            work_left: w.left,
-            work_top: w.top,
-            work_right: w.right,
-            work_bottom: w.bottom,
+            work_left: 0,
+            work_top: 0,
+            work_right: sw,
+            work_bottom: sh,
         })
     }
 }
@@ -531,7 +562,7 @@ pub fn windows_move_window(window: &Window, x: i32, y: i32) {
         // SAFETY: valid HWND borrowed from the active GPUI window; `SWP_NOSIZE`
         // only updates position (`WM_MOVE` does not re-enter GPUI `App` borrows).
         unsafe {
-            let _ = SetWindowPos(
+            if let Err(err) = SetWindowPos(
                 hwnd,
                 None,
                 x,
@@ -539,7 +570,9 @@ pub fn windows_move_window(window: &Window, x: i32, y: i32) {
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            ) {
+                tracing::warn!("SetWindowPos move failed on live companion window: {err}");
+            }
         }
     }
 }
