@@ -68,6 +68,12 @@ pub trait BotBackend: BackendBound {
         title: Option<String>,
     ) -> BackendFuture<'_, AgentSession>;
 
+    /// Fire-and-forget pre-warming of a hidden standby direct topic for `bot_id`.
+    /// Backends that do not support standby pre-warming treat this as a no-op.
+    fn prepare_standby_topic(&self, _bot_id: BotId) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn rename_direct_topic(
         &self,
         bot_id: BotId,

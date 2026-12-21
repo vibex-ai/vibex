@@ -1416,6 +1416,194 @@ impl BotSessionRepository {
         ))
     }
 
+    /// Lists hidden `standby_topic` sessions owned by `bot_id`, newest first.
+    pub fn list_standby_for_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<BotSessionLink>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_sessions
+                 WHERE bot_id = ?1 AND kind = 'standby_topic'
+                 ORDER BY created_at_ms DESC, session_id DESC",
+            )
+            .map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to prepare bot standby sessions query",
+            ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], map_bot_session_row)
+            .map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to query bot standby sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to map bot standby session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all hidden `standby_topic` sessions across all Bots, oldest first
+    /// so LRU eviction, idle TTL expiry, and startup sweeps are deterministic.
+    pub fn list_all_standby(conn: &Connection) -> VibexResult<Vec<BotSessionLink>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_sessions
+                 WHERE kind = 'standby_topic'
+                 ORDER BY created_at_ms ASC, session_id ASC",
+            )
+            .map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to prepare global standby sessions query",
+            ))?;
+        let rows = stmt
+            .query_map([], map_bot_session_row)
+            .map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to query global standby sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to map global standby session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically promotes a hidden `standby_topic` into a visible direct topic
+    /// (`kind = 'home'`, `is_home = 0`) in a single `IMMEDIATE` SQLite
+    /// transaction.
+    ///
+    /// Returns `Ok(true)` if and only if this caller won the promotion; returns
+    /// `Ok(false)` when another caller already claimed the standby topic, the
+    /// Bot is archived/missing, or the underlying session was deleted/archived.
+    pub fn claim_standby_topic(
+        conn: &mut Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        title: &str,
+        lock_title: bool,
+        now_ms: i64,
+    ) -> VibexResult<bool> {
+        let normalized_title =
+            vibex_core::normalize_agent_session_title(title).ok_or_else(|| {
+                VibexError::validation("session_title_empty", "session title must not be empty")
+            })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "bot_standby_claim_tx_failed",
+                "failed to begin standby topic claim transaction",
+            ))?;
+
+        let bot_active: bool = tx
+            .query_row(
+                "SELECT 1 FROM bots WHERE id = ?1 AND archived_at_ms IS NULL",
+                params![bot_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_standby_claim_bot_check_failed",
+                "failed to verify bot state during standby claim",
+            ))?
+            .is_some();
+        if !bot_active {
+            return Ok(false);
+        }
+
+        let session_active: bool = tx
+            .query_row(
+                "SELECT 1 FROM agent_sessions
+                 WHERE session_id = ?1
+                   AND deleted_at_ms IS NULL
+                   AND archived_at_ms IS NULL",
+                params![session_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_standby_claim_session_check_failed",
+                "failed to verify session state during standby claim",
+            ))?
+            .is_some();
+        if !session_active {
+            return Ok(false);
+        }
+
+        let promoted = tx
+            .execute(
+                "UPDATE bot_sessions
+                 SET kind = 'home', is_home = 0, external_ref = NULL, created_at_ms = ?3
+                 WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'standby_topic'",
+                params![bot_id.as_str(), session_id.as_str(), now_ms],
+            )
+            .map_err(storage_err(
+                "bot_standby_claim_promote_failed",
+                "failed to promote standby topic link",
+            ))?;
+        if promoted == 0 {
+            return Ok(false);
+        }
+
+        let title_locked_flag: i64 = i64::from(lock_title);
+        let updated_session = tx
+            .execute(
+                "UPDATE agent_sessions
+                 SET title = ?2,
+                     title_locked = ?3,
+                     created_at_ms = ?4,
+                     updated_at_ms = ?4
+                 WHERE session_id = ?1
+                   AND deleted_at_ms IS NULL
+                   AND archived_at_ms IS NULL",
+                params![
+                    session_id.as_str(),
+                    normalized_title,
+                    title_locked_flag,
+                    now_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_standby_claim_session_update_failed",
+                "failed to update promoted standby session metadata",
+            ))?;
+        if updated_session == 0 {
+            return Ok(false);
+        }
+
+        tx.commit().map_err(storage_err(
+            "bot_standby_claim_commit_failed",
+            "failed to commit standby topic claim transaction",
+        ))?;
+        Ok(true)
+    }
+
+    /// Removes a hidden `standby_topic` link row (no-op if already claimed or absent).
+    pub fn delete_standby_link(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let deleted = conn
+            .execute(
+                "DELETE FROM bot_sessions
+                 WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'standby_topic'",
+                params![bot_id.as_str(), session_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_standby_delete_failed",
+                "failed to delete standby topic link",
+            ))?;
+        Ok(deleted > 0)
+    }
+
     /// SQL predicate matching `agent_sessions` rows (aliased as `s`) that do
     /// not belong to any Bot (`bot_sessions`, `bots.home_session_id`, or
     /// `bots.home_workspace_id`). Project sessions managed by a Bot
@@ -4434,6 +4622,180 @@ mod tests {
         assert!(!SessionRepository::is_title_locked(&conn, &placeholder_topic.id).unwrap());
         assert!(SessionRepository::is_title_locked(&conn, &home_session.id).unwrap());
         assert!(SessionRepository::is_title_locked(&conn, &custom_topic.id).unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standby_topic_serde_invisibility_and_atomic_claim() {
+        use std::sync::{Arc, Barrier};
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, SessionToolSettings,
+            SessionTransport, WorkspaceMode,
+        };
+
+        // 1. Backward-compatible snake_case serde for BotSessionKind::StandbyTopic.
+        let encoded = serde_json::to_string(&BotSessionKind::StandbyTopic).unwrap();
+        assert_eq!(encoded, "\"standby_topic\"");
+        let decoded: BotSessionKind = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, BotSessionKind::StandbyTopic);
+
+        let root = std::env::temp_dir().join(format!("vibex-bot-standby-db-{}", BotId::new()));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("standby.sqlite");
+        let mut conn = crate::open_database(&db_path).unwrap();
+        crate::apply_migrations(&mut conn).unwrap();
+
+        let (project, workspace) =
+            crate::WorkspaceRepository::ensure(&conn, &root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let mut bot = sample_bot("standby-bot");
+        bot.home_workspace_id = workspace.id.clone();
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let now = unix_timestamp_ms();
+        let make_session = |title: &str, created_at_ms: i64| AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("claude").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            last_message_at_ms: created_at_ms,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: SessionToolSettings::default(),
+            transport: SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let home_session = make_session("Main Home", now - 2_000);
+        let standby_a = make_session("Standby A", now - 1_000);
+        let standby_b = make_session("Standby B", now - 500);
+        crate::SessionRepository::insert(&conn, &home_session).unwrap();
+        crate::SessionRepository::insert(&conn, &standby_a).unwrap();
+        crate::SessionRepository::insert(&conn, &standby_b).unwrap();
+
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home_session.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now - 2_000,
+            },
+        )
+        .unwrap();
+        BotRepository::set_home_session(&conn, &bot.id, Some(&home_session.id)).unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: standby_a.id.clone(),
+                kind: BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-a".to_string()),
+                is_home: false,
+                created_at_ms: now - 1_000,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: standby_b.id.clone(),
+                kind: BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-b".to_string()),
+                is_home: false,
+                created_at_ms: now - 500,
+            },
+        )
+        .unwrap();
+
+        // 2. Standby topics are completely hidden from home/direct topic lists.
+        let summaries =
+            BotSessionRepository::list_home_session_summaries_with_options(&conn, &bot.id, true)
+                .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, home_session.id);
+
+        // switch_home_session rejects StandbyTopic.
+        assert!(
+            BotSessionRepository::switch_home_session(&mut conn, &bot.id, &standby_a.id).is_err()
+        );
+
+        // list_all_standby orders oldest-first; list_standby_for_bot orders newest-first.
+        let global_standby = BotSessionRepository::list_all_standby(&conn).unwrap();
+        assert_eq!(global_standby.len(), 2);
+        assert_eq!(global_standby[0].session_id, standby_a.id);
+        assert_eq!(global_standby[1].session_id, standby_b.id);
+        let bot_standby = BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap();
+        assert_eq!(bot_standby[0].session_id, standby_b.id);
+        assert_eq!(bot_standby[1].session_id, standby_a.id);
+
+        // 3. Concurrent atomic claim: exactly ONE caller wins standby_a.
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let db_path = db_path.clone();
+            let bot_id = bot.id.clone();
+            let sid = standby_a.id.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut c = crate::open_database(&db_path).unwrap();
+                barrier.wait();
+                BotSessionRepository::claim_standby_topic(
+                    &mut c,
+                    &bot_id,
+                    &sid,
+                    &format!("Claimed Topic {idx}"),
+                    true,
+                    now + 100,
+                )
+                .unwrap()
+            }));
+        }
+        let wins = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(
+            wins, 1,
+            "only one concurrent caller may claim a standby topic"
+        );
+
+        // Promoted topic now appears in list_home_session_summaries_with_options with locked title.
+        let link = BotSessionRepository::get_by_session(&conn, &standby_a.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.kind, BotSessionKind::Home);
+        assert!(!link.is_home);
+        assert!(link.external_ref.is_none());
+        assert!(crate::SessionRepository::is_title_locked(&conn, &standby_a.id).unwrap());
+
+        let summaries =
+            BotSessionRepository::list_home_session_summaries_with_options(&conn, &bot.id, false)
+                .unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().any(|s| s.session_id == standby_a.id));
+        assert!(!summaries.iter().any(|s| s.session_id == standby_b.id));
+
+        // 4. Delete standby link removes un-claimed standby_b cleanly and ignores already-claimed standby_a.
+        assert!(!BotSessionRepository::delete_standby_link(&conn, &bot.id, &standby_a.id).unwrap());
+        assert!(BotSessionRepository::delete_standby_link(&conn, &bot.id, &standby_b.id).unwrap());
+        assert!(
+            BotSessionRepository::list_all_standby(&conn)
+                .unwrap()
+                .is_empty()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

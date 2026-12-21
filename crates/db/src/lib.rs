@@ -3088,6 +3088,12 @@ impl SessionRepository {
                 archived_at_ms, deleted_at_ms, current_agent_id, tools_json, transport
             FROM agent_sessions
             WHERE deleted_at_ms IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM bot_sessions bs
+                WHERE bs.session_id = agent_sessions.session_id
+                  AND bs.kind = 'standby_topic'
+            )
             {}
             {}
             ORDER BY last_message_at_ms DESC, session_id DESC

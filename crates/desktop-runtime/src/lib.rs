@@ -6985,9 +6985,11 @@ impl DesktopRuntime {
             }
             Err(error) => record_shutdown_error(&mut first_error, error),
         }
-        // Stop any active Bot Live Co-Pilot session before closing the model
-        // gateway and computer-use helper so summaries archive cleanly.
+        // Stop any active Bot Live Co-Pilot session and dispose hidden Bot
+        // standby topics before closing the model gateway and agent runtime so
+        // no standby rows or empty native transcripts outlive graceful shutdown.
         self.bot_live.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.bots.shutdown()).await;
         self.speech.shutdown().await;
         // The gateway stops before the Agent runtime: a process that is still
         // running should see its endpoint disappear rather than be handed a

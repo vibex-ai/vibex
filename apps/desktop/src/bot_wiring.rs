@@ -4534,6 +4534,27 @@ impl VibexWorkbench {
         self.sync_agent_streaming_surface_visibility();
     }
 
+    /// Fire-and-forget trigger asking the runtime to pre-warm a hidden standby
+    /// direct topic for `bot_id` without blocking UI rendering or input.
+    pub(super) fn trigger_bot_standby_prewarm(&self, bot_id: BotId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .is_some_and(|b| b.archived_at_ms.is_some() || b.paused)
+        {
+            return;
+        }
+        gpui_tokio::Tokio::spawn(cx, async move {
+            let _ = backend.bot().prepare_standby_topic(bot_id).await;
+        })
+        .detach();
+    }
+
     pub(super) fn select_bot_space_bot(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
         self.bot_shell.action_error = None;
         self.bot_shell.copy_notice = None;
@@ -4552,6 +4573,7 @@ impl VibexWorkbench {
             self.bot_shell.home_sessions_refresh_task = None;
         }
         self.refresh_bot_detail(bot_id.clone(), cx);
+        self.trigger_bot_standby_prewarm(bot_id.clone(), cx);
         if let Some(session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) {
             self.bot_shell.mark_topic_session_read(&bot_id, &session_id);
             self.select_session(session_id, cx);
@@ -4618,7 +4640,8 @@ impl VibexWorkbench {
                 .cloned()
                 .unwrap_or_default();
             self.bot_shell.home_sessions_refresh_task = None;
-            self.refresh_bot_detail(bot_id, cx);
+            self.refresh_bot_detail(bot_id.clone(), cx);
+            self.trigger_bot_standby_prewarm(bot_id, cx);
         } else if !self.bot_shell.home_sessions_by_bot.contains_key(&bot_id) {
             self.refresh_bot_home_sessions(bot_id, cx);
         }

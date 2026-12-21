@@ -971,6 +971,10 @@ impl AgentManager {
             })
     }
 
+    pub fn runtime_lifecycle(&self) -> Option<Arc<RuntimeLifecycleService>> {
+        self.runtime_lifecycle.get().and_then(Weak::upgrade)
+    }
+
     pub fn install_usage_telemetry_sender(
         &self,
         sender: mpsc::UnboundedSender<AgentUsageTelemetryEvent>,
@@ -7519,6 +7523,23 @@ impl AgentManager {
     }
 
     pub async fn delete_session(&self, session_id: &VibexSessionId) -> VibexResult<()> {
+        self.delete_session_with_announcement(session_id, true)
+            .await
+    }
+
+    /// Deletes a hidden internal session (such as an unclaimed Bot standby
+    /// topic) without broadcasting `session_removals` to desktop/remote
+    /// clients that never saw the session in the first place.
+    pub async fn delete_session_silent(&self, session_id: &VibexSessionId) -> VibexResult<()> {
+        self.delete_session_with_announcement(session_id, false)
+            .await
+    }
+
+    async fn delete_session_with_announcement(
+        &self,
+        session_id: &VibexSessionId,
+        announce_removal: bool,
+    ) -> VibexResult<()> {
         let runtimes = {
             let mut conn = self.open_migrated()?;
             // Deletions arrive in bursts: "delete all" on the archived page asks
@@ -7593,7 +7614,9 @@ impl AgentManager {
         // account of the deletion a client drawing a session list can get.
         // Published after the commit, because until then the deletion can still
         // fail and a client told otherwise would drop a row that survives.
-        let _ = self.session_removals.send(removed_ids.clone());
+        if announce_removal {
+            let _ = self.session_removals.send(removed_ids.clone());
+        }
         for runtime in runtimes {
             self.close_provider_session(Some(runtime)).await;
         }

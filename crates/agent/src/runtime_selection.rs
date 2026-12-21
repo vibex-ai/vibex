@@ -757,6 +757,16 @@ impl RuntimeSelectionService {
         Ok(self.emit_authoritative(&request.session_id)?.state)
     }
 
+    pub async fn cancel_non_terminal_switches_for_session(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<usize> {
+        self.inner
+            .coordinator
+            .cancel_non_terminal_switches_for_session(session_id)
+            .await
+    }
+
     pub async fn cancel_orphaned_message_fresh_switches(
         &self,
         session_id: &VibexSessionId,
