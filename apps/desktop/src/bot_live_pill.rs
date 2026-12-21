@@ -11,16 +11,19 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt as _;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, WindowControlArea, div, px, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Task, Window, WindowControlArea, div,
+    prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
 use vibex_bot_ui::{
-    BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
+    BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
     BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette, PILL_COLLAPSED_HEIGHT_PX,
-    PILL_COLLAPSED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
-    PILL_MASCOT_DRAG_HEIGHT_PX, PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX,
+    PILL_COLLAPSED_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
+    PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX, compute_mascot_drag_rect,
+    compute_pill_active_region, resolve_dock_edge_snap,
 };
 use vibex_core::{
     BotAvatar, BotId, BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase,
@@ -42,6 +45,20 @@ pub enum BotLivePillSurfaceEvent {
     Closed,
 }
 
+/// Dragging state tracked across mouse down -> move -> release for smooth
+/// free-floating movement and screen-edge snap/collapse on Wayland & Windows.
+#[derive(Debug, Clone, Copy)]
+struct PillDragState {
+    /// Start pointer position in canvas logical px (Wayland) or physical screen px (Windows).
+    start_cursor: (f32, f32),
+    /// Start companion origin in canvas logical px (Wayland) or physical screen px (Windows).
+    start_origin: (f32, f32),
+    /// Whether pointer movement exceeded [`PILL_DRAG_THRESHOLD_PX`].
+    moved: bool,
+    /// Dock edge active when the drag began (used to undock once pulled away).
+    started_from_edge: BotLiveDockEdge,
+}
+
 /// GPUI floating window view hosting the embedded NSH [`BotLivePillRoot`].
 pub struct BotLivePillSurface {
     backend: BackendFacade,
@@ -55,7 +72,13 @@ pub struct BotLivePillSurface {
     mascot_hovered: bool,
     content_hovered: bool,
     fixed_region_mode: bool,
-    applied_region_key: Option<(u8, u32)>,
+    /// True on Linux Wayland full-screen `Layer::Overlay` canvas where the
+    /// `352 × 486` companion box is positioned directly inside the display
+    /// canvas via `canvas_origin` and `wl_surface::set_input_region`.
+    canvas_overlay_mode: bool,
+    canvas_origin: Option<(f32, f32)>,
+    drag_state: Option<PillDragState>,
+    applied_region_key: Option<(i32, i32, u8, u8, bool, u32)>,
     hover_leave_task: Option<Task<()>>,
     _command_task: Task<()>,
     _event_task: Task<()>,
@@ -83,6 +106,7 @@ impl BotLivePillSurface {
         theme_palette: BotSpaceThemePalette,
         appearance: BotSpaceAppearance,
         fixed_region_mode: bool,
+        canvas_overlay_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -100,6 +124,8 @@ impl BotLivePillSurface {
             transcript: Vec::new(),
             hovered: false,
             expanded: initial_error.is_some(),
+            docked_edge: BotLiveDockEdge::None,
+            dragging: false,
             status_error: initial_error,
             pointer_gaze: None,
         };
@@ -160,6 +186,9 @@ impl BotLivePillSurface {
             mascot_hovered: false,
             content_hovered: false,
             fixed_region_mode,
+            canvas_overlay_mode,
+            canvas_origin: None,
+            drag_state: None,
             applied_region_key: None,
             hover_leave_task: None,
             _command_task: command_task,
@@ -202,13 +231,43 @@ impl BotLivePillSurface {
         cx.notify();
     }
 
+    fn custom_drag_enabled(&self) -> bool {
+        self.canvas_overlay_mode || cfg!(target_os = "windows")
+    }
+
+    fn effective_canvas_origin(&mut self, window: &Window) -> (f32, f32) {
+        let vp_w: f32 = window.viewport_size().width.into();
+        let vp_h: f32 = window.viewport_size().height.into();
+        let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
+        let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+
+        let (raw_x, raw_y) = *self
+            .canvas_origin
+            .get_or_insert_with(|| (((w - PILL_EXPANDED_WIDTH_PX) * 0.5).max(0.0), 12.0));
+
+        // When expanded near the bottom or edges of the display, keep the More
+        // drawer comfortably inside the visible viewport.
+        let eff_x = if self.snapshot.expanded {
+            raw_x.clamp(0.0, (w - PILL_EXPANDED_WIDTH_PX).max(0.0))
+        } else {
+            raw_x
+        };
+        let eff_y = if self.snapshot.expanded {
+            raw_y.clamp(0.0, (h - PILL_EXPANDED_HEIGHT_PX).max(0.0))
+        } else if self.snapshot.hovered {
+            raw_y.clamp(0.0, (h - PILL_HOVER_HEIGHT_PX).max(0.0))
+        } else {
+            raw_y.clamp(0.0, (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0))
+        };
+        (eff_x, eff_y)
+    }
+
     fn sync_window_size(&mut self, window: &mut Window) {
         if self.fixed_region_mode {
-            // Keep the surface fixed at `PILL_EXPANDED_WIDTH_PX × PILL_EXPANDED_HEIGHT_PX`
-            // on Windows (`SetWindowRgn`) and Linux Wayland LayerShell
-            // (`wl_surface::set_input_region`) so toggling Hover / More never
-            // triggers surface resize / swapchain recreation flashes while the
-            // surrounding transparent wings stay click-through to apps underneath.
+            // Keep the surface fixed (full-screen LayerShell canvas on Linux
+            // Wayland, `352 × 486` popup on Windows) and shape only its active
+            // input/clip region so hovering, dragging, docking, or expanding
+            // never triggers surface resize / swapchain flashes.
             let stage: u8 = if self.snapshot.expanded {
                 2
             } else if self.snapshot.hovered {
@@ -216,24 +275,52 @@ impl BotLivePillSurface {
             } else {
                 0
             };
-            let key = (stage, window.scale_factor().to_bits());
+            let dock_tag: u8 = match self.snapshot.docked_edge {
+                BotLiveDockEdge::None => 0,
+                BotLiveDockEdge::Left => 1,
+                BotLiveDockEdge::Right => 2,
+                BotLiveDockEdge::Top => 3,
+            };
+            let (ox, oy) = if self.canvas_overlay_mode {
+                self.effective_canvas_origin(window)
+            } else {
+                (0.0, 0.0)
+            };
+            let key = (
+                ox.round() as i32,
+                oy.round() as i32,
+                stage,
+                dock_tag,
+                self.snapshot.dragging,
+                window.scale_factor().to_bits(),
+            );
             if self.applied_region_key == Some(key) {
                 return;
             }
             self.applied_region_key = Some(key);
 
-            let region = match stage {
-                0 => {
-                    let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
-                    Some((left, 0.0, PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX))
+            let region = if self.canvas_overlay_mode && self.snapshot.dragging {
+                // Capture the full display while dragging on Wayland so fast
+                // cursor movement never leaves the surface input region.
+                None
+            } else {
+                let local = compute_pill_active_region(
+                    self.snapshot.docked_edge,
+                    self.snapshot.hovered,
+                    self.snapshot.expanded,
+                    self.snapshot.dragging,
+                );
+                if self.canvas_overlay_mode {
+                    let (lx, ly, lw, lh) = local.unwrap_or((
+                        0.0,
+                        0.0,
+                        PILL_EXPANDED_WIDTH_PX,
+                        PILL_EXPANDED_HEIGHT_PX,
+                    ));
+                    Some((ox + lx, oy + ly, lw, lh))
+                } else {
+                    local
                 }
-                1 => {
-                    // Add 6 px extra horizontal shadow room on each side of the hover bar.
-                    let bar_w = PILL_COLLAPSED_WIDTH_PX + 12.0;
-                    let left = (PILL_EXPANDED_WIDTH_PX - bar_w) * 0.5;
-                    Some((left, 0.0, bar_w, PILL_HOVER_HEIGHT_PX))
-                }
-                _ => None,
             };
             crate::bot_live_overlay::set_floating_window_active_region(window, region);
             return;
@@ -249,6 +336,251 @@ impl BotLivePillSurface {
         window.resize(size(px(target_w), px(target_h)));
     }
 
+    fn handle_drag_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.custom_drag_enabled() {
+            return;
+        }
+        cx.stop_propagation();
+
+        if self.canvas_overlay_mode {
+            let origin = self.effective_canvas_origin(window);
+            let cursor = (f32::from(event.position.x), f32::from(event.position.y));
+            self.drag_state = Some(PillDragState {
+                start_cursor: cursor,
+                start_origin: origin,
+                moved: false,
+                started_from_edge: self.snapshot.docked_edge,
+            });
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some((cx_px, cy_px)) = crate::bot_live_overlay::windows_cursor_screen_pos()
+                && let Some(((wx, wy), _)) =
+                    crate::bot_live_overlay::windows_window_pos_and_work_area(window)
+            {
+                self.drag_state = Some(PillDragState {
+                    start_cursor: (cx_px as f32, cy_px as f32),
+                    start_origin: (wx as f32, wy as f32),
+                    moved: false,
+                    started_from_edge: self.snapshot.docked_edge,
+                });
+            }
+        }
+    }
+
+    fn handle_drag_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut drag) = self.drag_state else {
+            return;
+        };
+
+        if self.canvas_overlay_mode {
+            let cur_x = f32::from(event.position.x);
+            let cur_y = f32::from(event.position.y);
+            let dx = cur_x - drag.start_cursor.0;
+            let dy = cur_y - drag.start_cursor.1;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if !drag.moved && dist < PILL_DRAG_THRESHOLD_PX {
+                return;
+            }
+
+            let vp_w: f32 = window.viewport_size().width.into();
+            let vp_h: f32 = window.viewport_size().height.into();
+            let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
+            let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+
+            if !drag.moved {
+                drag.moved = true;
+                self.hover_leave_task = None;
+                self.snapshot.dragging = true;
+                self.snapshot.hovered = false;
+                self.snapshot.expanded = false;
+                if drag.started_from_edge != BotLiveDockEdge::None {
+                    // Center the floating 68 px mascot directly under the cursor on undock.
+                    self.snapshot.docked_edge = BotLiveDockEdge::None;
+                    drag.start_cursor = (cur_x, cur_y);
+                    drag.start_origin = (
+                        cur_x - PILL_EXPANDED_WIDTH_PX * 0.5,
+                        (cur_y - PILL_MASCOT_TOP_PAD_PX - 34.0).max(0.0),
+                    );
+                }
+            }
+
+            let mascot_half_pad = (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
+            let min_x = -mascot_half_pad;
+            let max_x = (w - PILL_EXPANDED_WIDTH_PX + mascot_half_pad).max(min_x);
+            let max_y = (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0);
+            let next_x = (drag.start_origin.0 + (cur_x - drag.start_cursor.0)).clamp(min_x, max_x);
+            let next_y = (drag.start_origin.1 + (cur_y - drag.start_cursor.1)).clamp(0.0, max_y);
+
+            self.canvas_origin = Some((next_x, next_y));
+            self.drag_state = Some(drag);
+            self.sync_window_size(window);
+            self.push_snapshot(cx);
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some((cx_px, cy_px)) = crate::bot_live_overlay::windows_cursor_screen_pos() {
+                let scale = window.scale_factor().max(1.0);
+                let cur_x = cx_px as f32;
+                let cur_y = cy_px as f32;
+                let dx = cur_x - drag.start_cursor.0;
+                let dy = cur_y - drag.start_cursor.1;
+                let dist_logical = (dx * dx + dy * dy).sqrt() / scale;
+                if !drag.moved && dist_logical < PILL_DRAG_THRESHOLD_PX {
+                    return;
+                }
+
+                if !drag.moved {
+                    drag.moved = true;
+                    self.hover_leave_task = None;
+                    self.snapshot.dragging = true;
+                    self.snapshot.hovered = false;
+                    self.snapshot.expanded = false;
+                    if drag.started_from_edge != BotLiveDockEdge::None {
+                        self.snapshot.docked_edge = BotLiveDockEdge::None;
+                        drag.start_cursor = (cur_x, cur_y);
+                        drag.start_origin = (
+                            cur_x - PILL_EXPANDED_WIDTH_PX * 0.5 * scale,
+                            cur_y - (PILL_MASCOT_TOP_PAD_PX + 34.0) * scale,
+                        );
+                    }
+                    self.sync_window_size(window);
+                    self.push_snapshot(cx);
+                }
+
+                let next_x = (drag.start_origin.0 + (cur_x - drag.start_cursor.0)).round() as i32;
+                let next_y = (drag.start_origin.1 + (cur_y - drag.start_cursor.1)).round() as i32;
+                crate::bot_live_overlay::windows_move_window(window, next_x, next_y);
+                self.drag_state = Some(drag);
+            }
+        }
+    }
+
+    fn handle_drag_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag_state.take() else {
+            return;
+        };
+
+        if !drag.moved {
+            // Short click without drag toggles Stage 2 quick bar (essential for
+            // docked edge peeking tabs and touch/trackpad accessibility).
+            self.toggle_hover_bar(window, cx);
+            return;
+        }
+
+        self.snapshot.dragging = false;
+        self.mascot_hovered = false;
+        self.content_hovered = false;
+
+        if self.canvas_overlay_mode {
+            let vp_w: f32 = window.viewport_size().width.into();
+            let vp_h: f32 = window.viewport_size().height.into();
+            let w = if vp_w > 1.0 { vp_w } else { 1920.0 };
+            let h = if vp_h > 1.0 { vp_h } else { 1080.0 };
+            let (ox, oy) = self.effective_canvas_origin(window);
+            let mascot_left = ox + (PILL_EXPANDED_WIDTH_PX - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5;
+            let mascot_top = oy + PILL_MASCOT_TOP_PAD_PX;
+            let snapped = resolve_dock_edge_snap(
+                mascot_left,
+                mascot_top,
+                PILL_MASCOT_DRAG_WIDTH_PX,
+                0.0,
+                0.0,
+                w,
+                PILL_EDGE_SNAP_THRESHOLD_PX,
+            );
+            self.snapshot.docked_edge = snapped;
+            let final_origin = match snapped {
+                BotLiveDockEdge::Left => (0.0, oy.clamp(0.0, (h - 68.0).max(0.0))),
+                BotLiveDockEdge::Right => (
+                    (w - PILL_EXPANDED_WIDTH_PX).max(0.0),
+                    oy.clamp(0.0, (h - 68.0).max(0.0)),
+                ),
+                BotLiveDockEdge::Top => (ox.clamp(0.0, (w - PILL_EXPANDED_WIDTH_PX).max(0.0)), 0.0),
+                BotLiveDockEdge::None => (
+                    ox.clamp(
+                        -((PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5),
+                        (w - PILL_EXPANDED_WIDTH_PX
+                            + (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5)
+                            .max(0.0),
+                    ),
+                    oy.clamp(0.0, (h - PILL_COLLAPSED_HEIGHT_PX).max(0.0)),
+                ),
+            };
+            self.canvas_origin = Some(final_origin);
+            self.snapshot.hovered = false;
+            self.snapshot.expanded = false;
+            self.sync_window_size(window);
+            self.push_snapshot(cx);
+        } else {
+            #[cfg(target_os = "windows")]
+            if let Some(((wx, wy), (work_l, work_t, work_r, work_b))) =
+                crate::bot_live_overlay::windows_window_pos_and_work_area(window)
+            {
+                let scale = window.scale_factor().max(1.0);
+                let win_w = PILL_EXPANDED_WIDTH_PX * scale;
+                let mascot_w = PILL_MASCOT_DRAG_WIDTH_PX * scale;
+                let mascot_left = wx as f32 + (win_w - mascot_w) * 0.5;
+                let mascot_top = wy as f32 + PILL_MASCOT_TOP_PAD_PX * scale;
+                let snapped = resolve_dock_edge_snap(
+                    mascot_left,
+                    mascot_top,
+                    mascot_w,
+                    work_l as f32,
+                    work_t as f32,
+                    work_r as f32,
+                    PILL_EDGE_SNAP_THRESHOLD_PX * scale,
+                );
+                self.snapshot.docked_edge = snapped;
+                let max_y_dock = ((work_b as f32) - 68.0 * scale).max(work_t as f32);
+                let max_y_float =
+                    ((work_b as f32) - PILL_COLLAPSED_HEIGHT_PX * scale).max(work_t as f32);
+                let (final_x, final_y) = match snapped {
+                    BotLiveDockEdge::Left => {
+                        (work_l, (wy as f32).clamp(work_t as f32, max_y_dock) as i32)
+                    }
+                    BotLiveDockEdge::Right => (
+                        (work_r as f32 - win_w).round() as i32,
+                        (wy as f32).clamp(work_t as f32, max_y_dock) as i32,
+                    ),
+                    BotLiveDockEdge::Top => {
+                        let clamped_x = (wx as f32)
+                            .clamp(work_l as f32, ((work_r as f32) - win_w).max(work_l as f32))
+                            .round() as i32;
+                        (clamped_x, work_t)
+                    }
+                    BotLiveDockEdge::None => {
+                        let wing = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5 * scale;
+                        let min_x = work_l as f32 - wing;
+                        let max_x = ((work_r as f32) - win_w + wing).max(min_x);
+                        (
+                            (wx as f32).clamp(min_x, max_x).round() as i32,
+                            (wy as f32).clamp(work_t as f32, max_y_float).round() as i32,
+                        )
+                    }
+                };
+                crate::bot_live_overlay::windows_move_window(window, final_x, final_y);
+                self.snapshot.hovered = false;
+                self.snapshot.expanded = false;
+                self.sync_window_size(window);
+                self.push_snapshot(cx);
+            }
+        }
+    }
+
     fn set_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot.expanded = expanded;
         if expanded {
@@ -262,6 +594,10 @@ impl BotLivePillSurface {
     }
 
     fn reconcile_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.dragging {
+            self.hover_leave_task = None;
+            return;
+        }
         if self.mascot_hovered || self.content_hovered {
             self.hover_leave_task = None;
             if !self.snapshot.hovered {
@@ -277,9 +613,14 @@ impl BotLivePillSurface {
             return;
         }
 
+        let grace_ms = if self.snapshot.docked_edge != BotLiveDockEdge::None {
+            320
+        } else {
+            HOVER_COLLAPSE_GRACE_MS
+        };
         self.hover_leave_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(HOVER_COLLAPSE_GRACE_MS))
+                .timer(Duration::from_millis(grace_ms))
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.hover_leave_task = None;
@@ -669,18 +1010,44 @@ impl Render for BotLivePillSurface {
             self.push_snapshot(cx);
         }
 
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
-            PILL_EXPANDED_WIDTH_PX
+        let (origin_x, origin_y, container_w) = if self.canvas_overlay_mode {
+            let (ox, oy) = self.effective_canvas_origin(window);
+            (ox, oy, PILL_EXPANDED_WIDTH_PX)
         } else {
-            PILL_COLLAPSED_WIDTH_PX
+            let viewport_w: f32 = window.viewport_size().width.into();
+            let fallback_w = if self.fixed_region_mode || self.snapshot.expanded {
+                PILL_EXPANDED_WIDTH_PX
+            } else {
+                PILL_COLLAPSED_WIDTH_PX
+            };
+            let w = if viewport_w > 1.0 {
+                viewport_w
+            } else {
+                fallback_w
+            };
+            (0.0, 0.0, w)
         };
-        let effective_w = if viewport_w > 1.0 {
-            viewport_w
+
+        let (handle_x, handle_y, handle_w, handle_h) = compute_mascot_drag_rect(
+            container_w,
+            self.snapshot.docked_edge,
+            self.snapshot.hovered,
+            self.snapshot.expanded,
+            self.snapshot.dragging,
+        );
+        let use_custom_drag = self.custom_drag_enabled();
+
+        let content_layer = if self.canvas_overlay_mode {
+            div()
+                .absolute()
+                .left(px(origin_x))
+                .top(px(origin_y))
+                .w(px(PILL_EXPANDED_WIDTH_PX))
+                .h(px(PILL_EXPANDED_HEIGHT_PX))
+                .child(self.nsh_view.clone())
         } else {
-            fallback_w
+            div().size_full().child(self.nsh_view.clone())
         };
-        let drag_left = ((effective_w - PILL_MASCOT_DRAG_WIDTH_PX) * 0.5).max(0.0);
 
         div()
             .id("bot-live-pill-window")
@@ -688,20 +1055,32 @@ impl Render for BotLivePillSurface {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .child(self.nsh_view.clone())
+            .on_mouse_move(cx.listener(Self::handle_drag_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_drag_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_drag_mouse_up))
+            .child(content_layer)
             .child(
-                // Restrict `WindowControlArea::Drag` to the centered 3D Bot mascot
-                // so grabbing the Bot drags the floating companion smoothly while
-                // hover reveals the quick-action bar and clicks below stay unobstructed.
+                // Drag & hover hitbox strictly aligned to the 3D Bot mascot or
+                // edge-docked peeking tab: supports click-to-toggle, smooth
+                // dragging with Left/Right/Top edge-snap collapse, and hover
+                // reveal without obstructing action buttons or text inputs.
                 div()
                     .id("bot-live-pill-drag-handle")
                     .absolute()
-                    .top(px(PILL_MASCOT_TOP_PAD_PX))
-                    .left(px(drag_left))
-                    .w(px(PILL_MASCOT_DRAG_WIDTH_PX))
-                    .h(px(PILL_MASCOT_DRAG_HEIGHT_PX))
+                    .top(px(origin_y + handle_y))
+                    .left(px(origin_x + handle_x))
+                    .w(px(handle_w))
+                    .h(px(handle_h))
                     .on_hover(cx.listener(Self::handle_mascot_hover))
-                    .window_control_area(WindowControlArea::Drag),
+                    .when(use_custom_drag, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(Self::handle_drag_mouse_down),
+                        )
+                    })
+                    .when(!use_custom_drag, |el| {
+                        el.window_control_area(WindowControlArea::Drag)
+                    }),
             )
     }
 }

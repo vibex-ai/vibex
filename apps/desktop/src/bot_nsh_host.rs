@@ -6089,31 +6089,42 @@ impl VibexWorkbench {
         let use_wayland_layer_shell =
             prefer_wayland_layer_shell && crate::bot_live_overlay::is_wayland_session();
         let fixed_region_mode = cfg!(target_os = "windows") || use_wayland_layer_shell;
+        let canvas_overlay_mode = use_wayland_layer_shell;
 
-        // On Windows and Linux Wayland LayerShell, allocate the companion surface
-        // once at expanded size and shape its active input region (`SetWindowRgn`
-        // / `wl_surface::set_input_region`) so toggling Hover / More never
-        // triggers surface resize flashes or compositor blur/border rectangles.
-        let initial_size = if fixed_region_mode || initial_error.is_some() {
-            gpui::size(
-                gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
-                gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
-            )
-        } else {
-            gpui::size(
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
-                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
-            )
-        };
-        let initial_bounds = cx
-            .primary_display()
-            .map(|display| {
-                let bounds = display.bounds();
-                let x = bounds.origin.x + (bounds.size.width - initial_size.width) * 0.5;
-                let y = bounds.origin.y + gpui::px(24.0);
-                gpui::Bounds::new(gpui::point(x, y), initial_size)
+        // On Linux Wayland LayerShell, use a full-display transparent overlay
+        // canvas shaped via `wl_surface::set_input_region` so the floating Bot
+        // supports 60 fps dragging across the whole screen plus Left/Right/Top
+        // edge-snap collapse with zero compositor blur, border, or flash.
+        // On Windows, keep a fixed `352 × 486` frameless `WS_POPUP` shaped via
+        // `SetWindowRgn` and dragged via `SetWindowPos(SWP_NOSIZE)`.
+        let initial_bounds = if canvas_overlay_mode {
+            cx.primary_display().map(|d| d.bounds()).unwrap_or_else(|| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                    gpui::size(gpui::px(1920.0), gpui::px(1080.0)),
+                )
             })
-            .unwrap_or_else(|| gpui::Bounds::centered(None, initial_size, cx));
+        } else {
+            let initial_size = if fixed_region_mode || initial_error.is_some() {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+                )
+            } else {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+                )
+            };
+            cx.primary_display()
+                .map(|display| {
+                    let bounds = display.bounds();
+                    let x = bounds.origin.x + (bounds.size.width - initial_size.width) * 0.5;
+                    let y = bounds.origin.y + gpui::px(24.0);
+                    gpui::Bounds::new(gpui::point(x, y), initial_size)
+                })
+                .unwrap_or_else(|| gpui::Bounds::centered(None, initial_size, cx))
+        };
 
         #[cfg(target_os = "windows")]
         let kind = gpui::WindowKind::PopUp;
@@ -6122,10 +6133,13 @@ impl VibexWorkbench {
             gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
                 namespace: "vibex-bot-live-pill".to_string(),
                 layer: gpui::layer_shell::Layer::Overlay,
-                anchor: gpui::layer_shell::Anchor::TOP,
+                anchor: gpui::layer_shell::Anchor::TOP
+                    | gpui::layer_shell::Anchor::BOTTOM
+                    | gpui::layer_shell::Anchor::LEFT
+                    | gpui::layer_shell::Anchor::RIGHT,
                 exclusive_zone: None,
                 exclusive_edge: None,
-                margin: Some((gpui::px(12.0), gpui::px(0.0), gpui::px(0.0), gpui::px(0.0))),
+                margin: None,
                 keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
             })
         } else {
@@ -6180,6 +6194,7 @@ impl VibexWorkbench {
                     theme_palette,
                     bot_appearance,
                     fixed_region_mode,
+                    canvas_overlay_mode,
                     window,
                     cx,
                 )

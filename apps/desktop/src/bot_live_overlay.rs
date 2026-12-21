@@ -389,6 +389,83 @@ pub fn set_floating_window_active_region(
     }
 }
 
+/// Returns the current global screen cursor position in physical device pixels on Windows.
+#[cfg(target_os = "windows")]
+pub fn windows_cursor_screen_pos() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    // SAFETY: valid stack `POINT` output pointer.
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
+}
+
+/// Returns `((window_left, window_top), (work_left, work_top, work_right, work_bottom))`
+/// in physical device pixels for the monitor currently containing `window` on Windows.
+#[cfg(target_os = "windows")]
+pub fn windows_window_pos_and_work_area(
+    window: &Window,
+) -> Option<((i32, i32), (i32, i32, i32, i32))> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+    let mut rect = RECT::default();
+    // SAFETY: valid HWND borrowed from the active GPUI window.
+    unsafe {
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            return None;
+        }
+        let w = mi.rcWork;
+        Some(((rect.left, rect.top), (w.left, w.top, w.right, w.bottom)))
+    }
+}
+
+/// Moves a floating Windows HWND synchronously without changing its size
+/// (`SWP_NOSIZE`), avoiding `WM_SIZE` / DirectComposition `ResizeBuffers` flashes.
+#[cfg(target_os = "windows")]
+pub fn windows_move_window(window: &Window, x: i32, y: i32) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
+        // SAFETY: valid HWND borrowed from the active GPUI window; `SWP_NOSIZE`
+        // only updates position (`WM_MOVE` does not re-enter GPUI `App` borrows).
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Applies or clears OS-level click-through transparency on the overlay window.
 pub fn apply_overlay_click_through(window: &Window, click_through: bool) {
     #[cfg(target_os = "windows")]
