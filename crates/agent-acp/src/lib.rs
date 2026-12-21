@@ -84,6 +84,7 @@ mod session_attachment_registry;
 mod session_config;
 mod session_restore;
 mod spawn_config;
+mod tool_detail;
 
 pub use adapter_activation::VerifiedAcpAdapterActivation;
 pub use antigravity::{

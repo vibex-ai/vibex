@@ -823,6 +823,14 @@ pub struct ClientV1CapabilitiesPolicy {
     pub session_compaction: bool,
     pub session_token_usage: bool,
     pub url_elicitation: bool,
+    /// Ask for a running command's output as it comes: advertise
+    /// `_meta.terminal_output` and `_meta.terminal_output_delta` without the
+    /// ACP `terminal` capability.
+    ///
+    /// For an Agent that runs commands itself and only shows the host their
+    /// output (`claude-agent-acp`). Off by default: an Agent that runs
+    /// commands through the host's terminal declares it with `terminal_tools`.
+    pub streamed_terminal_output: bool,
 }
 
 impl ClientV1CapabilitiesPolicy {
@@ -832,6 +840,7 @@ impl ClientV1CapabilitiesPolicy {
             session_compaction: true,
             session_token_usage: true,
             url_elicitation: true,
+            streamed_terminal_output: false,
         }
     }
 
@@ -841,7 +850,14 @@ impl ClientV1CapabilitiesPolicy {
             session_compaction: false,
             session_token_usage: false,
             url_elicitation: false,
+            streamed_terminal_output: false,
         }
+    }
+
+    /// This policy, also asking for streamed command output.
+    pub const fn with_streamed_terminal_output(mut self) -> Self {
+        self.streamed_terminal_output = true;
+        self
     }
 }
 
@@ -938,10 +954,11 @@ pub(crate) fn build_initialize_params_with_policy(
         .and_then(Value::as_object_mut)
     {
         capabilities.insert("mcpServers".to_string(), Value::Bool(mcp_servers));
+        let terminal_output = terminal_tools || v1_policy.streamed_terminal_output;
         capabilities.insert(
             "meta".to_string(),
             json!({
-                "terminal_output": terminal_tools,
+                "terminal_output": terminal_output,
                 "terminal-auth": terminal_auth,
                 "mcpServers": mcp_servers
             }),
@@ -955,7 +972,13 @@ pub(crate) fn build_initialize_params_with_policy(
         // without it. Advertising only the extension spelling therefore left
         // the feature permanently off rather than merely degraded.
         let mut reserved_meta = serde_json::Map::new();
-        reserved_meta.insert("terminal_output".to_string(), json!(terminal_tools));
+        reserved_meta.insert("terminal_output".to_string(), json!(terminal_output));
+        if v1_policy.streamed_terminal_output {
+            // `claude-agent-acp` polls a running command's output only for a
+            // client that appends chunks; without it the output arrives once,
+            // with the result.
+            reserved_meta.insert("terminal_output_delta".to_string(), json!(true));
+        }
         // `terminal-auth` needs the reserved spelling for the same reason
         // `terminal_output` does, and the two are not interchangeable. OpenCode
         // gates its terminal login method on

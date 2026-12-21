@@ -107,6 +107,20 @@ pub enum CanonicalAgentEvent {
 }
 
 impl CanonicalAgentEvent {
+    /// The tool extension slot of an activity event, to fill or change.
+    pub(crate) fn raw_extension_slot(&mut self) -> Option<&mut Option<AgentEventRawExtension>> {
+        match self {
+            Self::ToolCall(payload) => Some(&mut payload.raw_extension),
+            Self::CommandExecution(payload) => Some(&mut payload.raw_extension),
+            Self::FileOperation(payload) => Some(&mut payload.raw_extension),
+            Self::WebSearch(payload) => Some(&mut payload.raw_extension),
+            Self::ImageGeneration(payload) => Some(&mut payload.raw_extension),
+            Self::Collaboration(payload) => Some(&mut payload.raw_extension),
+            Self::TodoUpdate(payload) => Some(&mut payload.raw_extension),
+            _ => None,
+        }
+    }
+
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::AgentMessage(_) => "agent_message",
@@ -1858,7 +1872,7 @@ fn summary_value(value: &Value) -> String {
     }
 }
 
-fn stable_json_text(value: &Value) -> String {
+pub(crate) fn stable_json_text(value: &Value) -> String {
     serde_json::to_string(&sorted_json_value(value)).unwrap_or_else(|_| "null".to_string())
 }
 
