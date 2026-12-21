@@ -26800,50 +26800,86 @@ fn select_resolution_permission_option(
             })
             .map(|option| option.option_id.clone());
     }
+    // Without an id, answer only with an option that is unambiguously what
+    // was asked, and never with a broader grant: a one-time approval must not
+    // become an always-allow, and when two always-allow options exist (plan
+    // approval's "auto" and "bypass permissions") neither is guessed. Nothing
+    // chosen answers the request as cancelled, which the agent treats as a
+    // refusal.
     match response {
         PermissionResponseKind::Approve => {
-            select_permission_option(options, &["allow_once", "allow_always", "approve"])
+            select_unique_permission_option(options, &["allow_once", "approve"])
         }
         PermissionResponseKind::AlwaysAllowForSession => {
-            select_permission_option(options, &["allow_always", "allow_once", "approve"])
+            match select_unique_permission_option(
+                options,
+                &["allow_always", "always_allow", "alwaysAllow"],
+            ) {
+                // A narrower one-time allow is a safe reading when the request
+                // offers no always-allow at all.
+                PermissionOptionPick::None => {
+                    select_unique_permission_option(options, &["allow_once", "approve"])
+                }
+                pick => pick,
+            }
         }
         PermissionResponseKind::Deny => {
-            select_permission_option(options, &["reject_once", "reject_always", "deny", "reject"])
+            for kind in ["reject_once", "reject", "deny", "reject_always"] {
+                if let Some(option) = options.iter().find(|option| option.kind == kind) {
+                    return Some(option.option_id.clone());
+                }
+            }
+            PermissionOptionPick::None
+        }
+    }
+    .into()
+}
+
+/// The outcome of picking a provider option by kind.
+#[derive(Debug, PartialEq, Eq)]
+enum PermissionOptionPick {
+    One(String),
+    None,
+    Ambiguous,
+}
+
+impl From<PermissionOptionPick> for Option<String> {
+    fn from(pick: PermissionOptionPick) -> Self {
+        match pick {
+            PermissionOptionPick::One(option_id) => Some(option_id),
+            PermissionOptionPick::None | PermissionOptionPick::Ambiguous => None,
         }
     }
 }
 
+/// The first option of the first listed kind that the request offers.
+///
+/// Only for answers Vibex gives itself (its own internal tools); a person's
+/// answer goes through [`select_resolution_permission_option`].
 fn select_permission_option(
     options: &[PermissionOptionSummary],
     preferred_kinds: &[&str],
 ) -> Option<String> {
-    for preferred in preferred_kinds {
-        if let Some(option) = options.iter().find(|option| option.kind == *preferred) {
-            return Some(option.option_id.clone());
-        }
-    }
-    // Approvals fall back to the first allow-flavored option before giving up.
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("allow"))
-        .unwrap_or(false)
-    {
-        return options
+    preferred_kinds.iter().find_map(|preferred| {
+        options
             .iter()
-            .find(|option| option.kind.starts_with("allow"))
-            .map(|option| option.option_id.clone());
+            .find(|option| option.kind == *preferred)
+            .map(|option| option.option_id.clone())
+    })
+}
+
+fn select_unique_permission_option(
+    options: &[PermissionOptionSummary],
+    kinds: &[&str],
+) -> PermissionOptionPick {
+    let mut matching = options
+        .iter()
+        .filter(|option| kinds.contains(&option.kind.as_str()));
+    match (matching.next(), matching.next()) {
+        (Some(option), None) => PermissionOptionPick::One(option.option_id.clone()),
+        (None, _) => PermissionOptionPick::None,
+        (Some(_), Some(_)) => PermissionOptionPick::Ambiguous,
     }
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("reject") || *kind == "deny")
-        .unwrap_or(false)
-    {
-        return options
-            .iter()
-            .find(|option| option.kind.starts_with("reject") || option.kind == "deny")
-            .map(|option| option.option_id.clone());
-    }
-    None
 }
 
 fn parse_permission_options(value: Option<&Value>) -> Vec<PermissionOptionSummary> {
@@ -34015,6 +34051,94 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 Some("allow-prefix"),
             ),
             None
+        );
+        // Two always-allow options and no id: neither is guessed.
+        assert_eq!(
+            select_resolution_permission_option(
+                &scoped,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None
+        );
+    }
+
+    /// Plan approval as the Claude adapter sends it after a bypass session
+    /// entered plan mode: bypass is listed before auto. A kind-only answer
+    /// must never land on bypass.
+    #[test]
+    fn kind_only_answers_never_pick_a_broader_option() {
+        let plan = parse_permission_options(Some(&json!([
+            { "optionId": "default", "kind": "allow_once", "name": "Yes, manually approve edits" },
+            { "optionId": "bypassPermissions", "kind": "allow_always", "name": "Yes, and bypass permissions" },
+            { "optionId": "auto", "kind": "allow_always", "name": "Yes, and use auto mode" },
+            { "optionId": "plan", "kind": "reject_once", "name": "No, keep planning" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Approve, None)
+                .as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None,
+            "auto and bypass are both always-allow; the kind cannot choose"
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                Some("auto"),
+            )
+            .as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("plan")
+        );
+
+        // A one-time approval never becomes an always-allow.
+        let always_only = parse_permission_options(Some(&json!([
+            { "optionId": "always", "kind": "allow_always", "name": "Always" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &always_only,
+                PermissionResponseKind::Approve,
+                None
+            ),
+            None
+        );
+        // An always-allow request on a card without one narrows to once.
+        let once_only = parse_permission_options(Some(&json!([
+            { "optionId": "once", "kind": "allow_once", "name": "Yes" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &once_only,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            )
+            .as_deref(),
+            Some("once")
+        );
+        // A deny prefers the one-time refusal over a persistent one.
+        let denies = parse_permission_options(Some(&json!([
+            { "optionId": "never", "kind": "reject_always", "name": "Never" },
+            { "optionId": "not-now", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&denies, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("not-now")
         );
     }
 

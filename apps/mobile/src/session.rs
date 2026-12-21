@@ -2145,8 +2145,8 @@ impl SessionService {
             },
             on_permission: {
                 let service = self.clone();
-                Rc::new(move |request_id: &str, choice: PermissionChoice| {
-                    service.resolve_permission(request_id, choice)
+                Rc::new(move |request_id: &str, option: &PermissionOption| {
+                    service.resolve_permission(request_id, option)
                 })
             },
             on_question: {
@@ -9096,7 +9096,7 @@ impl SessionService {
     }
 
     /// Answers a permission card and re-reads the transcript.
-    fn resolve_permission(&self, request_id: &str, choice: PermissionChoice) {
+    fn resolve_permission(&self, request_id: &str, option: &PermissionOption) {
         if self.resolving.get_untracked() {
             return;
         }
@@ -9109,11 +9109,14 @@ impl SessionService {
         let Ok(request_id) = RequestId::parse(request_id) else {
             return;
         };
-        let response = match choice {
+        let response = match option.choice {
             PermissionChoice::Allow => PermissionResponseKind::Approve,
             PermissionChoice::AlwaysAllow => PermissionResponseKind::AlwaysAllowForSession,
             PermissionChoice::Deny => PermissionResponseKind::Deny,
         };
+        // The exact button, not just its kind: the runtime otherwise has to
+        // guess between options of the same kind.
+        let provider_resolution_id = option.provider_id.clone();
         self.resolving.set(true);
         self.error.set(None);
         let service = self.clone();
@@ -9132,7 +9135,7 @@ impl SessionService {
                                 session_id: request_session,
                                 response,
                                 responder_device_id: None,
-                                provider_resolution_id: None,
+                                provider_resolution_id,
                                 note: None,
                                 resolved_at_ms: unix_timestamp_ms(),
                                 responder: Some(ApprovalResponder::Human),
@@ -17450,6 +17453,7 @@ fn permission_pending(request: &PermissionRequest) -> PendingPermission {
                 id: format!("{kind:?}"),
                 label: default_option_label(*kind).to_owned(),
                 choice: choice_of(*kind),
+                provider_id: None,
             })
             .collect()
     } else {
@@ -17460,6 +17464,7 @@ fn permission_pending(request: &PermissionRequest) -> PendingPermission {
                 id: option.option_id.clone(),
                 label: option.label.clone(),
                 choice: choice_of(option.response),
+                provider_id: Some(option.option_id.clone()),
             })
             .collect()
     };

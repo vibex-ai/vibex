@@ -1606,6 +1606,96 @@ async fn a_parent_reads_its_childs_card_inside_an_untrusted_fence() {
     assert!(page.notice.contains("untrusted"));
 }
 
+/// A parent sees the card's one-card options and can name one exactly; an
+/// always-allow option is neither listed nor accepted under `approve`.
+#[tokio::test]
+async fn a_parent_names_the_exact_option_but_never_an_always_allow() {
+    let fixture = Fixture::new();
+    let parent = fixture.session("Parent");
+    let child = fixture.session("Child");
+    let task = fixture.task(&parent, &child, "exact-option", None);
+    let actor = fixture.actor(&parent);
+    let option = |id: &str, response| vibex_core::PermissionResponseOption {
+        option_id: id.to_string(),
+        label: id.to_string(),
+        response,
+    };
+    let card = PermissionRequest {
+        id: RequestId::new(),
+        session_id: child.id.clone(),
+        project_id: None,
+        workspace_id: None,
+        provider_request_id: None,
+        risk_category: PermissionRiskCategory::Command,
+        title: "Run the test suite".to_string(),
+        details: Vec::new(),
+        allowed_responses: vec![
+            PermissionResponseKind::Approve,
+            PermissionResponseKind::AlwaysAllowForSession,
+            PermissionResponseKind::Deny,
+        ],
+        response_options: vec![
+            option("once", PermissionResponseKind::Approve),
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ],
+        status: PermissionRequestStatus::Pending,
+        requested_at_ms: unix_timestamp_ms(),
+        expires_at_ms: None,
+    };
+    let conn = fixture.service.open().unwrap();
+    PermissionRepository::insert_request(&conn, &card).unwrap();
+    vibex_db::set_delegation_blocked_on(
+        &conn,
+        &task.id,
+        Some(&DelegationBlockedOn::Permission {
+            request_id: card.id.as_str().to_string(),
+        }),
+    )
+    .unwrap();
+    drop(conn);
+
+    let page: vibex_core::ApprovalListPage = serde_json::from_value(
+        fixture
+            .call(&actor, VibexUseTool::ReadApprovals, json!({}))
+            .await,
+    )
+    .unwrap();
+    let options = &page.cards[0].options;
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| (option.option_id.as_str(), option.decision.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("once", "approve"), ("no", "deny")],
+        "an always-allow option is not the parent's to give"
+    );
+
+    let error = fixture
+        .call_result(
+            &actor,
+            VibexUseTool::DecideApproval,
+            json!({
+                "idempotencyKey": "smuggle-always",
+                "taskRef": VibexUseRef::task(&task.id),
+                "requestId": card.id.as_str(),
+                "decision": "approve",
+                "optionId": "always",
+            }),
+        )
+        .await
+        .expect_err("an always-allow option must not ride in under approve");
+    assert_eq!(error.code, "permission_response_option_invalid");
+    let conn = fixture.service.open().unwrap();
+    assert_eq!(
+        PermissionRepository::get_request(&conn, &card.id)
+            .unwrap()
+            .unwrap()
+            .status,
+        PermissionRequestStatus::Pending
+    );
+}
+
 /// An irreversible card is readable but marked as needing a human.
 #[tokio::test]
 async fn an_irreversible_card_reads_as_escalated() {

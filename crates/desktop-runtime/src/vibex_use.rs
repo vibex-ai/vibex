@@ -6056,6 +6056,25 @@ impl VibexUseService {
                 }),
                 requested_at_ms: request.requested_at_ms,
                 expires_at_ms: request.expires_at_ms,
+                options: request
+                    .response_options
+                    .iter()
+                    .filter_map(|option| {
+                        let decision = match option.response {
+                            vibex_core::PermissionResponseKind::Approve => "approve",
+                            vibex_core::PermissionResponseKind::Deny => "deny",
+                            vibex_core::PermissionResponseKind::AlwaysAllowForSession => {
+                                return None;
+                            }
+                        };
+                        Some(vibex_core::ApprovalOptionView {
+                            option_id: option.option_id.clone(),
+                            label: vibex_core::bounded_chars(&option.label, VIBEX_USE_TITLE_CHARS)
+                                .0,
+                            decision: decision.to_string(),
+                        })
+                    })
+                    .collect(),
             });
         }
         let remote_cards = self.remote_approval_cards(
@@ -6099,6 +6118,10 @@ impl VibexUseService {
         let request_id = required_string(arguments, "requestId", 256)?;
         let decision = required_string(arguments, "decision", 32)?;
         let reason = optional_string(arguments, "reason", 2_000);
+        // The exact option, when the card offers more than one per decision.
+        // The manager checks that it belongs to this card and to `decision`,
+        // so an always-allow option cannot ride in under `approve`.
+        let option_id = optional_string(arguments, "optionId", 256);
         let response = match decision.as_str() {
             "approve" => vibex_core::PermissionResponseKind::Approve,
             "deny" => vibex_core::PermissionResponseKind::Deny,
@@ -6194,13 +6217,26 @@ impl VibexUseService {
             )
             .with_diagnostic("riskCategory", format!("{:?}", request.risk_category)));
         }
+        // The named option has to be this card's, and of the kind decided: an
+        // always-allow option is a category, which a parent never answers.
+        if let Some(option_id) = option_id.as_deref()
+            && !request
+                .response_options
+                .iter()
+                .any(|option| option.option_id == option_id && option.response == response)
+        {
+            return Err(VibexError::validation(
+                "permission_response_option_invalid",
+                "optionId is not one of this card's options for that decision",
+            ));
+        }
         self.record_operation_resource(&conn, &operation, "task", VibexUseRef::task(&task.id))?;
         let resolution = vibex_core::PermissionResolution {
             request_id: request.id.clone(),
             session_id: child.clone(),
             response,
             responder_device_id: None,
-            provider_resolution_id: None,
+            provider_resolution_id: option_id,
             note: reason
                 .clone()
                 .or_else(|| Some("answered by the owning Agent".to_string())),

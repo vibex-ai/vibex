@@ -489,8 +489,8 @@ pub enum PermissionChoice {
     Deny,
 }
 
-/// Answers a permission card.
-type PermissionAction = Rc<dyn Fn(&str, PermissionChoice)>;
+/// Answers a permission card with the exact button the user pressed.
+type PermissionAction = Rc<dyn Fn(&str, &PermissionOption)>;
 
 /// One button of a permission card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +498,11 @@ pub struct PermissionOption {
     pub id: String,
     pub label: String,
     pub choice: PermissionChoice,
+    /// The provider's own option id, when the request carried one. Sending it
+    /// back applies exactly this button; two buttons can share a `choice`
+    /// (plan approval offers "auto" and "bypass permissions" as two
+    /// always-allow options), so the choice alone is not enough.
+    pub provider_id: Option<String>,
 }
 
 /// A permission the Agent is waiting on.
@@ -6617,11 +6622,13 @@ fn permission_card(
         move |option| {
             let id = request_id.clone();
             let choice = option.choice;
+            let label = option.label.clone();
             let on_permission = on_permission.clone();
+            let answer = move || on_permission(&id, &option);
             let button = if choice == PermissionChoice::Allow {
-                action::solid(option.label, move || on_permission(&id, choice))
+                action::solid(label, answer)
             } else {
-                action::tonal(option.label, move || on_permission(&id, choice))
+                action::tonal(label, answer)
             };
             let button = if paired {
                 button.flex_1().min_w(px(0.0))

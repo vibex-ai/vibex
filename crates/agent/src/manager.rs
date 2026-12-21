@@ -6516,6 +6516,13 @@ impl AgentManager {
                 "the selected permission response option is not available for this request",
             ));
         }
+        let mut request = request;
+        if request.resolution.provider_resolution_id.is_none() {
+            request.resolution.provider_resolution_id = default_permission_option(
+                &existing_permission.response_options,
+                request.resolution.response,
+            )?;
+        }
         match PermissionRepository::resolve(&conn, &request.resolution) {
             Ok(()) => {}
             // A concurrent answer (another window, the remote client, the
@@ -10382,6 +10389,127 @@ fn filter_and_limit_command_entries(
     });
     if let Some(limit) = limit {
         entries.truncate(limit as usize);
+    }
+}
+
+/// The provider option a kind-only answer stands for, when it is unambiguous.
+///
+/// Surfaces that answer by kind (a bot's Approve, an older client, an internal
+/// drain) send no option id. With exactly one option of that kind, that option
+/// is meant, and naming it here keeps the runtime from guessing. With several
+/// allow options of one kind the kind cannot say which was meant: plan
+/// approval offers "auto" and "bypass permissions" as two always-allow
+/// options, and picking the first could grant bypass to someone who chose
+/// auto. That is refused. Several deny options are all refusals, so the
+/// runtime's narrowest-first choice stands.
+fn default_permission_option(
+    options: &[vibex_core::PermissionResponseOption],
+    response: vibex_core::PermissionResponseKind,
+) -> VibexResult<Option<String>> {
+    let mut matching = options.iter().filter(|option| option.response == response);
+    let Some(first) = matching.next() else {
+        // No provider options at all: the provider answers by kind. A deny
+        // with no deny option still closes the card (as a cancel). An allow
+        // the request does not offer must not become some other allow.
+        if options.is_empty() || response == vibex_core::PermissionResponseKind::Deny {
+            return Ok(None);
+        }
+        return Err(VibexError::validation(
+            "permission_response_option_invalid",
+            "the selected permission response is not available for this request",
+        ));
+    };
+    if matching.next().is_none() {
+        return Ok(Some(first.option_id.clone()));
+    }
+    if response == vibex_core::PermissionResponseKind::Deny {
+        return Ok(None);
+    }
+    Err(VibexError::validation(
+        "permission_response_option_ambiguous",
+        "this request offers more than one option of that kind; choose the exact option",
+    )
+    .with_recovery_hint("Answer with the option's id (provider_resolution_id)"))
+}
+
+#[cfg(test)]
+mod default_permission_option_tests {
+    use super::default_permission_option;
+    use vibex_core::{PermissionResponseKind, PermissionResponseOption};
+
+    fn option(id: &str, response: PermissionResponseKind) -> PermissionResponseOption {
+        PermissionResponseOption {
+            option_id: id.to_string(),
+            label: id.to_string(),
+            response,
+        }
+    }
+
+    /// Plan approval: one manual approve, two always-allow modes, one refusal.
+    fn plan_options() -> Vec<PermissionResponseOption> {
+        vec![
+            option("default", PermissionResponseKind::Approve),
+            option(
+                "bypassPermissions",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("auto", PermissionResponseKind::AlwaysAllowForSession),
+            option("plan", PermissionResponseKind::Deny),
+        ]
+    }
+
+    #[test]
+    fn a_single_option_of_the_kind_is_named() {
+        assert_eq!(
+            default_permission_option(&plan_options(), PermissionResponseKind::Approve).unwrap(),
+            Some("default".to_string())
+        );
+        assert_eq!(
+            default_permission_option(&plan_options(), PermissionResponseKind::Deny).unwrap(),
+            Some("plan".to_string())
+        );
+    }
+
+    #[test]
+    fn two_always_allow_options_are_refused_rather_than_guessed() {
+        let error = default_permission_option(
+            &plan_options(),
+            PermissionResponseKind::AlwaysAllowForSession,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "permission_response_option_ambiguous");
+    }
+
+    #[test]
+    fn an_allow_the_request_does_not_offer_is_refused() {
+        let options = vec![
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ];
+        let error =
+            default_permission_option(&options, PermissionResponseKind::Approve).unwrap_err();
+        assert_eq!(error.code, "permission_response_option_invalid");
+    }
+
+    #[test]
+    fn denies_and_kind_only_providers_keep_the_runtime_default() {
+        let denies = vec![
+            option("never", PermissionResponseKind::Deny),
+            option("not-now", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            default_permission_option(&denies, PermissionResponseKind::Deny).unwrap(),
+            None
+        );
+        assert_eq!(
+            default_permission_option(&[], PermissionResponseKind::Approve).unwrap(),
+            None
+        );
+        let only_allow = vec![option("yes", PermissionResponseKind::Approve)];
+        assert_eq!(
+            default_permission_option(&only_allow, PermissionResponseKind::Deny).unwrap(),
+            None
+        );
     }
 }
 

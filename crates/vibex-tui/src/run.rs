@@ -1041,16 +1041,21 @@ fn handle_key(
             dispatch_all(worker, &outcome);
             return Ok(false);
         }
-        // The approval card accepts a digit as a direct option selection.
-        if let Some(Overlay::Approval { .. }) = app.overlay
+        // The approval card numbers its options `[1] label  [2] label …`, and
+        // a digit answers with exactly that option, provider id and all. A
+        // digit that names no option falls through.
+        if let Some(Overlay::Approval { selected }) = app.overlay
             && let KeyCode::Char(digit) = key.code
-            && let Some(index) = digit.to_digit(10)
-            && index >= 1
+            && let Some(number) = digit.to_digit(10)
+            && number >= 1
         {
-            let index = index as usize - 1;
-            if index < app.approvals().len() {
-                app.overlay = Some(Overlay::Approval { selected: index });
-                let outcome = app.perform(crate::action::Intent::ApprovalApprove);
+            let option_index = number as usize - 1;
+            let names_an_option = app
+                .approvals()
+                .get(selected)
+                .is_some_and(|approval| option_index < approval.response_options.len());
+            if names_an_option {
+                let outcome = app.choose_approval_option(selected, option_index);
                 dispatch_all(worker, &outcome);
                 return Ok(false);
             }

@@ -136,11 +136,13 @@ fn PermissionShell() -> impl IntoElement {
                     id: "approve".to_owned(),
                     label: "Allow".to_owned(),
                     choice: PermissionChoice::Allow,
+                    provider_id: Some("approve".to_owned()),
                 },
                 PermissionOption {
                     id: "deny".to_owned(),
                     label: "Deny".to_owned(),
                     choice: PermissionChoice::Deny,
+                    provider_id: Some("deny".to_owned()),
                 },
             ],
         }),
@@ -1412,7 +1414,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
             ))
         });
     });
-    let on_permission = Rc::new(move |_: &str, _: PermissionChoice| {
+    let on_permission = Rc::new(move |_: &str, _: &PermissionOption| {
         pending.set(None);
     });
     let on_question = Rc::new(move |_: &str, _| {

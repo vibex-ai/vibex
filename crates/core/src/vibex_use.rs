@@ -2172,7 +2172,8 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                     "enum": ["approve", "deny"],
                     "description": "Answer the card. There is no 'always allow': a parent answers one card, never a category."
                 },
-                "reason": string("Why, recorded on the card for the audit trail.")
+                "reason": string("Why, recorded on the card for the audit trail."),
+                "optionId": string("Optional: the exact option from the card's `options` (its `decision` must match). Needed when a card offers more than one option for the same decision.")
             },
             "required": ["idempotencyKey", "taskRef", "requestId", "decision"]
         }),
@@ -3957,6 +3958,22 @@ pub struct ApprovalCardView {
     pub requested_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
+    /// The provider's own one-card answers, so a parent can name the exact one
+    /// (`optionId`) rather than leave the runtime to pick by kind. Always-allow
+    /// options are left out: a parent answers one card, never a category.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ApprovalOptionView>,
+}
+
+/// One answer a parent may give a card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalOptionView {
+    pub option_id: String,
+    /// The provider's label, bounded; untrusted like the rest of the card.
+    pub label: String,
+    /// `approve` or `deny`, the `decision` to send with this `optionId`.
+    pub decision: String,
 }
 
 /// The cards one read found.

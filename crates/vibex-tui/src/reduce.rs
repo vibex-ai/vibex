@@ -50,17 +50,46 @@ impl Outcome {
     }
 }
 
-/// The first response option matching `response`, falling back to the first
-/// option the request actually advertised.
+/// What a kind key (`a`, `d`, `Ctrl+A`) answers on a card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ApprovalAnswer {
+    /// The answer, with the provider option it names when the card has one.
+    Exact(PermissionResponseKind, Option<String>),
+    /// The card offers no option of that kind.
+    Unavailable,
+    /// Two or more allow options share the kind (plan approval's "auto" and
+    /// "bypass permissions"), so the key cannot say which one was meant.
+    Ambiguous,
+}
+
+/// Resolve a kind key against the options the provider offered.
+///
+/// A card without provider options answers by kind alone. A card with them
+/// answers only an option of the kind pressed, never a different one: falling
+/// back to the first option used to turn `a` into whatever the provider listed
+/// first, which can be a broader grant than a one-time allow.
 fn response_for(
     options: &[vibex_core::PermissionResponseOption],
+    allowed: &[PermissionResponseKind],
     response: PermissionResponseKind,
-) -> Option<PermissionResponseKind> {
-    options
-        .iter()
-        .find(|option| option.response == response)
-        .or_else(|| options.first())
-        .map(|option| option.response)
+) -> ApprovalAnswer {
+    if options.is_empty() {
+        return if allowed.is_empty() || allowed.contains(&response) {
+            ApprovalAnswer::Exact(response, None)
+        } else {
+            ApprovalAnswer::Unavailable
+        };
+    }
+    let mut matching = options.iter().filter(|option| option.response == response);
+    let Some(first) = matching.next() else {
+        return ApprovalAnswer::Unavailable;
+    };
+    if matching.next().is_some() && response != PermissionResponseKind::Deny {
+        return ApprovalAnswer::Ambiguous;
+    }
+    // Several deny options (once / always) are all refusals; the first is the
+    // provider's own default and the narrowest in every adapter seen so far.
+    ApprovalAnswer::Exact(response, Some(first.option_id.clone()))
 }
 
 impl App {
@@ -7844,7 +7873,56 @@ impl App {
         let Some(approval) = approvals.get(index) else {
             return Outcome::quiet();
         };
-        let Some(response) = response_for(&approval.response_options, requested) else {
+        match response_for(
+            &approval.response_options,
+            &approval.allowed_responses,
+            requested,
+        ) {
+            ApprovalAnswer::Exact(response, option_id) => {
+                self.send_approval(index, response, option_id)
+            }
+            ApprovalAnswer::Unavailable => Outcome::quiet(),
+            ApprovalAnswer::Ambiguous => {
+                // Keep the card open on the same request: the reader picks
+                // the option by its number instead.
+                self.overlay = Some(Overlay::Approval { selected: index });
+                self.toast(Toast::warning(
+                    self.strings.approval_pick_option().to_string(),
+                ));
+                Outcome {
+                    effects: Vec::new(),
+                    dirty: true,
+                }
+            }
+        }
+    }
+
+    /// Answer the selected card with the option the reader numbered.
+    ///
+    /// The card draws its options as `[1] label  [2] label …`; the digit
+    /// names one of those, so it is sent with its exact provider id.
+    pub fn choose_approval_option(&mut self, index: usize, option_index: usize) -> Outcome {
+        let approvals = self.approvals();
+        let Some(approval) = approvals.get(index) else {
+            return Outcome::quiet();
+        };
+        let Some(option) = approval.response_options.get(option_index) else {
+            return Outcome::quiet();
+        };
+        let response = option.response;
+        let option_id = Some(option.option_id.clone());
+        self.overlay = None;
+        self.send_approval(index, response, option_id)
+    }
+
+    fn send_approval(
+        &mut self,
+        index: usize,
+        response: PermissionResponseKind,
+        provider_resolution_id: Option<String>,
+    ) -> Outcome {
+        let approvals = self.approvals();
+        let Some(approval) = approvals.get(index) else {
             return Outcome::quiet();
         };
         let Some(session_id) = self.selected_session_id().cloned() else {
@@ -7856,7 +7934,7 @@ impl App {
             session_id: session_id.clone(),
             response,
             responder_device_id: None,
-            provider_resolution_id: None,
+            provider_resolution_id,
             note: None,
             resolved_at_ms: vibex_core::unix_timestamp_ms(),
             // A person pressed the card in this terminal.
@@ -12191,19 +12269,22 @@ mod tests {
     }
 
     #[test]
-    fn every_response_kind_resolves_to_an_advertised_option() {
+    fn a_kind_key_never_answers_with_a_different_kind() {
         let options = vec![vibex_core::PermissionResponseOption {
             option_id: "o1".into(),
             label: "Allow".into(),
             response: PermissionResponseKind::Approve,
         }];
-        // Deny is not advertised, so it falls back to the only real option
-        // rather than inventing one the provider would reject.
+        // Deny is not advertised. It must not turn into the only option the
+        // card has, which is an approval: the key does nothing instead.
         assert_eq!(
-            response_for(&options, PermissionResponseKind::Deny),
-            Some(PermissionResponseKind::Approve)
+            response_for(&options, &[], PermissionResponseKind::Deny),
+            ApprovalAnswer::Unavailable
         );
-        assert_eq!(response_for(&[], PermissionResponseKind::Approve), None);
+        assert_eq!(
+            response_for(&options, &[], PermissionResponseKind::Approve),
+            ApprovalAnswer::Exact(PermissionResponseKind::Approve, Some("o1".into()))
+        );
     }
 
     #[test]
@@ -13930,5 +14011,80 @@ mod tests {
             crossterm::event::KeyModifiers::NONE,
         ));
         assert_eq!(app.overlay, None);
+    }
+}
+
+#[cfg(test)]
+mod approval_answer_tests {
+    use super::{ApprovalAnswer, response_for};
+    use vibex_core::{PermissionResponseKind, PermissionResponseOption};
+
+    fn option(id: &str, response: PermissionResponseKind) -> PermissionResponseOption {
+        PermissionResponseOption {
+            option_id: id.to_string(),
+            label: id.to_string(),
+            response,
+        }
+    }
+
+    #[test]
+    fn a_kind_key_answers_only_an_option_of_that_kind() {
+        let options = vec![
+            option("default", PermissionResponseKind::Approve),
+            option(
+                "bypassPermissions",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("auto", PermissionResponseKind::AlwaysAllowForSession),
+            option("plan", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            response_for(&options, &[], PermissionResponseKind::Approve),
+            ApprovalAnswer::Exact(PermissionResponseKind::Approve, Some("default".into()))
+        );
+        assert_eq!(
+            response_for(&options, &[], PermissionResponseKind::AlwaysAllowForSession),
+            ApprovalAnswer::Ambiguous
+        );
+        assert_eq!(
+            response_for(&options, &[], PermissionResponseKind::Deny),
+            ApprovalAnswer::Exact(PermissionResponseKind::Deny, Some("plan".into()))
+        );
+        // `a` on a card that offers no one-time allow does nothing, rather
+        // than answering the first option.
+        let always_only = vec![
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            response_for(&always_only, &[], PermissionResponseKind::Approve),
+            ApprovalAnswer::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_card_without_provider_options_answers_by_kind() {
+        assert_eq!(
+            response_for(
+                &[],
+                &[
+                    PermissionResponseKind::Approve,
+                    PermissionResponseKind::Deny
+                ],
+                PermissionResponseKind::Approve
+            ),
+            ApprovalAnswer::Exact(PermissionResponseKind::Approve, None)
+        );
+        assert_eq!(
+            response_for(
+                &[],
+                &[
+                    PermissionResponseKind::Approve,
+                    PermissionResponseKind::Deny
+                ],
+                PermissionResponseKind::AlwaysAllowForSession
+            ),
+            ApprovalAnswer::Unavailable
+        );
     }
 }
