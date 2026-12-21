@@ -8556,6 +8556,7 @@ impl SessionService {
                         .fetch_timeline_item(FetchTimelineItemRequest {
                             session_id,
                             sequence,
+                            include_full_detail: true,
                         })
                         .await
                 })

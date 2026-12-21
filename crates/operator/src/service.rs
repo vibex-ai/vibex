@@ -849,6 +849,7 @@ impl OperatorService {
                     .fetch_timeline_item(FetchTimelineItemRequest {
                         session_id: req.session_id.clone(),
                         sequence: sequence_i64,
+                        include_full_detail: false,
                     })
                     .await?;
                 let content = read_timeline_attachment_content(&item, &req).await?;

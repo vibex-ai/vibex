@@ -3411,7 +3411,13 @@ impl AgentManager {
         let conn = reader
             .as_ref()
             .expect("the timeline reader was opened just above");
-        let item = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence);
+        let item = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence)
+            .and_then(|item| match item {
+                Some(item) if request.include_full_detail => {
+                    attach_full_tool_detail(conn, item).map(Some)
+                }
+                item => Ok(item),
+            });
         match item {
             Ok(Some(item)) => Ok(item),
             Ok(None) => {
@@ -10883,6 +10889,26 @@ mod default_permission_option_tests {
             None
         );
     }
+}
+
+/// Puts the stored full detail of a tool row back on it, for a reader that
+/// opened the activity.
+fn attach_full_tool_detail(
+    conn: &rusqlite::Connection,
+    mut item: TimelineItem,
+) -> VibexResult<TimelineItem> {
+    let stored = item
+        .payload
+        .raw_extension()
+        .is_some_and(|extension| extension.has_full_detail);
+    if !stored {
+        return Ok(item);
+    }
+    let detail = vibex_db::TimelineDetailRepository::fetch(conn, &item.id)?;
+    if let Some(extension) = item.payload.raw_extension_mut() {
+        extension.full_detail = detail.map(Box::new);
+    }
+    Ok(item)
 }
 
 #[cfg(test)]

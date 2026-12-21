@@ -9700,6 +9700,13 @@ fn timeline_item_resident_bytes(item: &TimelineItem) -> usize {
                 .map(|block| block.block_type.len().saturating_add(block.summary.len()))
                 .chain(extension.raw_input.iter().map(String::len))
                 .chain(extension.raw_output.iter().map(|output| output.text.len()))
+                .chain(extension.display_output.iter().map(String::len))
+                .chain(
+                    extension
+                        .full_detail
+                        .iter()
+                        .map(|detail| detail.text_bytes()),
+                )
                 .chain(
                     extension
                         .locations
@@ -17699,6 +17706,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: item.session_id.clone(),
             sequence,
+            include_full_detail: true,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
@@ -99335,6 +99343,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: session_id.clone(),
             sequence,
+            include_full_detail: false,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();

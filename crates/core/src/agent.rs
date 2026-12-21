@@ -1084,6 +1084,13 @@ pub struct FetchTimelineItemRequest {
     pub session_id: VibexSessionId,
     /// The sequence of the item to read, as carried by the summary item.
     pub sequence: i64,
+    /// Also return the tool's full input, output and diffs, which storage
+    /// keeps beside the row (`AgentEventRawExtension::full_detail`).
+    ///
+    /// Off by default, so a reader that predates the field, or a server that
+    /// predates it, keeps getting the row's own bounded text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_full_detail: bool,
 }
 
 /// Reads a page of a session's user-turn index.
@@ -1289,6 +1296,27 @@ pub struct AgentCommandExecuteResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timeline_item_read_asks_for_full_detail_only_when_told_to() {
+        let session_id = VibexSessionId::new();
+        let legacy: FetchTimelineItemRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": session_id.as_str(),
+            "sequence": 4
+        }))
+        .unwrap();
+        assert!(!legacy.include_full_detail);
+        let plain = serde_json::to_value(&legacy).unwrap();
+        assert!(plain.get("includeFullDetail").is_none());
+        let full = FetchTimelineItemRequest {
+            include_full_detail: true,
+            ..legacy
+        };
+        assert_eq!(
+            serde_json::to_value(&full).unwrap()["includeFullDetail"],
+            serde_json::json!(true)
+        );
+    }
 
     #[test]
     fn session_tool_settings_inherit_follows_the_agent_and_overrides_win() {
