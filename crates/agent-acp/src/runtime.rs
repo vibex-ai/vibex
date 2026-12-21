@@ -571,6 +571,9 @@ struct AcpRpcFailure {
     code: String,
     message: String,
     data_kind: protocol::AcpRpcFailureDataKind,
+    /// A turn refused because an account usage limit was hit, with the reset
+    /// the Agent named (Claude's `-32003` with `data.errorKind: "rate_limit"`).
+    usage_limit: Option<protocol::AcpUsageLimitFailure>,
 }
 
 impl AcpRpcFailure {
@@ -579,6 +582,7 @@ impl AcpRpcFailure {
             code: "acp_process_exited".to_string(),
             message: "ACP agent process exited before responding".to_string(),
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }
     }
 }
@@ -2610,7 +2614,7 @@ fn credential_shape_reason(message: &str) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProviderAccessFailureKind {
+pub(crate) enum ProviderAccessFailureKind {
     OutOfCredit,
     QuotaExceeded,
     RateLimit,
@@ -2714,6 +2718,11 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
         "usage limit exceeded",
         "free usage exceeded",
         "plan limit reached",
+        // Claude Code's own wording for a subscription limit.
+        "you've hit your",
+        "you have hit your",
+        "you've reached your",
+        "you're out of extra usage",
         "额度已用尽",
         "额度不足",
         "配额已用尽",
@@ -6813,7 +6822,15 @@ impl AcpSessionAttachment {
     }
 
     fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
-        let decoded = decode_prompt_response_usage(response);
+        let mut decoded = decode_prompt_response_usage(response);
+        // Only Claude's adapter documents its `model_usage` rows as covering
+        // the same scope as `usage`; other agents keep their main reading.
+        if self.process().agent_id.as_str() == CLAUDE_AGENT_ID
+            && let Some(usage) = decoded.usage.as_mut()
+            && let Some(all_models) = decode_quota_model_usage_total(response)
+        {
+            prefer_all_model_usage(&mut usage.cumulative, all_models);
+        }
         emit_usage_decode_diagnostics(&decoded.diagnostics);
         match decoded.usage {
             Some(usage) => (true, self.merge_and_publish_usage(usage, false)),
@@ -9152,17 +9169,35 @@ impl AcpProcess {
                     .with_diagnostic("rpcMessage", rpc_message)
                     .with_diagnostic("stderrSummary", stderr_summary))
                 } else if method == AcpOperation::SessionPrompt.method()
-                    && let Some(failure_kind) = classify_provider_access_failure(&rpc_message)
+                    && let Some(failure_kind) = failure
+                        .usage_limit
+                        .as_ref()
+                        .map(|limit| limit.access_failure_kind(&failure.code))
+                        .or_else(|| classify_provider_access_failure(&rpc_message))
                 {
-                    Err(
-                        VibexError::provider("provider_access_unavailable", failure_kind.message())
-                            .with_recovery_hint(failure_kind.recovery_hint())
-                            .with_diagnostic("accessFailureKind", failure_kind.as_str())
-                            .with_diagnostic("method", method)
-                            .with_diagnostic("rpcCode", failure.code)
-                            .with_diagnostic("rpcMessage", rpc_message)
-                            .with_diagnostic("stderrSummary", stderr_summary),
-                    )
+                    let resets_at = failure
+                        .usage_limit
+                        .as_ref()
+                        .and_then(|limit| limit.resets_at.clone());
+                    // The reset rides in the message, which every surface and
+                    // the Bot's quota pause already read.
+                    let message = match resets_at.as_deref() {
+                        Some(resets_at) => {
+                            format!("{}. Resets at {resets_at}", failure_kind.message())
+                        }
+                        None => failure_kind.message().to_string(),
+                    };
+                    let mut error = VibexError::provider("provider_access_unavailable", message)
+                        .with_recovery_hint(failure_kind.recovery_hint())
+                        .with_diagnostic("accessFailureKind", failure_kind.as_str())
+                        .with_diagnostic("method", method)
+                        .with_diagnostic("rpcCode", failure.code)
+                        .with_diagnostic("rpcMessage", rpc_message)
+                        .with_diagnostic("stderrSummary", stderr_summary);
+                    if let Some(resets_at) = resets_at {
+                        error = error.with_diagnostic("resetsAt", resets_at);
+                    }
+                    Err(error)
                 } else {
                     // §7.2 error taxonomy: `-32601` is a single-operation
                     // downgrade signal; callers inspect `protocolErrorKind`
@@ -9659,6 +9694,7 @@ impl AcpProcess {
             code: OPENCODE_MODEL_API_ERROR_CODE.to_string(),
             message: error.message,
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }));
     }
 
@@ -9731,6 +9767,7 @@ impl AcpProcess {
                     .unwrap_or_else(|| "unknown".to_string()),
                 message: rpc_failure_message(error),
                 data_kind: protocol::classify_rpc_failure_data(error.get("data")),
+                usage_limit: protocol::classify_usage_limit_failure(error.get("data")),
             })
         } else {
             Ok(value.get("result").cloned().unwrap_or(Value::Null))
@@ -27892,6 +27929,74 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
     }
 }
 
+/// Most `_meta.quota.model_usage` rows read from one prompt response.
+const QUOTA_MODEL_USAGE_ROW_LIMIT: usize = 32;
+
+/// The sum of a prompt response's `_meta.quota.model_usage` rows.
+///
+/// A prompt response's `usage` counts the main agent loop only. Claude's
+/// adapter adds one `model_usage` row per model under `_meta.quota`, and those
+/// rows also count subagents, compaction and auxiliary calls, over the same
+/// scope (`claude-agent-acp` resets both together). `None` when the response
+/// carries no rows, or no row with a counter.
+fn decode_quota_model_usage_total(response: &Value) -> Option<AgentUsageTokenValues> {
+    let rows = response.pointer("/_meta/quota/model_usage")?.as_array()?;
+    let mut total = AgentUsageTokenValues::default();
+    let mut ignored = Vec::new();
+    for count in rows
+        .iter()
+        .take(QUOTA_MODEL_USAGE_ROW_LIMIT)
+        .filter_map(|row| row.get("token_count"))
+    {
+        let add = |slot: &mut Option<u64>, field: &'static str, ignored: &mut Vec<_>| {
+            if let Some(value) = bounded_usage_token(count, field, false, false, ignored) {
+                *slot = Some(slot.unwrap_or(0).saturating_add(value));
+            }
+        };
+        add(&mut total.input_tokens, "inputTokens", &mut ignored);
+        add(&mut total.output_tokens, "outputTokens", &mut ignored);
+        add(
+            &mut total.cached_read_tokens,
+            "cachedInputTokens",
+            &mut ignored,
+        );
+        add(
+            &mut total.cached_write_tokens,
+            "cachedWriteTokens",
+            &mut ignored,
+        );
+        add(&mut total.total_tokens, "totalTokens", &mut ignored);
+    }
+    total.any_reported().then_some(total)
+}
+
+/// Takes the all-model counters when they cover more than the main loop's.
+///
+/// They are the accounting-grade figure; a smaller sum means the rows are
+/// partial (an adapter that reported only some models), so the main-loop
+/// reading is kept.
+fn prefer_all_model_usage(
+    main_loop: &mut AgentUsageTokenValues,
+    all_models: AgentUsageTokenValues,
+) {
+    let main_total = main_loop.total_tokens.unwrap_or(0);
+    let Some(all_total) = all_models.total_tokens else {
+        return;
+    };
+    if all_total <= main_total {
+        return;
+    }
+    main_loop.input_tokens = all_models.input_tokens.or(main_loop.input_tokens);
+    main_loop.output_tokens = all_models.output_tokens.or(main_loop.output_tokens);
+    main_loop.cached_read_tokens = all_models
+        .cached_read_tokens
+        .or(main_loop.cached_read_tokens);
+    main_loop.cached_write_tokens = all_models
+        .cached_write_tokens
+        .or(main_loop.cached_write_tokens);
+    main_loop.total_tokens = Some(all_total);
+}
+
 /// Reads an adapter's own declaration of what its `usage` counters cover.
 ///
 /// ACP reserves `_meta` for exactly this kind of extension, so an adapter that
@@ -31738,6 +31843,7 @@ mod tests {
                 code: "-32603".to_string(),
                 message: "Internal error: 1113 余额不足或无可用资源包,请充值。".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31766,6 +31872,143 @@ mod tests {
         }));
     }
 
+    /// Claude's `-32003` names the usage limit and when it resets; the turn
+    /// error keeps both instead of reading as a transport failure.
+    #[tokio::test]
+    async fn claude_usage_limit_failures_keep_the_reset_time() {
+        let process = test_process(
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        let (response, receiver) = oneshot::channel();
+        let data = json!({
+            "poolId": "session",
+            "meterId": "five_hour",
+            "resetsAt": "2026-12-22T15:00:00Z",
+            "errorKind": "rate_limit",
+            "rateLimit": { "status": "rejected" }
+        });
+        response
+            .send(Err(AcpRpcFailure {
+                code: "-32003".to_string(),
+                message: "You've hit your session limit".to_string(),
+                data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: protocol::classify_usage_limit_failure(Some(&data)),
+            }))
+            .unwrap();
+
+        let error = match process
+            .finish_started_request(
+                AcpOperation::SessionPrompt.method(),
+                Duration::from_secs(1),
+                StartedAcpRequest {
+                    id: 1,
+                    prompt_session_id: None,
+                    stderr_sequence: 0,
+                    response: receiver,
+                    registration_release: None,
+                },
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a usage-limit failure must not return an ACP response"),
+        };
+
+        assert_eq!(error.code, "provider_access_unavailable");
+        assert!(error.message.ends_with("Resets at 2026-12-22T15:00:00Z"));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "accessFailureKind" && diagnostic.value == "quota_exceeded"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "resetsAt" && diagnostic.value == "2026-12-22T15:00:00Z"
+        }));
+    }
+
+    #[test]
+    fn claude_wording_for_a_subscription_limit_is_a_quota_failure() {
+        assert_eq!(
+            classify_provider_access_failure("You've hit your weekly limit · resets Mon 9am"),
+            Some(ProviderAccessFailureKind::QuotaExceeded)
+        );
+    }
+
+    #[test]
+    fn claude_turn_usage_counts_every_model_it_used() {
+        let response = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 100, "outputTokens": 50,
+                "cachedReadTokens": 1_000, "cachedWriteTokens": 0, "totalTokens": 1_150
+            },
+            "_meta": { "quota": {
+                "token_count": { "totalTokens": 1_150 },
+                "model_usage": [
+                    { "model": "claude-opus-5", "token_count": {
+                        "inputTokens": 100, "outputTokens": 50, "cachedInputTokens": 1_000,
+                        "cachedWriteTokens": 0, "totalTokens": 1_150 } },
+                    { "model": "claude-haiku-5", "token_count": {
+                        "inputTokens": 400, "outputTokens": 20, "cachedInputTokens": 0,
+                        "cachedWriteTokens": 30, "totalTokens": 450 } }
+                ]
+            } }
+        });
+        let mut main = decode_prompt_response_usage(&response)
+            .usage
+            .expect("the response reports usage")
+            .cumulative;
+        assert_eq!(main.total_tokens, Some(1_150));
+        let all = decode_quota_model_usage_total(&response).expect("model rows are present");
+        prefer_all_model_usage(&mut main, all);
+        assert_eq!(main.total_tokens, Some(1_600));
+        assert_eq!(main.input_tokens, Some(500));
+        assert_eq!(main.output_tokens, Some(70));
+        assert_eq!(main.cached_read_tokens, Some(1_000));
+        assert_eq!(main.cached_write_tokens, Some(30));
+
+        // Partial rows never lower the main-loop reading.
+        let mut kept = AgentUsageTokenValues {
+            total_tokens: Some(2_000),
+            ..AgentUsageTokenValues::default()
+        };
+        prefer_all_model_usage(
+            &mut kept,
+            AgentUsageTokenValues {
+                total_tokens: Some(10),
+                ..AgentUsageTokenValues::default()
+            },
+        );
+        assert_eq!(kept.total_tokens, Some(2_000));
+        assert!(decode_quota_model_usage_total(&json!({ "usage": {} })).is_none());
+    }
+
+    #[test]
+    fn claude_thinking_display_defaults_only_when_nobody_chose_one() {
+        let none = |_: &str| false;
+        assert!(claude_thinking_display_unset(&[], &[], none));
+        assert!(!claude_thinking_display_unset(
+            &[(
+                "CLAUDE_CODE_THINKING_DISPLAY".to_string(),
+                "omitted".to_string()
+            )],
+            &[],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(
+            &[],
+            &["CLAUDE_CODE_THINKING_DISPLAY".to_string()],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(&[], &[], |key| {
+            key == "CLAUDE_CODE_THINKING_DISPLAY"
+        }));
+    }
+
     #[tokio::test]
     async fn json_rpc_gateway_failures_keep_the_gateway_code() {
         let process = test_process(
@@ -31784,6 +32027,7 @@ mod tests {
                 message: r#"{"error":{"message":"Every Key serving `group/a` is cooling down after a failure.","type":"model_gateway_keys_cooling","code":"model_gateway_keys_cooling"}}"#
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31832,6 +32076,7 @@ mod tests {
                 code: "-32000".to_string(),
                 message: "Authentication required: run `auggie login`".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31939,6 +32184,7 @@ mod tests {
                           DEEPSEEK_API_KEY to the raw key alone (the web Models page writes it)"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -32018,6 +32264,7 @@ mod tests {
                           arguments:\n{\"title\": \"记录你的工作偏好\", \"spec\": version\": 1}"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 

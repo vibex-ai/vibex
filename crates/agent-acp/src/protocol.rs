@@ -388,6 +388,58 @@ pub(crate) enum AcpRpcFailureDataKind {
     ResourceNotFound,
 }
 
+/// The JSON-RPC error code ACP uses for "Quota exceeded".
+pub(crate) const ACP_QUOTA_EXCEEDED_RPC_CODE: &str = "-32003";
+
+/// A turn refused because an account usage limit was hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcpUsageLimitFailure {
+    /// When the limit resets, as the Agent spelled it (RFC 3339).
+    pub(crate) resets_at: Option<String>,
+}
+
+impl AcpUsageLimitFailure {
+    /// `-32003` is a refused quota; the same error kind on another code is a
+    /// transient rate limit.
+    pub(crate) fn access_failure_kind(
+        &self,
+        rpc_code: &str,
+    ) -> crate::runtime::ProviderAccessFailureKind {
+        if rpc_code == ACP_QUOTA_EXCEEDED_RPC_CODE {
+            crate::runtime::ProviderAccessFailureKind::QuotaExceeded
+        } else {
+            crate::runtime::ProviderAccessFailureKind::RateLimit
+        }
+    }
+}
+
+/// Reads the structured usage-limit failure `claude-agent-acp` attaches to a
+/// refused turn: `data.errorKind == "rate_limit"`, with the reset time in
+/// `data.resetsAt` (or, from older adapters, `data.rateLimit.resetsAt` in
+/// epoch seconds). `None` for any other error.
+pub(crate) fn classify_usage_limit_failure(data: Option<&Value>) -> Option<AcpUsageLimitFailure> {
+    let data = data?;
+    if data.get("errorKind").and_then(Value::as_str) != Some("rate_limit") {
+        return None;
+    }
+    let resets_at = data
+        .get("resetsAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 64
+                && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+        })
+        .map(str::to_string)
+        .or_else(|| {
+            let seconds = data.pointer("/rateLimit/resetsAt")?.as_i64()?;
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        });
+    Some(AcpUsageLimitFailure { resets_at })
+}
+
 pub(crate) fn classify_rpc_failure_data(data: Option<&Value>) -> AcpRpcFailureDataKind {
     if data.is_some_and(|data| rpc_failure_data_contains_missing_resource(data, 0)) {
         AcpRpcFailureDataKind::ResourceNotFound
@@ -1777,6 +1829,48 @@ mod tests {
             }
             other => panic!("expected malformed payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn usage_limit_failures_are_read_from_structured_error_data() {
+        let limit = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "resetsAt": "2026-12-22T15:00:00Z"
+        })))
+        .expect("a rate-limit error kind");
+        assert_eq!(limit.resets_at.as_deref(), Some("2026-12-22T15:00:00Z"));
+        assert_eq!(
+            limit.access_failure_kind("-32003"),
+            crate::runtime::ProviderAccessFailureKind::QuotaExceeded
+        );
+        assert_eq!(
+            limit.access_failure_kind("-32603"),
+            crate::runtime::ProviderAccessFailureKind::RateLimit
+        );
+
+        let epoch = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "rateLimit": { "resetsAt": 1_797_588_000 }
+        })))
+        .expect("a rate-limit error kind");
+        assert!(
+            epoch
+                .resets_at
+                .as_deref()
+                .is_some_and(|value| value.ends_with('Z'))
+        );
+
+        let unparseable = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "resetsAt": "soon"
+        })))
+        .expect("a rate-limit error kind");
+        assert_eq!(unparseable.resets_at, None);
+
+        assert!(
+            classify_usage_limit_failure(Some(&json!({ "errorKind": "server_error" }))).is_none()
+        );
+        assert!(classify_usage_limit_failure(None).is_none());
     }
 
     #[test]

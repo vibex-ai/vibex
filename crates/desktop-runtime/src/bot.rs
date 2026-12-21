@@ -14971,6 +14971,9 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         || combined.contains("usage_limit")
         || combined.contains("usage limit")
         || combined.contains("resource_exhausted")
+        || combined.contains("you've hit your")
+        || combined.contains("you have hit your")
+        || combined.contains("you've reached your")
         || combined.contains("http 429")
         || combined.contains("status 429")
         || combined.contains("error 429")
@@ -14980,7 +14983,10 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         return None;
     }
 
-    let delay_ms = parse_retry_delay_ms(&combined)
+    // A reset time the Agent stated beats any delay guessed from the text.
+    let delay_ms = parse_stated_reset_ms(message)
+        .map(|resets_at_ms| resets_at_ms.saturating_sub(now_ms))
+        .or_else(|| parse_retry_delay_ms(&combined))
         .unwrap_or(DEFAULT_BACKOFF_MS)
         .clamp(MIN_BACKOFF_MS, MAX_BACKOFF_MS);
     let reason = if message.trim().is_empty() {
@@ -14989,6 +14995,23 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         truncate_chars(message, 200)
     };
     Some((reason, now_ms.saturating_add(delay_ms)))
+}
+
+/// The reset a usage-limit failure states as `Resets at <RFC 3339>`, in epoch
+/// milliseconds. The ACP runtime writes that sentence from the Agent's own
+/// structured reset time.
+fn parse_stated_reset_ms(message: &str) -> Option<i64> {
+    const MARKER: &str = "resets at ";
+    let lower = message.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let candidate = message
+        .get(start..)?
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ')']);
+    chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
+        .map(|time| time.timestamp_millis())
 }
 
 fn parse_retry_delay_ms(lower: &str) -> Option<i64> {
@@ -27744,4 +27767,20 @@ mod tests {
         assert_eq!(sanitize_http_url("https://example.com/has space"), None);
         assert_eq!(sanitize_http_url(""), None);
     }
+}
+#[test]
+fn quota_pause_waits_for_the_reset_the_agent_stated() {
+    let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+        .unwrap()
+        .timestamp_millis();
+    let (_, resume_at) = detect_quota_exhaustion(
+            "provider_access_unavailable",
+            "The model provider rejected the request because the current quota limit was reached. Resets at 2026-12-22T13:30:00Z",
+            now_ms,
+        )
+        .expect("a quota failure");
+    assert_eq!(resume_at - now_ms, (3 * 60 + 30) * 60 * 1000);
+
+    let claude = detect_quota_exhaustion("acp_rpc_error", "You've hit your session limit", now_ms);
+    assert!(claude.is_some(), "Claude's own wording is a quota failure");
 }
